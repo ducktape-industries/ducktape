@@ -4,6 +4,7 @@ use commonware_cryptography::ed25519::PrivateKey;
 use fixture_probe::Step;
 use node::{Frame, Preconfirm, Signing as _, Taken};
 
+use crate::turns::Party;
 use crate::view::Speculative;
 use crate::view::tests::{ACCOUNT, Founded, NETWORK, TIME, founded_on, genesis, person};
 
@@ -332,9 +333,9 @@ fn an_account_reads_from_the_answer_that_foresaw_it_and_is_kept_once_a_block_hol
             let base = founded.first.clone();
             let makes = abi::encode(&(newcomer.clone(), ACCOUNT + 1));
             let frame = Frame::sign(&person(), NETWORK, base.tip(), None, "identity", makes);
-            let (client, on) = (node::Source::Client, Preconfirm::On);
-            let taken = founded.mempool.submit(frame.encode(), client, on).await;
-            assert!(matches!(taken, Ok(Ok(Taken::New(Some(_))))));
+            let (from, client, on) = (Party::Strangers, node::Source::Client, Preconfirm::On);
+            let taken = founded.mempool.submit(frame.encode(), from, client, on);
+            assert!(matches!(taken.await, Ok(Ok(Taken::New(Some(_))))));
             let foreseen = Speculative::over(base, founded.mempool.speculative().clone(), 1);
             let newest = Newest {
                 foreseen: Some(Arc::new(foreseen)),

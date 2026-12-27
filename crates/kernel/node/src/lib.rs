@@ -1,6 +1,7 @@
 mod flushes;
 mod mempool;
 pub mod pool;
+pub mod room;
 mod verified;
 
 use std::collections::BTreeMap;
@@ -37,20 +38,22 @@ pub enum Error {
     Link { height: u64, tip: u64 },
     #[error("the host returned no receipt for a submission it preconfirmed")]
     Unpredicted,
+    #[error("the pool is full and holds its share for whoever the frame is from")]
+    Full,
 }
 
 impl Error {
     pub fn state_damage(&self) -> disk::Damage {
         match self {
             Error::Host(error) => error.state_damage(),
-            Error::Link { .. } | Error::Unpredicted => disk::Damage::None,
+            Error::Link { .. } | Error::Unpredicted | Error::Full => disk::Damage::None,
         }
     }
 
     pub fn begins_again(&self) -> bool {
         match self {
             Error::Host(error) => error.begins_again(),
-            Error::Link { .. } | Error::Unpredicted => false,
+            Error::Link { .. } | Error::Unpredicted | Error::Full => false,
         }
     }
 }
@@ -88,6 +91,14 @@ pub enum Taken {
 }
 
 impl Taken {
+    pub fn predicted(self, prediction: Receipt) -> Taken {
+        match self {
+            Taken::New(_) => Taken::New(Some(prediction)),
+            Taken::Held(_) => Taken::Held(Some(prediction)),
+            Taken::Unanchored => Taken::Unanchored,
+        }
+    }
+
     pub fn into_prediction(self) -> Option<Receipt> {
         match self {
             Taken::New(prediction) | Taken::Held(prediction) => prediction,

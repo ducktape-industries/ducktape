@@ -9,6 +9,7 @@ use fixture_halo as halo;
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY, VALSET};
 use host::{ANCHOR_WINDOW, Founding, Genesis, Layer, Limits, Tip};
+use node::pool::Weights;
 use node::{
     BLOCK_BYTES, Block, Body, Error, FRAME_NAMESPACE, Frame, Mempool, Node, Preconfirm, Sequenced,
     Signing as _, Source, Taken, verify,
@@ -20,14 +21,26 @@ const EPOCH_LENGTH: u64 = 2;
 
 type Ctx = deterministic::Context;
 
+/// Whoever a test's frames are from where it does not matter.
+const SOMEBODY: &str = "somebody";
+const WEIGHTS: Weights = Weights {
+    each: 0,
+    largest: BLOCK_BYTES,
+};
+
 struct TestNode {
     node: Node<Ctx>,
-    mempool: Mempool<Ctx>,
+    mempool: Mempool<Ctx, &'static str>,
 }
 
 impl TestNode {
     fn over(context: Ctx, node: Node<Ctx>) -> TestNode {
-        let mempool = Mempool::new(context, node.verified(), node.snapshot().unwrap()).unwrap();
+        TestNode::weighing(context, node, WEIGHTS)
+    }
+
+    fn weighing(context: Ctx, node: Node<Ctx>, weights: Weights) -> TestNode {
+        let (verified, applied) = (node.verified(), node.snapshot().unwrap());
+        let mempool = Mempool::new(context, verified, weights, applied).unwrap();
         TestNode { node, mempool }
     }
 
@@ -37,14 +50,27 @@ impl TestNode {
         source: Source,
         preconfirm: Preconfirm,
     ) -> node::Result<Result<Taken, abi::Refusal>> {
-        self.mempool.submit(frame, source, preconfirm).await
+        let taking = self.mempool.submit(frame, SOMEBODY, source, preconfirm);
+        taking.await
+    }
+
+    /// Holds a frame of `party`, unpredicted if it is to be preconfirmed.
+    fn take(
+        &mut self,
+        party: &'static str,
+        frame: &[u8],
+        preconfirm: Preconfirm,
+    ) -> node::Result<Result<Taken, abi::Refusal>> {
+        let checked = node::admissible(frame.to_vec(), NETWORK).unwrap();
+        self.mempool
+            .take(checked, party, Source::Client, preconfirm)
     }
 
     async fn apply(&mut self, block: &Block) -> node::Result<Sequenced> {
         let sequenced = self.node.apply(block).await?;
         self.mempool.rebase(self.node.snapshot()?)?;
-        while self.mempool.replaying() {
-            self.mempool.replay().await?;
+        while let Some((_, predicted)) = self.mempool.predict_next().await {
+            predicted?;
         }
         Ok(sequenced)
     }
@@ -631,8 +657,12 @@ fn a_relayed_frame_anchored_at_a_block_not_applied_here_yet_is_held_once_it_is()
         for frame in [&relayed, &elsewhere] {
             let taken = node.submit(frame.encode(), Source::Peer, Preconfirm::Off);
             assert_eq!(taken.await.unwrap(), Ok(Taken::Unanchored));
+            let again = node.submit(frame.encode(), Source::Peer, Preconfirm::Off);
+            assert_eq!(again.await.unwrap(), Ok(Taken::Held(None)));
         }
-        assert_eq!(node.pending(), 0);
+        assert_eq!(node.pending(), 2);
+        let early = node.build(tip, std::iter::empty(), TIME + tip.height + 1);
+        assert!(early.frames.is_empty(), "no block it applied anchors them");
 
         node.apply(&next).await.unwrap();
         assert_eq!(node.pending(), 1);
@@ -1134,15 +1164,17 @@ fn a_frame_answered_while_a_block_applies_is_dropped_at_the_recheck_when_that_bl
 
         let answered = new(node
             .mempool
-            .submit(given.clone(), Source::Client, Preconfirm::On)
+            .submit(given.clone(), SOMEBODY, Source::Client, Preconfirm::On)
             .await
             .unwrap()
             .unwrap());
         assert!(matches!(answered.outcome, Outcome::Applied { .. }));
         assert_eq!(node.pending(), 1);
 
-        let stale = node.mempool.rebase(node.node.snapshot().unwrap()).unwrap();
-        assert_eq!(stale, vec![node::verify(&given, NETWORK).unwrap().id()]);
+        let gone = node.mempool.rebase(node.node.snapshot().unwrap()).unwrap();
+        let ids: Vec<_> = gone.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [node::verify(&given, NETWORK).unwrap().id()]);
+        assert_eq!(gone[0].1.reason, reason::DUPLICATE);
         assert_eq!(node.pending(), 0);
         let refusal = node
             .submit(given, Source::Client, Preconfirm::On)
@@ -1384,4 +1416,108 @@ fn frames_verify_under_every_key_scheme() {
         mislabeled.body.scheme = Scheme::Ed25519;
         assert!(verify(&mislabeled.encode(), NETWORK).is_err());
     }
+}
+
+/// The weights of a node whose blocks carry `frames` of the size of `frame`.
+fn carrying(frames: usize, frame: &[u8]) -> Weights {
+    Weights {
+        each: 0,
+        largest: frames * frame.len(),
+    }
+}
+
+/// `n` frames of one length by one key, the n-th writing its number.
+fn numbered(signer: u64, n: u8) -> Vec<Vec<u8>> {
+    let signer = key(signer);
+    (0..n)
+        .map(|n| frame(&signer, "probe", script(vec![set(b"n", &[n])])))
+        .collect()
+}
+
+#[test]
+fn a_block_carries_a_newcomers_frame_beside_the_crowd_that_filled_the_pool_before_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let (founded, _) = found(context.child("found"), dir.path()).await;
+        let (crowd, newcomer) = (numbered(7, 9), numbered(8, 1));
+        let mut node = TestNode::weighing(context, founded.node, carrying(4, &crowd[0]));
+        let mut held = 0;
+        while let Ok(taken) = node.take("crowd", &crowd[held], Preconfirm::Off) {
+            taken.unwrap();
+            held += 1;
+        }
+        assert_eq!(held, 8, "the block that runs and the one that waits");
+        node.take("newcomer", &newcomer[0], Preconfirm::Off)
+            .unwrap()
+            .unwrap();
+
+        let (block, _) = seal(&mut node).await;
+        let beside = [&crowd[..1], &newcomer[..], &crowd[1..8]].concat();
+        assert_eq!(block.frames, beside);
+        node.take("crowd", &crowd[8], Preconfirm::Off)
+            .unwrap()
+            .unwrap();
+        let (block, _) = seal(&mut node).await;
+        assert_eq!(block.frames, crowd[8..]);
+        assert_eq!(node.pending(), 0);
+    });
+}
+
+#[test]
+fn a_frame_to_be_preconfirmed_is_predicted_in_its_turn_and_lands_only_after() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let (founded, _) = found(context.child("found"), dir.path()).await;
+        let (crowd, newcomer) = (numbered(7, 6), numbered(8, 1));
+        let mut node = TestNode::weighing(context, founded.node, carrying(4, &crowd[0]));
+        for frame in &crowd {
+            node.take("crowd", frame, Preconfirm::On).unwrap().unwrap();
+        }
+        node.take("newcomer", &newcomer[0], Preconfirm::On)
+            .unwrap()
+            .unwrap();
+        let tip = node.tip().unwrap();
+        let unpredicted = node.build(tip, std::iter::empty(), TIME + 1);
+        assert!(unpredicted.frames.is_empty(), "nobody heard a prediction");
+
+        let id = |frame: &[u8]| verify(frame, NETWORK).unwrap().id();
+        for expected in [&crowd[0], &newcomer[0], &crowd[1]] {
+            let (predicted, receipt) = node.mempool.predict_next().await.unwrap();
+            assert_eq!(predicted, id(expected));
+            assert!(matches!(receipt.unwrap().outcome, Outcome::Applied { .. }));
+        }
+        let block = node.build(tip, std::iter::empty(), TIME + 1);
+        let ready = [&crowd[..1], &newcomer[..], &crowd[1..2]].concat();
+        assert_eq!(block.frames, ready);
+    });
+}
+
+#[test]
+fn after_a_block_with_no_fuel_left_for_all_it_carried_the_parties_take_turns() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut metered = genesis(vec![member(&key(1), "v1:1")]);
+        metered.limits = Some(Limits {
+            block_fuel: 0,
+            ..Limits::default()
+        });
+        let (node, _, _) = Node::found(context.child("node"), "net", dir.path(), metered)
+            .await
+            .unwrap();
+        let mut node = TestNode::over(context, node);
+        let (crowd, newcomer) = (numbered(7, 3), numbered(8, 1));
+        for frame in &crowd {
+            node.take("crowd", frame, Preconfirm::Off).unwrap().unwrap();
+        }
+        node.take("newcomer", &newcomer[0], Preconfirm::Off)
+            .unwrap()
+            .unwrap();
+
+        let (block, applied) = seal(&mut node).await;
+        assert_eq!(block.frames, [&crowd[..], &newcomer[..]].concat());
+        assert_eq!(applied.unbegun, [1, 2, 3], "it had the fuel for one");
+        let (block, applied) = seal(&mut node).await;
+        assert_eq!(block.frames, [&newcomer[..], &crowd[1..]].concat());
+        assert_eq!(applied.unbegun, [1, 2]);
+    });
 }

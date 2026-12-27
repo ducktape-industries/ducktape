@@ -44,7 +44,7 @@ token:
 | Fate | What it says |
 | --- | --- |
 | queued | the message is on the link it names, in its turn. It reaches the member unless that link ends |
-| refused | the message is not with the member: no link carried it, the member has no reader for it, or this node's network closed |
+| refused | the message is not with the member: no link carried it, the member has no reader for it or its reader no room for what it says (a relayed frame, `noded::relay`), or this node's network closed |
 | ended | the link it names is gone, and with it whatever was queued there and not answered |
 | credited | the member gave room for so many more messages on the link it names |
 

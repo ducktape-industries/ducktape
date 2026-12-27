@@ -3711,21 +3711,50 @@ for deciding who may act.
 Reads are open; writes are signed frames. Each frame names a recent block, its
 anchor, and is valid only while that block is one of the last 256: the CLI
 anchors to the tip `status` reports. A block runs a frame at most once. A node
-takes every frame that is signed for its network, names a recent block and no
-block has carried yet, and holds it in its mempool until a block carries it or
+takes a frame that is signed for its network, names a recent block and no
+block has carried yet, while it has room for whoever signed it (below), and
+holds it in its mempool until a block carries it or
 its anchor ages out. Any member's node takes a frame, so one submitted to a
 member without a vote lands like one submitted to a validator: it hands each
-frame a client gives it to the epoch's validators over the mesh, and nothing is
-sent again because blocks passed. For each validator the node's pool keeps how
-far through its clients' frames that validator's link has taken them
+frame a client gives it to the epoch's validators over the mesh, and nothing one
+took is sent again because blocks passed. For each validator the node's pool keeps
+which of its clients' frames that validator's link has taken
 (`noded` `relay.rs`): a link that starts takes every frame still held, as does
 a validator newly seated, and a link whose reader made room takes the next. A
-validator that has not yet applied the block a relayed frame is anchored to
-keeps the frame until it has. A validator whose link states nothing (its node
+validator counts a relayed frame as its signer's and refuses one it has no room
+for, which the node hands it again after the next block, since blocks alone make
+room. A validator that has not yet applied the block a relayed frame is anchored
+to keeps the frame until it has. A validator whose link states nothing (its node
 has not declared it reads stated frames) is handed each frame once when it is
 taken and once more at each epoch. A block holds
 at most 16 MiB of frames (`node::BLOCK_BYTES`); a frame no block can carry is
 refused.
+
+**A crowd of frames from one party makes that party wait and nobody else.** What waits
+for a block shares the node by the parties its questions do (`noded::turns`, below), in
+the pool, in the block a leader builds and on the way to a validator
+(`node::pool`, `node::room`).
+
+- A frame weighs its bytes and the 16 KiB any request does, so a thousand small ones weigh
+  what one of 16 MiB does, which is one block's worth. That weighs what a party holds and
+  how far its turns are apart. A block itself carries what its 16 MiB take, however many
+  frames of however many parties that is.
+- A pool holds two blocks' worth: what runs, and what waits to. Holding more would land
+  nothing sooner. While some of that is free any party may use it. Once none is, one that
+  holds its even share is refused its next frame with `429` and the reason, and one that
+  holds less is still taken, its first frame whatever its size. Nothing taken is let go of
+  to make room, so a frame answered as pooled stays pooled. A frame relayed ahead of
+  the block it is anchored at takes its signer's room like any other.
+- As long as all that waits is one block's worth, it goes in the order it came, so nobody
+  waits for anybody and a frame that needs another party's before it finds it. Past that the
+  parties take turns by what their frames weigh: one with little waiting goes beside the
+  first of a crowd's, not behind its last. A party's own frames always keep the order they
+  came in. They take turns, too, after a block that had no fuel left to begin all it carried.
+- Blocks are agreed on ahead of what the node has run. A party whose frames fill the ones that
+  wait to be run gets into the next only within its even share of one more block's worth, so
+  what a crowd has under way never stands between a newcomer and a block.
+- Each leader orders what it builds, and no other validator checks how. Validators whose
+  pools hold different frames build different blocks, each fair to what its own holds.
 
 Large bytes travel as blobs, never in a frame. `ducktape blob put FILE…
 --kind K` frames each file as a blob of kind `K` and uploads the files to the
@@ -3927,6 +3956,8 @@ it waits, the first to come first.
   watch runs in its signer's turns, and a watch that brings one this node has no room to
   check ends, to be opened again. A frame waits for the pool in a queue of its line apart
   from its reads, as many at once, so one the pool is slow to take holds up none of them.
+  What the pool has taken is shared by the same lines (above), a relayed frame by the line of
+  whoever signed it, and what the node says itself by its own.
 - A device a coordinator introduces is looked up in the turns of the account that vouches for
   it, else in its own. Where there is no room it is not dialed, just as one nobody vouches for
   is not, and is introduced again when it next links to a coordinator. A live client's
@@ -4325,14 +4356,22 @@ decides its outcome. The node runs a frame before its block only when the
 submit asks with `--preconfirm`: the frame's writes then show in the
 preconfirmed layer, the node runs it again after each block until a block
 carries it, and the receipt `submit` prints is that prediction, not a verdict.
+Over a new block the layer is shown once it holds again what it did. While parties take
+turns (above) it waits for no party past its share, whose writes come back in its
+turns, and is shown as far as it came when the next block is there first.
 Its writes show in the flushed layer (`Layer::Flushed`) too when its program
 names its op in the `ducktape.flushes` section of its code: that layer is the
 confirmed state and only those frames' writes, as an app redraws from it.
 The prediction runs over the newest block the node has finished applying and
-the frames it already holds, so it can be answered while the next block is
-still being applied, and that block can change the outcome. After each block
-the node checks every frame it holds again and drops the ones no block may
-carry any more; a dropped frame never shows in `/v1/tx`.
+the other frames to be predicted that go before it into the next block, so it can be
+answered while the next block is still being applied, and that block can change the
+outcome. The frame goes into no block and to no validator before it is predicted, and
+whoever asked hears the prediction once the layer shows the frame's writes, or why there
+is none. The node predicts one frame at a time and looks at what else is asked in
+between: a frame waits for the predictions of those before it and no others, and one
+submitted without `--preconfirm` for none. After each block the node checks every frame
+it holds again and drops the ones no block may carry any more; a dropped frame never
+shows in `/v1/tx`.
 `submit --land` waits for the verdict instead: it opens the `/v1/changes`
 socket on `$recent`, submits the frame to the pool through `/v1/submit`,
 prints `pooled <id>`, and reads each new block through `/v1/block` until one
@@ -4447,6 +4486,8 @@ cross it: each frame the node predicts whose op flushes is sent at once as
 predicted over; each block is sent once the pool has rebuilt the layer over
 it, holding only the keys whose value differs from what the socket was told,
 the keys of a dropped frame among them; asks and reruns read that layer.
+While parties take turns the block may be sent before all of a crowd's frames are
+predicted again, and their keys follow as they are.
 A key a block writes as it was predicted moves only the standing queries that
 read it as of the last block (`CommittedGet`, `CommittedScan`), that read its
 program's `Root`, or that the node could not run; those run again.

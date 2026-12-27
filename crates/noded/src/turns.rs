@@ -25,6 +25,7 @@ use connections::http::Caller;
 use connections::{Held, Owner};
 use halo::Members;
 use host::Layer;
+use node::room::Room;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::view::Views;
@@ -55,7 +56,6 @@ pub(crate) trait Known: Send + Sync {
 /// Every ask this node works on or keeps waiting.
 pub(crate) struct Turns {
     at_once: usize,
-    room: usize,
     lines: Mutex<Lines>,
     known: Arc<dyn Known>,
     /// Each key of an account that signed here.
@@ -74,11 +74,10 @@ struct Read {
     state: Option<Root>,
 }
 
-/// The line of each party that has an ask here, and the bytes of all of them.
-#[derive(Default)]
+/// The line of each party that has an ask here, and the room the bytes of all of them share.
 struct Lines {
     of: BTreeMap<Party, Line>,
-    bytes: usize,
+    room: Room<Party>,
 }
 
 struct Line {
@@ -87,7 +86,6 @@ struct Line {
     /// of its sender waiting.
     submits: Arc<Semaphore>,
     asks: usize,
-    bytes: usize,
 }
 
 /// Who asks, and how many bytes of the ask wait. The line it waits in is found anew for each turn, so
@@ -119,10 +117,13 @@ impl Turns {
     /// many of the largest asks.
     pub(crate) fn new(at_once: NonZeroUsize, known: Arc<dyn Known>) -> Turns {
         let at_once = at_once.get();
+        let lines = Lines {
+            of: BTreeMap::new(),
+            room: Room::new(at_once.saturating_mul(SESSION_MESSAGE_BYTES)),
+        };
         Turns {
             at_once,
-            room: at_once.saturating_mul(SESSION_MESSAGE_BYTES),
-            lines: Mutex::default(),
+            lines: Mutex::new(lines),
             known,
             signers: Mutex::default(),
         }
@@ -146,6 +147,19 @@ impl Turns {
             greeted: true,
             ..self.asked(0)
         }
+    }
+
+    /// Whose a frame `key` signed is, for one another node relayed. Whoever takes everyone's frames one
+    /// after another waits for this between two of them, so a key is read on the spot, in no line.
+    pub(crate) async fn party_of(self: &Arc<Self>, key: Vec<u8>) -> Result<Party> {
+        let signer = self.signer(key);
+        let (party, stands) = self.stands(&signer);
+        if stands {
+            return Ok(party);
+        }
+        let (turns, reading) = (self.clone(), signer.clone());
+        offload(move || turns.read(&reading)).await?;
+        Ok(self.stands(&signer).0)
     }
 
     fn signer(&self, key: Vec<u8>) -> Arc<Signer> {
@@ -192,12 +206,11 @@ impl Turns {
 impl Drop for Place {
     fn drop(&mut self) {
         let mut lines = locked(&self.turns.lines);
-        lines.bytes -= self.bytes;
+        lines.room.leave(&self.party, self.bytes);
         let Some(line) = lines.of.get_mut(&self.party) else {
             return;
         };
         line.asks -= 1;
-        line.bytes -= self.bytes;
         if line.asks == 0 {
             lines.of.remove(&self.party);
         }
@@ -216,13 +229,15 @@ impl Asker {
         in_turn(self.turn(&party, |line| &line.turns).await?, work).await
     }
 
-    /// `work`, for a frame handed to the pool.
-    pub(crate) async fn submit<T: Send + 'static>(
-        &self,
-        taking: impl Future<Output = T> + Send + 'static,
-    ) -> Result<T> {
+    /// `work`, for a frame handed to the pool, which holds it for the party `taking` is told.
+    pub(crate) async fn submit<T, F>(&self, taking: impl FnOnce(Party) -> F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
         let party = self.party().await?;
-        in_turn(self.turn(&party, |line| &line.submits).await?, taking).await
+        let turn = self.turn(&party, |line| &line.submits).await?;
+        in_turn(turn, taking(party)).await
     }
 
     /// `work`, for what keeps its thread until it is done.
@@ -364,23 +379,16 @@ impl Asker {
     ) -> Result<(Place, Arc<Semaphore>)> {
         let (turns, bytes) = (&self.turns, self.bytes);
         let mut lines = locked(&turns.lines);
-        if let Some(line) = lines.of.get(party) {
-            let share = turns.room / lines.of.len();
-            let no_room = lines.bytes + bytes > turns.room;
-            let full = no_room && line.bytes + bytes > share;
-            if full && !self.greeted {
-                return Err(Error::Full);
-            }
+        if !self.greeted && !lines.room.has_place(party, bytes) {
+            return Err(Error::Full);
         }
-        lines.bytes += bytes;
+        lines.room.enter(party.clone(), bytes);
         let line = lines.of.entry(party.clone()).or_insert_with(|| Line {
             turns: Arc::new(Semaphore::new(turns.at_once)),
             submits: Arc::new(Semaphore::new(turns.at_once)),
             asks: 0,
-            bytes: 0,
         });
         line.asks += 1;
-        line.bytes += bytes;
         let place = Place {
             turns: turns.clone(),
             party: party.clone(),

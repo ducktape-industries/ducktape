@@ -14,7 +14,7 @@ use abi::version::Version;
 use abi::{BlobId, Origin, Refusal, reason};
 use blob::service::Fetched;
 use host::{ANCHOR_WINDOW, Layer, ReadsMoved, Responders};
-use node::{Frame, Preconfirm, Signing as _, Source};
+use node::{Frame, Preconfirm, Signing as _};
 use state::Writes;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -643,9 +643,7 @@ async fn send<E: Context>(daemon: &Daemon<E>, id: u64, slot: &mut Slot) {
             }
         }
     };
-    let taken = daemon
-        .submit(frame.clone(), Source::Client, Preconfirm::Off)
-        .await;
+    let taken = daemon.submit(frame.clone(), Preconfirm::Off).await;
     match taken {
         Ok(Ok(_)) => saying.frame = Some(frame),
         Ok(Err(refusal)) if refusal.reason == reason::DUPLICATE => saying.frame = Some(frame),

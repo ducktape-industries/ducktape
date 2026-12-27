@@ -38,6 +38,10 @@ use statesync::{
     serve,
 };
 
+const WEIGHTS: node::pool::Weights = node::pool::Weights {
+    each: 0,
+    largest: node::BLOCK_BYTES,
+};
 const NETWORK: &[u8] = b"sync";
 const TIME: u64 = 1_700_000_000;
 const EPOCH_LENGTH: u64 = 4;
@@ -172,12 +176,13 @@ async fn seal(
     let mut pool = node::Mempool::new(
         context.child("pool"),
         node.verified(),
+        WEIGHTS,
         node.snapshot().unwrap(),
     )
     .unwrap();
     for frame in frames {
         let taken = pool
-            .submit(frame, node::Source::Client, preconfirm)
+            .submit(frame, (), node::Source::Client, preconfirm)
             .await
             .unwrap()
             .unwrap();

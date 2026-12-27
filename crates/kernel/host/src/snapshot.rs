@@ -753,6 +753,7 @@ pub struct Snapshot<E> {
     pub(crate) network: Vec<u8>,
     pub(crate) roles: Roles,
     pub(crate) preconfirmed: Arc<Preconfirmed>,
+    pub(crate) left_unbegun: bool,
     pub(crate) layout_from: u64,
     pub(crate) reads_from: u64,
     pub(crate) preparation_responder: Option<crate::Responder>,
@@ -774,6 +775,7 @@ impl<E> Clone for Snapshot<E> {
             network: self.network.clone(),
             roles: self.roles.clone(),
             preconfirmed: self.preconfirmed.clone(),
+            left_unbegun: self.left_unbegun,
             schedule: self.schedule,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
@@ -791,6 +793,11 @@ impl<E> Snapshot<E>
 where
     E: Context + Spawner,
 {
+    /// Whether the block it stands at had no fuel left to begin some submission it carried.
+    pub fn left_unbegun(&self) -> bool {
+        self.left_unbegun
+    }
+
     pub fn source(&self) -> Source<'_, E> {
         Source {
             committed: Committed::Pinned(&self.pinned),

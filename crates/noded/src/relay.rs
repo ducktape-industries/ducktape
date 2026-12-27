@@ -1,25 +1,68 @@
 // The frame relay: the pool hands the epoch's validators every frame a client gave this node, each
 // validator from where its link stands: a link that starts takes them all, and one whose reader
-// made room takes the next. Frames members relay here go to this node's own pool.
+// made room takes the next, in the turns their senders take in the pool where it has not room for
+// all. One a validator's pool had no room for is handed again once a block has made some. Frames
+// members relay here go to this node's own pool, each for whoever signed it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use abi::Refusal;
 use bytes::Bytes;
-
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::authenticated::lookup::Receiver;
-use commonware_p2p::{Fate, Heard, LimitedSender, Link, Receiver as _, Recipients, Sender as _};
-use host::Submission;
-use node::pool::Pool;
-use node::{Preconfirm, Source, Taken};
+use commonware_p2p::{
+    Delivery, Fate, Heard, LimitedSender, Link, Receiver as _, Recipients, Sender as _, Token,
+};
+use host::{Submission, SubmissionId};
+use node::pool::{Held, Pool};
+use node::{Checked, Preconfirm, Source, Taken};
 
-use crate::{Context, Daemon};
+use crate::turns::Party;
+use crate::{Context, Daemon, Error};
 
+/// What one validator is handed over the link it has.
 struct Line {
     link: Link,
     room: u64,
+    /// The number of the next frame a client gives that is not lined up here.
     next: u64,
+    waiting: BTreeMap<u64, SubmissionId>,
+    handed: HashMap<Token, (u64, SubmissionId)>,
+    refused: BTreeMap<u64, SubmissionId>,
+}
+
+impl Line {
+    fn over(link: Link) -> Line {
+        Line {
+            link,
+            room: 0,
+            next: 0,
+            waiting: BTreeMap::new(),
+            handed: HashMap::new(),
+            refused: BTreeMap::new(),
+        }
+    }
+
+    /// Takes what there is room to hand: all that wait as clients gave them, or where they are more
+    /// than that, the first in the pool's turns.
+    fn next<'a>(&mut self, pool: &'a Pool<Party>) -> Vec<(u64, &'a Held<Party>)> {
+        let room = usize::try_from(self.room).unwrap_or(usize::MAX);
+        if room == 0 {
+            return Vec::new();
+        }
+        let mut going: Vec<_> = (self.waiting.iter())
+            .filter_map(|(given, id)| Some((*given, pool.get(id)?)))
+            .collect();
+        if going.len() > room {
+            going.sort_by_key(|(_, held)| held.place());
+            going.truncate(room);
+        }
+        for (given, _) in &going {
+            self.waiting.remove(given);
+        }
+        going
+    }
 }
 
 pub struct Relay<S> {
@@ -28,6 +71,8 @@ pub struct Relay<S> {
     validators: Vec<PublicKey>,
     lines: HashMap<PublicKey, Line>,
     next_unstated: u64,
+    /// The block the pool stood at when frames were last handed out.
+    applied: u64,
 }
 
 impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
@@ -38,9 +83,14 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
             validators: Vec::new(),
             lines: HashMap::new(),
             next_unstated: 0,
+            applied: 0,
         };
         relay.seat(validators);
         relay
+    }
+
+    pub fn me(&self) -> &PublicKey {
+        &self.me
     }
 
     pub fn seat(&mut self, validators: &[PublicKey]) {
@@ -56,25 +106,18 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
         match fate {
             Fate::Credited { peer, link, amount } => self.credited(peer, link, amount),
             Fate::Ended { peer, link } => self.ended(&peer, link),
-            Fate::Queued { .. } | Fate::Refused { .. } => {}
+            Fate::Refused { peer, token, .. } => self.refused(&peer, token),
+            Fate::Queued { .. } => {}
         }
     }
 
     fn credited(&mut self, peer: PublicKey, link: Link, amount: u64) {
-        let line = self.lines.entry(peer).or_insert(Line {
-            link,
-            room: 0,
-            next: 0,
-        });
+        let line = self.lines.entry(peer).or_insert_with(|| Line::over(link));
         if link < line.link {
             return;
         }
         if link > line.link {
-            *line = Line {
-                link,
-                room: 0,
-                next: 0,
-            };
+            *line = Line::over(link);
         }
         line.room = line.room.saturating_add(amount);
     }
@@ -86,48 +129,69 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
         }
     }
 
-    pub fn send(&mut self, pool: &Pool) {
+    fn refused(&mut self, peer: &PublicKey, token: Token) {
+        let Some(line) = self.lines.get_mut(peer) else {
+            return;
+        };
+        if let Some((given, id)) = line.handed.remove(&token) {
+            line.refused.insert(given, id);
+        }
+    }
+
+    /// Hands each validator what it has room for of what `pool` holds over the block at `applied`.
+    pub fn send(&mut self, pool: &Pool<Party>, applied: u64) {
+        if applied > self.applied {
+            self.applied = applied;
+            self.offer_again(pool);
+        }
         self.send_unstated(pool);
         for validator in self.validators.clone() {
             self.send_stated(validator, pool);
         }
     }
 
-    fn send_stated(&mut self, validator: PublicKey, pool: &Pool) {
-        let Some(line) = self.lines.get_mut(&validator) else {
-            return;
-        };
-        for (arrival, frame) in pool.given_by_clients(line.next) {
-            if line.room == 0 {
-                return;
-            }
-            let handed = self
-                .sender
-                .send_stated(validator.clone(), frame, false)
-                .is_ok();
-            if !handed {
-                self.lines.remove(&validator);
-                return;
-            }
-            line.room -= 1;
-            line.next = arrival + 1;
+    /// Only a block makes room in a validator's pool, and what it carried is offered to nobody.
+    fn offer_again(&mut self, pool: &Pool<Party>) {
+        for line in self.lines.values_mut() {
+            line.waiting.append(&mut line.refused);
+            line.waiting.retain(|_, id| pool.get(id).is_some());
+            line.handed.retain(|_, (_, id)| pool.get(id).is_some());
         }
     }
 
-    fn send_unstated(&mut self, pool: &Pool) {
+    fn send_stated(&mut self, validator: PublicKey, pool: &Pool<Party>) {
+        let Some(line) = self.lines.get_mut(&validator) else {
+            return;
+        };
+        for (given, held) in pool.given_by_clients(line.next) {
+            line.waiting.insert(given, held.id);
+            line.next = given + 1;
+        }
+        for (given, held) in line.next(pool) {
+            let handed = (self.sender).send_stated(validator.clone(), held.shared(), false);
+            let Ok(token) = handed else {
+                self.lines.remove(&validator);
+                return;
+            };
+            line.handed.insert(token, (given, held.id));
+            line.room -= 1;
+        }
+    }
+
+    fn send_unstated(&mut self, pool: &Pool<Party>) {
         let unstated: Vec<PublicKey> = self
             .validators
             .iter()
             .filter(|key| !self.lines.contains_key(*key))
             .cloned()
             .collect();
-        for (arrival, frame) in pool.given_by_clients(self.next_unstated) {
-            self.next_unstated = arrival + 1;
+        for (given, held) in pool.given_by_clients(self.next_unstated) {
+            self.next_unstated = given + 1;
             if unstated.is_empty() {
                 continue;
             }
             self.sender
-                .send(Recipients::Some(unstated.clone()), frame, false);
+                .send(Recipients::Some(unstated.clone()), held.shared(), false);
         }
     }
 }
@@ -136,14 +200,14 @@ pub async fn serve<E: Context>(daemon: Arc<Daemon<E>>, mut receiver: Receiver<Pu
     while let Ok(heard) = receiver.recv_stated().await {
         match heard {
             Heard::Fate(fate) => daemon.pool.relayed(fate),
-            Heard::Message((peer, message), _) => {
-                take(&daemon, peer, Bytes::from(message)).await;
+            Heard::Message((peer, message), delivery) => {
+                take(&daemon, peer, Bytes::from(message), delivery).await;
             }
         }
     }
 }
 
-async fn take<E: Context>(daemon: &Daemon<E>, peer: PublicKey, frame: Bytes) {
+async fn take<E: Context>(daemon: &Daemon<E>, peer: PublicKey, frame: Bytes, delivery: Delivery) {
     let role = match daemon.view() {
         Ok(view) => view.source().roles().get(abi::role::BLOBS).cloned(),
         Err(error) => {
@@ -152,8 +216,7 @@ async fn take<E: Context>(daemon: &Daemon<E>, peer: PublicKey, frame: Bytes) {
         }
     };
     let taken = match daemon.admit(frame).await {
-        Ok(Ok(checked)) => daemon
-            .take(checked.clone(), Source::Peer, Preconfirm::Off)
+        Ok(Ok(checked)) => take_for_its_signer(daemon, checked.clone())
             .await
             .map(|taken| taken.map(|taken| (taken, checked))),
         Ok(Err(refusal)) => Ok(Err(refusal)),
@@ -175,6 +238,10 @@ async fn take<E: Context>(daemon: &Daemon<E>, peer: PublicKey, frame: Bytes) {
             reason = refusal.reason,
             "refused a relayed frame"
         ),
+        Err(Error::Full) => {
+            tracing::debug!(target: "ducktape::relay", %peer, "had no room for a relayed frame");
+            delivery.refuse();
+        }
         Err(error) => tracing::warn!(
             target: "ducktape::relay",
             %peer,
@@ -183,6 +250,17 @@ async fn take<E: Context>(daemon: &Daemon<E>, peer: PublicKey, frame: Bytes) {
             "the node could not take a relayed frame"
         ),
     }
+}
+
+async fn take_for_its_signer<E: Context>(
+    daemon: &Daemon<E>,
+    checked: Checked,
+) -> crate::Result<std::result::Result<Taken, Refusal>> {
+    let signer = checked.submission().signer.clone();
+    let from = daemon.turns.party_of(signer).await?;
+    daemon
+        .take(checked, from, Source::Peer, Preconfirm::Off)
+        .await
 }
 
 fn sent<E: Context>(

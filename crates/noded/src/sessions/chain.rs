@@ -3,7 +3,7 @@
 use abi::carrier::{self, sessions};
 use abi::session::{Commit, Committed, Log, Session};
 use abi::{BlobId, Outcome};
-use node::{Block, Frame, Preconfirm, Signing as _, Source};
+use node::{Block, Frame, Preconfirm, Signing as _};
 
 use super::TARGET;
 use super::listing::{Answered, PAGE};
@@ -38,7 +38,7 @@ pub(super) async fn submit<E: Context>(daemon: &Daemon<E>, act: sessions::Act) -
             return Handed::Unsent;
         }
     };
-    let submitted = daemon.submit(frame, Source::Client, Preconfirm::On).await;
+    let submitted = daemon.submit(frame, Preconfirm::On).await;
     let unsent = match submitted {
         Ok(Ok(taken)) => {
             let predicted = taken.into_prediction().map(|receipt| receipt.outcome);

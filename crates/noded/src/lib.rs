@@ -108,6 +108,7 @@ pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
 
 use crate::changes::{Changes, Follows, Subscription, Wrote};
+use crate::turns::Party;
 use crate::wire::Head;
 
 pub trait Context:
@@ -424,17 +425,19 @@ impl<E: Context> Daemon<E> {
             .await
     }
 
+    /// Hands the pool a frame this node says itself.
     pub async fn submit(
         &self,
         frame: Vec<u8>,
-        source: node::Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
         let checked = match self.admit(frame.into()).await? {
             Ok(checked) => checked,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        self.take(checked, source, preconfirm).await
+        let itself = Party::Node(self.identity.clone());
+        self.take(checked, itself, node::Source::Client, preconfirm)
+            .await
     }
 
     pub(crate) async fn admit(
@@ -448,10 +451,11 @@ impl<E: Context> Daemon<E> {
     pub(crate) async fn take(
         &self,
         checked: Checked,
+        from: Party,
         source: node::Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
-        self.pool.submit(checked, source, preconfirm).await
+        self.pool.submit(checked, from, source, preconfirm).await
     }
 
     pub(crate) fn forked(&self) -> bool {
@@ -474,7 +478,11 @@ impl<E: Context> Daemon<E> {
             Ok(checked) => checked,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        self.take(checked, node::Source::Client, preconfirm).await
+        let from = (self.turns)
+            .party_of(checked.submission().signer.clone())
+            .await?;
+        self.take(checked, from, node::Source::Client, preconfirm)
+            .await
     }
 
     pub(crate) async fn advance(&self, height: u64) -> Result<u64> {

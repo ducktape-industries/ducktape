@@ -57,6 +57,34 @@ pub struct Block {
     pub frames: Vec<Bytes>,
 }
 
+/// How full a block is, while the frames it is to carry are picked.
+#[derive(Clone, Copy, Debug)]
+pub struct Filling {
+    size: usize,
+    frames: usize,
+}
+
+impl Filling {
+    pub fn of(block: &Block) -> Filling {
+        Filling {
+            size: block.encode_size(),
+            frames: block.frames.len(),
+        }
+    }
+
+    /// Counts `frame` in, unless a block with it could not be sealed.
+    pub fn takes(&mut self, frame: &Bytes) -> bool {
+        let counted = (self.frames + 1).encode_size() - self.frames.encode_size();
+        let grown = self.size + counted + frame.encode_size();
+        let sealable = grown + Settled::room(self.frames + 1) <= BLOCK_BYTES;
+        if sealable {
+            self.size = grown;
+            self.frames += 1;
+        }
+        sealable
+    }
+}
+
 impl Block {
     pub fn genesis(network: &[u8], time: u64) -> Block {
         Block {
@@ -85,18 +113,9 @@ impl Block {
 
     pub fn packed(parent: Tip, time: u64, frames: impl IntoIterator<Item = Bytes>) -> Block {
         let mut block = Block::next(parent, time, Vec::new());
-        let mut size = block.encode_size();
-        for frame in frames {
-            let count = block.frames.len();
-            let counted = (count + 1).encode_size() - count.encode_size();
-            let grown = size + counted + frame.encode_size();
-            let sealable = grown + Settled::room(count + 1) <= BLOCK_BYTES;
-            if !sealable {
-                break;
-            }
-            size = grown;
-            block.frames.push(frame);
-        }
+        let mut filling = Filling::of(&block);
+        let fit = frames.into_iter().take_while(|frame| filling.takes(frame));
+        block.frames.extend(fit);
         block
     }
 

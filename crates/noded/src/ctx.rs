@@ -170,7 +170,8 @@ impl<E: Context> Ctx<E> {
             )
             .await?;
         let daemon = self.daemon.clone();
-        let taking = async move { daemon.take(checked, Source::Client, preconfirm).await };
+        let taking =
+            move |from| async move { daemon.take(checked, from, Source::Client, preconfirm).await };
         asker.submit(taking).await?
     }
 

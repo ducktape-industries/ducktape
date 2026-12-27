@@ -29,6 +29,10 @@ use light::{Followed, Trust};
 use node::{Block, Frame, Node, Preconfirm, Signing as _, Steady};
 use statesync::{Anchor, Error, Exchange, Request, Response, join, rejoin};
 
+const WEIGHTS: node::pool::Weights = node::pool::Weights {
+    each: 0,
+    largest: node::BLOCK_BYTES,
+};
 const LEDGER: &[u8] = include_bytes!("older/ledger.tar.zst");
 const BLOCKS: &str = include_str!("older/blocks");
 const NETWORK: &str = "tls";
@@ -139,9 +143,10 @@ fn voted(height: u64, history: &History) -> Vec<Vec<u8>> {
 
 async fn sealed(context: &Ctx, node: &mut Node<Ctx>, frames: Vec<Vec<u8>>) -> (Block, Root) {
     let snapshot = node.snapshot().unwrap();
-    let mut pool = node::Mempool::new(context.child("pool"), node.verified(), snapshot).unwrap();
+    let (pooled, verified) = (context.child("pool"), node.verified());
+    let mut pool = node::Mempool::new(pooled, verified, WEIGHTS, snapshot).unwrap();
     for frame in frames {
-        let taken = pool.submit(frame, node::Source::Client, Preconfirm::On);
+        let taken = pool.submit(frame, (), node::Source::Client, Preconfirm::On);
         let taken = taken.await.unwrap().unwrap();
         let receipt = taken.into_prediction().unwrap();
         let applies = matches!(receipt.outcome, abi::Outcome::Applied { .. });

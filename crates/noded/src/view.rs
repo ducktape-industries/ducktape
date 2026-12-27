@@ -470,6 +470,8 @@ pub(crate) mod tests {
 
     use super::{Facts, View};
     use crate::Descriptor;
+    use crate::pool::WEIGHTS;
+    use crate::turns::Party;
 
     pub(crate) const NETWORK: &[u8] = b"net";
     pub(crate) const TIME: u64 = 1_700_000_000;
@@ -482,7 +484,7 @@ pub(crate) mod tests {
         pub(crate) context: Steady<runtime::Context>,
         pub(crate) first: Arc<View<Steady<runtime::Context>>>,
         pub(crate) next: Arc<View<Steady<runtime::Context>>>,
-        pub(crate) mempool: Mempool<Steady<runtime::Context>>,
+        pub(crate) mempool: Mempool<Steady<runtime::Context>, Party>,
         pub(crate) key: ed25519::PrivateKey,
         pub(crate) spent: host::Spent,
     }
@@ -725,7 +727,8 @@ pub(crate) mod tests {
             let (mut node, origin, key) = found_on(genesis, &context, &path).await;
             let first = viewed(&node, &key);
             let verified = node.verified();
-            let mempool = Mempool::new(context.child("mempool"), verified, first.snapshot());
+            let pooled = context.child("mempool");
+            let mempool = Mempool::new(pooled, verified, WEIGHTS, first.snapshot());
             let mut mempool = mempool.unwrap();
             let block = mempool.build(origin.tip(), std::iter::empty(), TIME + BLOCK_TIME_MS);
             node.apply(&block).await.unwrap();

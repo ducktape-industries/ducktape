@@ -1,7 +1,7 @@
 // The frames a node holds for a block, preconfirmed over a snapshot of the applied state rather
 // than over the store a block applies to. The node's pool task drives it; consensus builds from it.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 
 use abi::{Receipt, Refusal};
 use commonware_cryptography::Digestible as _;
@@ -9,43 +9,49 @@ use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use host::{ANCHOR_WINDOW, Flushed, Snapshot, Submission, SubmissionId, Tip};
 
-use crate::block::{Block, Digest};
+use crate::block::{Block, Digest, Filling};
 use crate::flushes::Flushes;
 use crate::frame::{Checked, Frame};
-use crate::pool::Pool;
+use crate::pool::{Before, Order, Pool, Weights};
 use crate::verified::Verified;
 use crate::{Dates, Error, Preconfirm, Result, Source, Taken, admissible};
 
-pub struct Mempool<E>
+/// `P` is a party whose frames share its part of the room, whatever the node tells parties by.
+pub struct Mempool<E, P>
 where
     E: Context + Spawner + Dates,
+    P: Clone + Ord,
 {
     context: E,
     network: Vec<u8>,
-    pool: Pool,
-    unanchored: BTreeMap<u64, Vec<Checked>>,
+    pool: Pool<P>,
+    weights: Weights,
     applied: Tip,
     speculative: Snapshot<E>,
-    unreplayed: VecDeque<SubmissionId>,
     carrying: Carrying,
     flushes: Flushes,
     flushed: Flushed,
 }
 
-impl<E> Mempool<E>
+impl<E, P> Mempool<E, P>
 where
     E: Context + Spawner + Dates,
+    P: Clone + Ord,
 {
-    pub fn new(context: E, verified: Verified, applied: Snapshot<E>) -> Result<Mempool<E>> {
+    pub fn new(
+        context: E,
+        verified: Verified,
+        weights: Weights,
+        applied: Snapshot<E>,
+    ) -> Result<Mempool<E, P>> {
         let tip = applied.source().tip()?;
         Ok(Mempool {
             context,
             network: verified.network().to_vec(),
-            pool: Pool::new(verified),
-            unanchored: BTreeMap::new(),
+            pool: Pool::new(verified, weights),
+            weights,
             applied: tip,
             speculative: applied,
-            unreplayed: VecDeque::new(),
             carrying: Carrying::default(),
             flushes: Flushes::default(),
             flushed: Flushed::new(),
@@ -64,7 +70,7 @@ where
         self.pool.is_empty()
     }
 
-    pub fn pool(&self) -> &Pool {
+    pub fn pool(&self) -> &Pool<P> {
         &self.pool
     }
 
@@ -72,17 +78,25 @@ where
         &self.speculative
     }
 
-    pub fn flushed(&self) -> &Flushed {
-        &self.flushed
+    /// What the frames predicted since it was last asked flushed.
+    pub fn take_flushed(&mut self) -> Flushed {
+        std::mem::take(&mut self.flushed)
     }
 
-    pub fn replaying(&self) -> bool {
-        !self.unreplayed.is_empty()
+    pub fn predicting(&self) -> bool {
+        self.pool.predicting()
     }
 
+    /// Whether a frame it holds has whoever gave it wait for its prediction.
+    pub fn unpredicted(&self, id: &SubmissionId) -> bool {
+        self.pool.get(id).is_some_and(|held| held.unpredicted())
+    }
+
+    /// Takes a frame as [`Mempool::take`] does and predicts as far as that one, if it is to be.
     pub async fn submit(
         &mut self,
         frame: Vec<u8>,
+        from: P,
         source: Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
@@ -90,41 +104,49 @@ where
             Ok(checked) => checked,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        self.take(checked, source, preconfirm).await
+        let id = checked.submission().id();
+        let taken = match self.take(checked, from, source, preconfirm)? {
+            Ok(taken) => taken,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        while self.unpredicted(&id) {
+            match self.predict_next().await {
+                Some((predicted, Err(error))) if predicted == id => return Err(error),
+                _ => {}
+            }
+        }
+        let prediction = (self.pool.get(&id)).and_then(|held| held.prediction.clone());
+        Ok(Ok(match prediction {
+            Some(prediction) => taken.predicted(prediction),
+            None => taken,
+        }))
     }
 
-    pub async fn take(
+    /// Holds a frame of `from`, unless the room is full and that party has its share of it. One to be
+    /// preconfirmed waits for [`Mempool::predict_next`] to reach it.
+    pub fn take(
         &mut self,
         checked: Checked,
+        from: P,
         source: Source,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
-        self.flushed = Flushed::new();
-        let held = self
-            .pool
-            .get(&checked.submission().id())
-            .map(|held| held.prediction.clone());
-        if let Some(prediction) = held {
-            return Ok(Ok(Taken::Held(prediction)));
+        if let Some(held) = self.pool.get(&checked.submission().id()) {
+            return Ok(Ok(Taken::Held(held.prediction.clone())));
         }
-        if self.awaits_its_anchor(&checked, source) {
-            let anchored = checked.submission().anchor.height;
-            self.unanchored.entry(anchored).or_default().push(checked);
+        let unanchored = self.awaits_its_anchor(&checked, source);
+        if !unanchored && let Err(refusal) = may_land(&self.speculative, &checked)? {
+            return Ok(Err(refusal));
+        }
+        if !self.pool.has_place(&from, &checked) {
+            return Err(Error::Full);
+        }
+        if unanchored {
+            self.pool.admit_unanchored(checked, from);
             return Ok(Ok(Taken::Unanchored));
         }
-        let source_of_next = self.speculative.source();
-        if let Err(refusal) = checked.begun(source_of_next.next_version()?) {
-            return Ok(Err(refusal));
-        }
-        if let Err(refusal) = source_of_next.fresh(checked.submission())? {
-            return Ok(Err(refusal));
-        }
-        let prediction = match preconfirm {
-            Preconfirm::Off => None,
-            Preconfirm::On => Some(self.preconfirm(checked.submission().clone()).await?),
-        };
-        self.pool.admit(checked, prediction.clone(), source);
-        Ok(Ok(Taken::New(prediction)))
+        self.pool.admit(checked, from, source, preconfirm);
+        Ok(Ok(Taken::New(None)))
     }
 
     fn awaits_its_anchor(&self, checked: &Checked, source: Source) -> bool {
@@ -135,48 +157,63 @@ where
         source == Source::Peer && unapplied && within_the_window
     }
 
-    pub fn rebase(&mut self, applied: Snapshot<E>) -> Result<Vec<SubmissionId>> {
+    /// Goes on over the block just applied, and answers the frames it let go of, each with why.
+    pub fn rebase(&mut self, applied: Snapshot<E>) -> Result<Vec<(SubmissionId, Refusal)>> {
         let tip = applied.source().tip()?;
-        let mut stale = Vec::new();
-        for held in self.pool.order() {
-            if applied.source().fresh(held.submission())?.is_err() {
-                stale.push(held.id);
+        let mut gone = Vec::new();
+        for held in self.pool.line() {
+            if let Err(refusal) = applied.source().fresh(held.submission())? {
+                gone.push((held.id, refusal));
             }
         }
-        self.pool.remove(&stale);
-        let still_unanchored = self.unanchored.split_off(&(tip.height + 1));
-        let anchored = std::mem::replace(&mut self.unanchored, still_unanchored);
-        let next_version = applied.source().next_version()?;
-        for checked in anchored.into_values().flatten() {
-            if checked.begun(next_version).is_err() {
-                continue;
-            }
-            if applied.source().fresh(checked.submission())?.is_ok() {
-                self.pool.admit(checked, None, Source::Peer);
+        let mut anchored = Vec::new();
+        for held in self.pool.anchored_by(tip.height) {
+            match may_land(&applied, held.checked())? {
+                Ok(()) => anchored.push(held.id),
+                Err(refusal) => gone.push((held.id, refusal)),
             }
         }
-        self.unreplayed = self
-            .pool
-            .order()
-            .filter(|held| held.preconfirmed())
-            .map(|held| held.id)
-            .collect();
+        let ids: Vec<SubmissionId> = gone.iter().map(|(id, _)| *id).collect();
+        self.pool.remove(&ids);
+        for id in &anchored {
+            self.pool.line_up(id);
+        }
+        self.pool.predict_again();
         self.applied = tip;
         self.speculative = applied;
-        Ok(stale)
+        self.flushed = Flushed::new();
+        Ok(gone)
     }
 
-    pub async fn replay(&mut self) -> Result<()> {
-        let Some(id) = self.unreplayed.pop_front() else {
-            return Ok(());
-        };
-        let Some(held) = self.pool.get(&id) else {
-            return Ok(());
-        };
-        let submission = held.submission().clone();
-        let receipt = self.preconfirm(submission).await?;
-        self.pool.predict(&id, receipt);
-        Ok(())
+    /// Whether the layer shows again what it did over the block before, of everybody but a party whose
+    /// crowd waits for its turns.
+    pub fn caught_up(&self) -> bool {
+        self.pool.caught_up(self.order())
+    }
+
+    /// While one block's worth is all that waits and the last block began all it carried, nobody waits
+    /// for anybody. Past that the parties take turns.
+    pub fn order(&self) -> Order {
+        let nobody_waits = self.pool.is_a_blocks_worth() && !self.speculative.left_unbegun();
+        match nobody_waits {
+            true => Order::Arrival,
+            false => Order::Turns,
+        }
+    }
+
+    /// Predicts the next frame that waits for it and says which that was. One that cannot be
+    /// predicted leaves, unless whoever gave it heard a prediction before.
+    pub async fn predict_next(&mut self) -> Option<(SubmissionId, Result<Receipt>)> {
+        let held = self.pool.next_to_predict(self.order())?;
+        let (id, submission, unpredicted) =
+            (held.id, held.submission().clone(), held.unpredicted());
+        let predicted = self.preconfirm(submission).await;
+        match &predicted {
+            Ok(receipt) => self.pool.predict(&id, receipt.clone()),
+            Err(_) if unpredicted => self.pool.remove(&[id]),
+            Err(_) => self.pool.pass(&id),
+        }
+        Some((id, predicted))
     }
 
     pub fn build<'a>(
@@ -185,20 +222,18 @@ where
         unapplied: impl IntoIterator<Item = &'a Block>,
         time: u64,
     ) -> Block {
+        let weights = self.weights;
+        let carried = |block: &Block| carried_by(block, weights);
+        let applied = self.applied.height;
+        let above = self.carrying.above(applied, parent, unapplied, carried);
+        let before = Before {
+            blocks: self.carrying.of(&above),
+            running: applied + 1,
+        };
+        let filling = Filling::of(&Block::next(parent, time, Vec::new()));
         let height = parent.height + 1;
-        let above = self
-            .carrying
-            .above(self.applied.height, parent, unapplied, carried_by);
-        let carrying = &self.carrying;
-        let frames = self
-            .pool
-            .order()
-            .filter(|held| {
-                let recent = held.submission().anchor.anchors(height);
-                recent && !carrying.carries(&above, &held.id)
-            })
-            .map(|held| held.shared());
-        Block::packed(parent, time, frames)
+        let frames = (self.pool).next_block(height, filling, &before, self.order());
+        Block::packed(parent, time, frames.into_iter().map(|held| held.shared()))
     }
 
     async fn preconfirm(&mut self, submission: Submission) -> Result<Receipt> {
@@ -209,7 +244,9 @@ where
             .preconfirm(time, vec![(submission, flush)])
             .await?;
         let predicted = predicted.pop().ok_or(Error::Unpredicted)?;
-        self.flushed = predicted.flushed;
+        for (program, slots) in predicted.flushed {
+            self.flushed.entry(program).or_default().extend(slots);
+        }
         Ok(predicted.receipt)
     }
 
@@ -218,9 +255,21 @@ where
     }
 }
 
+/// Whether the block after the applied one may carry it.
+fn may_land<E>(applied: &Snapshot<E>, checked: &Checked) -> Result<std::result::Result<(), Refusal>>
+where
+    E: Context + Spawner,
+{
+    let applied = applied.source();
+    if let Err(refusal) = checked.begun(applied.next_version()?) {
+        return Ok(Err(refusal));
+    }
+    Ok(applied.fresh(checked.submission())?)
+}
+
 #[derive(Default)]
 struct Carrying {
-    by: HashMap<Digest, HashSet<SubmissionId>>,
+    by: HashMap<Digest, HashMap<SubmissionId, usize>>,
 }
 
 impl Carrying {
@@ -229,8 +278,8 @@ impl Carrying {
         applied: u64,
         parent: Tip,
         unapplied: impl IntoIterator<Item = &'a Block>,
-        carried: impl Fn(&Block) -> HashSet<SubmissionId>,
-    ) -> Vec<Digest> {
+        carried: impl Fn(&Block) -> HashMap<SubmissionId, usize>,
+    ) -> Vec<(u64, Digest)> {
         let unapplied: Vec<&Block> = unapplied
             .into_iter()
             .filter(|block| block.height > applied)
@@ -240,7 +289,7 @@ impl Carrying {
             .map(|block| (block.height - 1, block.parent))
             .collect();
         named.insert(parent.height, Digest::from(parent.id));
-        let above: Vec<Digest> = unapplied
+        let above: Vec<(u64, Digest)> = unapplied
             .into_iter()
             .map(|block| {
                 let digest = match named.get(&block.height) {
@@ -248,33 +297,38 @@ impl Carrying {
                     None => block.digest(),
                 };
                 self.by.entry(digest).or_insert_with(|| carried(block));
-                digest
+                (block.height, digest)
             })
             .collect();
-        self.by.retain(|digest, _| above.contains(digest));
+        self.by
+            .retain(|digest, _| above.iter().any(|(_, kept)| kept == digest));
         above
     }
 
-    fn carries(&self, above: &[Digest], id: &SubmissionId) -> bool {
+    fn of(&self, above: &[(u64, Digest)]) -> Vec<(u64, &HashMap<SubmissionId, usize>)> {
         above
             .iter()
-            .filter_map(|digest| self.by.get(digest))
-            .any(|ids| ids.contains(id))
+            .filter_map(|(height, digest)| Some((*height, self.by.get(digest)?)))
+            .collect()
     }
 }
 
-fn carried_by(block: &Block) -> HashSet<SubmissionId> {
+/// What each frame of a block weighs.
+fn carried_by(block: &Block, weights: Weights) -> HashMap<SubmissionId, usize> {
     block
         .frames
         .iter()
-        .filter_map(|frame| Some(Frame::decode(frame).ok()?.body.into_submission().id()))
+        .filter_map(|frame| {
+            let id = Frame::decode(frame).ok()?.body.into_submission().id();
+            Some((id, weights.of(frame.len())))
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::HashSet;
+    use std::collections::HashMap;
 
     use commonware_cryptography::Digestible as _;
     use host::Tip;
@@ -289,9 +343,10 @@ mod tests {
     #[test]
     fn a_build_reads_each_unapplied_block_once_and_names_it_by_the_chain_it_builds_on() {
         let decoded = Cell::new(0);
+        let frame = |salt: u8| HashMap::from([([salt; 32], 8)]);
         let carried = |block: &Block| {
             decoded.set(decoded.get() + 1);
-            HashSet::from([[block.frames[0][0]; 32]])
+            frame(block.frames[0][0])
         };
         let mut carrying = Carrying::default();
         let lower = child(
@@ -303,15 +358,16 @@ mod tests {
         );
         let upper = child(lower.tip(), 2);
         let above = carrying.above(4, lower.tip(), [&lower], carried);
-        assert_eq!(above, [lower.digest()]);
-        assert!(carrying.carries(&above, &[1; 32]));
+        assert_eq!(above, [(5, lower.digest())]);
+        assert_eq!(carrying.of(&above), [(5, &frame(1))]);
         let above = carrying.above(4, upper.tip(), [&upper, &lower], carried);
-        assert_eq!(above, [upper.digest(), lower.digest()]);
+        assert_eq!(above, [(6, upper.digest()), (5, lower.digest())]);
         assert_eq!(decoded.get(), 2, "a block read before is not read again");
-        assert!(carrying.carries(&above, &[2; 32]));
+        assert_eq!(carrying.of(&above), [(6, &frame(2)), (5, &frame(1))]);
         let above = carrying.above(5, upper.tip(), [&upper, &lower], carried);
-        assert!(
-            !carrying.carries(&above, &[1; 32]),
+        assert_eq!(
+            carrying.of(&above),
+            [(6, &frame(2))],
             "an applied block no longer counts"
         );
         assert_eq!(carrying.by.len(), 1);

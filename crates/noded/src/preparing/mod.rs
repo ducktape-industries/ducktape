@@ -21,7 +21,7 @@ use commonware_runtime::Handle;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use host::{Listed, Preparing};
-use node::{Frame, Preconfirm, Signing as _, Source};
+use node::{Frame, Preconfirm, Signing as _};
 use runtime::prepare::Job;
 use runtime::{Recipe, Runtime};
 
@@ -129,7 +129,7 @@ async fn sign<E: Context>(
         carrier::PROGRAM,
         payload,
     );
-    let submitted = daemon.submit(signed.encode(), Source::Client, Preconfirm::Off);
+    let submitted = daemon.submit(signed.encode(), Preconfirm::Off);
     Ok(submitted.await?.map(|_| ()))
 }
 

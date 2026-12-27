@@ -182,8 +182,14 @@ mod tests {
 
     use super::{Admitted, Verified, carried};
     use crate::frame::{Body, FRAME_NAMESPACE, Frame, Signing as _, verify, verify_at};
-    use crate::pool::Pool;
+    use crate::pool::Weights;
 
+    type Pool = crate::pool::Pool<()>;
+
+    const WEIGHTS: Weights = Weights {
+        each: 0,
+        largest: usize::MAX,
+    };
     const NETWORK: &[u8] = b"net";
     const VERSION: u64 = host::protocol::CURRENT;
     const ANCHOR: Tip = Tip {
@@ -252,7 +258,7 @@ mod tests {
 
     fn admitted(pool: &mut Pool, frame: &[u8]) {
         let checked = crate::admissible(frame.to_vec(), NETWORK).unwrap();
-        pool.admit(checked, None, crate::Source::Peer);
+        pool.admit(checked, (), crate::Source::Peer, crate::Preconfirm::Off);
     }
 
     fn counted(
@@ -288,7 +294,7 @@ mod tests {
     #[test]
     fn a_block_of_admitted_frames_applies_with_no_check() {
         let verified = Verified::new(NETWORK);
-        let mut pool = Pool::new(verified.clone());
+        let mut pool = Pool::new(verified.clone(), WEIGHTS);
         let frames = [
             ed25519_frame(1, b"a"),
             eth_frame(2, b"b"),
@@ -306,7 +312,7 @@ mod tests {
     #[test]
     fn frames_never_admitted_are_each_checked_once_and_a_bad_one_is_dropped_in_place() {
         let verified = Verified::new(NETWORK);
-        let mut pool = Pool::new(verified.clone());
+        let mut pool = Pool::new(verified.clone(), WEIGHTS);
         let taken = ed25519_frame(1, b"a");
         admitted(&mut pool, &taken);
         let frames = [
@@ -328,7 +334,7 @@ mod tests {
     #[test]
     fn a_forged_proof_under_an_admitted_id_is_dropped() {
         let verified = Verified::new(NETWORK);
-        let mut pool = Pool::new(verified.clone());
+        let mut pool = Pool::new(verified.clone(), WEIGHTS);
         let real = ed25519_frame(1, b"a");
         admitted(&mut pool, &real);
         let forged = forged(&real);
@@ -354,7 +360,7 @@ mod tests {
         let expected = serial(&frames);
         for mix in 0..1u32 << admissible.len() {
             let verified = Verified::new(NETWORK);
-            let mut pool = Pool::new(verified.clone());
+            let mut pool = Pool::new(verified.clone(), WEIGHTS);
             let chosen: Vec<usize> = admissible
                 .iter()
                 .enumerate()
@@ -377,7 +383,7 @@ mod tests {
     fn a_frame_is_left_out_of_a_block_older_than_its_scheme_admitted_or_not() {
         let frames = [slhdsa_frame(7, b"a"), ed25519_frame(1, b"b")];
         let verified = Verified::new(NETWORK);
-        let mut pool = Pool::new(verified.clone());
+        let mut pool = Pool::new(verified.clone(), WEIGHTS);
         for admits in [false, true] {
             if admits {
                 admitted(&mut pool, &frames[0]);
@@ -413,7 +419,7 @@ mod tests {
     #[test]
     fn a_map_for_another_network_gives_no_hit() {
         let verified = Verified::new(NETWORK);
-        let mut pool = Pool::new(verified.clone());
+        let mut pool = Pool::new(verified.clone(), WEIGHTS);
         let frame = ed25519_frame(1, b"a");
         admitted(&mut pool, &frame);
         let (carried, checks) = counted(&[frame], b"another network", &verified, 2);
@@ -424,7 +430,7 @@ mod tests {
     #[test]
     fn a_frame_pruned_from_the_pool_is_checked_again() {
         let verified = Verified::new(NETWORK);
-        let mut pool = Pool::new(verified.clone());
+        let mut pool = Pool::new(verified.clone(), WEIGHTS);
         let frame = ed25519_frame(1, b"a");
         admitted(&mut pool, &frame);
         let id = verify_at(&frame, NETWORK, VERSION).unwrap().id();

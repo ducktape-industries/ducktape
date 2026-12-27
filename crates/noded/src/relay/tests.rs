@@ -10,10 +10,13 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_p2p::{CheckedSender, Fate, LimitedSender, Recipients, Refusal, Token};
 use commonware_runtime::IoBufs;
 use host::Tip;
-use node::pool::Pool;
-use node::{Checked, Frame, Signing as _, Source, Verified};
+use node::pool::Weights;
+use node::{Checked, Frame, Preconfirm, Signing as _, Source, Verified};
 
 use super::Relay;
+use crate::turns::Party;
+
+type Pool = node::pool::Pool<Party>;
 
 const NETWORK: &[u8] = b"net";
 
@@ -32,11 +35,19 @@ fn frame(payload: &[u8]) -> Checked {
 }
 
 fn holding(frames: &[&Checked]) -> Pool {
-    let mut pool = Pool::new(Verified::new(NETWORK));
+    let weights = Weights {
+        each: 0,
+        largest: node::BLOCK_BYTES,
+    };
+    let mut pool = Pool::new(Verified::new(NETWORK), weights);
     for frame in frames {
-        pool.admit((*frame).clone(), None, Source::Client);
+        admit(&mut pool, frame, Party::Strangers, Source::Client);
     }
     pool
+}
+
+fn admit(pool: &mut Pool, frame: &Checked, from: Party, source: Source) {
+    pool.admit(frame.clone(), from, source, Preconfirm::Off);
 }
 
 type Sent = Vec<(PublicKey, Vec<u8>)>;
@@ -45,6 +56,8 @@ type Sent = Vec<(PublicKey, Vec<u8>)>;
 struct Scripted {
     stated: Arc<Mutex<HashSet<PublicKey>>>,
     sent: Arc<Mutex<Sent>>,
+    /// The token of the frame handed last, the first one's being 1.
+    tokens: Token,
 }
 
 impl Scripted {
@@ -106,7 +119,8 @@ impl LimitedSender for Scripted {
         }
         let bytes = message.into().coalesce().as_ref().to_vec();
         self.sent.lock().unwrap().push((peer, bytes));
-        Ok(0)
+        self.tokens += 1;
+        Ok(self.tokens)
     }
 
     fn states(&self, peer: &PublicKey) -> bool {
@@ -138,13 +152,13 @@ fn a_validator_is_handed_no_more_than_it_has_room_for_and_the_rest_as_it_makes_r
     let pool = holding(&[&first, &second, &third]);
 
     relay.hear(credited(&validator, 1, 2));
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&validator, &[&first, &second]));
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert!(sender.take().is_empty());
 
     relay.hear(credited(&validator, 1, 1));
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&validator, &[&third]));
 }
 
@@ -157,19 +171,19 @@ fn a_new_link_takes_every_held_frame_again_and_word_of_the_old_link_changes_noth
     let mut pool = holding(&[&first]);
 
     relay.hear(credited(&validator, 1, 9));
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&validator, &[&first]));
 
-    pool.admit(second.clone(), None, Source::Client);
+    admit(&mut pool, &second, Party::Strangers, Source::Client);
     relay.hear(credited(&validator, 2, 9));
     relay.hear(Fate::Ended {
         peer: validator.clone(),
         link: 1,
     });
     relay.hear(credited(&validator, 1, 9));
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&validator, &[&first, &second]));
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert!(sender.take().is_empty());
 }
 
@@ -180,14 +194,14 @@ fn a_validator_seated_later_takes_the_frames_held_since_before() {
     let mut relay = Relay::new(key(0), sender.clone(), std::slice::from_ref(&early));
     let (given, relayed) = (frame(b"1"), frame(b"2"));
     let mut pool = holding(&[&given]);
-    pool.admit(relayed, None, Source::Peer);
+    admit(&mut pool, &relayed, Party::Strangers, Source::Peer);
     relay.hear(credited(&early, 1, 9));
     relay.hear(credited(&late, 2, 9));
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&early, &[&given]));
 
     relay.seat(&[early, late.clone()]);
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&late, &[&given]));
 }
 
@@ -198,11 +212,58 @@ fn a_validator_whose_link_states_nothing_takes_each_frame_once_an_epoch() {
     let mut relay = Relay::new(key(0), sender.clone(), std::slice::from_ref(&validator));
     let given = frame(b"1");
     let pool = holding(&[&given]);
-    relay.send(&pool);
-    relay.send(&pool);
+    relay.send(&pool, 0);
+    relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&validator, &[&given]));
 
     relay.seat(std::slice::from_ref(&validator));
-    relay.send(&pool);
+    relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&validator, &[&given]));
+}
+
+#[test]
+fn a_frame_a_validator_had_no_room_for_is_handed_again_after_the_next_block_unless_that_carried_it()
+{
+    let validator = key(1);
+    let sender = Scripted::stating(std::slice::from_ref(&validator));
+    let mut relay = Relay::new(key(0), sender.clone(), std::slice::from_ref(&validator));
+    let (first, second, third) = (frame(b"1"), frame(b"2"), frame(b"3"));
+    let mut pool = holding(&[&first, &second, &third]);
+    let refused = |token| Fate::Refused {
+        peer: validator.clone(),
+        token,
+        why: Refusal::Closed,
+    };
+
+    relay.hear(credited(&validator, 1, 9));
+    relay.send(&pool, 0);
+    assert_eq!(sender.take().len(), 3);
+    relay.hear(refused(1));
+    relay.hear(refused(2));
+    relay.send(&pool, 0);
+    assert!(sender.take().is_empty(), "nothing made room there yet");
+
+    pool.remove(&[first.submission().id()]);
+    relay.send(&pool, 1);
+    assert_eq!(sender.take(), to(&validator, &[&second]));
+    relay.send(&pool, 2);
+    assert!(sender.take().is_empty(), "it was taken this time");
+}
+
+#[test]
+fn where_a_validator_has_not_room_for_all_a_crowd_is_handed_beside_the_others() {
+    let validator = key(1);
+    let sender = Scripted::stating(std::slice::from_ref(&validator));
+    let mut relay = Relay::new(key(0), sender.clone(), std::slice::from_ref(&validator));
+    let (first, second, third) = (frame(b"1"), frame(b"2"), frame(b"3"));
+    let newcomer = frame(b"4");
+    let mut pool = holding(&[&first, &second, &third]);
+    admit(&mut pool, &newcomer, Party::Account(7), Source::Client);
+
+    relay.hear(credited(&validator, 1, 2));
+    relay.send(&pool, 0);
+    assert_eq!(sender.take(), to(&validator, &[&first, &newcomer]));
+    relay.hear(credited(&validator, 1, 2));
+    relay.send(&pool, 0);
+    assert_eq!(sender.take(), to(&validator, &[&second, &third]));
 }

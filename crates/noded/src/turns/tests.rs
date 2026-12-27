@@ -180,7 +180,7 @@ impl Flood {
     }
 
     fn held(&self) -> usize {
-        locked(&self.turns.lines).bytes
+        locked(&self.turns.lines).room.held()
     }
 
     /// How many asks of `party` this node works on or keeps waiting.
@@ -263,6 +263,30 @@ async fn accounts_that_flood_leave_each_other_an_even_share() {
 }
 
 #[tokio::test]
+async fn whose_a_relayed_frame_is_waits_in_no_line() {
+    let book = Arc::new(Book::default());
+    book.gives(b"key", Some(7));
+    let turns = known_by(book.clone(), 1);
+    assert_eq!(
+        turns.party_of(b"key".to_vec()).await.unwrap(),
+        Party::Account(7)
+    );
+    let mut flood = Flood::of(&turns);
+    flood.fills(&Party::Account(7));
+    flood.fills(&Party::Unmet);
+    book.gives(b"key", Some(8));
+    let party = turns.party_of(b"key".to_vec()).await;
+    assert_eq!(
+        party.unwrap(),
+        Party::Account(8),
+        "what was read of it had gone stale"
+    );
+    let party = turns.party_of(b"another".to_vec()).await;
+    assert_eq!(party.unwrap(), Party::Strangers);
+    flood.over().await;
+}
+
+#[tokio::test]
 async fn an_ask_keeps_its_turn_until_its_work_ends_though_its_asker_left() {
     let turns = turns(1);
     let ends = Arc::new(Semaphore::new(0));
@@ -282,17 +306,20 @@ async fn a_frame_the_pool_is_slow_to_take_keeps_no_read_of_its_sender_waiting() 
     let turns = turns(1);
     let ends = Arc::new(Semaphore::new(0));
     let (asker, taken) = (turns.asked(0), ends.clone());
-    let mut taking = Box::pin(asker.submit(async move { drop(taken.acquire().await) }));
+    let mut taking = Box::pin(asker.submit(|from| async move {
+        drop(taken.acquire().await);
+        from
+    }));
     assert!(taking.as_mut().now_or_never().is_none());
     assert!(at_once(&asker), "its reads go on");
-    let mut next = Box::pin(asker.submit(ready(())));
+    let mut next = Box::pin(asker.submit(ready));
     assert!(
         next.as_mut().now_or_never().is_none(),
         "its next frame waits"
     );
     ends.close();
-    taking.await.unwrap();
-    next.await.unwrap();
+    assert_eq!(taking.await.unwrap(), Party::Strangers);
+    assert_eq!(next.await.unwrap(), Party::Strangers);
 }
 
 /// What a request with `body` weighs, and how much of the body its handler still reads.

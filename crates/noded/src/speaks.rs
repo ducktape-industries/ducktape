@@ -12,7 +12,7 @@ use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::authenticated::lookup::Declared;
 use host::Layer;
-use node::{Frame, Preconfirm, Signing as _, Source, Taken};
+use node::{Frame, Preconfirm, Signing as _, Taken};
 use node_home::adopted::{self, Role, moves};
 
 use crate::leaving::Word;
@@ -294,7 +294,7 @@ async fn tell<E: Context>(daemon: &Daemon<E>, act: Act) {
             return;
         }
     };
-    match daemon.submit(frame, Source::Client, Preconfirm::Off).await {
+    match daemon.submit(frame, Preconfirm::Off).await {
         Ok(Ok(Taken::New(_))) => {
             tracing::info!(
                 target: TARGET,

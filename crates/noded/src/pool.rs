@@ -1,29 +1,43 @@
 // The node's pool task: on a thread of its own it owns the mempool, answers each submit over a
 // oneshot against the newest view and what it already holds, rechecks what it holds after each
-// block, and builds the blocks consensus proposes. Nothing it does waits on the writer.
+// block, and builds the blocks consensus proposes. It predicts one frame at a time and looks at
+// what else is asked between two, so a frame waits for the predictions before its own and nothing
+// else does. Nothing it does waits on the writer.
 
+use std::collections::HashMap;
+use std::future::ready;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use abi::Refusal;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Fate;
-use host::Tip;
+use host::{SubmissionId, Tip};
+use node::pool::{Order, Weights};
 use node::{Block, Checked, Mempool, Preconfirm, Source, Taken, Verified};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::changes::{Changes, Shown};
 use crate::mesh::Outbound;
 use crate::relay::Relay;
+use crate::turns::Party;
 use crate::view::{Current, Speculative, View};
+use crate::wire::{REQUEST_HEAD_BYTES, SESSION_MESSAGE_BYTES};
 use crate::{Context, Error, Result};
 
 const TARGET: &str = "ducktape::pool";
+
+/// A frame weighs in the pool what the ask that brings it does in its sender's turns.
+pub(crate) const WEIGHTS: Weights = Weights {
+    each: REQUEST_HEAD_BYTES,
+    largest: SESSION_MESSAGE_BYTES,
+};
 
 type Answer = Result<std::result::Result<Taken, Refusal>>;
 
 pub(crate) struct Submit {
     checked: Checked,
+    from: Party,
     source: Source,
     preconfirm: Preconfirm,
     reply: oneshot::Sender<Answer>,
@@ -75,7 +89,7 @@ pub(crate) enum Event<E: Context> {
     Receipt(Receipt),
     Viewed(Arc<View<E>>),
     Withdrawn,
-    Replay,
+    Predict,
     Submit(Submit),
     Seated(Vec<PublicKey>),
     Relayed(Fate<PublicKey>),
@@ -113,12 +127,14 @@ impl<E: Context> Pooling<E> {
     pub(crate) async fn submit(
         &self,
         checked: Checked,
+        from: Party,
         source: Source,
         preconfirm: Preconfirm,
     ) -> Answer {
         let (reply, answer) = oneshot::channel();
         let submit = Submit {
             checked,
+            from,
             source,
             preconfirm,
             reply,
@@ -178,12 +194,30 @@ struct Pool<E: Context> {
 }
 
 struct Based<E: Context> {
-    mempool: Mempool<E>,
+    mempool: Mempool<E, Party>,
     base: Arc<View<E>>,
     published: Arc<Current<E>>,
     applied: Arc<AtomicU64>,
     steps: u64,
     changes: Changes<E>,
+    /// Whether the layer over `base` was shown.
+    shown: bool,
+    asking: Asking,
+    /// What submitters hear once the layer that holds their frames is shown: their next read is
+    /// answered from it.
+    predicted: Vec<(oneshot::Sender<Answer>, Answer)>,
+}
+
+/// Who waits to hear the prediction of each frame, and what they hear it with.
+type Asking = HashMap<SubmissionId, Vec<(Taken, oneshot::Sender<Answer>)>>;
+
+/// What goes first of two that both wait: they take turns, so neither a crowd of asks nor what the
+/// pool still predicts keeps the other waiting for more than one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum First {
+    Prediction,
+    #[default]
+    Ask,
 }
 
 struct Wakes<E: Context> {
@@ -212,7 +246,7 @@ pub(crate) fn start<E: Context>(
 ) -> Result<Pooling<E>> {
     let Publishing { published, changes } = publishing;
     let network = verified.network().to_vec();
-    let mempool = Mempool::new(context, verified, base.snapshot())?;
+    let mempool = Mempool::new(context, verified, WEIGHTS, base.snapshot())?;
     let applied = Arc::new(AtomicU64::new(mempool.applied().height));
     published
         .speculative
@@ -235,6 +269,9 @@ pub(crate) fn start<E: Context>(
         applied,
         steps: 0,
         changes,
+        shown: true,
+        asking: Asking::new(),
+        predicted: Vec::new(),
     };
     let pool = Pool {
         based,
@@ -259,20 +296,22 @@ pub(crate) fn start<E: Context>(
 }
 
 async fn pooled<E: Context>(mut pool: Pool<E>, mut wakes: Wakes<E>) {
+    let mut first = First::default();
     loop {
-        let event = next(
-            &pool.based.published,
-            pool.based.mempool.replaying(),
-            &mut wakes,
-        )
-        .await;
+        let predicting = pool.based.mempool.predicting().then_some(first);
+        let event = next(&pool.based.published, predicting, &mut wakes).await;
+        first = match event {
+            Event::Predict => First::Ask,
+            Event::Submit(_) | Event::Receipt(_) => First::Prediction,
+            _ => first,
+        };
         let flow = match event {
             Event::Build(build) => built(&mut pool.based, build),
-            Event::Receipt(receipt) => receipted(&mut pool, receipt).await,
-            Event::Viewed(view) => viewed(&mut pool.based, view),
+            Event::Receipt(receipt) => receipted(&mut pool, receipt),
+            Event::Viewed(view) => viewed(&mut pool, view),
             Event::Withdrawn => withdrawn(),
-            Event::Replay => replayed(&mut pool.based).await,
-            Event::Submit(submit) => submitted(&mut pool, submit).await,
+            Event::Predict => predicted(&mut pool).await,
+            Event::Submit(submit) => submitted(&mut pool, submit),
             Event::Seated(validators) => seated(&mut pool, &validators),
             Event::Relayed(fate) => relayed(&mut pool, fate),
             Event::Close(closer) => Flow::Closing(closer),
@@ -286,9 +325,10 @@ async fn pooled<E: Context>(mut pool: Pool<E>, mut wakes: Wakes<E>) {
     }
 }
 
+/// What to do next. `predicting` says what goes first while a frame waits to be predicted.
 async fn next<E: Context>(
     published: &Current<E>,
-    replaying: bool,
+    predicting: Option<First>,
     wakes: &mut Wakes<E>,
 ) -> Event<E> {
     tokio::select! {
@@ -300,9 +340,10 @@ async fn next<E: Context>(
             (Ok(()), None) => Event::Withdrawn,
             (Err(_), _) => Event::Unasked,
         },
-        () = std::future::ready(()), if replaying => Event::Replay,
+        () = ready(()), if predicting == Some(First::Prediction) => Event::Predict,
         receipt = wakes.receipts.recv() => receipt.map_or(Event::Unasked, Event::Receipt),
         asked = wakes.inbox.recv() => asked.unwrap_or(Event::Unasked),
+        () = ready(()), if predicting == Some(First::Ask) => Event::Predict,
     }
 }
 
@@ -320,9 +361,15 @@ fn built<E: Context>(based: &mut Based<E>, build: Build) -> Flow {
     Flow::Pooling
 }
 
-fn viewed<E: Context>(based: &mut Based<E>, view: Arc<View<E>>) -> Flow {
-    rebase_onto(based, view);
+fn viewed<E: Context>(pool: &mut Pool<E>, view: Arc<View<E>>) -> Flow {
+    rebase_onto(&mut pool.based, view);
+    relay(pool);
     Flow::Pooling
+}
+
+fn relay<E: Context>(pool: &mut Pool<E>) {
+    let mempool = &pool.based.mempool;
+    pool.relay.send(mempool.pool(), mempool.applied().height);
 }
 
 fn rebase_onto<E: Context>(based: &mut Based<E>, view: Arc<View<E>>) {
@@ -330,8 +377,9 @@ fn rebase_onto<E: Context>(based: &mut Based<E>, view: Arc<View<E>>) {
     if same_height {
         return;
     }
-    let stale = match based.mempool.rebase(view.snapshot()) {
-        Ok(stale) => stale,
+    show_what_is_late(based);
+    let gone = match based.mempool.rebase(view.snapshot()) {
+        Ok(gone) => gone,
         Err(error) => {
             tracing::warn!(
                 target: TARGET,
@@ -347,25 +395,32 @@ fn rebase_onto<E: Context>(based: &mut Based<E>, view: Arc<View<E>>) {
     tracing::debug!(
         target: TARGET,
         height = view.tip().height,
-        dropped = stale.len(),
+        dropped = gone.len(),
         held = based.mempool.len(),
         "the pool rechecked what it holds against a new block"
     );
     based.base = view;
+    based.shown = false;
     based
         .applied
         .store(based.mempool.applied().height, Ordering::Release);
-    if !based.mempool.replaying() {
-        rebuilt(based);
+    for (id, refusal) in gone {
+        for (_, reply) in based.asking.remove(&id).into_iter().flatten() {
+            let _ = reply.send(Ok(Err(refusal.clone())));
+        }
+    }
+    if based.mempool.caught_up() {
+        show(based);
     }
 }
 
-async fn caught_up<E: Context>(based: &mut Based<E>) {
-    if let Some(newest) = based.published.views.load_full() {
-        rebase_onto(based, newest);
-    }
-    while based.mempool.replaying() {
-        replay_one(based).await;
+/// Shows how far the layer came before another block begins it anew. What the parties take turns over
+/// may never all be predicted between two blocks, and whoever reads the layer waits for none of it.
+fn show_what_is_late<E: Context>(based: &mut Based<E>) {
+    let in_turns = based.mempool.order() == Order::Turns;
+    let somebody_waits = !based.predicted.is_empty();
+    if somebody_waits || in_turns && !based.shown {
+        show(based);
     }
 }
 
@@ -373,66 +428,94 @@ fn withdrawn() -> Flow {
     Flow::Pooling
 }
 
-async fn replayed<E: Context>(based: &mut Based<E>) -> Flow {
-    replay_one(based).await;
+async fn predicted<E: Context>(pool: &mut Pool<E>) -> Flow {
+    predict_one(&mut pool.based).await;
+    relay(pool);
     Flow::Pooling
 }
 
-async fn replay_one<E: Context>(based: &mut Based<E>) {
-    if let Err(error) = based.mempool.replay().await {
+/// Predicts the next frame, and shows the layer once it holds what it did over the block before, then
+/// each time somebody waits to hear of their frame, and when nothing is left to predict.
+async fn predict_one<E: Context>(based: &mut Based<E>) {
+    let Some((id, predicted)) = based.mempool.predict_next().await else {
+        return;
+    };
+    if let Err(error) = &predicted {
         tracing::warn!(
             target: TARGET,
-            event = "pool_unreplayed",
+            event = "pool_unpredicted",
             %error,
-            reason = "replay_failed",
-            "the pool could not predict a held frame again over a new block"
+            reason = "predict_failed",
+            "the pool could not predict a held frame"
         );
     }
-    let replayed = !based.mempool.replaying();
-    if replayed {
-        rebuilt(based);
+    let mut failed = None;
+    let receipt = predicted.map_err(|error| failed = Some(error)).ok();
+    for (taken, reply) in based.asking.remove(&id).into_iter().flatten() {
+        let answer = match &receipt {
+            Some(receipt) => Ok(Ok(taken.predicted(receipt.clone()))),
+            None => Err(failed.take().unwrap_or(node::Error::Unpredicted).into()),
+        };
+        based.predicted.push((reply, answer));
+    }
+    let somebody_waits = !based.shown || !based.predicted.is_empty();
+    let is_whole = !based.mempool.predicting();
+    if is_whole || somebody_waits && based.mempool.caught_up() {
+        show(based);
     }
 }
 
-async fn submitted<E: Context>(pool: &mut Pool<E>, submit: Submit) -> Flow {
+fn submitted<E: Context>(pool: &mut Pool<E>, submit: Submit) -> Flow {
+    take(&mut pool.based, submit);
+    relay(pool);
+    Flow::Pooling
+}
+
+/// Answers a submit, one to be preconfirmed once its frame is predicted.
+fn take<E: Context>(based: &mut Based<E>, submit: Submit) {
     let Submit {
         checked,
+        from,
         source,
         preconfirm,
         reply,
     } = submit;
-    let taken = take(&mut pool.based, checked, source, preconfirm).await;
-    let _ = reply.send(taken);
-    pool.relay.send(pool.based.mempool.pool());
-    Flow::Pooling
+    let id = checked.submission().id();
+    let taken = hold(based, checked, from, source, preconfirm);
+    let waits = preconfirm == Preconfirm::On && based.mempool.unpredicted(&id);
+    match taken {
+        Ok(Ok(taken)) if waits => based.asking.entry(id).or_default().push((taken, reply)),
+        taken => {
+            let _ = reply.send(taken);
+        }
+    }
 }
 
-async fn take<E: Context>(
+fn hold<E: Context>(
     based: &mut Based<E>,
     checked: Checked,
+    from: Party,
     source: Source,
     preconfirm: Preconfirm,
 ) -> Answer {
-    caught_up(based).await;
-    let taken = based
-        .mempool
-        .take(checked, source, preconfirm)
-        .await
-        .map_err(Error::from);
-    let predicted = matches!(taken, Ok(Ok(Taken::New(Some(_)))));
-    if predicted {
-        foreseen(based);
+    if let Some(newest) = based.published.views.load_full() {
+        rebase_onto(based, newest);
     }
-    taken
+    match based.mempool.take(checked, from, source, preconfirm) {
+        Err(node::Error::Full) => Err(Error::Full),
+        taken => Ok(taken?),
+    }
 }
 
-async fn own<E: Context>(pool: &mut Pool<E>, frame: Vec<u8>) -> Answer {
+fn own<E: Context>(pool: &mut Pool<E>, frame: Vec<u8>) -> Answer {
     let checked = match node::admissible(frame, &pool.network) {
         Ok(checked) => checked,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let taken = take(&mut pool.based, checked, Source::Client, Preconfirm::Off).await;
-    pool.relay.send(pool.based.mempool.pool());
+    let itself = Party::Node(pool.relay.me().as_ref().to_vec());
+    let (source, preconfirm) = (Source::Client, Preconfirm::Off);
+    let taken = hold(&mut pool.based, checked, itself, source, preconfirm);
+    relay(pool);
     if let Err(error) = &taken {
         tracing::warn!(
             target: TARGET,
@@ -445,7 +528,7 @@ async fn own<E: Context>(pool: &mut Pool<E>, frame: Vec<u8>) -> Answer {
     taken
 }
 
-async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
+fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
     let Receipt {
         says,
         posted,
@@ -453,13 +536,13 @@ async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
         reseated,
     } = receipt;
     let reposted = match posted {
-        Some(frame) => Reposted::of(&own(pool, frame).await),
+        Some(frame) => Reposted::of(&own(pool, frame)),
         None => Reposted::Unheld,
     };
     if !reposted.wants_fresh(reseated) {
         return Flow::Pooling;
     }
-    match own(pool, fresh.clone()).await {
+    match own(pool, fresh.clone()) {
         Ok(Ok(Taken::New(_))) => {
             pool.posts.posted(&says, fresh);
         }
@@ -476,13 +559,13 @@ async fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
 
 fn seated<E: Context>(pool: &mut Pool<E>, validators: &[PublicKey]) -> Flow {
     pool.relay.seat(validators);
-    pool.relay.send(pool.based.mempool.pool());
+    relay(pool);
     Flow::Pooling
 }
 
 fn relayed<E: Context>(pool: &mut Pool<E>, fate: Fate<PublicKey>) -> Flow {
     pool.relay.hear(fate);
-    pool.relay.send(pool.based.mempool.pool());
+    relay(pool);
     Flow::Pooling
 }
 
@@ -499,29 +582,38 @@ fn publish<E: Context>(based: &mut Based<E>) -> Arc<Speculative<E>> {
     published
 }
 
-fn rebuilt<E: Context>(based: &mut Based<E>) {
-    let view = publish(based);
-    based.changes.shown(Shown::Rebased {
-        base: based.base.tip().height,
-        flushed: view.flushed(),
-        view,
-    });
-}
-
-fn foreseen<E: Context>(based: &mut Based<E>) {
-    let view = publish(based);
-    let flushed = based.mempool.flushed();
-    if flushed.is_empty() {
-        return;
+/// Publishes the layer as far as it is predicted, tells who follows it, and answers whose frames it
+/// holds.
+fn show<E: Context>(based: &mut Based<E>) {
+    tell(based);
+    for (reply, answer) in based.predicted.drain(..) {
+        let _ = reply.send(answer);
     }
-    based.changes.shown(Shown::Frame {
-        base: based.base.tip().height,
-        writes: flushed.clone(),
-        view,
-    });
 }
 
-fn speculative<E: Context>(base: &Arc<View<E>>, mempool: &Mempool<E>, step: u64) -> Speculative<E> {
+/// Tells who follows the layer what it gained: the whole of it the first time over a block, and what
+/// the frames after that flushed.
+fn tell<E: Context>(based: &mut Based<E>) {
+    let view = publish(based);
+    let writes = based.mempool.take_flushed();
+    let base = based.base.tip().height;
+    let shown = match std::mem::replace(&mut based.shown, true) {
+        false => Shown::Rebased {
+            base,
+            flushed: view.flushed(),
+            view,
+        },
+        true if writes.is_empty() => return,
+        true => Shown::Frame { base, writes, view },
+    };
+    based.changes.shown(shown);
+}
+
+fn speculative<E: Context>(
+    base: &Arc<View<E>>,
+    mempool: &Mempool<E, Party>,
+    step: u64,
+) -> Speculative<E> {
     Speculative::over(base.clone(), mempool.speculative().clone(), step)
 }
 
@@ -534,18 +626,72 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     use abi::{HostOp, HostReply, Outcome};
+    use commonware_runtime::Supervisor as _;
     use fixture_probe::{Reply, Step};
     use host::{Layer, Tip};
-    use node::{Frame, Preconfirm, Signing as _, Source, Taken};
+    use node::{Frame, Mempool, Preconfirm, Signing as _, Source, Taken, Verified};
 
     use super::{
-        Answer, Based, Event, Receipt, Reposted, Wakes, next, rebase_onto, replay_one, take,
+        Answer, Asking, Based, Event, First, Party, Receipt, Reposted, Submit, Wakes, Weights,
+        next, predict_one, rebase_onto, take,
     };
     use crate::changes::Changes;
-    use crate::view::Current;
     use crate::view::tests::{NETWORK, founded};
+    use crate::view::{Current, View};
 
     type Context = node::Steady<commonware_runtime::tokio::Context>;
+
+    fn over(
+        base: Arc<View<Context>>,
+        mempool: node::Mempool<Context, Party>,
+        published: &Arc<Current<Context>>,
+    ) -> Based<Context> {
+        Based {
+            mempool,
+            base,
+            published: published.clone(),
+            applied: Arc::new(AtomicU64::new(0)),
+            steps: 0,
+            changes: Changes::unheard(),
+            shown: true,
+            asking: Asking::new(),
+            predicted: Vec::new(),
+        }
+    }
+
+    fn asked(
+        based: &mut Based<Context>,
+        frame: &Frame,
+        preconfirm: Preconfirm,
+    ) -> oneshot::Receiver<Answer> {
+        asked_by(based, Party::Strangers, frame, preconfirm)
+    }
+
+    fn asked_by(
+        based: &mut Based<Context>,
+        from: Party,
+        frame: &Frame,
+        preconfirm: Preconfirm,
+    ) -> oneshot::Receiver<Answer> {
+        let (reply, answer) = oneshot::channel();
+        let submit = Submit {
+            checked: node::admissible(frame.encode(), NETWORK).unwrap(),
+            from,
+            source: Source::Client,
+            preconfirm,
+            reply,
+        };
+        take(based, submit);
+        answer
+    }
+
+    async fn taken(based: &mut Based<Context>, frame: &Frame, preconfirm: Preconfirm) -> Answer {
+        let mut answer = asked(based, frame, preconfirm);
+        while answer.is_empty() {
+            predict_one(based).await;
+        }
+        answer.try_recv().expect("the pool answers every submit")
+    }
 
     #[test]
     fn a_receipt_is_signed_again_only_when_its_posted_one_is_gone() {
@@ -591,16 +737,16 @@ mod tests {
                 reseated: false,
             })
             .unwrap();
-        let event = next(&published, false, &mut wakes).await;
+        let event = next(&published, None, &mut wakes).await;
         assert!(matches!(event, Event::Withdrawn));
-        let event = next(&published, false, &mut wakes).await;
+        let event = next(&published, None, &mut wakes).await;
         assert!(matches!(event, Event::Receipt(_)));
-        let event = next(&published, false, &mut wakes).await;
+        let event = next(&published, None, &mut wakes).await;
         assert!(matches!(event, Event::Seated(_)));
     }
 
     #[tokio::test]
-    async fn a_close_goes_before_every_tip_replay_receipt_and_ask_queued_ahead_of_it() {
+    async fn a_close_goes_before_every_tip_prediction_receipt_and_ask_queued_ahead_of_it() {
         let (inbox, asked) = mpsc::unbounded_channel();
         let (_builds, building) = mpsc::unbounded_channel();
         let (receipts, receipting) = mpsc::unbounded_channel();
@@ -626,8 +772,32 @@ mod tests {
             .unwrap();
         let (closer, _closed) = oneshot::channel();
         closes.send(closer).unwrap();
-        let event = next(&published, true, &mut wakes).await;
+        let event = next(&published, Some(First::Prediction), &mut wakes).await;
         assert!(matches!(event, Event::Close(_)));
+    }
+
+    #[tokio::test]
+    async fn an_ask_and_a_prediction_take_turns_while_both_wait() {
+        let (inbox, asked) = mpsc::unbounded_channel();
+        let (_builds, building) = mpsc::unbounded_channel();
+        let (_receipts, receipting) = mpsc::unbounded_channel();
+        let (_tips, tipped) = watch::channel(0);
+        let (_closes, closing) = mpsc::unbounded_channel();
+        let mut wakes = Wakes::<Context> {
+            closes: closing,
+            builds: building,
+            receipts: receipting,
+            tips: tipped,
+            inbox: asked,
+        };
+        let published = Current::<Context>::new();
+        inbox.send(Event::Seated(Vec::new())).unwrap();
+        let event = next(&published, Some(First::Prediction), &mut wakes).await;
+        assert!(matches!(event, Event::Predict));
+        let event = next(&published, Some(First::Ask), &mut wakes).await;
+        assert!(matches!(event, Event::Seated(_)));
+        let event = next(&published, Some(First::Ask), &mut wakes).await;
+        assert!(matches!(event, Event::Predict), "nobody asks");
     }
 
     #[test]
@@ -635,18 +805,10 @@ mod tests {
         founded(|founded| async move {
             let published = Arc::new(Current::new());
             published.views.store(Some(founded.next.clone()));
-            let mut based = Based {
-                mempool: founded.mempool,
-                base: founded.first,
-                published,
-                applied: Arc::new(AtomicU64::new(0)),
-                steps: 0,
-                changes: Changes::unheard(),
-            };
+            let mut based = over(founded.first.clone(), founded.mempool, &published);
             let anchor = founded.next.tip();
             let frame = Frame::sign(&founded.key, NETWORK, anchor, None, "valset", Vec::new());
-            let checked = node::admissible(frame.encode(), NETWORK).unwrap();
-            let taken = take(&mut based, checked, Source::Client, Preconfirm::Off).await;
+            let taken = taken(&mut based, &frame, Preconfirm::Off).await;
             match taken {
                 Ok(Ok(Taken::New(_))) => {}
                 Ok(Ok(Taken::Held(_) | Taken::Unanchored)) => {
@@ -664,14 +826,7 @@ mod tests {
         founded(|founded| async move {
             let published = Arc::new(Current::new());
             published.views.store(Some(founded.first.clone()));
-            let mut based = Based {
-                mempool: founded.mempool,
-                base: founded.first.clone(),
-                published: published.clone(),
-                applied: Arc::new(AtomicU64::new(0)),
-                steps: 0,
-                changes: Changes::unheard(),
-            };
+            let mut based = over(founded.first.clone(), founded.mempool, &published);
             let script = |op: HostOp| abi::encode(&vec![Step::Op(op)]);
             let set = HostOp::Set {
                 key: b"k".to_vec(),
@@ -685,8 +840,7 @@ mod tests {
                 "probe",
                 script(set),
             );
-            let checked = node::admissible(held.encode(), NETWORK).unwrap();
-            let first = take(&mut based, checked, Source::Client, Preconfirm::On).await;
+            let first = taken(&mut based, &held, Preconfirm::On).await;
             assert!(matches!(first, Ok(Ok(Taken::New(Some(_))))));
             published.views.store(Some(founded.next.clone()));
             let get = HostOp::Get(b"k".to_vec());
@@ -698,8 +852,7 @@ mod tests {
                 "probe",
                 script(get),
             );
-            let checked = node::admissible(reading.encode(), NETWORK).unwrap();
-            let receipt = match take(&mut based, checked, Source::Client, Preconfirm::On).await {
+            let receipt = match taken(&mut based, &reading, Preconfirm::On).await {
                 Ok(Ok(Taken::New(Some(receipt)))) => receipt,
                 Ok(Ok(Taken::New(None))) => panic!("a preconfirmed frame came back unpredicted"),
                 Ok(Ok(Taken::Held(_) | Taken::Unanchored)) => {
@@ -739,14 +892,7 @@ mod tests {
         founded(|founded| async move {
             let published = Arc::new(Current::new());
             published.views.store(Some(founded.first.clone()));
-            let mut based = Based {
-                mempool: founded.mempool,
-                base: founded.first.clone(),
-                published: published.clone(),
-                applied: Arc::new(AtomicU64::new(0)),
-                steps: 0,
-                changes: Changes::unheard(),
-            };
+            let mut based = over(founded.first.clone(), founded.mempool, &published);
             let set = HostOp::Set {
                 key: b"k".to_vec(),
                 value: b"v".to_vec(),
@@ -759,8 +905,7 @@ mod tests {
                 "probe",
                 abi::encode(&vec![Step::Op(set)]),
             );
-            let checked = node::admissible(held.encode(), NETWORK).unwrap();
-            let taken = take(&mut based, checked, Source::Client, Preconfirm::On).await;
+            let taken = taken(&mut based, &held, Preconfirm::On).await;
             assert!(
                 matches!(taken, Ok(Ok(Taken::New(Some(_))))),
                 "taken: {taken:?}"
@@ -769,7 +914,7 @@ mod tests {
             published.views.store(Some(founded.next.clone()));
             rebase_onto(&mut based, founded.next.clone());
             assert!(
-                based.mempool.replaying(),
+                based.mempool.predicting(),
                 "the held frame waits to be predicted again over the new block"
             );
             assert_eq!(
@@ -777,8 +922,8 @@ mod tests {
                 Some(b"v".to_vec()),
                 "a preconfirmed read after a block, before the pool replays what it holds over it"
             );
-            while based.mempool.replaying() {
-                replay_one(&mut based).await;
+            while based.mempool.predicting() {
+                predict_one(&mut based).await;
             }
             assert_eq!(preconfirmed_over(&published), Some(founded.next.tip()));
             assert_eq!(preconfirmed(&published, b"k"), Some(b"v".to_vec()));
@@ -790,21 +935,117 @@ mod tests {
         founded(|founded| async move {
             let published = Arc::new(Current::new());
             published.views.store(Some(founded.next.clone()));
-            let mut based = Based {
-                mempool: founded.mempool,
-                base: founded.first.clone(),
-                published: published.clone(),
-                applied: Arc::new(AtomicU64::new(0)),
-                steps: 0,
-                changes: Changes::unheard(),
-            };
+            let mut based = over(founded.first.clone(), founded.mempool, &published);
             rebase_onto(&mut based, founded.next.clone());
             assert!(
-                !based.mempool.replaying(),
+                !based.mempool.predicting(),
                 "the pool holds nothing to replay"
             );
             assert_eq!(preconfirmed_over(&published), Some(founded.next.tip()));
             assert_eq!(preconfirmed(&published, b"k"), None);
+        });
+    }
+
+    fn writing(founded: &crate::view::tests::Founded, key: &[u8]) -> Frame {
+        let set = HostOp::Set {
+            key: key.to_vec(),
+            value: b"v".to_vec(),
+        };
+        let script = abi::encode(&vec![Step::Op(set)]);
+        let anchor = founded.first.tip();
+        Frame::sign(&founded.key, NETWORK, anchor, None, "probe", script)
+    }
+
+    #[test]
+    fn a_frame_not_to_be_preconfirmed_is_answered_while_others_wait_for_their_prediction() {
+        founded(|founded| async move {
+            let (first, second) = (writing(&founded, b"a"), writing(&founded, b"b"));
+            let published = Arc::new(Current::new());
+            published.views.store(Some(founded.first.clone()));
+            let mut based = over(founded.first.clone(), founded.mempool, &published);
+            let mut waiting = asked(&mut based, &first, Preconfirm::On);
+            assert!(waiting.is_empty(), "its prediction has not come up");
+            let mut pooled = asked(&mut based, &second, Preconfirm::Off);
+            assert!(matches!(pooled.try_recv(), Ok(Ok(Ok(Taken::New(None))))));
+            predict_one(&mut based).await;
+            assert_eq!(
+                preconfirmed(&published, b"a"),
+                Some(b"v".to_vec()),
+                "whoever hears it landed reads it at once"
+            );
+            assert!(matches!(
+                waiting.try_recv(),
+                Ok(Ok(Ok(Taken::New(Some(_)))))
+            ));
+        });
+    }
+
+    #[test]
+    fn over_a_new_block_only_a_crowds_writes_go_until_its_turns_and_a_late_layer_is_shown_as_it_is()
+    {
+        founded(|founded| async move {
+            let frame = |key: &str| writing(&founded, key.as_bytes());
+            let crowd = ["a0", "a1", "a2", "a3"].map(|key| (Party::Account(1), frame(key)));
+            let other = ["b0", "b1"].map(|key| (Party::Account(2), frame(key)));
+            let weights = Weights {
+                each: 1 << 20,
+                largest: 7 << 19,
+            };
+            let (context, applied) = (founded.context.child("crowded"), founded.first.snapshot());
+            let mempool = Mempool::new(context, Verified::new(NETWORK), weights, applied).unwrap();
+            let published = Arc::new(Current::new());
+            let mut based = over(founded.first.clone(), mempool, &published);
+            for (from, frame) in crowd.into_iter().chain(other) {
+                let mut answer = asked_by(&mut based, from, &frame, Preconfirm::On);
+                predict_one(&mut based).await;
+                let answer = answer.try_recv();
+                assert!(matches!(answer, Ok(Ok(Ok(Taken::New(Some(_)))))));
+            }
+            let (first, next) = (founded.first.tip(), founded.next.tip());
+            let shows = |key: &str| preconfirmed(&published, key.as_bytes()).is_some();
+            assert!(["a0", "a1", "a2", "a3", "b0", "b1"].into_iter().all(shows));
+
+            rebase_onto(&mut based, founded.next.clone());
+            let newcomer = Party::Account(3);
+            let mut waiting = asked_by(&mut based, newcomer, &frame("c0"), Preconfirm::On);
+            for _predicted in ["a0", "b0", "c0", "a1"] {
+                predict_one(&mut based).await;
+                assert_eq!(preconfirmed_over(&published), Some(first));
+                assert!(waiting.is_empty(), "b1 would be gone from what is shown");
+            }
+            predict_one(&mut based).await;
+            assert_eq!(preconfirmed_over(&published), Some(next));
+            assert!(["a0", "a1", "b0", "b1", "c0"].into_iter().all(shows));
+            assert!(!shows("a2") && !shows("a3"), "the crowd's own wait");
+            assert!(matches!(
+                waiting.try_recv(),
+                Ok(Ok(Ok(Taken::New(Some(_)))))
+            ));
+
+            rebase_onto(&mut based, founded.first.clone());
+            predict_one(&mut based).await;
+            assert_eq!(preconfirmed_over(&published), Some(next));
+            rebase_onto(&mut based, founded.next.clone());
+            assert_eq!(preconfirmed_over(&published), Some(first), "one block late");
+        });
+    }
+
+    #[test]
+    fn whoever_waits_for_a_prediction_hears_why_a_block_ended_the_wait() {
+        founded(|founded| async move {
+            let published = Arc::new(Current::new());
+            let mut based = over(founded.first.clone(), founded.mempool, &published);
+            rebase_onto(&mut based, founded.next.clone());
+            let anchor = founded.next.tip();
+            let frame = Frame::sign(&founded.key, NETWORK, anchor, None, "probe", Vec::new());
+            let mut waiting = asked(&mut based, &frame, Preconfirm::On);
+            assert!(waiting.is_empty());
+            rebase_onto(&mut based, founded.first.clone());
+            let refusal = match waiting.try_recv() {
+                Ok(Ok(Err(refusal))) => refusal,
+                other => panic!("the frame anchored at no block here was not refused: {other:?}"),
+            };
+            assert_eq!(refusal.reason, abi::reason::ANCHOR);
         });
     }
 }

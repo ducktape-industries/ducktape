@@ -464,6 +464,7 @@ where
     reading: Option<Recorder>,
     brings: Option<Arc<dyn Brings>>,
     spent: Spent,
+    left_unbegun: bool,
     clock: Clock,
     meter: Meter,
     protocol: protocol::Protocol,
@@ -910,6 +911,7 @@ where
             rename_streaks: BTreeMap::new(),
             admission_streaks: BTreeMap::new(),
             spent: Spent::default(),
+            left_unbegun: false,
             layout_from,
             reads_from,
             preparation_responder,
@@ -1198,6 +1200,7 @@ where
             rename_streaks: BTreeMap::new(),
             admission_streaks: BTreeMap::new(),
             spent: Spent::default(),
+            left_unbegun: false,
             layout_from,
             reads_from,
             preparation_responder,
@@ -1396,6 +1399,7 @@ where
             network: self.network.clone(),
             roles: self.roles.clone(),
             preconfirmed: Arc::default(),
+            left_unbegun: self.left_unbegun,
             schedule: self.protocol.schedule,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
@@ -1819,6 +1823,7 @@ where
             slowest,
         };
         let applied = applied?;
+        self.left_unbegun = !applied.unbegun.is_empty();
         self.settled = settled.after(&applied.writes);
         let view = self.store.view(Vec::new());
         self.protocol
