@@ -1412,6 +1412,31 @@ as its own parent, ahead of the proposer's clock, or behind it by what a view
 gives its leader or more does not say when it was made, so on such a parent it
 rests one block time from when its turn comes.
 
+**A validator puts no more into a block than its own line carries to the others in
+time.** It sends each block it makes to every other validator itself, so a block takes
+its line as often as there are others. Nobody tells a node how much that is: it learns it
+from what became of the blocks it made (`consensus` `line.rs`), each validator for itself,
+and starts over when it restarts. How large a block may be is no rule: every validator
+votes for one of any size up to 16 MiB, so nothing is voted on and there is nothing to set.
+
+- A validator starts with 64 KiB. A block that a quorum notarized within what a view gives
+  its leader (one block time and the leader timeout, two seconds unless set otherwise) shows
+  how much the line carries in that time, and the next one may hold that much. Over a fast
+  line that is 16 MiB after a few blocks. Less time would leave lines between continents
+  mostly unused, since a connection takes several round trips to reach its pace.
+- One that took longer, or whose view ended without it, shows how much less the line
+  carries now, and the next one holds that. Blocks grow again as soon as they arrive faster.
+- A late block that was less than half as large as it might have been tells of the distance
+  or of a validator that is gone and not of its size, and changes nothing.
+- A frame larger than that goes by itself, in a block with nothing else, once it is the
+  first in line. Where a view ended without the block its maker proposed, a frame that no
+  block shows to arrive within half a view waits for the next 128 blocks, half of what its
+  anchor lets it wait, and is then tried again: else one no line carries would cost every
+  maker a view. Blocks of the same other validator do that at most once in 256 blocks, so one
+  that always fails keeps no frame out for good. Everybody else's frames go meanwhile.
+- The only validator of a network has nobody to send a block to and fills it whole. That
+  tells nothing of its line, so once others join it starts with 64 KiB as they do.
+
 A node reads two clocks (`clock::Steady`, `clock::Dates`), and which one a time
 is read on follows from who compares it. A time only this node compares, a
 view's deadline, a retry, a redial, a rate or a span, is read on its context's
@@ -3746,8 +3771,8 @@ room. A validator that has not yet applied the block a relayed frame is anchored
 to keeps the frame until it has. A validator whose link states nothing (its node
 has not declared it reads stated frames) is handed each frame once when it is
 taken and once more at each epoch. A block holds
-at most 16 MiB of frames (`node::BLOCK_BYTES`); a frame no block can carry is
-refused.
+at most 16 MiB of frames (`node::BLOCK_BYTES`), and less where the line of the validator
+that makes it carries less in time (above); a frame no block can carry is refused.
 
 **A crowd of frames from one party makes that party wait and nobody else.** What waits
 for a block shares the node by the parties its questions do (`noded::turns`, below), in
@@ -3756,7 +3781,7 @@ the pool, in the block a leader builds and on the way to a validator
 
 - A frame weighs its bytes and the 16 KiB any request does, so a thousand small ones weigh
   what one of 16 MiB does, which is one block's worth. That weighs what a party holds and
-  how far its turns are apart. A block itself carries what its 16 MiB take, however many
+  how far its turns are apart. A block itself carries what its bytes take, however many
   frames of however many parties that is.
 - A pool holds two blocks' worth: what runs, and what waits to. Holding more would land
   nothing sooner. While some of that is free any party may use it. Once none is, one that
@@ -3764,8 +3789,9 @@ the pool, in the block a leader builds and on the way to a validator
   holds less is still taken, its first frame whatever its size. Nothing taken is let go of
   to make room, so a frame answered as pooled stays pooled. A frame relayed ahead of
   the block it is anchored at takes its signer's room like any other.
-- As long as all that waits is one block's worth, it goes in the order it came, so nobody
-  waits for anybody and a frame that needs another party's before it finds it. Past that the
+- As long as all that waits is one block's worth and the next block has room for it, it goes
+  in the order it came, so nobody waits for anybody and a frame that needs another party's
+  before it finds it. Past that the
   parties take turns by what their frames weigh: one with little waiting goes beside the
   first of a crowd's, not behind its last. A party's own frames always keep the order they
   came in. They take turns, too, after a block that had no fuel left to begin all it carried.

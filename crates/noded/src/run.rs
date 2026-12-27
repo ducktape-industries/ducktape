@@ -35,7 +35,7 @@ use futures::channel::mpsc;
 use halo::{Class, Halo, Lane, Seat};
 use halo_node::{Kept, Reached};
 use host::{Applied, Layer, Source};
-use node::{Block, Frame, Node, Sequenced, Signing as _};
+use node::{Block, Frame, Load, Node, Sequenced, Signing as _};
 use node_home::adopted::{self, Due, moves};
 use statesync::{Failure, Fault as _};
 use tokio::sync::watch;
@@ -1986,10 +1986,11 @@ impl<E: Context> Chain for Participant<E> {
         parent: Arc<Block>,
         ancestors: impl Ancestry<Block>,
         time: u64,
+        load: Load,
     ) -> Option<Block> {
         let applied = self.pool.applied();
         let unapplied = consensus::unapplied(parent.clone(), ancestors, applied).await;
-        self.pool.build(parent.tip(), unapplied, time).await
+        self.pool.build(parent.tip(), unapplied, time, load).await
     }
 
     fn deliver(&mut self, block: Arc<Block>, ack: Exact) {

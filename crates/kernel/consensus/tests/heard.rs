@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use chain_frame::block::Block;
+use chain_frame::block::{Block, Load};
 use chain_frame::finalized::Anchor;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
@@ -43,6 +43,7 @@ impl Chain for Applying {
         parent: Arc<Block>,
         _: impl Ancestry<Block>,
         time: u64,
+        _: Load,
     ) -> Option<Block> {
         Some(Block::next(parent.tip(), time, Vec::new()))
     }

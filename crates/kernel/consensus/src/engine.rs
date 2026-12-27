@@ -7,7 +7,6 @@ use clock::Context;
 use commonware_consensus::marshal::standard::Inline;
 use commonware_consensus::simplex::Listening;
 use commonware_consensus::simplex::config::{Config, Floor, ForwardPolicy, SkipBudget, SkipPolicy};
-use commonware_consensus::simplex::elector::{Config as ElectorConfig, Elector as _};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::types::{Epoch as EpochNumber, FixedEpocher, Height, ViewDelta};
 use commonware_cryptography::certificate::Scheme as _;
@@ -23,8 +22,9 @@ use disk::{Damage, log_damage};
 
 use crate::Network;
 use crate::chain::{App, Chain, Opening};
-use crate::elector::Continuing;
+use crate::elector::{Continuing, Makers};
 use crate::lanes::EngineLanes;
+use crate::line::Line;
 use crate::marshal::MarshalMailbox;
 use crate::pace::Pace;
 use crate::votes::Votes;
@@ -46,6 +46,7 @@ pub(crate) struct Epoch {
     pub votes: Votes,
     pub opening: Opening,
     pub pace: Pace,
+    pub line: Line,
     pub listening: Listening<PublicKey>,
 }
 
@@ -86,10 +87,17 @@ impl Engine {
         let marshal = marshal.clone();
         let handle = context.spawn(move |context| async move {
             let pace = epoch.pace.among(epoch.scheme.participants().len());
+            let line = epoch.line.among(epoch.scheme.participants().len());
             let cadence = pace.cadence();
             let inline = Inline::new(
                 context.child("inline"),
-                App::<E, C>::new(chain, pace, epoch.opening, epoch.votes.clone()),
+                App::<E, C>::new(
+                    chain,
+                    pace,
+                    line.clone(),
+                    epoch.opening,
+                    epoch.votes.clone(),
+                ),
                 marshal.clone(),
                 FixedEpocher::new(
                     NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),
@@ -100,14 +108,17 @@ impl Engine {
                 NonZeroU16::new(PAGE_SIZE).expect("nonzero"),
                 NonZeroUsize::new(PAGE_CACHE_PAGES).expect("nonzero"),
             );
+            let elector = Continuing::new(epoch.number, epoch.previous);
+            let makers = Makers::among(epoch.scheme.participants().clone(), elector.clone());
+            let hearing = line.hearing(context.child("line"), makers, inline.clone());
             let reporter = epoch
                 .votes
-                .recorder(inline.clone(), epoch.scheme.participants().clone());
+                .recorder(hearing, epoch.scheme.participants().clone());
             let engine = commonware_consensus::simplex::Engine::new(
                 context.child("simplex"),
                 Config {
                     scheme: epoch.scheme,
-                    elector: Continuing::new(epoch.number, epoch.previous),
+                    elector,
                     blocker: lanes.blocker,
                     automaton: inline.clone(),
                     relay: inline,
@@ -162,8 +173,9 @@ pub fn proposer(
     }
     let round = certificate.proposal.round;
     let elector = Continuing::new(round.epoch().get(), previous.cloned());
-    let elected = ElectorConfig::<Scheme>::build(elector, validators).elect(round, ());
-    validators.get(elected.get() as usize).cloned()
+    Makers::among(validators.clone(), elector)
+        .of(round)
+        .cloned()
 }
 
 pub(crate) async fn floor<C: Chain>(

@@ -15,8 +15,9 @@ use crate::catchup::{self, Signal};
 use crate::chain::{Chain, Opening};
 use crate::engine::{Engine, Epoch, Swept, floor, kept_from, sweep, swept};
 use crate::lanes::{EngineMux, Lanes};
+use crate::line::{self, Line};
 use crate::marshal::{Marshal, MarshalMailbox};
-use crate::pace::{Kept, Pace};
+use crate::pace::{self, Pace};
 use crate::roster::Roster;
 use crate::votes::Votes;
 use crate::{Cadence, Network};
@@ -52,7 +53,8 @@ pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     anchor: Anchor,
     chain: C,
     votes: Votes,
-    seen: Kept,
+    seen: pace::Kept,
+    known: line::Kept,
     engine: Option<Engine>,
     held: Option<u64>,
     swept: Option<Swept<E>>,
@@ -104,7 +106,8 @@ where
             anchor: marshal.anchor().clone(),
             chain,
             votes: Votes::default(),
-            seen: Kept::default(),
+            seen: pace::Kept::default(),
+            known: line::Kept::default(),
             engine: None,
             held: Some(marshal.held()),
             swept: None,
@@ -211,6 +214,7 @@ where
                 votes: self.votes.clone(),
                 opening,
                 pace: Pace::keeping(cadence, self.seen.clone()),
+                line: Line::keeping(cadence, self.known.clone()),
                 listening: self.votes.listening(),
             },
             lanes,

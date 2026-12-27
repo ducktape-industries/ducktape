@@ -1,8 +1,10 @@
-//! The leader rotation every engine runs and `engine::proposer` reads blocks back with:
-//! round-robin, started at a validator the previous epoch also seated.
+//! The leader rotation every engine runs and `Makers` reads rounds back with: round-robin, started at
+//! a validator the previous epoch also seated.
 
+use chain_frame::block::Digest;
 use commonware_consensus::simplex::elector::{Config, Elector, Scheduled, Terms};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
+use commonware_consensus::simplex::types::Notarize;
 use commonware_consensus::types::{Participant, Round, TermLength};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_utils::ordered::Set;
@@ -66,11 +68,41 @@ impl Elector<Scheme> for Rotation {
     }
 }
 
+/// Whose turn to make a block each round of an epoch is.
+#[derive(Clone, Debug)]
+pub(crate) struct Makers {
+    rotation: Rotation,
+    seats: Set<PublicKey>,
+}
+
+impl Makers {
+    pub(crate) fn among(seats: Set<PublicKey>, elector: Continuing) -> Makers {
+        Makers {
+            rotation: elector.build(&seats),
+            seats,
+        }
+    }
+
+    pub(crate) fn of(&self, round: Round) -> Option<&PublicKey> {
+        let elected = self.rotation.elect(round, ());
+        self.seats.get(usize::from(elected))
+    }
+
+    /// The maker that proposes a block with `vote`. It votes for its block as it proposes it, and
+    /// anybody else's vote does not show that it did.
+    pub(crate) fn proposing(&self, vote: &Notarize<Scheme, Digest>) -> Option<&PublicKey> {
+        let voter = self.seats.get(usize::from(vote.attestation.signer));
+        self.of(vote.proposal.round)
+            .filter(|maker| Some(*maker) == voter)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use commonware_consensus::simplex::elector::RoundRobin;
+    use commonware_consensus::simplex::types::Proposal;
     use commonware_consensus::types::{Epoch, View};
-    use commonware_cryptography::{Sha256, Signer as _, ed25519};
+    use commonware_cryptography::{Sha256, Signer as _, ed25519, sha256};
 
     use super::*;
 
@@ -171,6 +203,24 @@ mod tests {
         let rotated = leaders(&elector, epoch, 4);
         assert_eq!(rotated[0] as usize, (newcomer + 1) % seats.len());
         assert_eq!(rotated[3] as usize, newcomer);
+    }
+
+    #[test]
+    fn only_a_makers_own_vote_shows_that_it_proposed() {
+        let seats = keys(1..=4);
+        let makers = Makers::among(seats.clone(), Continuing::new(0, None));
+        let round = round(0, 6);
+        let proposal = Proposal::new(round, View::new(5), sha256::Digest([7; 32]));
+        let shown: Vec<_> = (1..=4)
+            .filter_map(|seed| {
+                let key = ed25519::PrivateKey::from_seed(seed);
+                let voter = Scheme::signer(b"net", seats.clone(), key).unwrap();
+                let vote = Notarize::sign(&voter, proposal.clone()).unwrap();
+                makers.proposing(&vote).cloned()
+            })
+            .collect();
+        assert_eq!(shown, Vec::from_iter(makers.of(round).cloned()));
+        assert_eq!(shown.len(), 1);
     }
 
     #[test]

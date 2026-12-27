@@ -9,7 +9,7 @@ use commonware_utils::Acknowledgement as _;
 use commonware_utils::acknowledgement::Exact;
 use host::protocol::Recovery;
 use host::{ForkParent, Host, Tip};
-use node::{Block, Steady};
+use node::{Block, Load, Steady};
 use state::Storage;
 use tokio::sync::{mpsc, oneshot};
 
@@ -178,7 +178,10 @@ async fn built<E: Context>(context: &E, driving: &mut Driving<E>) -> bool {
     let after = driving.last.as_ref().map_or(0, |last| last.time);
     let time = context.date_ms().max(after);
     let unapplied: Vec<Arc<Block>> = driving.last.iter().cloned().collect();
-    let Some(block) = driving.pool.build(driving.parent, unapplied, time).await else {
+    let built = driving
+        .pool
+        .build(driving.parent, unapplied, time, Load::WHOLE);
+    let Some(block) = built.await else {
         return false;
     };
     let block = Arc::new(block);

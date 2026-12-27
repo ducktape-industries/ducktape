@@ -465,7 +465,7 @@ pub(crate) mod tests {
     use fixture_probe::Step;
     use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, VALSET};
     use host::{Founding, Genesis, Limits};
-    use node::{Mempool, Node, Signing as _, Steady};
+    use node::{Load, Mempool, Node, Signing as _, Steady};
     use tokio::sync::watch;
 
     use super::{Facts, View};
@@ -730,7 +730,8 @@ pub(crate) mod tests {
             let pooled = context.child("mempool");
             let mempool = Mempool::new(pooled, verified, WEIGHTS, first.snapshot());
             let mut mempool = mempool.unwrap();
-            let block = mempool.build(origin.tip(), std::iter::empty(), TIME + BLOCK_TIME_MS);
+            let time = TIME + BLOCK_TIME_MS;
+            let block = mempool.build(origin.tip(), std::iter::empty(), time, Load::WHOLE);
             node.apply(&block).await.unwrap();
             let spent = node.host().spent().clone();
             let next = viewed(&node, &key);

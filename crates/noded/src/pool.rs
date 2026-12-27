@@ -14,7 +14,7 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Fate;
 use host::{SubmissionId, Tip};
 use node::pool::{Order, Weights};
-use node::{Block, Checked, Mempool, Preconfirm, Source, Taken, Verified};
+use node::{Block, Checked, Load, Mempool, Preconfirm, Source, Taken, Verified};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::changes::{Changes, Shown};
@@ -81,6 +81,7 @@ pub(crate) struct Build {
     parent: Tip,
     unapplied: Vec<Arc<Block>>,
     time: u64,
+    load: Load,
     reply: oneshot::Sender<Block>,
 }
 
@@ -166,12 +167,14 @@ impl<E: Context> Pooling<E> {
         parent: Tip,
         unapplied: Vec<Arc<Block>>,
         time: u64,
+        load: Load,
     ) -> Option<Block> {
         let (reply, built) = oneshot::channel();
         let build = Build {
             parent,
             unapplied,
             time,
+            load,
             reply,
         };
         self.builds.send(build).ok()?;
@@ -352,11 +355,12 @@ fn built<E: Context>(based: &mut Based<E>, build: Build) -> Flow {
         parent,
         unapplied,
         time,
+        load,
         reply,
     } = build;
     let block = based
         .mempool
-        .build(parent, unapplied.iter().map(AsRef::as_ref), time);
+        .build(parent, unapplied.iter().map(AsRef::as_ref), time, load);
     let _ = reply.send(block);
     Flow::Pooling
 }

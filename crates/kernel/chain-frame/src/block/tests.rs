@@ -4,7 +4,7 @@ use bytes::Bytes;
 use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
 use commonware_cryptography::{Digestible as _, Hasher as _, Sha256};
 
-use super::{BLOCK_BYTES, Block, Settled};
+use super::{BLOCK_BYTES, Block, Filling, Load, Settled};
 
 const PARENT: Tip = Tip {
     height: 7,
@@ -125,4 +125,29 @@ fn a_block_of_one_frame_weighs_at_most_what_abi_counts_for_it() {
         root: [0; 32],
     });
     assert_eq!(block.encode_size(), abi::chain::BLOCK_ENVELOPE + frame);
+}
+
+#[test]
+fn a_block_holds_what_its_maker_lets_it_with_its_record_and_one_larger_frame_by_itself() {
+    let load = Load {
+        together: 1_000,
+        alone: 3_000,
+    };
+    let frame = |bytes: usize| Bytes::from(vec![7; bytes]);
+    let mut block = Block::next(PARENT, 12, Vec::new());
+    let mut filling = Filling::of(&block, load);
+    while filling.takes(&frame(100)) {
+        block.frames.push(frame(100));
+    }
+    block.settle(Settled {
+        height: 11,
+        root: [0; 32],
+    });
+    assert!((900..=1_000).contains(&block.encode_size()));
+
+    let empty = Filling::of(&Block::next(PARENT, 12, Vec::new()), load);
+    assert!(!empty.clone().takes(&frame(3_000)));
+    let mut by_itself = empty;
+    assert!(by_itself.takes(&frame(2_000)));
+    assert!(!by_itself.takes(&frame(1)));
 }

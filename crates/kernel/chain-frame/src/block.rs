@@ -57,31 +57,58 @@ pub struct Block {
     pub frames: Vec<Bytes>,
 }
 
+/// The bytes whoever makes a block lets it hold, within what a block may carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Load {
+    /// With several frames in it.
+    pub together: usize,
+    /// With one.
+    pub alone: usize,
+}
+
+impl Load {
+    /// All a block may carry.
+    pub const WHOLE: Load = Load {
+        together: BLOCK_BYTES,
+        alone: BLOCK_BYTES,
+    };
+
+    fn of(&self, frames: usize) -> usize {
+        let most = match frames {
+            0 | 1 => self.together.max(self.alone),
+            _ => self.together,
+        };
+        most.min(BLOCK_BYTES)
+    }
+}
+
 /// How full a block is, while the frames it is to carry are picked.
 #[derive(Clone, Copy, Debug)]
 pub struct Filling {
     size: usize,
     frames: usize,
+    load: Load,
 }
 
 impl Filling {
-    pub fn of(block: &Block) -> Filling {
+    pub fn of(block: &Block, load: Load) -> Filling {
         Filling {
             size: block.encode_size(),
             frames: block.frames.len(),
+            load,
         }
     }
 
-    /// Counts `frame` in, unless a block with it could not be sealed.
+    /// Counts `frame` in, unless a block with it, once sealed, would hold more than it is let.
     pub fn takes(&mut self, frame: &Bytes) -> bool {
         let counted = (self.frames + 1).encode_size() - self.frames.encode_size();
         let grown = self.size + counted + frame.encode_size();
-        let sealable = grown + Settled::room(self.frames + 1) <= BLOCK_BYTES;
-        if sealable {
+        let fits = grown + Settled::room(self.frames + 1) <= self.load.of(self.frames + 1);
+        if fits {
             self.size = grown;
             self.frames += 1;
         }
-        sealable
+        fits
     }
 }
 
@@ -113,7 +140,7 @@ impl Block {
 
     pub fn packed(parent: Tip, time: u64, frames: impl IntoIterator<Item = Bytes>) -> Block {
         let mut block = Block::next(parent, time, Vec::new());
-        let mut filling = Filling::of(&block);
+        let mut filling = Filling::of(&block, Load::WHOLE);
         let fit = frames.into_iter().take_while(|frame| filling.takes(frame));
         block.frames.extend(fit);
         block

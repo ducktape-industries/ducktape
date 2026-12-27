@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use chain_frame::block::{Block, Digest};
+use chain_frame::block::{Block, Digest, Load};
 use chain_frame::finalized::Anchor;
 use clock::Steady;
 use commonware_consensus::Application as _;
@@ -19,8 +19,8 @@ use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::vec::NonEmptyVec;
 use commonware_utils::{NZU32, NZUsize, probability};
 use consensus::{
-    Ancestry, App, Cadence, Chain, EngineMux, Marshal, Membership, Network, Opening, Pace, Roster,
-    SimMesh, Stores, Timeouts, Transport,
+    Ancestry, App, Cadence, Chain, EngineMux, Line, Marshal, Membership, Network, Opening, Pace,
+    Roster, SimMesh, Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -60,6 +60,7 @@ impl Chain for Dating {
         parent: Arc<Block>,
         _: impl Ancestry<Block>,
         time: u64,
+        _: Load,
     ) -> Option<Block> {
         Some(Block::next(parent.tip(), time, Vec::new()))
     }
@@ -136,6 +137,7 @@ fn app(validators: usize) -> App<Ctx, Dating> {
     App::new(
         chain,
         Pace::new(cadence()).among(validators),
+        Line::new(cadence()).among(validators),
         unsettled,
         consensus::Votes::default(),
     )

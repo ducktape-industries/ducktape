@@ -2,6 +2,7 @@ use super::super::stores::archive_config;
 use super::*;
 use crate::chain::Chain;
 use crate::{Ancestry, SimMesh};
+use chain_frame::block::Load;
 use commonware_cryptography::certificate::Verifier as _;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
@@ -26,7 +27,13 @@ impl Chain for Idle {
         true
     }
 
-    async fn propose(&mut self, _: Arc<Block>, _: impl Ancestry<Block>, _: u64) -> Option<Block> {
+    async fn propose(
+        &mut self,
+        _: Arc<Block>,
+        _: impl Ancestry<Block>,
+        _: u64,
+        _: Load,
+    ) -> Option<Block> {
         None
     }
 

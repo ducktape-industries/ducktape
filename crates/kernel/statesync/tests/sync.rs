@@ -33,7 +33,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::{Stream, StreamExt as _};
 use host::{Founding, Genesis, Layer, Limits, Tip};
 use light::{Followed, Trust};
-use node::{Block, Frame, Node, Sequenced, Signing as _};
+use node::{Block, Frame, Load, Node, Sequenced, Signing as _};
 use state::{Storage, Store};
 use statesync::{
     Anchor, Anchors, Error, Exchange, Failure, Fault, Request, Response, anchored, join, join_with,
@@ -197,7 +197,8 @@ async fn seal(
         );
     }
     let tip = node.tip().unwrap();
-    let block = pool.build(tip, std::iter::empty(), TIME + tip.height + 1);
+    let time = TIME + tip.height + 1;
+    let block = pool.build(tip, std::iter::empty(), time, Load::WHOLE);
     drop(pool);
     let Sequenced::Applied { .. } = node.apply(&block).await.unwrap() else {
         panic!("block {} was already applied", block.height);

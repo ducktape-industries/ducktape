@@ -5,9 +5,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{self, Poll};
 
-use chain_frame::block::{Block, Digest, Settled};
+use chain_frame::block::{Block, Digest, Load, Settled};
 use clock::Dates;
 use commonware_actor::Feedback;
+use commonware_codec::EncodeSize as _;
 use commonware_consensus::marshal::Update;
 use commonware_consensus::marshal::ancestry::Ancestry;
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
@@ -21,16 +22,19 @@ use commonware_utils::acknowledgement::{Acknowledgement, Exact, ExactWaiter};
 use futures::StreamExt as _;
 use rand_core::Rng;
 
+use crate::line::Line;
 use crate::pace::{Dated, Pace};
 use crate::votes::Votes;
 
 pub trait Chain: Clone + Send + Sync + 'static {
     fn supports(&self, height: u64) -> impl Future<Output = bool> + Send;
+    /// A block after `parent` that holds no more than `load` lets it.
     fn propose(
         &mut self,
         parent: Arc<Block>,
         ancestors: impl Ancestry<Block>,
         time: u64,
+        load: Load,
     ) -> impl Future<Output = Option<Block>> + Send;
     fn deliver(&mut self, block: Arc<Block>, ack: Exact);
     fn finalized(&mut self, _height: u64) {}
@@ -197,6 +201,7 @@ impl Future for Taking {
 pub struct App<E, C> {
     chain: C,
     pace: Pace,
+    line: Line,
     opening: Opening,
     votes: Votes,
     _runtime: PhantomData<fn() -> E>,
@@ -207,6 +212,7 @@ impl<E, C: Clone> Clone for App<E, C> {
         App {
             chain: self.chain.clone(),
             pace: self.pace.clone(),
+            line: self.line.clone(),
             opening: self.opening,
             votes: self.votes.clone(),
             _runtime: PhantomData,
@@ -215,10 +221,11 @@ impl<E, C: Clone> Clone for App<E, C> {
 }
 
 impl<E, C: Chain> App<E, C> {
-    pub fn new(chain: C, pace: Pace, opening: Opening, votes: Votes) -> App<E, C> {
+    pub fn new(chain: C, pace: Pace, line: Line, opening: Opening, votes: Votes) -> App<E, C> {
         App {
             chain,
             pace,
+            line,
             opening,
             votes,
             _runtime: PhantomData,
@@ -289,7 +296,7 @@ where
 
     async fn propose(
         &mut self,
-        (context, _): (E, Self::Context),
+        (context, proposing): (E, Self::Context),
         mut ancestry: impl Ancestry<Block>,
         _: (),
     ) -> Option<Digested<Block>> {
@@ -303,7 +310,8 @@ where
             context.sleep(rest).await;
         }
         let time = self.pace.writes(&parent, context.date_ms());
-        let mut block = self.chain.propose(parent, ancestry, time).await?;
+        let load = self.line.load();
+        let mut block = self.chain.propose(parent, ancestry, time, load).await?;
         let opens = self.opening.sealing(block.height);
         let stamps = || self.opening.stamps(block.height, self.chain.settled_tip()?);
         let sealing = opens.or_else(stamps);
@@ -311,7 +319,10 @@ where
             block.settle(settled);
         }
         self.votes.judged(block.height);
-        Some(Digested::compute(block, &Sequential).await)
+        let bytes = block.encode_size();
+        let block = Digested::compute(block, &Sequential).await;
+        self.line.made(proposing.round, bytes, context.current());
+        Some(block)
     }
 
     async fn verify(
