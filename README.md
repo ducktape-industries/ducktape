@@ -4528,9 +4528,9 @@ them. A network that votes such a limit chooses it above the most it reads there
 more than the limit is refused. It is no sum, so two answers do not tell what the time between them held.
 
 `/v1/health?counted=<lists>` tells the same blocks by kind of work too, in `applied.counted`. `<lists>` is
-any of `frames`, `runs`, `questions` and `tables` with commas between, and the answer holds those alone, so a
+any of `frames`, `runs`, `questions`, `tables` and `queries` with commas between, and the answer holds those alone, so a
 reader takes no more than the question needs. `&program=<name>` keeps in them only what is one program's,
-which the answer then names: its own frames, runs and tables, and the questions it asked or was asked. No
+which the answer then names: its own frames, runs and tables, the questions it asked or was asked, and the queries it answered. No
 list is cut short, since a row missing from one of two answers would spoil what the one less the other
 tells. A name that no program runs under, and none has since the node started, is refused, so a wrong name
 never reads as a program that did nothing, whose lists are empty. A node from before these counts refuses the question. Each list has its most first:
@@ -4548,6 +4548,16 @@ never reads as a program that did nothing, whose lists are empty. A node from be
 - `tables`: by program and key prefix, the keys and scans the program asked for, the rows its scans gave,
   and the rows its blocks left written and deleted, with the bytes of their keys and values. What the kernel reads for
   itself is in no row.
+- `queries`, which is no block's work and so stands beside `queried`, not in `applied.counted`: each query the
+  node ran apart from its blocks, by its name, by who asked it (`by`) and how (`way`): how many, how many ran
+  out of fuel, their fuel and time, and the most that one took of each. `by` says a kind and never who, since
+  who reads what is told nowhere: an `account`'s key, a `halo` of a member or a coordinator, the halo of a linked
+  `network`, a `stranger` (a key nobody here is known by, or none), a `program` through `$reads`, or the `node` itself, such as
+  to judge who may read. `way` is `once` for one asked for one answer, `standing` for the first answer of one left on
+  `/v1/watch`, `rerun` for one that ran again as something it had read was written, and `same` for a rerun
+  that answered what it had last answered, which nobody needed. The time runs from the query's start to its end, with what it
+  waited for the disk. What a query asked other programs is a part of it. A scan runs no program, and what the
+  writer asks the roles' programs as it goes from one block to the next is the writer's time: neither is in a row.
 
 An op, a query and a table have the name the program's own code carries for them (`ducktape.schema`), an op
 or a query it names none for has its tag (`#7`), and what the kernel calls programs for has the kernel's word

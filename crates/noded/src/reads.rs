@@ -19,6 +19,7 @@ use state::Writes;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::wire::health::{By, Way};
 use crate::{Context, Daemon, Error, Result, offload_waiting};
 
 const TARGET: &str = "ducktape::reads";
@@ -530,8 +531,9 @@ async fn answer<E: Context>(daemon: &Arc<Daemon<E>>, id: u64, row: Row) -> Resul
     let queried = crate::placing::with_bodies(&daemon.blobs, offload_waiting, |lent| {
         let (view, target, query) = (view.clone(), target.clone(), query.clone());
         let (here, requester) = (Here(daemon.clone()), requester.clone());
+        let hears = view.asking.of(By::Program, Way::Once);
         async move {
-            let source = view.source().bringing(&here);
+            let source = view.source().bringing(&here).heard_by(&hears);
             let origin = Origin::Program(source.runs_as(&requester, at).to_owned());
             source
                 .read_for_program(&lent, Layer::Confirmed, time, origin, &target, query)

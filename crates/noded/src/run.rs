@@ -40,6 +40,7 @@ use node_home::adopted::{self, Due, moves};
 use statesync::{Failure, Fault as _};
 use tokio::sync::watch;
 
+use crate::census::Asking;
 use crate::changes::Changes;
 use crate::history::History;
 use crate::known::{self, Known};
@@ -934,12 +935,14 @@ async fn start<E: Context>(
     let identity_key = this.identity.public_key().as_ref().to_vec();
     let (readers, _) = watch::channel(());
     let recognised = Arc::default();
+    let (asking, queries) = Asking::by_the_node();
     let facts = Facts {
         descriptor: &this.descriptor,
         network: &this.network,
         identity: &identity_key,
         readers: &readers,
         recognised: &recognised,
+        asking: &asking,
     };
     let base = Arc::new(View::of(&this.node, &facts, None)?);
     current.views.store(Some(base.clone()));
@@ -1156,7 +1159,6 @@ async fn start<E: Context>(
     let tally = Tally::registered(&writing);
     let (writer, commands) = Writer::new(tally.queued.clone());
     let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
-    let (queried, queries) = tokio::sync::mpsc::unbounded_channel();
     let (worked, blocks) = tokio::sync::mpsc::unbounded_channel();
     let (reads, reads_heard) = tokio::sync::mpsc::unbounded_channel();
     let (sessions, sessions_heard) = tokio::sync::mpsc::unbounded_channel();
@@ -1227,7 +1229,7 @@ async fn start<E: Context>(
         crosspond,
         settling,
         answered,
-        queried,
+        asking,
         worked,
         reads,
         sessions,

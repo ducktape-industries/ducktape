@@ -86,6 +86,7 @@ pub(crate) enum List {
     Runs,
     Questions,
     Tables,
+    Queries,
 }
 
 /// What a program's code names its ops, its queries and its tables, a table by the prefix of its keys.
@@ -98,7 +99,7 @@ struct Names {
 
 /// The programs met so far with the code each was last seen to run, and one copy of every kind of
 /// their work. A name no program runs under is never one of them, whoever sends to it.
-struct Known {
+pub(crate) struct Known {
     programs: BTreeMap<ProgramId, (Option<BlobId>, Names)>,
     kinds: BTreeSet<Arc<Kind>>,
 }
@@ -109,7 +110,7 @@ pub(crate) async fn summed<E: Context>(
 ) {
     let mut known = Known::kernels();
     while let Some(block) = blocks.recv().await {
-        known.meets(&daemon, &block).await;
+        known.meets(&daemon, block.programs()).await;
         let counts = known.counts(&block);
         if let Some(slow) = &block.slow {
             let programs = programs(&counts.runs);
@@ -153,7 +154,7 @@ impl Wrote {
 }
 
 impl Known {
-    fn kernels() -> Known {
+    pub(crate) fn kernels() -> Known {
         let asks = borsh::schema_container_of::<reads::Op>();
         let reads = Names {
             ops: variants(&asks, asks.declaration()),
@@ -169,12 +170,11 @@ impl Known {
         }
     }
 
-    async fn meets<E: Context>(&mut self, daemon: &Daemon<E>, block: &Block) {
+    pub(crate) async fn meets<E: Context>(&mut self, daemon: &Daemon<E>, programs: BTreeSet<&str>) {
         let Ok(view) = daemon.view() else {
             return;
         };
-        let running = block
-            .programs()
+        let running = programs
             .into_iter()
             .filter_map(|program| Some((program, view.source().code(program)?)));
         let changed: Vec<(ProgramId, BlobId)> = running
@@ -206,7 +206,7 @@ impl Known {
         self.programs.get(program).map(|(_, names)| names)
     }
 
-    fn kind(&mut self, work: &Work) -> Arc<Kind> {
+    pub(crate) fn kind(&mut self, work: &Work) -> Arc<Kind> {
         let names = self.names(&work.program);
         let named = |given: Option<&String>, tag: u8| {
             given.map_or_else(|| format!("#{tag}"), String::clone)
@@ -468,7 +468,7 @@ impl Counts {
 }
 
 impl Wanted {
-    fn takes(&self, kind: &Kind) -> bool {
+    pub(crate) fn takes(&self, kind: &Kind) -> bool {
         self.names(kind.program.as_deref())
     }
 
@@ -561,12 +561,12 @@ impl Every {
     }
 }
 
-fn us(spent: Duration) -> u64 {
+pub(crate) fn us(spent: Duration) -> u64 {
     spent.as_micros() as u64
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use abi::section::schema::{interface, table};
     use borsh::BorshSchema;
     use host::clock::Question;
@@ -587,7 +587,7 @@ mod tests {
         RoomsOf(u64),
     }
 
-    fn known() -> Known {
+    pub(crate) fn known() -> Known {
         let tables = [table::<String>("room/"), table::<u64>("room/seen/")];
         let schema = interface::<Op, Query, u64>("chat", &[], &tables);
         let mut known = Known::kernels();
@@ -596,7 +596,7 @@ mod tests {
         known
     }
 
-    fn work(program: &str, purpose: Purpose) -> Work {
+    pub(crate) fn work(program: &str, purpose: Purpose) -> Work {
         Work {
             program: program.to_owned(),
             purpose,
@@ -727,11 +727,15 @@ mod tests {
         every
     }
 
-    fn counted(lists: &[List], program: Option<&str>) -> Counted {
-        let wanted = Wanted {
+    pub(crate) fn wanted(lists: &[List], program: Option<&str>) -> Wanted {
+        Wanted {
             lists: lists.iter().copied().collect(),
             program: program.map(str::to_owned),
-        };
+        }
+    }
+
+    fn counted(lists: &[List], program: Option<&str>) -> Counted {
+        let wanted = wanted(lists, program);
         after_two_blocks().told(Some(&wanted)).counted.unwrap()
     }
 

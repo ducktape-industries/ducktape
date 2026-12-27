@@ -26,6 +26,8 @@ pub struct Health {
     /// The queries it answered off the chain since then, by program, most fuel first.
     #[serde(default)]
     pub queried: Vec<Queried>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<Vec<Answered>>,
     /// The most memory one run of each program held since then, most first.
     #[serde(default)]
     pub memory: Vec<Held>,
@@ -312,7 +314,56 @@ pub struct Held {
     pub most_bytes: u64,
 }
 
-/// One program's queries: how many, how many ran out of fuel, and the fuel they burned.
+/// One kind of query the node ran apart from its blocks, by who asked it and how: how many, how many
+/// ran out of fuel, the fuel and the time they took, and the most that one did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answered {
+    pub by: By,
+    pub way: Way,
+    #[serde(flatten)]
+    pub kind: Kind,
+    pub queries: u64,
+    pub ran_out: u64,
+    pub fuel: u64,
+    pub most_fuel: u64,
+    pub us: u64,
+    pub most_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    /// A key an account here holds, and no halo does.
+    #[default]
+    Account,
+    /// A member's halo, or a coordinator.
+    Halo,
+    /// The halo of a linked network.
+    Network,
+    /// A key nobody here is known by, or none.
+    Stranger,
+    /// A program, through `$reads`.
+    Program,
+    /// The node itself, such as to judge who may read.
+    Node,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Way {
+    /// Asked for one answer.
+    #[default]
+    Once,
+    /// Left to stand on a watch, and answered for the first time.
+    Standing,
+    /// Run again as it stands, since something it had read was written.
+    Rerun,
+    /// Run again so, and answered what it had last answered: nobody needed it.
+    Same,
+}
+
+/// One program's queries that a client asked for one answer: how many, how many ran out of fuel, and
+/// the fuel they burned.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Queried {
     #[serde(serialize_with = "shown")]

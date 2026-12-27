@@ -1,58 +1,147 @@
-//! What the queries this node's clients ask burn: one `query_fuel` line as each epoch ends, the
-//! measure `load.query_fuel` is set from, and by program since the node started, for `/v1/health`.
+//! What the queries this node runs apart from its blocks cost it: every one since the node started, by its
+//! kind, who asked it and how, for `/v1/health`, and of those its clients ask for one answer a `query_fuel`
+//! line as each epoch ends, the measure `load.query_fuel` is set from.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use abi::ProgramId;
+use host::{Cost, Hears};
 use tokio::sync::{mpsc, watch};
 
-pub(crate) struct Queried {
-    pub(crate) program: ProgramId,
-    pub(crate) fuel: u64,
-    pub(crate) ran_out: bool,
+use crate::wire::health::{Answered, By, Kind, Way};
+use crate::work::{Known, List, Wanted, us};
+use crate::{Context, Daemon};
+
+/// Who asks a query and how, for whoever runs it to say with what it cost.
+#[derive(Clone)]
+pub(crate) struct Asking {
+    by: By,
+    way: Way,
+    told: mpsc::UnboundedSender<Queried>,
 }
 
-/// Every program's queries since the node started. One that burned nothing ran no program, whatever name it
-/// asked for, so names nobody runs under take no room here.
-pub(crate) struct Asked(watch::Sender<BTreeMap<ProgramId, Sum>>);
+pub(crate) struct Queried {
+    by: By,
+    way: Way,
+    cost: Cost,
+}
 
+impl Asking {
+    pub(crate) fn by_the_node() -> (Asking, mpsc::UnboundedReceiver<Queried>) {
+        let (told, queries) = mpsc::unbounded_channel();
+        let asking = Asking {
+            by: By::Node,
+            way: Way::Once,
+            told,
+        };
+        (asking, queries)
+    }
+
+    pub(crate) fn of(&self, by: By, way: Way) -> Asking {
+        let told = self.told.clone();
+        Asking { by, way, told }
+    }
+}
+
+impl Hears for Asking {
+    fn cost(&self, cost: Cost) {
+        let (by, way) = (self.by, self.way);
+        let _ = self.told.send(Queried { by, way, cost });
+    }
+}
+
+impl Queried {
+    fn is_a_clients(&self) -> bool {
+        a_clients(self.by, self.way)
+    }
+}
+
+fn a_clients(by: By, way: Way) -> bool {
+    let from_a_client = match by {
+        By::Account | By::Halo | By::Network | By::Stranger => true,
+        By::Program | By::Node => false,
+    };
+    from_a_client && way == Way::Once
+}
+
+/// Every query since the node started. One that burned nothing ran no program, whatever name it asked
+/// for, so names nobody runs under take no room here.
 #[derive(Default)]
+pub(crate) struct Asked(watch::Sender<Sums>);
+
+type Sums = BTreeMap<(By, Way, Arc<Kind>), Sum>;
+
+#[derive(Clone, Copy, Default)]
 struct Sum {
     queries: u64,
     ran_out: u64,
     fuel: u64,
     most_fuel: u64,
+    spent: Duration,
+    most: Duration,
 }
 
-impl Default for Asked {
-    fn default() -> Asked {
-        Asked(watch::Sender::new(BTreeMap::new()))
+impl Sum {
+    fn and(self, other: Sum) -> Sum {
+        Sum {
+            queries: self.queries + other.queries,
+            ran_out: self.ran_out + other.ran_out,
+            fuel: self.fuel.saturating_add(other.fuel),
+            most_fuel: self.most_fuel.max(other.most_fuel),
+            spent: self.spent + other.spent,
+            most: self.most.max(other.most),
+        }
+    }
+}
+
+impl From<&Cost> for Sum {
+    fn from(cost: &Cost) -> Sum {
+        Sum {
+            queries: 1,
+            ran_out: u64::from(cost.ran_out),
+            fuel: cost.fuel,
+            most_fuel: cost.fuel,
+            spent: cost.spent,
+            most: cost.spent,
+        }
     }
 }
 
 impl Asked {
-    fn observe(&self, queried: &Queried) {
-        if queried.fuel == 0 {
+    fn observe(&self, queried: &Queried, kind: Arc<Kind>) {
+        if queried.cost.fuel == 0 {
             return;
         }
-        self.0.send_modify(|programs| {
-            let sum = programs.entry(queried.program.clone()).or_default();
-            sum.queries += 1;
-            sum.ran_out += u64::from(queried.ran_out);
-            sum.fuel = sum.fuel.saturating_add(queried.fuel);
-            sum.most_fuel = sum.most_fuel.max(queried.fuel);
+        self.0.send_modify(|kinds| {
+            let sum = kinds.entry((queried.by, queried.way, kind)).or_default();
+            *sum = sum.and(Sum::from(&queried.cost));
         });
     }
 
+    pub(crate) fn names(&self, program: &str) -> bool {
+        let kinds = self.0.borrow();
+        let mut programs = kinds
+            .keys()
+            .filter_map(|(_, _, kind)| kind.program.as_deref());
+        programs.any(|named| abi::shown_name(named) == abi::shown_name(program))
+    }
+
     pub(crate) fn told(&self) -> Vec<crate::wire::health::Queried> {
-        let mut told: Vec<crate::wire::health::Queried> = self
-            .0
-            .borrow()
-            .iter()
+        let mut programs: BTreeMap<ProgramId, Sum> = BTreeMap::new();
+        for ((by, way, kind), sum) in self.0.borrow().iter() {
+            let program = kind.program.as_ref().filter(|_| a_clients(*by, *way));
+            if let Some(program) = program {
+                let kept = programs.entry(program.clone()).or_default();
+                *kept = kept.and(*sum);
+            }
+        }
+        let mut told: Vec<crate::wire::health::Queried> = programs
+            .into_iter()
             .map(|(program, sum)| crate::wire::health::Queried {
-                program: program.clone(),
+                program,
                 queries: sum.queries,
                 ran_out: sum.ran_out,
                 fuel: sum.fuel,
@@ -61,6 +150,31 @@ impl Asked {
             .collect();
         told.sort_by_key(|row| Reverse(row.fuel));
         told
+    }
+
+    pub(crate) fn told_by_kind(&self, wanted: &Wanted) -> Option<Vec<Answered>> {
+        if !wanted.lists.contains(&List::Queries) {
+            return None;
+        }
+        let mut told: Vec<Answered> = self
+            .0
+            .borrow()
+            .iter()
+            .filter(|((_, _, kind), _)| wanted.takes(kind))
+            .map(|((by, way, kind), sum)| Answered {
+                by: *by,
+                way: *way,
+                kind: (**kind).clone(),
+                queries: sum.queries,
+                ran_out: sum.ran_out,
+                fuel: sum.fuel,
+                most_fuel: sum.most_fuel,
+                us: us(sum.spent),
+                most_us: us(sum.most),
+            })
+            .collect();
+        told.sort_by_key(|row| Reverse(row.us));
+        Some(told)
     }
 }
 
@@ -87,13 +201,13 @@ impl Tally {
         }
     }
 
-    fn observe(&mut self, queried: Queried) {
+    fn observe(&mut self, cost: Cost) {
         self.count += 1;
-        self.ran_out += u64::from(queried.ran_out);
-        self.widths[width(queried.fuel)] += 1;
-        if queried.fuel >= self.max {
-            self.max = queried.fuel;
-            self.max_program = queried.program;
+        self.ran_out += u64::from(cost.ran_out);
+        self.widths[width(cost.fuel)] += 1;
+        if cost.fuel >= self.max {
+            self.max = cost.fuel;
+            self.max_program = cost.work.program;
         }
     }
 
@@ -141,49 +255,51 @@ enum Heard {
     Ended,
 }
 
-pub(crate) async fn census(
-    epoch_length: u64,
+pub(crate) async fn census<E: Context>(
+    daemon: Arc<Daemon<E>>,
     mut queries: mpsc::UnboundedReceiver<Queried>,
-    mut tips: watch::Receiver<u64>,
-    asked: Arc<Asked>,
 ) {
+    let epoch_length = daemon.network.epoch_length;
+    let mut tips = daemon.tips.subscribe();
+    let mut known = Known::kernels();
     let mut tally = Tally::new(*tips.borrow_and_update() / epoch_length);
     loop {
         let heard = tokio::select! {
             biased;
+            Some(queried) = queries.recv() => Heard::Queried(queried),
             changed = tips.changed() => match changed {
                 Ok(()) => Heard::Tip,
                 Err(_) => Heard::Ended,
             },
-            Some(queried) = queries.recv() => Heard::Queried(queried),
         };
         match heard {
-            Heard::Tip => tally = tipped(tally, epoch_length, &mut queries, &mut tips, &asked),
-            Heard::Queried(queried) => ran(queried, &mut tally, &asked),
+            Heard::Tip => tally = tipped(tally, epoch_length, &mut tips),
+            Heard::Queried(queried) => ran(&daemon, &mut known, &mut tally, queried).await,
             Heard::Ended => return,
         }
     }
 }
 
-fn ran(queried: Queried, tally: &mut Tally, asked: &Asked) {
-    asked.observe(&queried);
-    tally.observe(queried);
+async fn ran<E: Context>(
+    daemon: &Daemon<E>,
+    known: &mut Known,
+    tally: &mut Tally,
+    queried: Queried,
+) {
+    let program = queried.cost.work.program.as_str();
+    known.meets(daemon, BTreeSet::from([program])).await;
+    let kind = known.kind(&queried.cost.work);
+    daemon.asked.observe(&queried, kind);
+    if queried.is_a_clients() {
+        tally.observe(queried.cost);
+    }
 }
 
-fn tipped(
-    mut tally: Tally,
-    epoch_length: u64,
-    queries: &mut mpsc::UnboundedReceiver<Queried>,
-    tips: &mut watch::Receiver<u64>,
-    asked: &Asked,
-) -> Tally {
+fn tipped(tally: Tally, epoch_length: u64, tips: &mut watch::Receiver<u64>) -> Tally {
     let height = *tips.borrow_and_update();
     let epoch = height / epoch_length;
     if epoch == tally.epoch {
         return tally;
-    }
-    while let Ok(queried) = queries.try_recv() {
-        ran(queried, &mut tally, asked);
     }
     tally.log(height);
     Tally::new(epoch)
@@ -191,13 +307,18 @@ fn tipped(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use abi::Purpose;
 
-    fn queried(program: &str, fuel: u64, ran_out: bool) -> Queried {
-        Queried {
-            program: program.into(),
+    use super::*;
+    use crate::wire::health::Call;
+    use crate::work::tests::{known, wanted, work};
+
+    fn cost(program: &str, fuel: u64, ran_out: bool) -> Cost {
+        Cost {
+            work: work(program, Purpose::Query(0)),
             fuel,
             ran_out,
+            spent: Duration::from_micros(fuel),
         }
     }
 
@@ -205,9 +326,9 @@ mod tests {
     fn a_tally_names_the_most_fuel_and_its_program_and_the_power_of_two_at_each_percentile() {
         let mut tally = Tally::new(3);
         for fuel in 1..=100 {
-            tally.observe(queried("chat", fuel * 1000, false));
+            tally.observe(cost("chat", fuel * 1000, false));
         }
-        tally.observe(queried("forge", 9_000_000, true));
+        tally.observe(cost("forge", 9_000_000, true));
         assert_eq!((tally.count, tally.ran_out), (101, 1));
         assert_eq!(
             (tally.max, tally.max_program.as_str()),
@@ -217,55 +338,96 @@ mod tests {
         assert_eq!(tally.at_most(99), 131_071);
         assert_eq!(Tally::new(0).at_most(99), 0);
         let mut top = Tally::new(0);
-        top.observe(queried("spin", u64::MAX, false));
+        top.observe(cost("spin", u64::MAX, false));
         assert_eq!(top.at_most(50), u64::MAX);
     }
 
     #[test]
     fn a_tip_in_the_tallied_epoch_keeps_the_tally_and_one_past_it_starts_the_next() {
-        let (sender, mut queries) = mpsc::unbounded_channel();
         let (tips, mut heard) = watch::channel(0);
         let mut tally = Tally::new(0);
-        tally.observe(queried("chat", 5, false));
+        tally.observe(cost("chat", 5, false));
         tips.send(3).unwrap();
-        let asked = Asked::default();
-        let tally = tipped(tally, 4, &mut queries, &mut heard, &asked);
+        let tally = tipped(tally, 4, &mut heard);
         assert_eq!((tally.epoch, tally.count), (0, 1));
-        sender.send(queried("chat", 7, false)).unwrap();
         tips.send(4).unwrap();
-        let tally = tipped(tally, 4, &mut queries, &mut heard, &asked);
+        let tally = tipped(tally, 4, &mut heard);
         assert_eq!((tally.epoch, tally.count), (1, 0));
-        assert!(queries.try_recv().is_err());
-        assert_eq!(
-            asked.told()[0].queries,
-            1,
-            "a query an epoch's end took in is counted too"
-        );
+    }
+
+    fn asked(costs: &[(By, Way, u8, u64)]) -> Asked {
+        let (mut known, asked) = (known(), Asked::default());
+        for (by, way, tag, fuel) in costs {
+            let cost = Cost {
+                work: work("chat", Purpose::Query(*tag)),
+                ..cost("chat", *fuel, false)
+            };
+            let kind = known.kind(&cost.work);
+            let (by, way) = (*by, *way);
+            asked.observe(&Queried { by, way, cost }, kind);
+        }
+        asked
     }
 
     #[test]
-    fn every_query_since_the_start_adds_to_its_programs_row_and_most_fuel_comes_first() {
-        let asked = Asked::default();
-        for (program, fuel, ran_out) in [
-            ("$reads", 9, false),
-            ("files", 5, false),
-            ("files", 30, true),
-            ("nobody", 0, false),
-        ] {
-            asked.observe(&queried(program, fuel, ran_out));
-        }
-        let row = |program: &str, queries: u64, ran_out: u64, fuel: u64, most_fuel: u64| {
-            crate::wire::health::Queried {
-                program: program.to_owned(),
-                queries,
-                ran_out,
-                fuel,
-                most_fuel,
-            }
+    fn a_query_is_told_by_its_name_who_asked_it_and_how_with_the_most_time_first() {
+        let asked = asked(&[
+            (By::Account, Way::Once, 0, 5),
+            (By::Account, Way::Once, 0, 30),
+            (By::Account, Way::Same, 0, 50),
+            (By::Node, Way::Once, 1, 9),
+            (By::Stranger, Way::Once, 0, 0),
+        ]);
+        let row = |by: By, way: Way, name: &str, queries: u64, sum: u64, most: u64| Answered {
+            by,
+            way,
+            kind: Kind {
+                program: Some("chat".to_owned()),
+                call: Call::Query,
+                name: name.to_owned(),
+            },
+            queries,
+            ran_out: 0,
+            fuel: sum,
+            most_fuel: most,
+            us: sum,
+            most_us: most,
         };
-        assert_eq!(
-            asked.told(),
-            [row("files", 2, 1, 35, 30), row("$reads", 1, 0, 9, 9)]
-        );
+        let told = [
+            row(By::Account, Way::Same, "room", 1, 50, 50),
+            row(By::Account, Way::Once, "room", 2, 35, 30),
+            row(By::Node, Way::Once, "rooms_of", 1, 9, 9),
+        ];
+        let everything = wanted(&[List::Queries], None);
+        assert_eq!(asked.told_by_kind(&everything).unwrap(), told);
+        let of_chats = wanted(&[List::Queries], Some("chat"));
+        assert_eq!(asked.told_by_kind(&of_chats).unwrap(), told);
+        let of_files = wanted(&[List::Queries], Some("files"));
+        assert!(asked.told_by_kind(&of_files).unwrap().is_empty());
+        assert_eq!(asked.told_by_kind(&wanted(&[List::Runs], None)), None);
+        assert!(asked.names("chat") && !asked.names("files"));
+    }
+
+    #[test]
+    fn a_programs_queries_are_those_clients_asked_for_one_answer_whoever_they_are() {
+        let asked = asked(&[
+            (By::Account, Way::Once, 0, 5),
+            (By::Halo, Way::Once, 0, 30),
+            (By::Network, Way::Once, 0, 1),
+            (By::Stranger, Way::Once, 1, 1),
+            (By::Program, Way::Once, 0, 100),
+            (By::Node, Way::Once, 0, 100),
+            (By::Account, Way::Standing, 0, 100),
+            (By::Account, Way::Rerun, 0, 100),
+            (By::Account, Way::Same, 0, 100),
+        ]);
+        let chat = crate::wire::health::Queried {
+            program: "chat".to_owned(),
+            queries: 4,
+            ran_out: 0,
+            fuel: 37,
+            most_fuel: 30,
+        };
+        assert_eq!(asked.told(), [chat]);
     }
 }

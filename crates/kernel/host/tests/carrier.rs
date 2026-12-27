@@ -2,6 +2,7 @@
 //! a payload that is no act is refused before any program runs, and a carrier read answers in
 //! query mode.
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 use abi::Origin;
 use abi::carrier::{self, halo::Listed};
@@ -12,8 +13,8 @@ use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_halo as halo;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
 use host::{
-    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip, Written,
-    written,
+    Applied, Block, BlockId, Cost, Founding, Genesis, Hears, Host, Layer, Limits, Submission, Tip,
+    Written, written,
 };
 
 const SIGNER: &[u8] = b"signer";
@@ -21,6 +22,15 @@ const ACCOUNT: u64 = 1;
 const TIME: u64 = 1_700_000_000;
 
 type Ctx = deterministic::Context;
+
+#[derive(Default)]
+struct Told(Mutex<Vec<Cost>>);
+
+impl Hears for Told {
+    fn cost(&self, cost: Cost) {
+        self.0.lock().unwrap().push(cost);
+    }
+}
 
 fn founding(program: &str, code: &[u8], params: Vec<u8>, roles: &[&str]) -> Founding {
     Founding {
@@ -272,8 +282,21 @@ fn what_a_role_answers_the_node_is_moved_by_the_rows_it_read_and_by_no_other() {
         let asked = carrier::Read::Halo(carrier::halo::Read::Node {
             key: SIGNER.to_vec(),
         });
-        let (answer, reads) = host.source().carried(TIME, asked).await.unwrap();
+        let told = Told::default();
+        let answered = host.source().heard_by(&told).carried(TIME, asked).await;
+        let (answer, reads) = answered.unwrap();
         assert!(answer.is_ok());
+        let heard = std::mem::take(&mut *told.0.lock().unwrap());
+        let of: Vec<&str> = heard
+            .iter()
+            .map(|cost| cost.work.program.as_str())
+            .collect();
+        assert_eq!(
+            of,
+            ["halo"],
+            "the node's own ask is told as the role's program ran it"
+        );
+        assert!(heard[0].fuel > 0);
         let unread = BTreeSet::from([b"unread".to_vec()]);
         assert!(!reads.touched(&Written::from([("halo".to_owned(), unread)])));
         let applied = host

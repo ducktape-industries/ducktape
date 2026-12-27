@@ -740,6 +740,7 @@ fn a_node_from_before_a_health_field_is_still_read() {
     assert_eq!((applied.steps.len(), applied.counted), (0, None));
     assert_eq!(applied.programs[0].instances_us, 0);
     assert!(health.queried.is_empty());
+    assert_eq!(health.queries, None);
     assert!(health.requests.is_empty());
     assert_eq!(health.activity, None);
     let store = r#"{"segments":2,"segment_bytes":32,"live_bytes":10,"dead_bytes":20,"records":3,

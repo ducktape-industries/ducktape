@@ -324,7 +324,7 @@ pub struct Daemon<E: Context> {
     recent: blocks::Recent,
     slowed: health::Slowed,
     every: work::Every,
-    asked: Arc<census::Asked>,
+    asked: census::Asked,
     started: health::Started,
     dir: std::path::PathBuf,
     web: node_home::Web,
@@ -343,7 +343,7 @@ pub struct Daemon<E: Context> {
     settling: Arc<settling::Settling>,
     http: server::HttpLog,
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
-    queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
+    asking: census::Asking,
     worked: tokio::sync::mpsc::UnboundedSender<work::Block>,
     reads: tokio::sync::mpsc::UnboundedSender<reads::Heard>,
     sessions: tokio::sync::mpsc::UnboundedSender<sessions::Heard>,
@@ -393,6 +393,7 @@ impl<E: Context> Daemon<E> {
             identity: &self.identity,
             readers: &self.readers,
             recognised: &self.recognised,
+            asking: &self.asking,
         }
     }
 

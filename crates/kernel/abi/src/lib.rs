@@ -732,7 +732,7 @@ impl Purpose {
             .map_or(a_message_it_sent_ended, |tag| Purpose::Op(*tag))
     }
 
-    fn query(payload: &[u8]) -> Purpose {
+    pub fn query(payload: &[u8]) -> Purpose {
         payload
             .first()
             .map_or(Purpose::Kernel("nothing"), |tag| Purpose::Query(*tag))

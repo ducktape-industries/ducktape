@@ -7,11 +7,11 @@ use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use abi::kernel::validators;
 use abi::stowed::Stowed;
-use abi::{BlobId, Origin, ProgramId, Refusal, Roles, Root, Scan, reason};
+use abi::{BlobId, Origin, ProgramCall, ProgramId, Refusal, Roles, Root, Scan, reason};
 use blob::{Blobs, LackedPage, Listing, Retaining, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -58,12 +58,56 @@ where
     pub(crate) recorder: Option<&'a Recorder>,
     pub(crate) answers: Option<&'a Answers>,
     pub(crate) brings: Option<&'a dyn Brings>,
+    pub(crate) hears: Option<&'a dyn Hears>,
+}
+
+/// What a query over a source cost the node, told once as it ends: one the node could not run is not, nor
+/// one that is run again over the bodies it lacked, and what one that stands cost goes back to its caller,
+/// who alone knows whether it answered as before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cost {
+    pub work: Work,
+    pub fuel: u64,
+    pub ran_out: bool,
+    pub spent: Duration,
+}
+
+pub trait Hears: Send + Sync {
+    fn cost(&self, cost: Cost);
+}
+
+impl Cost {
+    fn of(
+        work: Work,
+        began: Instant,
+        budget: u64,
+        left: Option<u64>,
+        answer: &std::result::Result<Vec<u8>, Refusal>,
+    ) -> Cost {
+        Cost {
+            work,
+            fuel: left.map_or(0, |left| budget.saturating_sub(left)),
+            ran_out: answer.as_ref().is_err_and(out_of_fuel),
+            spent: began.elapsed(),
+        }
+    }
+}
+
+pub fn out_of_fuel(refusal: &Refusal) -> bool {
+    refusal.reason == reason::TRAP && refusal.sentence == runtime::OUT_OF_FUEL
 }
 
 impl<'a, E> Source<'a, E>
 where
     E: Context + Spawner,
 {
+    pub fn heard_by(self, hears: &'a dyn Hears) -> Source<'a, E> {
+        Source {
+            hears: Some(hears),
+            ..self
+        }
+    }
+
     /// A query over it waits at each blob it reads and this node lacks, and goes on once `brings`
     /// has it.
     pub fn bringing(self, brings: &'a dyn Brings) -> Source<'a, E> {
@@ -523,10 +567,12 @@ where
         origin: Origin,
         program: &str,
         request: Vec<u8>,
-    ) -> Result<(std::result::Result<Vec<u8>, Refusal>, ReadSet)> {
+    ) -> Result<(std::result::Result<Vec<u8>, Refusal>, Cost, ReadSet)> {
         if let Some(code) = self.loaded.awaiting(program) {
             return Err(Error::BlobUnavailable(code));
         }
+        let began = Instant::now();
+        let work = Work::query(program, &request);
         let recorder = Recorder::default();
         let world = World {
             recorder: Some(&recorder),
@@ -534,6 +580,8 @@ where
             ..self.world(self.height_of(layer)?, time)
         };
         let unstaged = Stage::default();
+        let budget = self.loaded.standing_budget();
+        let mut fuel = Some(budget);
         let answer = unit::query(
             world,
             self.layers(layer),
@@ -542,10 +590,11 @@ where
             origin,
             program.to_owned(),
             request,
-            &mut Some(self.loaded.standing_budget()),
+            &mut fuel,
         )
         .await?;
-        Ok((answer, recorder.into_reads()))
+        let cost = Cost::of(work, began, budget, fuel, &answer);
+        Ok((answer, cost, recorder.into_reads()))
     }
 
     pub async fn carried(
@@ -557,6 +606,8 @@ where
         if let Some(code) = self.loaded.awaiting(&program) {
             return Err(Error::BlobUnavailable(code));
         }
+        let began = Instant::now();
+        let work = Work::of(&program, &ProgramCall::Read(read.clone()));
         let recorder = Recorder::default();
         let world = World {
             recorder: Some(&recorder),
@@ -564,7 +615,8 @@ where
             ..self.world(self.height()?, time)
         };
         let unstaged = Stage::default();
-        let mut fuel = Some(self.loaded.query_budget().unwrap_or(u64::MAX));
+        let budget = self.loaded.query_budget().unwrap_or(u64::MAX);
+        let mut fuel = Some(budget);
         let answer = unit::carried(
             world,
             Vec::new(),
@@ -575,6 +627,7 @@ where
             &mut fuel,
         )
         .await?;
+        self.tells(Cost::of(work, began, budget, fuel, &answer));
         Ok((answer, recorder.into_reads()))
     }
 
@@ -670,6 +723,7 @@ where
         if let Some(code) = self.loaded.awaiting(program) {
             return Err(Error::BlobUnavailable(code));
         }
+        let began = Instant::now();
         let height = self.height_of(layer)?;
         let unstaged = Stage::default();
         let stage = self.staged(layer).unwrap_or(&unstaged);
@@ -687,14 +741,18 @@ where
         };
         let version = self.schedule.version(height.saturating_add(1));
         let reached = self.reached(program, &request);
-        let answer = match reached.and_then(|reached| reached.begun(version)) {
+        let (work, answer) = match reached.and_then(|reached| reached.begun(version)) {
             Ok(Reached::Carried { program, read }) => {
+                let work = Work::of(&program, &ProgramCall::Read(read.clone()));
                 let layers = self.layers(layer);
-                unit::carried(world, layers, stage, origin, program, read, &mut fuel).await
+                let answering =
+                    unit::carried(world, layers, stage, origin, program, read, &mut fuel);
+                (work, answering.await)
             }
             Ok(Reached::Program(program)) => {
+                let work = Work::query(&program, &request);
                 let layers = self.layers(layer);
-                unit::query(
+                let answering = unit::query(
                     world,
                     layers,
                     stage,
@@ -703,21 +761,35 @@ where
                     program,
                     request,
                     &mut fuel,
-                )
-                .await
+                );
+                (work, answering.await)
             }
-            Err(refusal) => Ok(Err(refusal)),
+            Err(refusal) => {
+                return Ok(Queried {
+                    answer: Err(refusal),
+                    fuel: 0,
+                    ran_out: false,
+                });
+            }
         };
         if let Some(unlent) = lacked.told() {
             return Err(unlent);
         }
         let answer = answer?;
-        let ran_out = matches!(&answer, Err(refusal) if refusal.reason == abi::reason::TRAP && refusal.sentence == runtime::OUT_OF_FUEL);
-        Ok(Queried {
+        let cost = Cost::of(work, began, budget, fuel, &answer);
+        let queried = Queried {
             answer,
-            fuel: fuel.map_or(0, |left| budget.saturating_sub(left)),
-            ran_out,
-        })
+            fuel: cost.fuel,
+            ran_out: cost.ran_out,
+        };
+        self.tells(cost);
+        Ok(queried)
+    }
+
+    fn tells(&self, cost: Cost) {
+        if let Some(hears) = self.hears {
+            hears.cost(cost);
+        }
     }
 }
 
@@ -830,6 +902,7 @@ where
             recorder: None,
             answers: None,
             brings: None,
+            hears: None,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
             preparation_responder: self.preparation_responder.clone(),

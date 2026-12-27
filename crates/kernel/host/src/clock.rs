@@ -16,6 +16,13 @@ pub struct Work {
 }
 
 impl Work {
+    pub(crate) fn query(program: &str, request: &[u8]) -> Work {
+        Work {
+            program: program.to_owned(),
+            purpose: Purpose::query(request),
+        }
+    }
+
     pub fn of(program: &str, call: &ProgramCall) -> Work {
         Work {
             program: program.to_owned(),

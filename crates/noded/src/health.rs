@@ -125,7 +125,8 @@ impl<E: Context> Daemon<E> {
             let is_the_kernels = abi::KERNEL_NAMES
                 .iter()
                 .any(|(kernel, shown)| [*kernel, *shown].contains(&program));
-            let is_known = runs || is_the_kernels || self.every.names(program);
+            let counted = self.every.names(program) || self.asked.names(program);
+            let is_known = runs || is_the_kernels || counted;
             if !is_known {
                 return Ok(Err(format!(
                     "program={program}: no program runs under that name, and none has since the node started"
@@ -194,8 +195,9 @@ impl<E: Context> Daemon<E> {
             programs,
             frames,
             remembered: tally(&remembered),
-            applied: self.every.told(asked.counted.as_ref()),
+            applied: self.every.told(wanted),
             queried: self.asked.told(),
+            queries: wanted.and_then(|wanted| self.asked.told_by_kind(wanted)),
             memory: held(view.source().most_held()),
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
@@ -354,8 +356,9 @@ fn lists_in(names: &str) -> std::result::Result<BTreeSet<List>, String> {
         "runs" => Ok(List::Runs),
         "questions" => Ok(List::Questions),
         "tables" => Ok(List::Tables),
+        "queries" => Ok(List::Queries),
         _ => Err(format!(
-            "counted={names}: the lists are frames, runs, questions and tables, with commas between"
+            "counted={names}: the lists are frames, runs, questions, tables and queries, with commas between"
         )),
     };
     names.split(',').map(list).collect()
@@ -738,6 +741,8 @@ mod tests {
         assert_eq!(read("since=42"), asked(Some(42), None));
         let tables = wanted(&[List::Tables], None);
         assert_eq!(read("counted=tables"), asked(None, tables));
+        let queries = wanted(&[List::Queries], None);
+        assert_eq!(read("counted=queries"), asked(None, queries));
         for all in [
             "since=42&program=pond/chat&counted=runs,frames",
             "since=42&program=pond%2Fchat&counted=runs%2Cframes",

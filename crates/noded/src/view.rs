@@ -15,6 +15,7 @@ use host::{Layer, Snapshot, Source, Tip};
 use node::Node;
 use tokio::sync::watch;
 
+use crate::census::Asking;
 use crate::changes::Told;
 use crate::wire::{NODE_CONTRACT, Status};
 use crate::{Context, Descriptor, DescriptorChain as _, Result};
@@ -29,6 +30,7 @@ pub struct View<E: Context> {
     programs: OnceLock<Bytes>,
     readers: OnceLock<Arc<crate::readers::Readers>>,
     recognised: Arc<crate::readers::Recognised>,
+    pub(crate) asking: Asking,
     sync: Arc<statesync::Published<E>>,
     _reader: watch::Receiver<()>,
 }
@@ -39,6 +41,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) identity: &'a [u8],
     pub(crate) readers: &'a watch::Sender<()>,
     pub(crate) recognised: &'a Arc<crate::readers::Recognised>,
+    pub(crate) asking: &'a Asking,
 }
 
 impl<E: Context> View<E> {
@@ -77,13 +80,14 @@ impl<E: Context> View<E> {
             programs: OnceLock::new(),
             readers: OnceLock::new(),
             recognised: facts.recognised.clone(),
+            asking: facts.asking.clone(),
             sync: Arc::new(statesync::Published::of(node, anchor)?),
             _reader: facts.readers.subscribe(),
         })
     }
 
     pub fn source(&self) -> Source<'_, E> {
-        self.snapshot.source()
+        self.snapshot.source().heard_by(&self.asking)
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot<E> {
@@ -148,7 +152,7 @@ impl<E: Context> View<E> {
 }
 
 pub struct Speculative<E: Context> {
-    _view: Arc<View<E>>,
+    view: Arc<View<E>>,
     snapshot: Snapshot<E>,
     step: u64,
 }
@@ -156,14 +160,14 @@ pub struct Speculative<E: Context> {
 impl<E: Context> Speculative<E> {
     pub(crate) fn over(view: Arc<View<E>>, snapshot: Snapshot<E>, step: u64) -> Speculative<E> {
         Speculative {
-            _view: view,
+            view,
             snapshot,
             step,
         }
     }
 
     pub fn source(&self) -> Source<'_, E> {
-        self.snapshot.source()
+        self.snapshot.source().heard_by(&self.view.asking)
     }
 
     pub(crate) fn step(&self) -> u64 {
@@ -171,7 +175,7 @@ impl<E: Context> Speculative<E> {
     }
 
     pub(crate) fn base(&self) -> u64 {
-        self._view.tip().height
+        self.view.tip().height
     }
 
     pub(crate) fn flushed(&self) -> state::Overlay {
@@ -586,6 +590,7 @@ pub(crate) mod tests {
             identity: &identity,
             readers: &readers,
             recognised: &Arc::default(),
+            asking: &crate::census::Asking::by_the_node().0,
         };
         Arc::new(View::of(node, &facts, None).unwrap())
     }

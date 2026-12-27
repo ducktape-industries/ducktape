@@ -29,6 +29,7 @@ use node::room::Room;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::view::Views;
+use crate::wire::health::By;
 use crate::wire::{REQUEST_HEAD_BYTES, SESSION_MESSAGE_BYTES, SUBMIT_BODY_BYTES};
 use crate::{Context, Error, Result, offload};
 
@@ -49,8 +50,7 @@ pub(crate) trait Known: Send + Sync {
     /// The state accounts are read in: one read in it stands until it moves.
     fn state(&self) -> Option<Root>;
     fn account(&self, key: &[u8]) -> Option<AccountNumber>;
-    /// Whether this node keeps a link to it: a member's node, a linked network's, or a coordinator.
-    fn kept(&self, key: &[u8]) -> bool;
+    fn linked_as(&self, key: &[u8]) -> Option<By>;
 }
 
 /// Every ask this node works on or keeps waiting.
@@ -180,7 +180,7 @@ impl Turns {
         let read = *locked(&signer.read);
         let party = match read.and_then(|read| read.account) {
             Some(account) => Party::Account(account),
-            None if self.known.kept(&signer.key) => Party::Node(signer.key.clone()),
+            None if self.known.linked_as(&signer.key).is_some() => Party::Node(signer.key.clone()),
             None if read.is_some() => Party::Strangers,
             None => Party::Unmet,
         };
@@ -305,6 +305,17 @@ impl Asker {
             connection: Some(connection.clone()),
             ..self
         }
+    }
+
+    pub(crate) fn by(&self) -> By {
+        let Some(signer) = &self.signer else {
+            return By::Stranger;
+        };
+        let halo = self.turns.known.linked_as(&signer.key);
+        halo.unwrap_or_else(|| match self.turns.stands(signer).0 {
+            Party::Account(_) => By::Account,
+            Party::Node(_) | Party::Strangers | Party::Unmet => By::Stranger,
+        })
     }
 
     pub(crate) fn connection(&self) -> Option<&Held> {
@@ -462,11 +473,15 @@ impl<E: Context> Known for Keys<E> {
         account_of(&self.views, key.to_vec())
     }
 
-    fn kept(&self, key: &[u8]) -> bool {
-        let Some(members) = self.members.get() else {
-            return false;
-        };
-        PublicKey::decode(Copying(key)).is_ok_and(|key| members.kept(&key))
+    fn linked_as(&self, key: &[u8]) -> Option<By> {
+        let members = self.members.get()?;
+        let key = PublicKey::decode(Copying(key)).ok()?;
+        let is_ours = members.seated(&key) || members.coordinating(&key);
+        match (is_ours, members.peered(&key)) {
+            (true, _) => Some(By::Halo),
+            (false, true) => Some(By::Network),
+            (false, false) => None,
+        }
     }
 }
 

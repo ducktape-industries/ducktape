@@ -7,7 +7,8 @@ use abi::Receipt;
 use abi::role::halo::{Class, Lane, LaneId};
 use abi::{
     Blob, BlobHeader, BlobId, Cause, CryptoOp, CryptoReply, Entry, Env, HashKind, HostOp,
-    HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, Scheme, bulk, hook,
+    HostReply, ItemRef, Message, Origin, Outcome, Principal, ProgramCall, Refusal, Scan, Scheme,
+    bulk, hook,
     kernel::{identity, programs, validators},
     reason, role,
 };
@@ -27,10 +28,11 @@ use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROBE_BATCH, PROGRAMS, RELAY,
     VALSET,
 };
+use host::clock::Work;
 use host::{
-    ANCHOR_WINDOW, BLOBS, Block, BlockId, Error, Flush, Founding, FoundingBlob, Genesis, Host,
-    Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Roles, SPENT, Snapshot,
-    Submission, Tip,
+    ANCHOR_WINDOW, BLOBS, Block, BlockId, Cost, Error, Flush, Founding, FoundingBlob, Genesis,
+    Hears, Host, Layer, Limits, MAX_DEPTH, NETWORK, Predicted, Queried, RECENT, Roles, SPENT,
+    Snapshot, Submission, Tip,
 };
 use keyscheme::testkit;
 use sha2::Digest as _;
@@ -3281,6 +3283,52 @@ async fn queried(host: &Host<Ctx>, steps: Vec<Step>) -> Queried {
         .unwrap()
 }
 
+#[derive(Default)]
+struct Told(Mutex<Vec<Cost>>);
+
+impl Hears for Told {
+    fn cost(&self, cost: Cost) {
+        self.0.lock().unwrap().push(cost);
+    }
+}
+
+#[test]
+fn whoever_hears_a_source_is_told_each_query_over_it_once_and_a_watched_one_tells_its_caller() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut genesis = standard();
+        genesis
+            .programs
+            .push(founding("other", PROBE, script(Vec::new())));
+        let host = found(context, "net", dir.path(), genesis).await;
+        let told = Told::default();
+        let source = host.source().heard_by(&told);
+        let nested = HostOp::Query {
+            program: "other".into(),
+            request: script(vec![get(b"x")]),
+        };
+        let request = script(vec![op(nested)]);
+        let work = Work::of("probe", &ProgramCall::Query(request.clone()));
+        let origin = || Origin::External(SIGNER.to_vec());
+        let queried = source
+            .queried(Layer::Confirmed, TIME, origin(), "probe", request.clone())
+            .await
+            .unwrap();
+        let heard = std::mem::take(&mut *told.0.lock().unwrap());
+        assert_eq!(heard.len(), 1, "what it asked in turn is a part of it");
+        assert_eq!((&heard[0].work, heard[0].fuel), (&work, queried.fuel));
+        assert!(!heard[0].ran_out && !heard[0].spent.is_zero());
+
+        let (answer, cost, _) = source
+            .watch(Layer::Confirmed, TIME, origin(), "probe", request)
+            .await
+            .unwrap();
+        assert!(answer.is_ok());
+        assert_eq!((&cost.work, cost.fuel), (&work, queried.fuel));
+        assert!(told.0.lock().unwrap().is_empty());
+    });
+}
+
 #[test]
 fn a_client_s_query_burns_the_node_s_query_fuel_and_a_program_s_read_or_a_frame_never_does() {
     deterministic::Runner::default().start(|context| async move {
@@ -5406,7 +5454,7 @@ async fn watched(host: &Host<Ctx>, steps: Vec<Step>) -> host::ReadSet {
     let snapshot = host.snapshot().unwrap();
     let source = snapshot.source();
     let origin = Origin::External(SIGNER.to_vec());
-    let (answer, reads) = source
+    let (answer, _, reads) = source
         .watch(Layer::Confirmed, TIME, origin, "probe", script(steps))
         .await
         .unwrap();
@@ -5506,10 +5554,11 @@ fn a_query_stands_and_an_endless_one_is_spent_whether_or_not_a_budget_is_named()
                 let origin = Origin::External(SIGNER.to_vec());
                 source.watch(Layer::Confirmed, TIME, origin, "probe", script(steps))
             };
-            let (answer, reads) = watch(vec![get(b"a")]).await.unwrap();
+            let (answer, _, reads) = watch(vec![get(b"a")]).await.unwrap();
             assert!(answer.is_ok(), "capped by {capped_by}: {answer:?}");
             assert!(reads.touched(&wrote_one("probe", "a")));
-            let (answer, reads) = watch(vec![get(b"a"), Step::Spin]).await.unwrap();
+            let (answer, cost, reads) = watch(vec![get(b"a"), Step::Spin]).await.unwrap();
+            assert!(cost.ran_out && cost.fuel > 0, "capped by {capped_by}");
             assert_eq!(answer, Err(spent()), "capped by {capped_by}");
             assert!(reads.touched(&wrote_one("probe", "a")));
         }

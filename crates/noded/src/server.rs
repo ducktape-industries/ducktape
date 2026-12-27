@@ -92,12 +92,7 @@ impl Rpc {
             daemon.tips.subscribe(),
         ));
         runtime.spawn(changes::fan(fanout));
-        runtime.spawn(crate::census::census(
-            daemon.network.epoch_length,
-            queries,
-            daemon.tips.subscribe(),
-            daemon.asked.clone(),
-        ));
+        runtime.spawn(crate::census::census(daemon.clone(), queries));
         runtime.spawn(crate::work::summed(daemon.clone(), blocks));
         for _ in 0..threads {
             let door = listener.try_clone()?;
@@ -798,7 +793,7 @@ async fn query<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<u8>> 
         Err(refusal) => return Reply::Refused(refusal),
     };
     match ctx.query(query).await {
-        Ok(Ok((program, queried))) => counted(&ctx, program, queried),
+        Ok(Ok((program, queried))) => ran(&program, queried),
         Ok(Err(refusal)) => Reply::Refused(refusal),
         Err(error) => failed(error),
     }
@@ -861,7 +856,7 @@ async fn scan_rows<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Vec<a
     }
 }
 
-fn counted<E: Context>(ctx: &Ctx<E>, program: ProgramId, queried: host::Queried) -> Reply<Vec<u8>> {
+fn ran(program: &str, queried: host::Queried) -> Reply<Vec<u8>> {
     tracing::debug!(
         target: "ducktape::query",
         %program,
@@ -869,11 +864,6 @@ fn counted<E: Context>(ctx: &Ctx<E>, program: ProgramId, queried: host::Queried)
         ran_out = queried.ran_out,
         "a query ran"
     );
-    ctx.queried(crate::census::Queried {
-        program,
-        fuel: queried.fuel,
-        ran_out: queried.ran_out,
-    });
     match queried.answer {
         Ok(bytes) => Reply::Answered(bytes),
         Err(refusal) => Reply::Refused(refusal),

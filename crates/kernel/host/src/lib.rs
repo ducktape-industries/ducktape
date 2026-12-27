@@ -69,7 +69,7 @@ pub use parking::PAGE_FUEL;
 pub use preparing::{Listed, Preparing, Wanted};
 pub use reads::{ReadSet, Written, written};
 pub use runtime::OUT_OF_FUEL;
-pub use snapshot::{Queried, Reached, Snapshot, Source};
+pub use snapshot::{Cost, Hears, Queried, Reached, Snapshot, Source, out_of_fuel};
 pub use state::{LOCAL, Steps, Totals, Wrote};
 pub use unit::{Bringing, Brings, Places};
 
@@ -1353,6 +1353,7 @@ where
             recorder: self.reading.as_ref(),
             answers: None,
             brings: self.brings.as_deref(),
+            hears: None,
             schedule: self.protocol.schedule,
             layout_from: self.layout_from,
             reads_from: self.reads_from,

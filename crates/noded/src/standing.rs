@@ -15,12 +15,13 @@ use connections::{Held, Kept};
 use futures::channel::mpsc;
 use futures::stream::{BoxStream, SplitSink, SplitStream};
 use futures::{SinkExt as _, Stream, StreamExt as _, pin_mut};
-use host::{Layer, ReadSet, Submission, Written};
+use host::{Hears as _, Layer, ReadSet, Submission, Written};
 
 use crate::changes::{Merged, Pull, Told, Watched, Writing};
 use crate::readers::Read;
 use crate::turns::Asker;
 use crate::view::{Newest, Reading};
+use crate::wire::health::Way;
 use crate::wire::{self, MOST_LISTED, Outcome, Pushed, SUBMIT_BODY_BYTES, Watch, Writes};
 use crate::{Context, Daemon};
 
@@ -136,6 +137,7 @@ struct Asked {
     signer: Vec<u8>,
     target: ProgramId,
     payload: Vec<u8>,
+    said: Option<Sent>,
 }
 
 impl Asked {
@@ -145,6 +147,7 @@ impl Asked {
             signer: submission.signer,
             target: submission.target,
             payload: submission.payload,
+            said: None,
         }
     }
 }
@@ -153,11 +156,10 @@ struct Standing {
     asked: Asked,
     reads: ReadSet,
     at: u64,
-    sent: Option<Sent>,
 }
 
 /// What a client was told of a query last: nothing of one it was left to ask itself.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Sent {
     Answered(sha256::Digest),
     Refused(Refusal),
@@ -173,9 +175,36 @@ struct Queries {
 }
 
 enum Ran {
-    Answered(Vec<u8>, ReadSet),
-    Refused(Refusal, ReadSet),
+    Said(Sent, Outcome, ReadSet),
     Moved(Option<ReadSet>),
+}
+
+impl Ran {
+    fn of(answer: Result<Vec<u8>, Refusal>, reads: ReadSet) -> Ran {
+        match answer {
+            Ok(bytes) => {
+                let sent = Sent::Answered(Sha256::hash(&[bytes.as_slice()]));
+                Ran::Said(sent, Outcome::Answered(bytes), reads)
+            }
+            Err(refusal) if host::out_of_fuel(&refusal) => Ran::Moved(Some(reads)),
+            Err(refusal) => Ran::refused(refusal, reads),
+        }
+    }
+
+    fn refused(refusal: Refusal, reads: ReadSet) -> Ran {
+        Ran::Said(
+            Sent::Refused(refusal.clone()),
+            Outcome::Refused(refusal),
+            reads,
+        )
+    }
+
+    fn says_again(&self, asked: &Asked) -> bool {
+        match self {
+            Ran::Said(sent, ..) => asked.said.as_ref() == Some(sent),
+            Ran::Moved(_) => false,
+        }
+    }
 }
 
 enum Next<E: Context> {
@@ -585,7 +614,14 @@ async fn rerun<E: Context>(
     let started = Instant::now();
     let mut ran = Vec::with_capacity(due.len());
     for (id, asked) in due {
-        let run = run_in_turn(newest.clone(), reading.clone(), layer, time, asked);
+        let run = run_in_turn(
+            newest.clone(),
+            reading.clone(),
+            layer,
+            time,
+            asked,
+            Way::Rerun,
+        );
         ran.push((id, run.await));
     }
     tracing::debug!(
@@ -647,33 +683,21 @@ impl Standing {
     fn landed(&mut self, height: u64, ran: Ran) -> Option<Outcome> {
         self.at = height;
         match ran {
-            Ran::Answered(bytes, reads) => self.answered(bytes, reads),
-            Ran::Refused(refusal, reads) => self.refused(refusal, reads),
+            Ran::Said(sent, outcome, reads) => self.said(sent, outcome, reads),
             Ran::Moved(reads) => self.moved(reads),
         }
     }
 
-    fn answered(&mut self, bytes: Vec<u8>, reads: ReadSet) -> Option<Outcome> {
+    fn said(&mut self, sent: Sent, outcome: Outcome, reads: ReadSet) -> Option<Outcome> {
         self.reads = reads;
-        let said = Sent::Answered(Sha256::hash(&[bytes.as_slice()]));
-        self.sends(said).then_some(Outcome::Answered(bytes))
-    }
-
-    fn refused(&mut self, refusal: Refusal, reads: ReadSet) -> Option<Outcome> {
-        self.reads = reads;
-        let said = Sent::Refused(refusal.clone());
-        self.sends(said).then_some(Outcome::Refused(refusal))
-    }
-
-    fn sends(&mut self, said: Sent) -> bool {
-        let moved = self.sent.as_ref() != Some(&said);
-        self.sent = Some(said);
-        moved
+        let moved = self.asked.said.as_ref() != Some(&sent);
+        self.asked.said = Some(sent);
+        moved.then_some(outcome)
     }
 
     fn moved(&mut self, reads: Option<ReadSet>) -> Option<Outcome> {
         self.reads.union(widened(reads, &self.asked.target));
-        self.sent = None;
+        self.asked.said = None;
         Some(Outcome::Moved)
     }
 }
@@ -728,7 +752,6 @@ impl Queries {
             asked,
             reads: ReadSet::default(),
             at: step,
-            sent: None,
         };
         let outcome = standing.landed(step, ran).unwrap_or(Outcome::Moved);
         self.stand(id, standing);
@@ -770,7 +793,8 @@ async fn asked_first<E: Context>(
     let ran = match fresh {
         Ok(Ok(())) => {
             asked.asker.recognised();
-            run_in_turn(newest, reading, layer, daemon.now(), asked.clone()).await
+            let (time, first) = (daemon.now(), Way::Standing);
+            run_in_turn(newest, reading, layer, time, asked.clone(), first).await
         }
         Ok(Err(refusal)) => return Ok(Err(refusal)),
         Err(_) => Ran::Moved(None),
@@ -786,9 +810,10 @@ async fn run_in_turn<E: Context>(
     layer: Layer,
     time: u64,
     asked: Asked,
+    way: Way,
 ) -> Ran {
     let asker = asked.asker.clone();
-    let running = asker.offload(move || run(&newest, &reading, layer, time, &asked));
+    let running = asker.offload(move || run(&newest, &reading, layer, time, &asked, way));
     running.await.unwrap_or(Ran::Moved(None))
 }
 
@@ -798,11 +823,12 @@ fn run<E: Context>(
     layer: Layer,
     time: u64,
     asked: &Asked,
+    way: Way,
 ) -> Ran {
     let source = reading.source();
     let reached = match source.reached(&asked.target, &asked.payload) {
         Ok(reached) => reached,
-        Err(refusal) => return Ran::Refused(refusal, of_the_roles()),
+        Err(refusal) => return Ran::refused(refusal, of_the_roles()),
     };
     let read = Read::asked(&reached, &asked.payload);
     let judging = crate::readers::admitted(newest, &asked.signer, time, &read);
@@ -812,7 +838,7 @@ fn run<E: Context>(
             let judging = newest.source();
             let judged = crate::readers::judged_on(&judging, &asked.signer, time);
             return match tokio::runtime::Handle::current().block_on(judged) {
-                Ok(reads) => Ran::Refused(refusal, reads),
+                Ok(reads) => Ran::refused(refusal, reads),
                 Err(error) => unrun(&error),
             };
         }
@@ -820,19 +846,17 @@ fn run<E: Context>(
     }
     let origin = Origin::External(asked.signer.clone());
     let answer = source.watch(layer, time, origin, &asked.target, asked.payload.clone());
-    match tokio::runtime::Handle::current().block_on(answer) {
-        Ok((Ok(bytes), reads)) => Ran::Answered(bytes, reads),
-        Ok((Err(refusal), reads)) => ran_refused(refusal, reads),
-        Err(error) => unrun(&error),
-    }
-}
-
-fn ran_refused(refusal: Refusal, reads: ReadSet) -> Ran {
-    let out_of_fuel = refusal.reason == reason::TRAP && refusal.sentence == host::OUT_OF_FUEL;
-    match out_of_fuel {
-        true => Ran::Moved(Some(reads)),
-        false => Ran::Refused(refusal, reads),
-    }
+    let (answer, cost, reads) = match tokio::runtime::Handle::current().block_on(answer) {
+        Ok(answered) => answered,
+        Err(error) => return unrun(&error),
+    };
+    let ran = Ran::of(answer, reads);
+    let way = match ran.says_again(asked) {
+        true => Way::Same,
+        false => way,
+    };
+    newest.asking.of(asked.asker.by(), way).cost(cost);
+    ran
 }
 
 fn unrun(error: &host::Error) -> Ran {
@@ -923,7 +947,7 @@ mod tests {
 
     use super::{
         Asked, Follow, Line as _, MOST_LISTED, Next, Owes, Queries, Ran, SUBMIT_BODY_BYTES, Said,
-        Seed, Shared, Standing, after_page, first_said, heard, owes, past, ran_refused,
+        Seed, Shared, Standing, after_page, first_said, heard, owes, past,
     };
     use crate::changes::Told;
     use crate::turns::tests::stranger;
@@ -1008,10 +1032,10 @@ mod tests {
                 signer: Vec::new(),
                 target: "probe".into(),
                 payload: Vec::new(),
+                said: None,
             },
             reads: ReadSet::default(),
             at: 1,
-            sent: None,
         }
     }
 
@@ -1020,7 +1044,7 @@ mod tests {
     }
 
     fn answered(bytes: &[u8]) -> Ran {
-        Ran::Answered(bytes.to_vec(), ReadSet::default())
+        Ran::of(Ok(bytes.to_vec()), ReadSet::default())
     }
 
     #[test]
@@ -1069,11 +1093,31 @@ mod tests {
     }
 
     #[test]
+    fn a_rerun_nobody_needed_is_one_that_says_what_its_query_last_said() {
+        let mut standing = standing();
+        assert!(
+            !answered(b"x").says_again(&standing.asked),
+            "a first answer"
+        );
+        standing.landed(2, answered(b"x"));
+        assert!(answered(b"x").says_again(&standing.asked));
+        assert!(!answered(b"y").says_again(&standing.asked));
+        let spent = Refusal::new(reason::TRAP, host::OUT_OF_FUEL);
+        let moved = Ran::of(Err(spent), ReadSet::default());
+        assert!(!moved.says_again(&standing.asked));
+        standing.landed(3, moved);
+        assert!(
+            !answered(b"x").says_again(&standing.asked),
+            "its client was left to ask"
+        );
+    }
+
+    #[test]
     fn a_query_refused_as_it_is_asked_stands_on_what_the_refusal_read() {
         let refused = |sentence: &str| {
             let mut reads = ReadSet::default();
             reads.point("probe", b"key");
-            Ran::Refused(Refusal::new("not_found", sentence), reads)
+            Ran::of(Err(Refusal::new("not_found", sentence)), reads)
         };
         let mut queries = Queries::default();
         let first = queries.begin(7, 2, standing().asked, refused("no such key"));
@@ -1133,14 +1177,14 @@ mod tests {
     fn a_rerun_out_of_fuel_is_moved_and_runs_again_on_any_later_write_to_its_program_or_code() {
         let mut standing = standing();
         let spent = Refusal::new(reason::TRAP, host::OUT_OF_FUEL);
-        let ran = ran_refused(spent, ReadSet::default());
+        let ran = Ran::of(Err(spent), ReadSet::default());
         assert_eq!(standing.landed(2, ran), Some(Outcome::Moved));
         let none = Written::new();
         assert!(!standing.moved_by(2, &wrote("probe", b"any"), &none));
         assert!(standing.moved_by(3, &wrote("probe", b"any"), &none));
         assert!(standing.moved_by(3, &wrote(host::PROGRAMS, b"probe"), &none));
         assert!(!standing.moved_by(3, &wrote("other", b"any"), &none));
-        let refused = ran_refused(Refusal::new("probe", "no"), ReadSet::default());
+        let refused = Ran::of(Err(Refusal::new("probe", "no")), ReadSet::default());
         let landed = standing.landed(3, refused);
         assert!(matches!(landed, Some(Outcome::Refused(_))));
     }

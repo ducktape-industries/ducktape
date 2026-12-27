@@ -11,6 +11,7 @@ use crate::readers::Read;
 use crate::turns::Asker;
 use crate::view::{Current, Newest, Reading, View};
 use crate::wire::MOST_LISTED;
+use crate::wire::health::Way;
 
 #[derive(Clone)]
 pub(crate) enum VerifiedAsk {
@@ -130,11 +131,12 @@ pub(crate) async fn answer<E: Context>(
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let hears = prepared.judging.asking.of(asker.by(), Way::Once);
     let prepared = std::sync::Arc::new(prepared);
     let in_turn = |asking| asker.offload(asking);
     let answered = crate::placing::with_bodies(blobs, in_turn, |lent| {
-        let prepared = prepared.clone();
-        move || tokio::runtime::Handle::current().block_on(asked(&prepared, &lent))
+        let (prepared, hears) = (prepared.clone(), hears.clone());
+        move || tokio::runtime::Handle::current().block_on(asked(&prepared, &lent, &hears))
     });
     Ok(answered.await?.and_then(|answer| answer))
 }
@@ -187,6 +189,7 @@ async fn asking_of<E: Context>(
 async fn asked<E: Context>(
     prepared: &Prepared<E>,
     lent: &blob::Stage,
+    hears: &crate::census::Asking,
 ) -> host::Result<Result<(ProgramId, host::Queried), Refusal>> {
     let Prepared {
         reading,
@@ -195,7 +198,7 @@ async fn asked<E: Context>(
         layer,
         time,
     } = prepared;
-    let (source, layer, time) = (&reading.source(), *layer, *time);
+    let (source, layer, time) = (&reading.source().heard_by(hears), *layer, *time);
     let Asking {
         reader,
         target,

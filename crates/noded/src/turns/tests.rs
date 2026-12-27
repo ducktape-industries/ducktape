@@ -24,6 +24,7 @@ use super::{Asker, Keys, Known, Party, Read, Turn, Turns, asker, locked, weighed
 use crate::Error;
 use crate::view::tests::{ACCOUNT, Founded, NETWORK, founded, person};
 use crate::view::{Current, Views};
+use crate::wire::health::By;
 use crate::wire::{REQUEST_HEAD_BYTES, SESSION_MESSAGE_BYTES};
 
 /// The room of one turn holds this many of the asks a flood is made of.
@@ -60,8 +61,8 @@ impl Known for Book {
         locked(&self.accounts).get(key).copied()
     }
 
-    fn kept(&self, key: &[u8]) -> bool {
-        self.kept.contains(key)
+    fn linked_as(&self, key: &[u8]) -> Option<By> {
+        self.kept.contains(key).then_some(By::Halo)
     }
 }
 
@@ -427,6 +428,42 @@ fn a_signature_puts_an_ask_in_its_accounts_line_and_a_key_met_before_is_checked_
             .unwrap();
         assert_eq!(node, Some(Party::Node(member)), "nor does a member's node");
         flood.over().await;
+    });
+}
+
+#[test]
+fn whoever_proved_a_key_is_of_a_kind_and_a_halo_is_one_though_its_key_has_an_account() {
+    founded(|founded| async move {
+        let [coordinator, linked, newcomer] = [13, 14, 15].map(ed25519::PrivateKey::from_seed);
+        let seat = |key: &ed25519::PrivateKey| Seat {
+            key: key.public_key(),
+            halo: None,
+            https: None,
+            validator: false,
+        };
+        let seated = |seats: Vec<Seat>| {
+            let members = Members::default();
+            members.seat(seats);
+            members.coordinate([seat(&coordinator)]);
+            members.peer(members.holder(), [seat(&linked)]);
+            let keys = Keys::new(viewed(&founded));
+            keys.seating(Arc::new(members));
+            known_by(Arc::new(keys), 1)
+        };
+        let by = async |turns: &Arc<Turns>, key: &ed25519::PrivateKey| {
+            let check = |frame: bytes::Bytes| node::verify_query(&frame, NETWORK);
+            let frame = signed(&founded, key).into();
+            let (_, own) = turns.asked(0).proven(frame, check).await.unwrap().unwrap();
+            own.by()
+        };
+        let turns = seated(Vec::new());
+        assert_eq!(turns.asked(0).by(), By::Stranger, "who signed nothing");
+        assert_eq!(by(&turns, &newcomer).await, By::Stranger);
+        assert_eq!(by(&turns, &person()).await, By::Account);
+        assert_eq!(by(&turns, &coordinator).await, By::Halo);
+        assert_eq!(by(&turns, &linked).await, By::Network);
+        let claimed = seated(vec![seat(&person())]);
+        assert_eq!(by(&claimed, &person()).await, By::Halo);
     });
 }
 
