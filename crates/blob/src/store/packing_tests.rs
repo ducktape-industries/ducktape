@@ -125,6 +125,27 @@ fn versions_pack_into_deltas_that_read_back_whole_by_range_and_streamed() {
     );
 }
 
+#[test]
+fn versions_find_their_bases_whatever_their_kind_is_named_and_whichever_byte_ends_their_pieces() {
+    for kind in ["tree", "listing"] {
+        for end in [b'\n', 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let blobs = sized(dir.path());
+            for v in 0..30 {
+                let body: Vec<u8> = version(v)
+                    .into_iter()
+                    .map(|byte| if byte == b'\n' { end } else { byte })
+                    .collect();
+                let mut stage = Stage::default();
+                stage.put(HashKind::Sha256, kind, &body).unwrap();
+                blobs.promote(stage).unwrap();
+            }
+            let packed = packed_all(&blobs);
+            assert!(packed.packed >= 25, "{kind} ended by {end}: {packed:?}");
+        }
+    }
+}
+
 fn rows_read(ask: impl FnOnce()) -> u64 {
     let before = ROWS_READ.with(std::cell::Cell::get);
     ask();

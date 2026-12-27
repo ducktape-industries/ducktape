@@ -4890,7 +4890,8 @@ them by scanning the segments.
 
 The tidy thread also packs the segments, 2 MiB of
 records a round whatever the machine's speed: it rewrites a record as a zstd delta against a similar
-record of the same kind already held (chosen by its lines' smallest hashes,
+record of the same kind already held (chosen by the smallest hashes of the pieces between its line feeds
+and NUL bytes, cut alike whatever the kind, for the store knows no kind's format;
 never more than 10 deltas from a whole record) where that saves a tenth. A run pays for a blob by its
 length, so a blob is kept as a delta only while it is at most 1 MiB and the blobs a read decodes under it are at
 most 16 times its bytes. The tidy thread looks once at each record a tidy or a

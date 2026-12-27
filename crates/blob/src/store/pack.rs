@@ -1,6 +1,6 @@
-// The pack pass: off the apply path, on the tidy thread, records are read a bounded batch at a time,
-// fingerprinted, and rewritten as a zstd delta where that saves a tenth, on bases in proportion to it, for a
-// run pays by a blob's length; it lands only once it rebuilds the frame exactly, so a read trusts it.
+// The pack pass: off the apply path, on the tidy thread, records are read a bounded batch at a time, fingerprinted
+// by pieces cut alike for every kind, for the store knows no kind's format, and rewritten as a zstd delta where that
+// saves a tenth, on bases in proportion to it (a run pays by a blob's length), once it rebuilds the frame exactly.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -152,18 +152,16 @@ fn slot_of(print: u64) -> usize {
     (print ^ (print >> 32)) as usize % SLOTS
 }
 
-/// The smallest hashes of `framed`'s lines (NUL-separated entries for a git tree), keyed by
-/// kind: two versions of one file share most of them.
 pub(super) fn prints(kind: &str, framed: &[u8]) -> Vec<u64> {
     let keyed = u64::from(crc32fast::hash(kind.as_bytes())) << 32;
     let body = match framed.iter().position(|&b| b == 0) {
         Some(nul) => &framed[nul + 1..],
         None => framed,
     };
-    let sep = if kind == "tree" { 0 } else { b'\n' };
+    let ends_a_piece = |byte: &u8| matches!(byte, b'\n' | 0);
     let mut hashes: Vec<u32> = body
-        .split(|&b| b == sep)
-        .filter(|line| line.len() > 2)
+        .split(ends_a_piece)
+        .filter(|piece| piece.len() > 2)
         .map(crc32fast::hash)
         .collect();
     hashes.sort_unstable();
