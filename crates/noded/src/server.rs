@@ -320,7 +320,9 @@ fn judged_by_what_they_name<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::PROGRAMS, get(programs::<E>))
         .route(route::BLOBS, post(blobs::<E>))
         .route(route::BLOBS_RANGES, post(blobs_ranges::<E>))
+        .route(route::BLOBS_RANGES_ZSTD, post(blobs_ranges_zstd::<E>))
         .route(route::BLOBS_SECTIONS, post(blobs_sections::<E>))
+        .route(route::BLOBS_SIZES, post(blobs_sizes::<E>))
         .route(route::TX_FIND, post(tx_find::<E>))
         .route(route::PROVE, post(prove::<E>))
         .route(route::PROVE_PINNED, post(prove_pinned::<E>))
@@ -956,77 +958,116 @@ fn parts(
 
 async fn blobs_ranges<E: Context>(
     ctx: Ctx<E>,
-    Pass { reader, asker }: Pass,
+    pass: Pass,
     headers: axum::http::HeaderMap,
     Capped(body): Capped,
 ) -> Response {
-    let ctx = ctx.asked_by(asker);
-    let ranges: Vec<(BlobId, u64, u64)> = match abi::decode(&body) {
+    let ranges: Ranges = match abi::decode(&body) {
         Ok(ranges) => ranges,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    let ids: Vec<BlobId> = ranges.iter().map(|(id, _, _)| *id).collect();
-    if let Err(refused) = admitted(&ctx, reader, ids, |ids| Reading::Blobs(ids)).await {
-        return refused;
+    match ranges_read(ctx, pass, Records::asked(&headers), ranges).await {
+        Ok(records) => (StatusCode::OK, Body::from_stream(parts(records))).into_response(),
+        Err(refused) => refused,
     }
-    let view = match ctx.view() {
-        Ok(view) => view,
-        Err(error) => return failed::<()>(error).into_response(),
-    };
-    let records = Records::asked(&headers);
-    let count = Bytes::copy_from_slice(&(ranges.len() as u32).to_le_bytes());
-    let kept = Arc::new(blob::Decoded::default());
-    let reads = futures::stream::iter(ranges).then(move |(id, offset, len)| {
-        let (ctx, view) = (ctx.clone(), view.clone());
-        let kept = kept.clone();
-        async move {
-            let read = served_part(&ctx, &view, id, Part::Range { offset, len, kept }).await;
-            Ok(ranged(records.of(outcome(id, read)?)))
-        }
-    });
-    let count = futures::stream::once(async move { Ok(vec![count]) });
-    let answer = parts(count.chain(reads));
-    (StatusCode::OK, Body::from_stream(answer)).into_response()
 }
 
-async fn blobs_sections<E: Context>(
+async fn blobs_ranges_zstd<E: Context>(
     ctx: Ctx<E>,
-    Pass { reader, asker }: Pass,
+    pass: Pass,
+    headers: axum::http::HeaderMap,
     Capped(body): Capped,
 ) -> Response {
-    let ctx = ctx.asked_by(asker);
+    let ranges: Ranges = match abi::decode(&body) {
+        Ok(ranges) => ranges,
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    };
+    let asked = ranges.iter().map(|(_, _, len)| *len);
+    let compressor = match Compressor::of_code(asked.fold(0, u64::saturating_add)) {
+        Ok(compressor) => compressor,
+        Err(error) => return failed::<()>(error).into_response(),
+    };
+    let asker = pass.asker.clone();
+    match ranges_read(ctx, pass, Records::asked(&headers), ranges).await {
+        Ok(records) => {
+            let answer = compressed(records, compressor, asker);
+            coding::as_it_is((StatusCode::OK, Body::from_stream(answer)))
+        }
+        Err(refused) => refused,
+    }
+}
+
+type Ranges = Vec<(BlobId, u64, u64)>;
+
+async fn ranges_read<E: Context>(
+    ctx: Ctx<E>,
+    pass: Pass,
+    records: Records,
+    ranges: Ranges,
+) -> Result<impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static, Response> {
+    let kept = Arc::new(blob::Decoded::default());
+    let asked = ranges.into_iter().map(|(id, offset, len)| {
+        let kept = kept.clone();
+        (id, Part::Range { offset, len, kept })
+    });
+    let record = move |read| ranged(records.of(read));
+    parts_read(ctx, pass, asked.collect(), record).await
+}
+
+async fn blobs_sections<E: Context>(ctx: Ctx<E>, pass: Pass, Capped(body): Capped) -> Response {
     let sections: Vec<(BlobId, String)> = match abi::decode(&body) {
         Ok(sections) => sections,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
-    let ids: Vec<BlobId> = sections.iter().map(|(id, _)| *id).collect();
-    if let Err(refused) = admitted(&ctx, reader, ids, |ids| Reading::Blobs(ids)).await {
-        return refused;
-    }
-    let view = match ctx.view() {
-        Ok(view) => view,
-        Err(error) => return failed::<()>(error).into_response(),
-    };
-    let count = Bytes::copy_from_slice(&(sections.len() as u32).to_le_bytes());
     let kept = Arc::new(blob::Decoded::default());
-    let reads = futures::stream::iter(sections).then(move |(id, name)| {
-        let (ctx, view) = (ctx.clone(), view.clone());
-        let part = Part::Section {
-            name: name.into(),
-            kept: kept.clone(),
-        };
-        async move {
-            let read = served_part(&ctx, &view, id, part).await;
-            Ok(encoded(outcome(id, read)?))
-        }
+    let asked = sections.into_iter().map(|(id, name)| {
+        let (name, kept) = (name.into(), kept.clone());
+        (id, Part::Section { name, kept })
     });
-    let count = futures::stream::once(async move { Ok(vec![count]) });
-    let answer = parts(count.chain(reads));
-    (StatusCode::OK, Body::from_stream(answer)).into_response()
+    match parts_read(ctx, pass, asked.collect(), encoded).await {
+        Ok(records) => (StatusCode::OK, Body::from_stream(parts(records))).into_response(),
+        Err(refused) => refused,
+    }
 }
 
-/// What a read of a blob asks for: its framed bytes, a range of its body, or a custom section's
-/// `Carried`, in borsh, of the module it is.
+async fn blobs_sizes<E: Context>(ctx: Ctx<E>, pass: Pass, Capped(body): Capped) -> Response {
+    let ids: Vec<BlobId> = match abi::decode(&body) {
+        Ok(ids) => ids,
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    };
+    let asked = ids.into_iter().map(|id| (id, Part::Size));
+    match parts_read(ctx, pass, asked.collect(), encoded).await {
+        Ok(records) => (StatusCode::OK, Body::from_stream(parts(records))).into_response(),
+        Err(refused) => refused,
+    }
+}
+
+/// How many parts are asked for, then the record of each in the order asked.
+async fn parts_read<E: Context>(
+    ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
+    asked: Vec<(BlobId, Part)>,
+    record: impl Fn(node_client::wire::Served) -> Vec<Bytes> + Clone + Send + 'static,
+) -> Result<impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static, Response> {
+    let ctx = ctx.asked_by(asker);
+    let ids: Vec<BlobId> = asked.iter().map(|(id, _)| *id).collect();
+    admitted(&ctx, reader, ids, |ids| Reading::Blobs(ids)).await?;
+    let view = ctx
+        .view()
+        .map_err(|error| failed::<()>(error).into_response())?;
+    let count = Bytes::copy_from_slice(&(asked.len() as u32).to_le_bytes());
+    let reads = futures::stream::iter(asked).then(move |(id, part)| {
+        let (ctx, view, record) = (ctx.clone(), view.clone(), record.clone());
+        async move {
+            let read = served_part(&ctx, &view, id, part).await;
+            Ok(record(outcome(id, read)?))
+        }
+    });
+    Ok(futures::stream::once(async move { Ok(vec![count]) }).chain(reads))
+}
+
+/// What a read of a blob asks for: its framed bytes, a range of its body, a custom section's
+/// `Carried`, in borsh, of the module it is, or how many bytes its body is, a borsh u64.
 #[derive(Clone)]
 enum Part {
     Framed,
@@ -1039,6 +1080,7 @@ enum Part {
         name: Arc<str>,
         kept: Arc<blob::Decoded>,
     },
+    Size,
 }
 
 impl Part {
@@ -1055,6 +1097,7 @@ impl Part {
             Part::Section { name, kept } => {
                 carried_section(name, |offset, want| Ok(store.read(id, offset, want, kept)?))
             }
+            Part::Size => Ok(store.stat(id)?.map(|header| abi::encode(&header.len))),
         }
     }
 
@@ -1078,6 +1121,7 @@ impl Part {
                     Ok(Some(body[start as usize..end as usize].to_vec()))
                 })
             }
+            Part::Size => Ok(body().map(|body| abi::encode(&(body.len() as u64)))),
         }
     }
 }
@@ -1263,12 +1307,27 @@ fn settled<T>(done: crate::Result<std::io::Result<T>>) -> crate::Result<T> {
     Ok(done??)
 }
 
+/// Programs built from the same crates repeat one another megabytes apart, so a repeat is looked for that far
+/// back. Both sides of an answer hold as much memory as that, and one side may be a phone.
+const CODE_WINDOW_BYTES: std::ops::RangeInclusive<u64> = 1 << 10..=1 << 24;
+
 impl Compressor {
     fn new() -> std::io::Result<Self> {
         Ok(Self {
             encoder: zstd::stream::raw::Encoder::new(zstd::DEFAULT_COMPRESSION_LEVEL)?,
             room: vec![0; zstd::zstd_safe::CCtx::out_size()],
         })
+    }
+
+    fn of_code(bytes: u64) -> std::io::Result<Self> {
+        use zstd::zstd_safe::CParameter;
+        let (least, most) = (*CODE_WINDOW_BYTES.start(), *CODE_WINDOW_BYTES.end());
+        let window = bytes.clamp(least, most).next_power_of_two();
+        let mut compressor = Self::new()?;
+        let encoder = &mut compressor.encoder;
+        encoder.set_parameter(CParameter::WindowLog(window.ilog2()))?;
+        encoder.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
+        Ok(compressor)
     }
 
     fn compress(mut self, plain: &[Bytes]) -> std::io::Result<(Self, Vec<u8>)> {
@@ -2990,6 +3049,8 @@ mod tests {
             crate::wire::capabilities::SESSION_FOLLOWS,
             crate::wire::capabilities::READ_PROTOCOL,
             crate::wire::capabilities::TX_FIND,
+            crate::wire::capabilities::BLOBS_RANGES_ZSTD,
+            crate::wire::capabilities::BLOBS_SIZES,
         ];
         assert_eq!(names, served.map(str::to_owned));
     }

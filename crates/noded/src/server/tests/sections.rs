@@ -48,3 +48,16 @@ fn what_is_no_module_is_a_failed_record_and_not_one_that_carries_nothing() {
     };
     assert_eq!(refusal.reason, reason::INVALID_INPUT);
 }
+
+#[test]
+fn a_blobs_size_is_its_bodys_from_the_store_and_from_a_blob_brought_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = blob::Blobs::open(dir.path()).unwrap();
+    let framed = blob::frame("program", &[7; 70_000]).unwrap();
+    let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
+    assert_eq!(Part::Size.held(&store, &id).unwrap(), None);
+    store.write(&id, &framed).unwrap();
+    let size = Some(abi::encode(&70_000u64));
+    assert_eq!(Part::Size.held(&store, &id).unwrap(), size);
+    assert_eq!(Part::Size.of(framed).unwrap(), size);
+}

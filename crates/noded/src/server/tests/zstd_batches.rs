@@ -203,6 +203,43 @@ fn a_range_record_carries_its_bytes_bare_and_a_failure_as_its_refusal() {
     );
 }
 
+#[tokio::test]
+async fn code_that_repeats_megabytes_back_is_packed_once() {
+    let mut state = 1u64;
+    let shared: Vec<u8> = std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    })
+    .take(5 << 20)
+    .collect();
+    let plain = [shared.clone(), shared.clone()].concat();
+    let pieces = || vec![vec![Bytes::from(shared.clone())]; 2];
+    let compressor = Compressor::of_code(plain.len() as u64).unwrap();
+    let packed_code = packed_by(compressor, pieces()).await;
+    assert!(packed_code.len() < shared.len() + shared.len() / 50);
+    assert!(packed(pieces()).await.len() > plain.len() * 9 / 10);
+    assert!(zstd::decode_all(packed_code.as_slice()).unwrap() == plain);
+}
+
+#[tokio::test]
+async fn whoever_reads_a_few_kilobytes_of_code_holds_no_more_than_that_to_unpack_them() {
+    use std::io::Read as _;
+    let manifest = b"a view's manifest\n".repeat(200);
+    let asked = manifest.len() as u64;
+    let pieces = vec![vec![Bytes::from(manifest.clone())]];
+    let packed = packed_by(Compressor::of_code(asked).unwrap(), pieces).await;
+    let mut reader = zstd::Decoder::new(packed.as_slice()).unwrap();
+    reader.window_log_max(12).unwrap();
+    let mut plain = Vec::new();
+    reader.read_to_end(&mut plain).unwrap();
+    assert_eq!(plain, manifest);
+    for asked in [0, u64::MAX] {
+        assert!(Compressor::of_code(asked).is_ok());
+    }
+}
+
 #[test]
 fn one_output_scratch_survives_empty_small_and_full_input_batches() {
     let mut compressor = Compressor::new().unwrap();
@@ -237,8 +274,12 @@ fn plain_bytes(pieces: &[Vec<Bytes>]) -> Vec<u8> {
 }
 
 async fn packed(pieces: Vec<Vec<Bytes>>) -> Vec<u8> {
+    packed_by(Compressor::new().unwrap(), pieces).await
+}
+
+async fn packed_by(compressor: Compressor, pieces: Vec<Vec<Bytes>>) -> Vec<u8> {
     let pieces = futures::stream::iter(pieces.into_iter().map(Ok));
-    compressed(pieces, Compressor::new().unwrap(), stranger())
+    compressed(pieces, compressor, stranger())
         .try_collect::<Vec<_>>()
         .await
         .unwrap()

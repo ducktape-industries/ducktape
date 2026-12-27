@@ -1,6 +1,7 @@
 // Source lint: every route the node's own router serves is in one of the lists that say who it
 // answers, but a founding's channel, which only its setup code opens. What answers anyone is named
-// here too, so it is widened on purpose; a handler judged by what its request names asks the judge.
+// here too, so it is widened on purpose; a handler judged by what its request names asks the judge, itself or in a
+// function of the server it hands the whole ask to.
 
 const ANYONE: [(&str, &[&str]); 4] = [
     (
@@ -96,6 +97,12 @@ fn routed(body: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
+fn asks_a_judge(body: &str, functions: &[(&str, &str)]) -> bool {
+    let handed_on = |name: &str| body.contains(&format!(" {name}(ctx, "));
+    let asks_there = |(name, body): &(&str, &str)| handed_on(name) && asks_a_judge(body, functions);
+    JUDGES.iter().any(|judge| body.contains(judge)) || functions.iter().any(asks_there)
+}
+
 #[test]
 fn every_route_is_listed_by_who_it_answers() {
     let source = server();
@@ -124,8 +131,7 @@ fn a_handler_judged_by_what_its_request_names_asks_the_judge() {
     let handlers = routed(body_of(NAMED));
     assert!(!handlers.is_empty());
     for (path, handler) in handlers {
-        let body = body_of(handler);
-        let asks = JUDGES.iter().any(|judge| body.contains(judge));
+        let asks = asks_a_judge(body_of(handler), &functions);
         assert!(asks, "{path} is answered by {handler}, which asks no judge");
     }
 }

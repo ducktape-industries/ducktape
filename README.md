@@ -3548,10 +3548,10 @@ never the coded ones. These leave as they are whatever the request takes: an ans
 too small to shrink, a part of one (`content-range`), one that already names its
 coding, a session's (`/v1/session`), and one whose route says `cache-control:
 no-transform`, which holds for a proxy on the way too. Those routes are
-`/v1/blobs/zstd`, one zstd stream inside already; `/v1/sync` and `/v1/snapshot`, which a
-joining node reads in bulk, the first as zstd frames where it asks so (above); and
-`/v1/pin`, `/v1/pin/close`, `/v1/sync/hold` and `/v1/blobs/hold`, a few bytes and then an
-answer held open.
+`/v1/blobs/zstd` and `/v1/blobs/ranges/zstd`, one zstd stream inside already; `/v1/sync` and
+`/v1/snapshot`, which a joining node reads in bulk, the first as zstd frames where it asks so
+(above); and `/v1/pin`, `/v1/pin/close`, `/v1/sync/hold` and `/v1/blobs/hold`, a few bytes and
+then an answer held open.
 
 A query is a call to a program's `query`, which changes nothing. A signed
 query is a frame signed under the namespace `ducktape:query`
@@ -3675,7 +3675,7 @@ trust begins (`prove::scans_validators_alone`), what became of an op it holds th
 program declares for anyone in its code's `ducktape.anyone` section
 (`abi::section::anyone`): its queries by tag, and the rows `/v1/prove` proves by their
 whole key, which is how another network meets this one. The code of a program that
-declares something is itself served (`/v1/blobs`, `/v1/blobs/ranges`, `/v1/blobs/sections`) and is the only
+declares something is itself served (`/v1/blobs` and the routes under it that read one) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
 lets its bearer join and read nothing before. `/v1/submit` and the blob puts take what
 they always took, since what is sent is judged by the programs. A lane this node would
@@ -4292,6 +4292,15 @@ zero bytes at the end of a body is a valid range. Disk reads run off the RPC
 executor, and a request decodes a blob, or a frame of a framed one, once for the
 ranges that follow each other inside it, holding only that piece.
 
+`POST /v1/blobs/ranges/zstd` takes the same list and answers the same bytes as one zstd stream, which is
+how an app reads the code of a network's views. The brotli that `server::coding` gives a page took 12 s of
+a processor over the 27 views of one network in December 2026 (145 MB, sent as 47.5 MB), so no line carried
+code faster than about 4 MB a second; this took 0.6 s and sent 34.4 MB. Views are built from the same
+crates and repeat one another megabytes apart, so it looks for a repeat as far back as the ranges asked for
+are long, up to 16 MB (`CODE_WINDOW_BYTES`). The node holds that much while it answers and whoever unpacks
+the answer holds it too, a phone among them; twice as far sent 31.5 MB. It is the answer and not its
+coding for the reason `/v1/blobs/zstd` is.
+
 `POST /v1/blobs/sections` takes a borsh list of `(BlobId, String)`, a module and the name of a custom
 section, under the rules whole-blob reads go by, and answers a borsh list of `node_client::wire::Served`:
 a held blob's is a borsh `Option<Vec<u8>>`, the section's payload or none where the module carries no
@@ -4301,6 +4310,10 @@ beside it. `program_client::sections` asks here for what a program's code says o
 source), a few kilobytes of a code of megabytes, and reads the whole code of a node from before the route,
 which answers it 404. A section, like a range, cannot be checked against the code's id: the node
 asked is trusted for it as it is for `/v1/programs`, which names that code, and for the answers read by it.
+
+`POST /v1/blobs/sizes` takes a borsh list of `BlobId`, under the same rules, and answers a borsh list of
+`node_client::wire::Served`: a held blob's is a borsh u64, how many bytes its body is. An app says what a
+program's code weighs by it, beside the section that says what the program is, and reads none of the code.
 
 An answer can end before the records it counted, by no doing of the node's: a
 proxy in front of it ends one whose reader stops taking bytes for a while, as a
@@ -4684,7 +4697,8 @@ A client uses a capability only when its node names it and passes over a name
 it does not know, so a newer client never sends an older node a value it
 cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and
 `&flushed` on `/v1/watch`; `lane_call` is `/v1/lane/call`; `session_follows` is
-`Heads`, `Follow` and `Watch` on `/v1/session`; `tx_find` is `/v1/tx/find`. A node from before the route
+`Heads`, `Follow` and `Watch` on `/v1/session`; `tx_find` is `/v1/tx/find`; `blobs_ranges_zstd` is
+`/v1/blobs/ranges/zstd` and `blobs_sizes` is `/v1/blobs/sizes`. A node from before the route
 answers 404, which a client reads as no capabilities.
 
 `POST /v1/lane/call` takes a borsh `noded::wire::LaneCall` (`node`, `lane`, `meta`,
@@ -4830,7 +4844,7 @@ runs again. Once after each start the node logs `blob_refit_ended` (`ducktape::b
 holds has been looked at. A
 blob's id, kind and bytes never change: a delta is written only once it rebuilds
 its record's frame exactly, and a read rebuilds the frame through its own chain;
-a reader (a program's query or op, or one `/v1/blobs/ranges` or `/v1/blobs/sections` request) holds the
+a reader (a program's query or op, or one request for ranges or sections of blobs) holds the
 record or frame it decoded last until a range falls outside it, so its ranges in
 one piece decode it once; peers and state sync get the original bytes. A
 removal of a blob some delta still names as its base waits, marked doomed by a

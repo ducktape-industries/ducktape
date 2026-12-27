@@ -9,6 +9,8 @@ pub const SESSION: &str = "session";
 pub const SESSION_FOLLOWS: &str = "session_follows";
 pub const READ_PROTOCOL: &str = "read_protocol";
 pub const TX_FIND: &str = "tx_find";
+pub const BLOBS_RANGES_ZSTD: &str = "blobs_ranges_zstd";
+pub const BLOBS_SIZES: &str = "blobs_sizes";
 
 pub const SERVED: &[&str] = &[
     FLUSHED,
@@ -19,6 +21,8 @@ pub const SERVED: &[&str] = &[
     SESSION_FOLLOWS,
     READ_PROTOCOL,
     TX_FIND,
+    BLOBS_RANGES_ZSTD,
+    BLOBS_SIZES,
 ];
 
 pub fn served() -> Vec<String> {
