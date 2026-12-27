@@ -595,7 +595,7 @@ impl Service {
                     .stage_all(entries, body, last_landing, &mut staging.0.uploads);
             tokio::select! {
                 biased;
-                () = landing_passed(&self.inner.applied, last_landing) => Err(unlandable_put()),
+                () = reached(&self.inner.applied, last_landing) => Err(unlandable_put()),
                 staged = staging_all => staged,
             }
         };
@@ -784,9 +784,10 @@ impl Staged {
 
 struct Staging(Staged);
 
-async fn landing_passed(applied: &watch::Sender<u64>, last_landing: u64) {
+/// Answers once this node applied the block at `height`.
+async fn reached(applied: &watch::Sender<u64>, height: u64) {
     let mut applied = applied.subscribe();
-    let _ = applied.wait_for(|height| *height >= last_landing).await;
+    let _ = applied.wait_for(|applied| *applied >= height).await;
 }
 
 impl Drop for Staging {
@@ -836,8 +837,9 @@ impl Posts {
 }
 
 /// Tells the service that this node still hears its network, as each block it finalizes or votes on
-/// says, or each its source passes where it stands still itself. What a member that holds its link, or the source, failed to answer is asked for again
-/// then: nothing of theirs need ever change.
+/// says, or each its source passes where it stands still itself. What a member that holds its link,
+/// a storage or the source failed to answer is asked for again then: nothing of theirs need ever
+/// change.
 #[derive(Clone)]
 pub struct NetworkHeard {
     inner: Weak<Inner>,
@@ -1362,6 +1364,7 @@ impl Inner {
     }
 
     fn went_on(&self) {
+        self.stowing.went_on();
         let due = self.state().wanted.went_on();
         if due {
             self.work.notify_waiters();
@@ -1432,13 +1435,21 @@ impl Inner {
         declared: Option<&Entry>,
         class: Class,
     ) -> Result<(), Missed> {
-        if let Ok(Some(framed)) = self.given_by_storages(*id, class).await {
-            return match self.keep(*id, framed, class).await {
-                Ok(Kept::Landed | Kept::Elsewhere) => Ok(()),
-                Err(_) => Err(Missed::Unstored),
-            };
+        let unopened = match self.given_by_storages(*id, class).await {
+            Ok(Some(framed)) => {
+                return match self.keep(*id, framed, class).await {
+                    Ok(Kept::Landed | Kept::Elsewhere) => Ok(()),
+                    Err(_) => Err(Missed::Unstored),
+                };
+            }
+            Ok(None) => None,
+            Err(unopened) => Some(unopened),
+        };
+        let round = self.round_of_members(id, declared, class).await;
+        match unopened {
+            Some(unopened) => round.map_err(|missed| unopened.missed(missed)),
+            None => round,
         }
-        self.round_of_members(id, declared, class).await
     }
 
     async fn round_of_members(
@@ -1950,7 +1961,7 @@ async fn fill_part(
     last_landing: u64,
     superseded: &mut watch::Receiver<()>,
 ) -> PartFill {
-    let landing = landing_passed(applied, last_landing);
+    let landing = reached(applied, last_landing);
     tokio::pin!(landing);
     while filling.left() > 0 {
         let want = filling.left().min(chunk.len() as u64) as usize;

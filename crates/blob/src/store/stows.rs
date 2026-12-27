@@ -454,15 +454,21 @@ impl Stows {
         Ok(self.read(AWAY)?.unwrap_or_default())
     }
 
-    /// Keeps why the storage of this label did not answer, or none once it did.
-    pub fn answered(&self, label: &Label, unanswered: Option<&str>) -> Result<()> {
+    /// Keeps why the storage of this label did not answer, or none once it did. Answers whether that
+    /// is news.
+    pub fn answered(&self, label: &Label, unanswered: Option<&str>) -> Result<bool> {
         let key = of_label(UNANSWERED, label);
+        let kept: Option<String> = self.read(&key)?;
+        if kept.as_deref() == unanswered {
+            return Ok(false);
+        }
         let mut batch = WriteBatch::new();
         match unanswered {
             Some(why) => batch.put(key, abi::encode(&why)),
             None => batch.delete(key),
         }
-        Ok(self.db.write(batch)?)
+        self.db.write(batch)?;
+        Ok(true)
     }
 
     /// Counts a body as here only once it is: one still to come back is among the gone, so nobody

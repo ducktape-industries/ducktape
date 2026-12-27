@@ -2,7 +2,7 @@
 // one once enough do, tells them which custodies are over, and brings back what it is to have again. A
 // validator's also finds the next page of older blobs to stow. Work waits for a block, never on a timer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -19,7 +19,7 @@ use crate::contract::storage::{
 use crate::stows::{Rule, Stows};
 
 /// How many bodies a node brings back at once.
-const BROUGHT_AT_ONCE: usize = 8;
+pub(super) const BROUGHT_AT_ONCE: usize = 8;
 
 /// Blobs to look at with the kinds their holders said, the header of each body this node has, and
 /// where the look goes on.
@@ -51,7 +51,11 @@ pub(super) struct Stowing {
     bell: Notify,
     /// Whether there is something new to ask, and not only answers to weigh.
     anew: AtomicBool,
+    /// Rings as this node hears its network go on.
+    went_on: Notify,
     word: Mutex<Word>,
+    /// The storage that gave a body last.
+    gave: Mutex<Option<Label>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -63,6 +67,23 @@ impl Stowing {
     pub(super) fn anew(&self) {
         self.anew.store(true, Ordering::Release);
         self.bell.notify_one();
+    }
+
+    /// This node still hears its network: what a storage did not answer is asked of it again.
+    pub(super) fn went_on(&self) {
+        self.went_on.notify_waiters();
+    }
+
+    pub(super) fn gave(&self, storage: Label) {
+        *locked(&self.gave) = Some(storage);
+    }
+
+    /// In the order they are listed but for the one that gave a body last, so one that hangs has a
+    /// reader wait for it once and not at each body.
+    pub(super) fn last_giver_first(&self, mut storages: Vec<Storage>) -> Vec<Storage> {
+        let gave = *locked(&self.gave);
+        storages.sort_by_key(|storage| Some(storage.label) != gave);
+        storages
     }
 
     /// The network stowed a page, or has another to stow.
@@ -119,27 +140,49 @@ impl Stowing {
 
 /// What runs beside the weighing, each at most once at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Job {
+pub(super) enum Job {
     Ask(Label),
     BringBack,
     Ready,
 }
 
-/// The jobs that run, each with whether something new came for it meanwhile.
+/// How a job ended: with nothing left that it could do, or with work a storage or a member that may
+/// have a body did not answer for. Bringing back goes on after the body it rests at, or from the first
+/// one again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ended {
+    Done,
+    Rests { after: Option<BlobId> },
+}
+
+/// The jobs that run, each with whether something new came for it meanwhile, and those that rest
+/// until this node hears its network go on.
 #[derive(Default)]
-struct Jobs {
+pub(super) struct Jobs {
     running: BTreeMap<Job, bool>,
-    tasks: JoinSet<Job>,
+    pub(super) resting: BTreeSet<Job>,
+    pub(super) tasks: JoinSet<(Job, Ended)>,
     bring_back: bool,
+    brought_after: Option<BlobId>,
 }
 
 impl Jobs {
-    fn anew(&mut self, inner: &Arc<Inner>, network: &Storages) {
+    pub(super) fn anew(&mut self, inner: &Arc<Inner>, network: &Storages) {
         for (storage, _) in network.listed() {
             self.start(inner, network, Job::Ask(storage.label));
         }
         self.start(inner, network, Job::Ready);
         self.bring_back = true;
+        self.bring_back(inner, network);
+    }
+
+    pub(super) fn go_on(&mut self, inner: &Arc<Inner>, network: &Storages) {
+        for job in std::mem::take(&mut self.resting) {
+            match job {
+                Job::BringBack => self.bring_back = true,
+                Job::Ask(_) | Job::Ready => self.start(inner, network, job),
+            }
+        }
         self.bring_back(inner, network);
     }
 
@@ -158,28 +201,43 @@ impl Jobs {
             return;
         }
         self.running.insert(job, false);
+        self.resting.remove(&job);
         let inner = inner.clone();
         let mut listed = network.listed().into_iter().map(|(storage, _)| storage);
         let storage = listed.find(|storage| job == Job::Ask(storage.label));
         let pass = network.pass();
+        let brought_after = self.brought_after;
         self.tasks.spawn(async move {
-            match (job, storage) {
+            let ended = match (job, storage) {
                 (Job::Ask(_), Some(storage)) => inner.fill(&storage).await,
-                (Job::Ask(_), None) => {}
-                (Job::BringBack, _) => inner.bring_back().await,
-                (Job::Ready, _) => inner.get_ready(pass).await,
-            }
-            job
+                (Job::Ask(_), None) => Ended::Done,
+                (Job::BringBack, _) => inner.bring_back(brought_after).await,
+                (Job::Ready, _) => {
+                    inner.get_ready(pass).await;
+                    Ended::Done
+                }
+            };
+            (job, ended)
         });
     }
 
-    fn ended(&mut self, inner: &Arc<Inner>, network: &Storages, ended: Result<Job, JoinError>) {
-        let Ok(job) = ended else {
+    pub(super) fn ended(
+        &mut self,
+        inner: &Arc<Inner>,
+        network: &Storages,
+        ended: Result<(Job, Ended), JoinError>,
+    ) {
+        let Ok((job, ended)) = ended else {
             return;
         };
+        if let (Job::BringBack, Ended::Rests { after }) = (job, ended) {
+            self.brought_after = after;
+        }
         let again = self.running.remove(&job) == Some(true);
         if again {
             self.start(inner, network, job);
+        } else if ended != Ended::Done {
+            self.resting.insert(job);
         }
         self.bring_back(inner, network);
     }
@@ -203,6 +261,11 @@ pub(super) async fn weighing(inner: Arc<Inner>) {
                 }
                 if anew {
                     jobs.anew(&inner, network);
+                }
+            }
+            () = inner.stowing.went_on.notified(), if !jobs.resting.is_empty() => {
+                if let Some(network) = &network {
+                    jobs.go_on(&inner, network);
                 }
             }
             Some(ended) = jobs.tasks.join_next() => {
@@ -292,19 +355,29 @@ impl Inner {
     }
 
     /// Tells a storage every custody that is over, then asks it to have every body it did not say
-    /// it has. It rests at the first ask it does not answer, until something new comes.
-    pub(super) async fn fill(self: &Arc<Self>, storage: &Storage) {
+    /// it has. It rests at the first ask it does not answer, until this node hears its network go on.
+    pub(super) async fn fill(self: &Arc<Self>, storage: &Storage) -> Ended {
         let rested = async {
             self.drop_from(storage).await?;
             self.have_at(storage).await
         };
         let unanswered = rested.await.err();
-        if let Some(why) = &unanswered {
-            tracing::warn!(target: "ducktape::blob", event = "storage_unanswered", storage = %storage.name, %why, "a storage did not answer this node");
-        }
         let kept = self.stows().answered(&storage.label, unanswered.as_deref());
-        if let Err(error) = kept {
-            tracing::warn!(target: "ducktape::blob", event = "storage_unkept", %error, "what a storage answered was not kept");
+        match (kept, &unanswered) {
+            (Ok(true), Some(why)) => {
+                tracing::warn!(target: "ducktape::blob", event = "storage_unanswered", storage = %storage.name, %why, "a storage did not answer this node, which asks it again at each block")
+            }
+            (Ok(true), None) => {
+                tracing::info!(target: "ducktape::blob", event = "storage_answers", storage = %storage.name, "a storage answers this node again")
+            }
+            (Ok(false), _) => {}
+            (Err(error), _) => {
+                tracing::warn!(target: "ducktape::blob", event = "storage_unkept", %error, "what a storage answered was not kept")
+            }
+        }
+        match unanswered {
+            Some(_) => Ended::Rests { after: None },
+            None => Ended::Done,
         }
     }
 
@@ -360,28 +433,42 @@ impl Inner {
         }
     }
 
-    /// Brings back each body this node is to have and has not, from a storage or from a member.
-    pub(super) async fn bring_back(self: &Arc<Self>) {
-        let mut after = None;
+    /// Brings back each body this node is to have and has not, from a storage or from a member. It
+    /// rests at the first page with a body that one of them may have and did not answer for, and the
+    /// next time goes on after that page: so what one that is away costs at each block is a page of
+    /// asks, however many bodies wait, and none of them waits behind the same few.
+    pub(super) async fn bring_back(self: &Arc<Self>, from: Option<BlobId>) -> Ended {
+        let mut after = from;
         loop {
             let Ok(missing) = self.stows().missing(after.as_ref(), BROUGHT_AT_ONCE) else {
-                return;
+                return Ended::Done;
             };
-            let Some(last) = missing.last() else {
-                return;
+            let Some(last) = missing.last().copied() else {
+                return match from {
+                    Some(_) => Ended::Rests { after: None },
+                    None => Ended::Done,
+                };
             };
-            after = Some(*last);
+            after = Some(last);
             let mut rounds = JoinSet::new();
             for id in missing {
                 let inner = self.clone();
-                rounds.spawn(async move {
-                    let landed = inner.round(&id, None, Class::Member).await.is_ok();
-                    landed.then_some(id)
-                });
+                rounds.spawn(async move { (id, inner.round(&id, None, Class::Member).await) });
             }
-            let found: Vec<BlobId> = rounds.join_all().await.into_iter().flatten().collect();
+            let mut found = Vec::new();
+            let mut is_all_answered = true;
+            for (id, round) in rounds.join_all().await {
+                match round {
+                    Ok(()) => found.push(id),
+                    Err(Missed::Unanswered(_)) => is_all_answered = false,
+                    Err(_) => {}
+                }
+            }
             if self.stows().found(&found).is_err() {
-                return;
+                return Ended::Done;
+            }
+            if !is_all_answered {
+                return Ended::Rests { after };
             }
         }
     }

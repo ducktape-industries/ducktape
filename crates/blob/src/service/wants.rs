@@ -21,7 +21,7 @@ pub(super) enum Missed {
     /// changes the round saw.
     Unreached(BTreeMap<PublicKey, u64>),
     /// As [Missed::Unreached], though one of them may yet answer on the link this node holds to it,
-    /// so no event of its own is sure to follow.
+    /// or a storage that may have the blob did not answer, so no event is sure to follow.
     Unanswered(BTreeMap<PublicKey, u64>),
     /// This node could not read or write its own blob files.
     Unstored,

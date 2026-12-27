@@ -9,12 +9,15 @@ use super::*;
 use crate::contract::storage::{
     Answer as Given, Ask as Asked, Kept as Held, Label, Page, Storage, Storages, Stowing as Pass,
 };
+use crate::service::stowing::{BROUGHT_AT_ONCE, Ended, Job, Jobs};
 use crate::service::{Kinded, Local, Places, Says, Walked};
 
 const BODIES: &str = "folder/bodies";
 const NAS: Label = [1; 32];
 /// The block every row in these tests is of.
 const NOW: u64 = 4;
+/// How a job ends that a storage did not answer.
+const RESTS: Ended = Ended::Rests { after: None };
 
 #[derive(Clone)]
 struct State {
@@ -251,7 +254,7 @@ fn a_custody_that_is_over_is_told_to_the_storage_until_it_answers() {
         assert!(service.inner.places.set(Arc::new(state)).is_ok());
         service.inner.weigh(&network).await.unwrap();
         stows.wrote(NOW + 1, &[(id, None)]).unwrap();
-        service.inner.fill(&nas).await;
+        assert_eq!(service.inner.fill(&nas).await, RESTS);
         let over = vec![Held { id, since: NOW }];
         assert_eq!(stows.over(&NAS, None, 64).unwrap(), over);
         let unanswered = stows.stowage().unwrap().storages[0]
@@ -260,8 +263,97 @@ fn a_custody_that_is_over_is_told_to_the_storage_until_it_answers() {
             .unanswered;
         assert_eq!(unanswered, Some("stopped: no key".to_owned()));
         works.store(true, std::sync::atomic::Ordering::Release);
-        service.inner.fill(&nas).await;
+        assert_eq!(service.inner.fill(&nas).await, Ended::Done);
         assert_eq!(stows.over(&NAS, None, 64).unwrap(), Vec::new());
+    });
+}
+
+/// Ends every job that runs, as the worker does.
+async fn ended(jobs: &mut Jobs, service: &Service, network: &Storages) {
+    while let Some(ended) = jobs.tasks.join_next().await {
+        jobs.ended(&service.inner, network, ended);
+    }
+}
+
+#[test]
+fn a_storage_that_came_back_takes_what_waited_as_the_network_goes_on_and_nothing_new_came() {
+    runtime::Runner::default().start(|context| async move {
+        let (id, framed) = chunk(b"waits");
+        let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answers = works.clone();
+        let world = world(&context, move |ask| match ask {
+            _ if !answers.load(std::sync::atomic::Ordering::Acquire) => {
+                Given::Stopped("no disk".into())
+            }
+            Asked::Have { blobs, .. } => Given::Each(vec![None; blobs.len()]),
+            other => panic!("nothing is over and nobody reads: {other:?}"),
+        });
+        let service = &world.service;
+        let store = service.store();
+        store.write(&id, &framed).unwrap();
+        let told = [(id, Some(unread_of(5)))];
+        store.stows().wrote(NOW, &told).unwrap();
+        let state = State::new(&world.at, 1, &[(id, 5)]);
+        let network = state.storages.clone();
+        assert!(service.inner.places.set(Arc::new(state)).is_ok());
+        service.inner.weigh(&network).await.unwrap();
+        let mut jobs = Jobs::default();
+        jobs.anew(&service.inner, &network);
+        ended(&mut jobs, service, &network).await;
+        assert_eq!(jobs.resting, BTreeSet::from([Job::Ask(NAS)]));
+        works.store(true, std::sync::atomic::Ordering::Release);
+        jobs.go_on(&service.inner, &network);
+        ended(&mut jobs, service, &network).await;
+        assert_eq!(jobs.resting, BTreeSet::new());
+        service.inner.weigh(&network).await.unwrap();
+        assert!(store.stows().let_go(&id, NOW).unwrap());
+    });
+}
+
+#[test]
+fn a_storage_that_is_away_is_asked_for_a_page_of_bodies_at_a_time_and_for_each_in_its_turn() {
+    runtime::Runner::default().start(|context| async move {
+        let bodies: BTreeMap<abi::BlobId, Vec<u8>> = (0..2 * BROUGHT_AT_ONCE as u8 + 1)
+            .map(|n| chunk(&[n]))
+            .collect();
+        let ids: Vec<abi::BlobId> = bodies.keys().copied().collect();
+        let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let (answers, asks) = (works.clone(), asked.clone());
+        let world = world(&context, move |ask| {
+            let Asked::Get(held) = ask else {
+                panic!("nothing else is due: {ask:?}")
+            };
+            asks.lock().unwrap().insert(held.id);
+            match answers.load(std::sync::atomic::Ordering::Acquire) {
+                true => Given::Body(bodies[&held.id].clone()),
+                false => Given::Stopped("no disk".into()),
+            }
+        });
+        let service = &world.service;
+        let stows = service.store().stows();
+        let told: Vec<_> = ids.iter().map(|id| (*id, Some(unread_of(1)))).collect();
+        stows.wrote(NOW, &told).unwrap();
+        let unread: Vec<_> = ids.iter().map(|id| (*id, 1)).collect();
+        let state = State::new(&world.at, 0, &unread);
+        let network = state.storages.clone();
+        assert!(service.inner.places.set(Arc::new(state)).is_ok());
+        service.inner.weigh(&network).await.unwrap();
+        let mut from = None;
+        for page in ids.chunks(BROUGHT_AT_ONCE) {
+            let after = page.last().copied();
+            let ended = service.inner.bring_back(from).await;
+            assert_eq!(ended, Ended::Rests { after });
+            let asked = std::mem::take(&mut *asked.lock().unwrap());
+            assert_eq!(asked, page.iter().copied().collect());
+            from = after;
+        }
+        assert_eq!(service.inner.bring_back(from).await, RESTS);
+        assert_eq!(*asked.lock().unwrap(), BTreeSet::new());
+        works.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(service.inner.bring_back(None).await, Ended::Done);
+        assert_eq!(*asked.lock().unwrap(), ids.iter().copied().collect());
+        assert_eq!(stows.missing(None, 1).unwrap(), Vec::new());
     });
 }
 
@@ -270,7 +362,12 @@ fn a_body_this_node_is_to_have_again_lands_from_the_storage() {
     runtime::Runner::default().start(|context| async move {
         let (id, framed) = chunk(b"back");
         let body = framed.clone();
+        let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answers = works.clone();
         let world = world(&context, move |ask| match ask {
+            _ if !answers.load(std::sync::atomic::Ordering::Acquire) => {
+                Given::Stopped("no disk".into())
+            }
             Asked::Get(_) => Given::Body(body.clone()),
             other => panic!("nothing else is due: {other:?}"),
         });
@@ -282,7 +379,11 @@ fn a_body_this_node_is_to_have_again_lands_from_the_storage() {
         assert!(service.inner.places.set(Arc::new(state)).is_ok());
         service.inner.weigh(&network).await.unwrap();
         assert_eq!(stows.missing(None, 8).unwrap(), vec![id]);
-        service.inner.bring_back().await;
+        let rests = Ended::Rests { after: Some(id) };
+        assert_eq!(service.inner.bring_back(None).await, rests);
+        assert_eq!(stows.missing(None, 8).unwrap(), vec![id]);
+        works.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(service.inner.bring_back(None).await, Ended::Done);
         assert_eq!(service.store().framed(&id).unwrap(), Some(framed));
         assert_eq!(stows.missing(None, 8).unwrap(), Vec::new());
     });

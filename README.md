@@ -4924,8 +4924,13 @@ rosters it wrote say. A worker (`blob/src/service/stowing.rs`) asks each listed 
 such body, tells it which custodies are over, lets go of a body once as many listed storages as the
 voted `copies` said they have it (0, the default, for never), and brings back the ones it is to have
 again: where `copies` rose or a block may read one. It works when a block changed a roster, the list, the
-copies or how a storage does, and rests at the first ask a storage does not answer; a block it was
-not told of, as after a crash or a state sync, has it walk the state's rosters and weigh every
+copies or how a storage does. At the first ask a storage does not answer it rests, and asks again as
+the node hears its network go on, block after block, until the storage answers: one that was unplugged or lost its
+disk takes what waited though nothing new is written. It brings bodies back a page of
+`BROUGHT_AT_ONCE` after another, and rests at a page with one that a storage or a member did not answer
+for; the next time it goes on after that page, and from the first body again past the last. So while a
+storage is away each block asks for one page, however many bodies wait, and none waits behind the same
+few. A block it was not told of, as after a crash or a state sync, has it walk the state's rosters and weigh every
 row once more. `HostOp::BlobStowage` answers a query how the node it is asked of is with them, and
 is refused to a block: a body counts as `here` only once it is on that node's disk, and one still to
 come back as `gone`, so a storage is safe to take out once nothing is gone. A node receipts a bundle naming a body it let go of as one it has.
@@ -4937,7 +4942,9 @@ the block the asker saw or later, so whoever asks changes nothing it should not.
 answer may each gain a field at its end (`docs/growing-shapes.md`), and a reason is `REASON` bytes at
 most: the blobs program refuses a longer one. The kernel and the node know no kind of storage. A node
 that serves a body it has not (`/v1/blob`, `/v1/blobs` and its siblings, a member's sync), or runs a
-query or a `$reads` that reads one, asks each listed storage (`noded::placing`), then the members
+query or a `$reads` that reads one, asks the listed storages in turn (`noded::placing`), the one that gave a body
+last first, and the next one also once two blocks went by with no answer, so a storage that hangs keeps
+nobody from a body another has. It then asks the members
 unless it let go of it itself, checks the bytes against the id, and keeps no copy; the query runs again
 over the body it was lent. A body nothing gives is refused `wrong_state`, naming each storage and why
 it did not give it. A member asked by another for a body it has not asks the storages by its own state
