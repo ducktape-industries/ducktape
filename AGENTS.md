@@ -20,6 +20,15 @@ under `ops/`.
   its variant to `abi::version::Version`, whose place there is its number, and
   every gate names that variant. Two changes that append at once conflict, and
   the one merged second takes the next number.
+- A new version is made for one of three reasons alone: execution gets faster, a
+  security hole closes, or a fault somebody meets today is repaired (orthory,
+  engineering 17984 and 21813). Each one is a vote no network can take back, and a
+  program that needs it runs on no network that has not voted it. The change's body
+  names the reason on a line that starts `Why the version:`, with the link of the
+  measurement, the hole or the report, or of orthory's or eddy's own decision to
+  have that version, and the reviewer refuses an appended variant without it.
+  Anything else is built so that a block executes as it did: in a program, or in
+  what nodes say to each other.
 - No version needs an app's update. A person may keep an app of their own under
   any name, so a network that had to update an app before a version could begin
   would never take the core that brings it. Every program that ran below a
