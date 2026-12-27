@@ -4548,7 +4548,7 @@ them. A network that votes such a limit chooses it above the most it reads there
 more than the limit is refused. It is no sum, so two answers do not tell what the time between them held.
 
 `/v1/health?counted=<lists>` tells the same blocks by kind of work too, in `applied.counted`. `<lists>` is
-any of `frames`, `runs`, `questions`, `tables` and `queries` with commas between, and the answer holds those alone, so a
+any of `frames`, `runs`, `questions`, `tables`, `queries` and `routes` with commas between, and the answer holds those alone, so a
 reader takes no more than the question needs. `&program=<name>` keeps in them only what is one program's,
 which the answer then names: its own frames, runs and tables, the questions it asked or was asked, and the queries it answered. No
 list is cut short, since a row missing from one of two answers would spoil what the one less the other
@@ -4578,6 +4578,17 @@ never reads as a program that did nothing, whose lists are empty. A node from be
   that answered what it had last answered, which nobody needed. The time runs from the query's start to its end, with what it
   waited for the disk. What a query asked other programs is a part of it. A scan runs no program, and what the
   writer asks the roles' programs as it goes from one block to the next is the writer's time: neither is in a row.
+- `routes`, no block's work either and no program's, so it stands beside `queries` and `program=` leaves it whole: what
+  answering each HTTP route took, by the same `by`: how many answers, their bytes as the route made them (`bytes`) and
+  as they left (`sent_bytes`), and the processor time of the threads that answered it (`cpu_us`), of which
+  `coding_cpu_us` went into compressing them in brotli or gzip. An answer a route makes in zstd is that route's own work, so its
+  bytes are the same both ways. It is processor time, so it leaves out what an answer waited for, where a
+  query's `us` holds it, and the queries a route ran are in both lists. A websocket counts as one answer and is told
+  as it goes: `/v1/session` has the work of the session itself and all the bytes it sent, while each ask made over it
+  stands under its own route too, with its own time. `stranger` holds whatever nobody signed, what an ask let go
+  before its answer took, and a session's own work until a signed follow stands on it. The row with no route is what the threads that answer did for no ask, such as framing
+  the connections, the tasks a live session runs and adding up these counts, so with it the rows hold all the time
+  of those threads. What the pool does with a frame is on a thread of its own and in no row.
 
 An op, a query and a table have the name the program's own code carries for them (`ducktape.schema`), an op
 or a query it names none for has its tag (`#7`), and what the kernel calls programs for has the kernel's word

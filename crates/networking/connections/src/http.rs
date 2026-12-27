@@ -6,9 +6,10 @@
 mod tests;
 
 use std::convert::Infallible;
+use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 
@@ -363,10 +364,26 @@ pub async fn whole(caller: Caller, request: Request, next: Next) -> Response {
     answer.map(|body| Flow::of(body, Counting::Whole(Some(kept))))
 }
 
+/// Whoever counts what a request takes. Its websocket goes on in a task of its own once the request is
+/// answered, so that task is polled through here, and what it sends is told here.
+pub trait Counts: Send + Sync {
+    fn polls(
+        self: Arc<Self>,
+        serving: Pin<&mut (dyn Future<Output = ()> + Send)>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()>;
+    fn sends(&self, bytes: u64);
+}
+
+/// Left in a request's extensions by whoever counts it.
+#[derive(Clone)]
+pub struct CountedBy(pub Arc<dyn Counts>);
+
 /// A websocket's request, over the connection it is asked on.
 pub struct Upgrade {
     upgrade: WebSocketUpgrade,
     caller: Caller,
+    counted_by: Option<CountedBy>,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Upgrade {
@@ -375,7 +392,12 @@ impl<S: Send + Sync> FromRequestParts<S> for Upgrade {
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let upgrade = WebSocketUpgrade::from_request_parts(parts, state).await?;
         let caller = Caller::found(&parts.extensions).unwrap_or_default();
-        Ok(Upgrade { upgrade, caller })
+        let counted_by = parts.extensions.get().cloned();
+        Ok(Upgrade {
+            upgrade,
+            caller,
+            counted_by,
+        })
     }
 }
 
@@ -402,27 +424,39 @@ impl Upgrade {
     where
         Serving: Future<Output = ()> + Send + 'static,
     {
-        let caller = self.caller;
-        self.upgrade
-            .on_upgrade(move |socket| serve(Socket::of(socket, caller)))
+        let (caller, counted_by) = (self.caller, self.counted_by);
+        self.upgrade.on_upgrade(move |socket| {
+            let socket = Socket::of(socket, caller, counted_by.clone());
+            counted(counted_by, serve(socket))
+        })
     }
+}
+
+async fn counted(by: Option<CountedBy>, serving: impl Future<Output = ()> + Send) {
+    let Some(CountedBy(counts)) = by else {
+        return serving.await;
+    };
+    let mut serving = pin!(serving);
+    poll_fn(|cx| counts.clone().polls(serving.as_mut(), cx)).await
 }
 
 /// A websocket, counted for the buffers it keeps: they grow to its largest message each way, and stay.
 pub struct Socket {
     socket: WebSocket,
     caller: Caller,
+    counted_by: Option<CountedBy>,
     largest_in: u64,
     largest_out: u64,
     buffers: Kept,
 }
 
 impl Socket {
-    fn of(socket: WebSocket, caller: Caller) -> Socket {
+    fn of(socket: WebSocket, caller: Caller, counted_by: Option<CountedBy>) -> Socket {
         let buffers = caller.held.keeps(SOCKET_BUFFER);
         Socket {
             socket,
             caller,
+            counted_by,
             largest_in: 0,
             largest_out: 0,
             buffers,
@@ -472,8 +506,12 @@ impl Sink<Message> for Socket {
 
     fn start_send(self: Pin<&mut Self>, message: Message) -> Result<(), axum::Error> {
         let this = self.get_mut();
-        this.largest_out = this.largest_out.max(said(&message));
+        let bytes = said(&message);
+        this.largest_out = this.largest_out.max(bytes);
         this.count();
+        if let Some(CountedBy(counts)) = &this.counted_by {
+            counts.sends(bytes);
+        }
         Pin::new(&mut this.socket).start_send(message)
     }
 

@@ -27,7 +27,8 @@ async fn asked(answer: impl IntoResponse, accept: Option<&str>, log: &HttpLog) -
         None => request,
     };
     let request = request.body(Body::empty()).unwrap();
-    outward(routes, log.clone()).oneshot(request).await.unwrap()
+    let routes = outward(routes, log.clone(), Default::default());
+    routes.oneshot(request).await.unwrap()
 }
 
 fn coding(headers: &HeaderMap) -> Option<&str> {

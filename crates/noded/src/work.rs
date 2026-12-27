@@ -87,6 +87,7 @@ pub(crate) enum List {
     Questions,
     Tables,
     Queries,
+    Routes,
 }
 
 /// What a program's code names its ops, its queries and its tables, a table by the prefix of its keys.

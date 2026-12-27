@@ -19,6 +19,27 @@ const SIZES: Sizes = Sizes {
 /// More than the system keeps for a socket whose reader stopped.
 const ANSWER: usize = 32 << 20;
 
+#[derive(Default)]
+struct Counted {
+    polls: AtomicU64,
+    sent: AtomicU64,
+}
+
+impl Counts for Counted {
+    fn polls(
+        self: Arc<Self>,
+        serving: Pin<&mut (dyn Future<Output = ()> + Send)>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        self.polls.fetch_add(1, Ordering::Relaxed);
+        serving.poll(cx)
+    }
+
+    fn sends(&self, bytes: u64) {
+        self.sent.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 struct Served {
     connections: Arc<Connections>,
     /// What this computer says is in use.
@@ -26,6 +47,7 @@ struct Served {
     at: SocketAddr,
     /// How many asks were ever let in to a handler.
     asked: watch::Receiver<u64>,
+    counted: Arc<Counted>,
 }
 
 async fn collected(caller: Caller, request: Request) -> String {
@@ -61,6 +83,8 @@ async fn served(whole_left: u64) -> Served {
         count.send_modify(|asked| *asked += 1);
         next.run(request)
     };
+    let counted = Arc::new(Counted::default());
+    let counts = CountedBy(counted.clone());
     let known = |caller: Caller| async move {
         caller.held().belongs(Owner::Account(7));
         "known"
@@ -75,6 +99,7 @@ async fn served(whole_left: u64) -> Served {
         )
         .layer(from_fn(whole))
         .layer(from_fn(seen))
+        .layer(axum::Extension(counts))
         .layer(from_fn(carried));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
@@ -89,6 +114,7 @@ async fn served(whole_left: u64) -> Served {
         used,
         at,
         asked,
+        counted,
     }
 }
 
@@ -198,6 +224,8 @@ async fn a_socket_counts_the_largest_message_each_way_for_as_long_as_it_is_open(
     socket.send(vec![7_u8].into()).await.unwrap();
     socket.next().await.unwrap().unwrap();
     assert!(served.connections.held().0 >= kept);
+    assert_eq!(served.counted.sent.load(Ordering::Relaxed), sizes + 1);
+    assert!(served.counted.polls.load(Ordering::Relaxed) > 0);
     drop(socket);
     served.holding(|bytes, _| bytes == 0).await;
 }

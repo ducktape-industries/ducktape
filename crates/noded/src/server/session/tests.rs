@@ -446,7 +446,7 @@ async fn first_told(at: std::net::SocketAddr, message: Vec<u8>) -> Option<Told> 
 
 #[tokio::test]
 async fn a_message_as_long_as_a_request_is_answered_and_a_longer_one_ends_the_session() {
-    let routes = sessioned(Router::new(), Unfollowed);
+    let routes = sessioned(Router::new(), Unfollowed, Arc::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, routes).await });
@@ -468,7 +468,8 @@ async fn a_message_as_long_as_a_request_is_answered_and_a_longer_one_ends_the_se
 async fn a_submit_too_long_is_refused_alone_and_its_session_answers_the_next() {
     let pooled = |_: Capped| async { Reply::Answered(Submitted::Pooled) };
     let routes = Router::new().route(route::SUBMIT, post(pooled));
-    let routes = sessioned(routes, Unfollowed);
+    let spending = Arc::<Spending>::default();
+    let routes = sessioned(routes, Unfollowed, spending.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let sessions = Arc::new(AtomicUsize::new(0));
@@ -489,6 +490,9 @@ async fn a_submit_too_long_is_refused_alone_and_its_session_answers_the_next() {
     }
     assert!(submit(0).await.is_ok());
     assert_eq!(sessions.load(Ordering::SeqCst), 1);
+    let told = spending.told();
+    let session = told.iter().find(|row| row.answers > 0).unwrap();
+    assert_eq!((session.answers, session.bytes > 0), (1, true));
 }
 
 type E = node::Steady<commonware_runtime::tokio::Context>;

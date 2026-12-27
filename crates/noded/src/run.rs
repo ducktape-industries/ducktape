@@ -1200,6 +1200,7 @@ async fn start<E: Context>(
         holds: statesync::Holds::default(),
         holds_ended: Default::default(),
         http: Default::default(),
+        spending: Default::default(),
         snapshots: snapshot_keeper.lender(),
         history,
         recent: crate::blocks::Recent::new(),

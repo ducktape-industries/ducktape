@@ -198,6 +198,9 @@ impl<E: Context> Daemon<E> {
             applied: self.every.told(wanted),
             queried: self.asked.told(),
             queries: wanted.and_then(|wanted| self.asked.told_by_kind(wanted)),
+            routes: wanted
+                .filter(|wanted| wanted.lists.contains(&List::Routes))
+                .map(|_| self.spending.told()),
             memory: held(view.source().most_held()),
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
@@ -357,8 +360,9 @@ fn lists_in(names: &str) -> std::result::Result<BTreeSet<List>, String> {
         "questions" => Ok(List::Questions),
         "tables" => Ok(List::Tables),
         "queries" => Ok(List::Queries),
+        "routes" => Ok(List::Routes),
         _ => Err(format!(
-            "counted={names}: the lists are frames, runs, questions, tables and queries, with commas between"
+            "counted={names}: the lists are frames, runs, questions, tables, queries and routes, with commas between"
         )),
     };
     names.split(',').map(list).collect()
@@ -743,6 +747,8 @@ mod tests {
         assert_eq!(read("counted=tables"), asked(None, tables));
         let queries = wanted(&[List::Queries], None);
         assert_eq!(read("counted=queries"), asked(None, queries));
+        let routes = wanted(&[List::Routes], None);
+        assert_eq!(read("counted=routes"), asked(None, routes));
         for all in [
             "since=42&program=pond/chat&counted=runs,frames",
             "since=42&program=pond%2Fchat&counted=runs%2Cframes",

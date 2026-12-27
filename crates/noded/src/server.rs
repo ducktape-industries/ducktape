@@ -35,6 +35,7 @@ use crate::changes::{self, Fanout, Newest, Published, Subscription, Watched, Wri
 use crate::ctx::{Ctx, Stopped};
 use crate::readers::{Pass, Read as Reading};
 use crate::snapshot::Parts;
+use crate::spending::Spending;
 use crate::standing::{Watching, shared};
 use crate::turns::Asker;
 use crate::view::View;
@@ -66,6 +67,7 @@ impl Rpc {
             None => node_home::cpus::usable()?,
         };
         let threads = cpus.len();
+        let spending = daemon.spending.clone();
         let listed = node_home::CpuList::of(cpus.clone());
         tracing::info!(target: "ducktape::http", event = "rpc_cores", rpc = threads, cpus = %listed, pinned, "the rpc runtime runs beside the block threads");
         let cpus = Arc::new(cpus);
@@ -73,6 +75,7 @@ impl Rpc {
             .worker_threads(threads)
             .thread_name("rpc")
             .on_thread_start(move || yielding(&cpus))
+            .on_thread_park(move || spending.parks())
             .enable_all()
             .build()?;
         let paced = daemon.clone();
@@ -216,7 +219,7 @@ enum Heard {
 }
 
 fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
-    let http = daemon.http.clone();
+    let (http, spending) = (daemon.http.clone(), daemon.spending.clone());
     let web = daemon.web.clone();
     let following = Following(daemon.clone());
     let routes = api(&daemon)
@@ -230,7 +233,8 @@ fn router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
         ))
         .with_state(daemon);
     let routes = web.served(routes).layer(node_home::cors());
-    called(session::sessioned(outward(routes, http), following))
+    let routes = outward(routes, http, spending.clone());
+    called(session::sessioned(routes, following, spending))
 }
 
 /// Every door's router, with what its connections hold counted.
@@ -238,8 +242,11 @@ pub(crate) fn called(routes: Router) -> Router {
     routes.layer(axum::middleware::from_fn(connections::http::carried))
 }
 
-fn outward(routes: Router, http: HttpLog) -> Router {
-    coding::coded(routes).layer(axum::middleware::from_fn_with_state(http, traffic::counted))
+fn outward(routes: Router, http: HttpLog, spending: Arc<Spending>) -> Router {
+    let made = routes.layer(axum::middleware::from_fn(crate::spending::made));
+    let spent = axum::middleware::from_fn_with_state(spending, crate::spending::counted);
+    let counted = axum::middleware::from_fn_with_state(http, traffic::counted);
+    coding::coded(made).layer(spent).layer(counted)
 }
 
 fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
@@ -382,7 +389,7 @@ fn uploads<E: Context>() -> Router<Arc<Daemon<E>>> {
 }
 
 pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
-    let http = daemon.http.clone();
+    let (http, spending) = (daemon.http.clone(), daemon.spending.clone());
     let following = Following(daemon.clone());
     let routes = api(&daemon)
         .fallback(unrouted)
@@ -391,7 +398,8 @@ pub(crate) fn halo_lane_router<E: Context>(daemon: Arc<Daemon<E>>) -> Router {
             timed::<E>,
         ))
         .with_state(daemon);
-    called(session::sessioned(outward(routes, http), following))
+    let routes = outward(routes, http, spending.clone());
+    called(session::sessioned(routes, following, spending))
 }
 
 struct Following<E: Context>(Arc<Daemon<E>>);

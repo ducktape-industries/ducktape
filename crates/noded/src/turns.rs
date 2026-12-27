@@ -281,7 +281,7 @@ impl Asker {
         let (party, _) = self.turns.stands(&signer);
         let known = matches!(party, Party::Account(_) | Party::Node(_));
         if known && checked_at_once(scheme) {
-            return Ok(check().map(|checked| (checked, own)));
+            return Ok(check().map(|checked| (checked, own.proved())));
         }
         let turns = self.turns.clone();
         let proven = self.offload_as(&Party::Unmet, move || {
@@ -289,7 +289,7 @@ impl Asker {
             turns.read(&signer);
             Ok(checked)
         });
-        Ok(proven.await?.map(|checked| (checked, own)))
+        Ok(proven.await?.map(|checked| (checked, own.proved())))
     }
 
     /// The next ask of `body` bytes over the same connection.
@@ -337,7 +337,12 @@ impl Asker {
 
     /// The same ask from `key`, which something else than a signature proved.
     pub(crate) fn of(&self, key: Vec<u8>) -> Asker {
-        self.signed_by(self.turns.signer(key))
+        self.signed_by(self.turns.signer(key)).proved()
+    }
+
+    fn proved(self) -> Asker {
+        crate::spending::proved(|| self.by());
+        self
     }
 
     fn signed_by(&self, signer: Arc<Signer>) -> Asker {
@@ -418,12 +423,12 @@ async fn in_turn<T: Send + 'static>(
     turn: Turn,
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T> {
-    let working = tokio::spawn(async move {
+    let working = crate::spending::onward(async move {
         let done = work.await;
         drop(turn);
         done
     });
-    working
+    tokio::spawn(working)
         .await
         .map_err(|error| Error::Offloaded(error.to_string()))
 }

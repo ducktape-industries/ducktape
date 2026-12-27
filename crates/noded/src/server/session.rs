@@ -14,6 +14,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::extract::ws::Message;
 use axum::http::{HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{MethodRouter, get};
 use connections::http::{Caller, Upgrade};
@@ -27,6 +28,7 @@ use tower::ServiceExt as _;
 
 use super::{Reply, closing};
 use crate::changes::{Newest, Writing};
+use crate::spending::Spending;
 use crate::standing::{Over, Shared};
 use crate::wire::{
     Follow, Head, OUTCOMES_HEADER, READ_HEADER, SESSION_MESSAGE_BYTES, SessionAsk, SessionAsked,
@@ -87,8 +89,13 @@ fn why(over: Over) -> String {
 
 const AT_ONCE: usize = 200;
 
-pub(crate) fn sessioned(routes: Router, following: impl Followed) -> Router {
-    let session = session(routes.clone(), following);
+pub(crate) fn sessioned(
+    routes: Router,
+    following: impl Followed,
+    spending: Arc<Spending>,
+) -> Router {
+    let counted = from_fn_with_state(spending, crate::spending::counted);
+    let session = session(routes.clone(), following).layer(counted);
     routes.route(route::SESSION, session)
 }
 

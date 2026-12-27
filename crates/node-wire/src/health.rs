@@ -28,6 +28,8 @@ pub struct Health {
     pub queried: Vec<Queried>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queries: Option<Vec<Answered>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<Served>>,
     /// The most memory one run of each program held since then, most first.
     #[serde(default)]
     pub memory: Vec<Held>,
@@ -360,6 +362,21 @@ pub enum Way {
     Rerun,
     /// Run again so, and answered what it had last answered: nobody needed it.
     Same,
+}
+
+/// What answering one route took, by the kind of whoever asked it: how many answers, a websocket one of
+/// them, their bytes as the route made them and as they left, and the processor time of it all, on however
+/// many threads, `coding_cpu_us` of it to compress them. The row without a route is what the threads that
+/// answer did for no ask.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Served {
+    pub route: Option<String>,
+    pub by: By,
+    pub answers: u64,
+    pub bytes: u64,
+    pub sent_bytes: u64,
+    pub cpu_us: u64,
+    pub coding_cpu_us: u64,
 }
 
 /// One program's queries that a client asked for one answer: how many, how many ran out of fuel, and

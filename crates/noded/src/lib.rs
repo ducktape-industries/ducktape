@@ -53,6 +53,7 @@ mod showing;
 mod snapshot;
 mod source;
 mod speaks;
+mod spending;
 mod standing;
 mod storage;
 #[cfg(feature = "testkit")]
@@ -342,6 +343,7 @@ pub struct Daemon<E: Context> {
     crosspond: crosspond::Closes<std::sync::Arc<crate::view::View<E>>>,
     settling: Arc<settling::Settling>,
     http: server::HttpLog,
+    spending: Arc<spending::Spending>,
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
     asking: census::Asking,
     worked: tokio::sync::mpsc::UnboundedSender<work::Block>,
@@ -584,7 +586,7 @@ impl<E: Context> Daemon<E> {
 pub(crate) async fn offload<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(work)
+    tokio::task::spawn_blocking(spending::aside(work))
         .await
         .map_err(|error| Error::Offloaded(error.to_string()))
 }
