@@ -1,14 +1,27 @@
 # device-code
 
-The code of 8 letters a new device shows and a device already on the account takes, and the exchange
-those letters open. git-remote-duck and the app link it on both sides, so the two never differ in a
-byte. It sends nothing: a request and its answers are ops of the program in the `identity` role,
-whose README says who may answer and what ends a request.
+The code of 8 letters a new device shows and a device already on the account takes, the exchange
+those letters open, and the join itself from both sides. The join is ops and queries of the program
+in the `identity` role, whose guide spells them out for anyone who sends them by hand. This crate is
+one client of them, which `ducktape`, git-remote-duck and the app link, so no two differ in a byte or
+in what they do next.
 
-| Side | What it does |
-| --- | --- |
-| The new device | `Asker::new` draws the secret, `hello` goes into its request, `code` is what it shows once the request stands somewhere, `open` reads each answer |
-| The other device | `Code::typed` reads what a person types, `Code::place` says where to look, `answer` seals a `Consent` for the device that shows the code |
+It speaks to no node itself. Each caller implements `Network`, which is identity as that caller asks
+it: `identity-client` by the interface its live code carries, the app by identity's contract crate.
+
+| Side | What it does | What it sends identity |
+| --- | --- | --- |
+| The new device | `Landed::ask` asks to join and `Landed::found` shows the code once the request stands where the code leads | `ask_to_join`, `asking` |
+| | `Joining::next` waits for an answer the code opens and puts the key on the account that signed it | `asking`, `asking_answers`, `of_key`, and the caller's `add_key` |
+| | `Network::stop_asking`, unless the request ended in a join: from `Landed` on, whoever asked takes it back | `stop_asking` |
+| The other device | `Request::find` reads a typed code and finds the key that asks, whose `fingerprint` both sides show | `asking` |
+| | `Request::approve` signs the consent and seals it for the device that shows the code | `generation`, `answer_asking` |
+| | `Request::let_in` waits until the key is on the account | `asking`, `of_key` |
+
+A code typed wrong opens nothing, and only the new device can tell: it says so (`Unjoined::Unopened`)
+and goes on waiting, while the other side waits for a join that the right code brings.
+
+Under these, `Asker`, `Code` and `answer` are the letters and the exchange alone.
 
 ## The code
 

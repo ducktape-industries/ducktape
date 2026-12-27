@@ -299,9 +299,15 @@ holds. A closed network still answers whoever comes to join it with what that ta
 
 git signs a push with a key of its own, and a clone too while the network answers its
 own accounts alone. The first of them from a computer makes the key, prints a code and
-waits while you type the code in the app ("Add a device…" in
-the account menu) and approve the key there. Without the app you push as an agent
-you manage, which takes the key from a terminal too:
+waits while you type the code on a device of your account and approve the key there:
+"Add a device…" in the app's account menu takes it, and so does a terminal whose
+wallet is on the account:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" device add "<the code it shows>"
+```
+
+A bot pushes as an agent you manage, by a key you put on the agent:
 
 ```sh
 git duck login --agent "$NUMBER" "$URL"

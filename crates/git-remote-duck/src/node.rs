@@ -11,10 +11,11 @@ use abi::chain::{Layer, Preconfirm, Tip};
 use abi::{BlobId, Outcome, Refusal, reason};
 use borsh_json::Interface;
 use chain_frame::frame::{Frame, Signing as _};
+use futures::StreamExt as _;
 use futures::stream::BoxStream;
-use futures::{Stream, StreamExt as _};
+use identity_client::{Identity, Live, Tool};
 use keyscheme::Signer;
-use node_client::wire::{Head, Served};
+use node_client::wire::Served;
 use node_client::{Client, Keepalive, Upload};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -92,18 +93,27 @@ impl Node {
         &self.network
     }
 
-    pub fn identity(&self) -> &str {
-        &self.identity
+    /// identity as this node's key speaks to it.
+    pub async fn identity(&self) -> Result<Identity, Failure> {
+        let live = Live {
+            network: self.network.clone(),
+            program: self.identity.clone(),
+            interface: self.interface(&self.identity).await?,
+        };
+        let tool = Tool {
+            name: CLIENT,
+            words: |error| crate::with_causes(error),
+        };
+        Ok(Identity::of(
+            self.client.clone(),
+            self.key.clone(),
+            tool,
+            live,
+        ))
     }
 
     pub fn forge(&self) -> Option<&str> {
         self.forge.as_deref()
-    }
-
-    pub async fn heads(
-        &self,
-    ) -> node_client::Result<impl Stream<Item = node_client::Result<Head>> + Unpin + use<>> {
-        self.client.heads().await
     }
 
     pub fn key(&self) -> Vec<u8> {
@@ -158,7 +168,7 @@ impl Node {
             .map_err(|error| Failure::Host(format!("program {program}'s reply: {error}")))
     }
 
-    pub async fn encoded(&self, program: &str, op: &impl Serialize) -> Result<Vec<u8>, Failure> {
+    async fn encoded(&self, program: &str, op: &impl Serialize) -> Result<Vec<u8>, Failure> {
         let interface = self.interface(program).await?;
         interface.encode_op(&spoken(op)?).map_err(unknown)
     }

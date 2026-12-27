@@ -2198,11 +2198,14 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "chacha20poly1305 0.10.1",
+ "futures",
  "hex",
  "rand 0.8.6",
  "rand_chacha 0.3.1",
  "sha2 0.10.9",
  "spake2",
+ "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]
@@ -2972,6 +2975,7 @@ dependencies = [
  "futures",
  "gitcore",
  "hex",
+ "identity-client",
  "keyscheme",
  "keystore",
  "node-client",
@@ -3564,6 +3568,25 @@ name = "id-arena"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
+
+[[package]]
+name = "identity-client"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "borsh",
+ "borsh-json",
+ "chain-frame",
+ "device-code",
+ "futures",
+ "hex",
+ "keyscheme",
+ "node-client",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "idna"
@@ -4309,6 +4332,7 @@ dependencies = [
  "clap",
  "commonware-cryptography",
  "commonware-runtime",
+ "device-code",
  "dialoguer",
  "ducktape-home",
  "fixture-wasm",
@@ -4316,6 +4340,7 @@ dependencies = [
  "halo-node",
  "hex",
  "host",
+ "identity-client",
  "keyscheme",
  "keystore",
  "node",

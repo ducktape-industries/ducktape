@@ -51,7 +51,7 @@ impl Scope {
 #[derive(Subcommand)]
 enum Verb {
     #[command(
-        about = "record NODE_URL as its chain's node, then put this machine's git key on your account, as the first push does by itself: type the code it shows in the app"
+        about = "record NODE_URL as its chain's node, then put this machine's git key on your account, as the first push does by itself: type the code it shows on a device of your account"
     )]
     Login {
         node_url: String,
@@ -167,7 +167,7 @@ async fn login(
     }
     let node = Node::of(&chain, keys::open_or_make(&chain, scheme)?).await?;
     let fingerprint = device_code::fingerprint(&node.key());
-    if let Some(account) = link::account_of(&node, node.key()).await? {
+    if let Some(account) = link::account_of(&node).await? {
         println!("this machine's git key ({fingerprint}) is on account {account} already");
         return Ok(());
     }
@@ -224,7 +224,7 @@ async fn status() -> Result<(), String> {
         let account = match (reached, key) {
             (Ok(_), Ok(Some(key))) => {
                 let node = Node::of(&chain, key).await?;
-                match link::account_of(&node, node.key()).await? {
+                match link::account_of(&node).await? {
                     Some(account) => format!("{account}"),
                     None => "none yet: the next push asks to join yours".into(),
                 }
@@ -248,14 +248,9 @@ async fn logout(chain: &str, scope: &Scope, remove: bool) -> Result<(), String> 
     if let Some(key) = &key {
         match Node::of(&chain, key.clone()).await {
             Ok(node) => {
-                account = link::account_of(&node, node.key()).await?;
+                account = link::account_of(&node).await?;
                 if remove && let Some(number) = account {
-                    let removal = link::remove_key(number, &node.key());
-                    node.land(node.identity(), &removal)
-                        .await
-                        .map_err(|failure| {
-                            format!("identity kept the key on account {number}: {failure}")
-                        })?;
+                    link::take_off(&node, number).await?;
                     println!("took this machine's git key off account {number}");
                     account = None;
                 }

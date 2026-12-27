@@ -14,7 +14,7 @@ chain-frame = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
 ducktape-home = { workspace = true }
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true }
 tempfile = { workspace = true }
 borsh-json = { workspace = true }
 clap = { workspace = true, features = ["env"] }
@@ -22,6 +22,7 @@ commonware-cryptography = { workspace = true }
 device-code = { workspace = true }
 flate2 = "1"
 futures = { workspace = true }
+identity-client = { workspace = true }
 rand = "0.8"
 program-client = { workspace = true }
 reqwest = { workspace = true }

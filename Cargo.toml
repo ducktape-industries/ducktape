@@ -43,8 +43,10 @@
 #                        node.toml, logs and page
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
 #                        lookup mesh, the chain's stores in the home
-#   crates/device-code/ — the code a new device joins an account by, and the
-#                        exchange its letters open
+#   crates/device-code/ — the code a new device joins an account by, the
+#                        exchange its letters open, and both sides of the join
+#   crates/identity-client/ — identity as one key speaks to it from a command,
+#                        and that key let onto an account from a terminal
 #   crates/sandbox/    — a run's command confined to its folders and ports, by
 #                        Landlock and seccomp on Linux or Seatbelt on macOS
 #   bin/node           — the `ducktape` binary: the node and its CLI
@@ -83,6 +85,7 @@ members = [
     "crates/device-code",
     "crates/ducklink",
     "crates/gitcore",
+    "crates/identity-client",
     "crates/program-client",
     "crates/networking/connections",
     "crates/networking/halo",
@@ -248,8 +251,9 @@ disk = { path = "crates/disk" }
 # objects and wire, and a running node's program asked through its live interface.
 borsh-json = { path = "crates/borsh-json" }
 ducklink = { path = "crates/ducklink" }
-# the 8 letters a new device joins an account by, for git-remote-duck and the app.
+# the 8 letters a new device joins an account by, for the commands and the app.
 device-code = { path = "crates/device-code" }
+identity-client = { path = "crates/identity-client" }
 gitcore = { path = "crates/gitcore" }
 program-client = { path = "crates/program-client" }
 

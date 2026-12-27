@@ -291,6 +291,11 @@
        37,
        "StopAsking",
        "Op__StopAsking"
+      ],
+      [
+       38,
+       "AnswerAsking",
+       "Op__AnswerAsking"
       ]
      ]
     }
@@ -313,6 +318,29 @@
        [
         "consent",
         "Consent"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op__AnswerAsking",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "request",
+        "u64"
+       ],
+       [
+        "hello",
+        "Vec<u8>"
+       ],
+       [
+        "sealed",
+        "Vec<u8>"
        ]
       ]
      }

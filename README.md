@@ -1699,9 +1699,10 @@ node is named once in git's config, `duck.<label>-<salt>.node`, which goes befor
 A `git push` signs with the computer's own git key for the network. A clone or a fetch
 reads under a key made for that one command, and under the git key where the network
 answers its own accounts alone. The first command that needs the git key makes it,
-shows a code in the terminal and waits while its person types the code in the app on a
-device of their account ("Add a device…", as for any device) and approves the key
-there; then it goes on. Where no terminal shows the code, it fails at once and says so.
+shows a code in the terminal and waits while its person types the code on a device of
+their account and approves the key there, as for any device ("Add a device…" in the
+app, `ducktape device add` in a terminal); then it goes on. Where no terminal shows the
+code, it fails at once and says so.
 `git duck login` does the same by hand, and puts a bot's key on an agent.
 
 A command a workspace runs (`DUCKTAPE_WORKSPACE` below) pushes otherwise: it works for
@@ -3555,6 +3556,8 @@ ducktape changes ducktape-industries/files  # follow a program's confirmed write
 ducktape query ducktape-industries/files '"head"'  # a signed read-only call, written and answered as JSON
 ducktape query ping --raw request.bin   # the same with borsh bytes, from a file or stdin
 ducktape account Ada --access 'duck://#…'  # the active key an account of this network, by the invite in the text `ducktape access` printed, which it uses up; prints its number. An open network takes one without --access
+ducktape device join                    # the active key onto an account you have: shows a code of 8 letters, waits until you type it on a device of that account and prints the account's number
+ducktape device add KQ4M-9XPT           # the device that shows this code, in a terminal or an app, onto the active key's account: says which key asks and signs once you agree; --fingerprint "1A2B 3C4D" agrees to that key alone, without asking
 ducktape wallet consent --account 18    # the active key's consent to a key joining account 18, as AddKey's JSON
 ducktape wallet consent --node-key --account 75  # identity.key's consent to joining account 75, as AddKey's JSON
 ducktape mcp                            # the Model Context Protocol on stdio for any MCP client: network_schema, network_query, network_call, files_read, files_write, signed by the active key, which must act as an agent account

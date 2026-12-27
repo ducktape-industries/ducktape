@@ -1,6 +1,7 @@
 #[macro_use]
 extern crate node_home;
 
+mod device;
 mod json;
 #[cfg(unix)]
 mod lifetime;
@@ -359,6 +360,12 @@ enum Verb {
         #[arg(long, value_name = "TEXT", value_parser = access_text)]
         access: Option<Pass>,
     },
+    #[command(
+        subcommand,
+        about = "put a device on an account you have, by a code of 8 letters that the device shows and \
+                 any device of the account takes"
+    )]
+    Device(device::DeviceVerb),
     #[command(about = "take back an invite this node signed and nobody has enrolled with")]
     WithdrawInvite {
         #[arg(value_name = "HEX", value_parser = decode_invite, help = "the invite as `invite` printed it")]
@@ -1915,6 +1922,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             println!("{}", landed["returned"]);
             Ok(())
         }
+        Verb::Device(verb) => device::talk(workspace, client, verb).await,
         Verb::WithdrawInvite { invite } => {
             let identity = workspace.identity().sentence()?;
             let withdraw = withdrawal(&invite, identity.public_key().as_ref())?;

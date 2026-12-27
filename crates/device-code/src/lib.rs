@@ -1,6 +1,11 @@
 // The code a new device shows and a device already on the account takes: 3 letters for the place its
 // request stands at on the network, and 5 that only the two devices ever hold. The 5 are the password
-// of a SPAKE2 exchange, so nothing that crosses the network lets anyone test a guess at them.
+// of a SPAKE2 exchange, so nothing that crosses the network lets anyone test a guess at them. `Joining`
+// and `Request` are the two sides of the join itself, over whatever the caller's `Network` speaks.
+
+mod approving;
+mod joining;
+mod network;
 
 use std::fmt;
 
@@ -12,6 +17,10 @@ use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::SeedableRng as _;
 use sha2::{Digest as _, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+pub use approving::Request;
+pub use joining::{Joining, Landed, Next};
+pub use network::{Asked, Asking, Fault, Holder, Network, Standing, Unjoined, takes_codes};
 
 const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -209,6 +218,9 @@ fn value_of(typed: char) -> Option<u8> {
         }
     }
 }
+
+#[cfg(test)]
+mod join_tests;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,23 @@
+[package]
+name = "identity-client"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The program in the identity role as one key speaks to it by its live interface, and that key let onto an account from a terminal."
+
+[dependencies]
+abi = { workspace = true }
+borsh-json = { workspace = true }
+chain-frame = { workspace = true }
+device-code = { workspace = true }
+futures = { workspace = true }
+hex = "0.4"
+keyscheme = { workspace = true }
+node-client = { workspace = true }
+rand = "0.8"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+borsh = { workspace = true }

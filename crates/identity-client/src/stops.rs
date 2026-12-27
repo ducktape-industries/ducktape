@@ -1,6 +1,6 @@
-// The signals that stop this program: Ctrl-C, its terminal closed, and git ending it. Once one is listened for, it no
-// longer ends the program by itself, so whoever made these answers to them until the program ends. git passes on what
-// the terminal already sent here, so a second one is no second asking.
+// The signals that stop a command: Ctrl-C, its terminal closed, and whatever started it ending it. Once one is
+// listened for, it no longer ends the program by itself, so whoever made these answers to them until the program ends.
+// git passes on to its helper what the terminal already sent there, so a second one is no second asking.
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
 

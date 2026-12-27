@@ -182,6 +182,23 @@ ducktape --workspace "$ROOT/account" --node "$URL" account "<their name>" --acce
 
 `wallet new` prints the key's 24 recovery words once, the only way back to the account if the folder or its password is lost. `account` prints the account's number, by which others write to it and list it.
 
+### Put another device on your account
+
+An account may be on as many computers and phones as its person has. The new device shows a code of 8 letters, and a device already on the account takes it. Each side may be the app or a terminal, whichever that device has. In a terminal on a new computer, with a wallet of its own and `URL` a node of the network that it reaches:
+
+```sh
+ducktape --workspace "$ROOT/account" wallet new me
+ducktape --workspace "$ROOT/account" --node "$URL" device join
+```
+
+On a computer whose wallet is on the account, or in the app with "Add a device…" in the account menu:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" device add "<the code it shows>"
+```
+
+It says which key asks before it signs, and the new device shows the same key under its code: agree only if the two are the same. The new device then prints the account's number. It acts as you from then on, until a key that was on the account before it takes its key off.
+
 ## What a computer needs to run builds and agents
 
 A node on any of the platforms above keeps the network. Running builds and an agent's confined work on it also needs:

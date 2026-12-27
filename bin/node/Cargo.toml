@@ -15,11 +15,13 @@ borsh-json = { workspace = true }
 clap = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
+device-code = { workspace = true }
 dialoguer = { version = "0.12", default-features = false, features = ["password"] }
 ducktape-home = { workspace = true }
 futures = { workspace = true }
 hex = "0.4"
 host = { workspace = true }
+identity-client = { workspace = true }
 keyscheme = { workspace = true }
 keystore = { workspace = true }
 node = { workspace = true }
