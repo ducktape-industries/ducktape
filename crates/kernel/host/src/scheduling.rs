@@ -1,5 +1,7 @@
 //! Scheduled runs: at the end of each block the host runs every entry the scheduler role holds due
 //! at that height, as the program that scheduled it, and hands the scheduler each run's receipt.
+use std::time::Instant;
+
 use abi::kernel::scheduler::{Ask, Read, Reply};
 use abi::kernel::scheduler::{Entry, EntryId};
 use abi::role;
@@ -11,6 +13,8 @@ use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use state::Overlay;
 
+use crate::limits::Meter;
+use crate::snapshot::Source;
 use crate::{Host, NETWORK, Result, STREAK_LOG_EVERY, corrupt, namespace, rejected, unit};
 
 /// How far the kernel has run what was scheduled: every entry due below `height`, and at it the
@@ -33,7 +37,7 @@ pub(crate) struct Ran {
     pub(crate) slowest: Option<crate::Scheduled>,
 }
 
-impl<E> Host<E>
+impl<E> Source<'_, E>
 where
     E: Context + Spawner,
 {
@@ -88,7 +92,7 @@ where
         ran: &mut Ran,
     ) -> Result<()> {
         let left_at = self
-            .store
+            .committed
             .view(Vec::new())
             .get(NETWORK, namespace::SCHEDULED)?;
         let mut at: Reached = match &left_at {
@@ -113,7 +117,7 @@ where
                 };
                 continue;
             };
-            if !self.meter.room() {
+            if !self.meter.is_none_or(Meter::room) {
                 overlay.set(NETWORK, namespace::SCHEDULED.to_vec(), abi::encode(&at));
                 return Ok(());
             }
@@ -125,26 +129,6 @@ where
             overlay.delete(NETWORK, namespace::SCHEDULED.to_vec());
         }
         Ok(())
-    }
-
-    pub(crate) fn log_scheduler(&mut self, height: u64, refusals: Vec<Refusal>) {
-        let Some(first) = refusals.first() else {
-            self.scheduler_streak = 0;
-            return;
-        };
-        self.scheduler_streak += 1;
-        let blocks = self.scheduler_streak;
-        let due = blocks == 1 || blocks.is_multiple_of(STREAK_LOG_EVERY);
-        if due {
-            tracing::warn!(
-                target: "ducktape::scheduler",
-                event = "scheduler_refused",
-                height,
-                refusals = refusals.len(),
-                blocks,
-                reason = %first.reason,
-            );
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -172,7 +156,7 @@ where
         if ran_already {
             return Ok(());
         }
-        let began = self.store.clock().current();
+        let began = Instant::now();
         let receipt = self.run_entry(&entry, height, time, overlay, stage).await?;
         tracing::debug!(
             target: "ducktape::scheduler",
@@ -191,7 +175,7 @@ where
         let refused = self
             .tell_scheduler(scheduler, op, height, time, overlay, stage)
             .await?;
-        let tells_less = refused.is_some() && self.protocol.schedule.runs(height, Version::Told);
+        let tells_less = refused.is_some() && self.schedule.runs(height, Version::Told);
         if tells_less {
             let op = Ask::Ran {
                 entry: entry.id,
@@ -201,12 +185,7 @@ where
                 .await?;
         }
         ran.refusals.extend(refused);
-        let spent = self
-            .store
-            .clock()
-            .current()
-            .duration_since(began)
-            .unwrap_or_default();
+        let spent = began.elapsed();
         if ran
             .slowest
             .as_ref()
@@ -231,7 +210,6 @@ where
     ) -> Result<Receipt> {
         let asked = abi::kernel::identity::Read::OfProgram(entry.scheduler.clone());
         let sender = match self
-            .source()
             .account(asked, height, time, overlay, stage, &mut self.allowance())
             .await?
         {
@@ -240,15 +218,10 @@ where
         };
         let cause = Cause::Scheduled { entry: entry.id };
         let target = self.loaded.current(&entry.target, height).to_owned();
-        let env = self
-            .source()
-            .env(&target, &entry.scheduler, sender, cause, height, time);
+        let env = self.env(&target, &entry.scheduler, sender, cause, height, time);
         let checkpoint = overlay.checkpoint();
         let call = ProgramCall::Execute(entry.payload.clone());
-        let receipt = self
-            .source()
-            .run(&target, call, env, overlay, stage)
-            .await?;
+        let receipt = self.run(&target, call, env, overlay, stage).await?;
         if let Outcome::Rejected(_) = receipt.outcome {
             overlay.restore(checkpoint);
         }
@@ -265,7 +238,7 @@ where
         stage: &mut Stage,
     ) -> Result<Option<Refusal>> {
         let env = Env {
-            network: self.network.clone(),
+            network: self.network.to_vec(),
             height,
             time,
             me: scheduler.to_owned(),
@@ -276,10 +249,7 @@ where
         };
         let kernel = self.world(height, time).kernel();
         let call = unit::kernel_ask(abi::kernel::Ask::Scheduler(op), kernel);
-        let told = self
-            .source()
-            .run(scheduler, call, env, overlay, stage)
-            .await?;
+        let told = self.run(scheduler, call, env, overlay, stage).await?;
         match told.outcome {
             Outcome::Applied { .. } => Ok(None),
             Outcome::Rejected(refusal) => Ok(Some(refusal)),
@@ -356,6 +326,31 @@ where
                 )
             })
         }))
+    }
+}
+
+impl<E> Host<E>
+where
+    E: Context + Spawner,
+{
+    pub(crate) fn log_scheduler(&mut self, height: u64, refusals: Vec<Refusal>) {
+        let Some(first) = refusals.first() else {
+            self.scheduler_streak = 0;
+            return;
+        };
+        self.scheduler_streak += 1;
+        let blocks = self.scheduler_streak;
+        let due = blocks == 1 || blocks.is_multiple_of(STREAK_LOG_EVERY);
+        if due {
+            tracing::warn!(
+                target: "ducktape::scheduler",
+                event = "scheduler_refused",
+                height,
+                refusals = refusals.len(),
+                blocks,
+                reason = %first.reason,
+            );
+        }
     }
 }
 

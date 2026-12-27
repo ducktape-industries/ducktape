@@ -371,19 +371,19 @@ fn a_program_admitted_over_a_left_commitment_starts_empty() {
 }
 
 #[test]
-fn an_overlay_counts_every_write_and_a_restore_takes_none_back() {
+fn an_overlay_says_whose_rows_moved_since_and_an_undone_write_moves_them_too() {
     let mut overlay = Overlay::default();
-    let start = overlay.mark();
+    let start = overlay.writes_and_undos();
     overlay.set(APP, b"k".to_vec(), b"v".to_vec());
-    assert!(overlay.written_since(APP, start));
-    assert!(!overlay.written_since("other", start));
+    assert!(overlay.written_or_undone_since(APP, start));
+    assert!(!overlay.written_or_undone_since("other", start));
     let checkpoint = overlay.checkpoint();
-    let before = overlay.mark();
     overlay.set("other", b"k".to_vec(), b"v".to_vec());
     overlay.delete(APP, b"k".to_vec());
+    let written = overlay.writes_and_undos();
+    assert!(!overlay.written_or_undone_since("other", written));
     overlay.restore(checkpoint);
     assert_eq!(overlay.get("other", b"k"), None);
-    assert!(overlay.written_since("other", before));
-    assert!(overlay.written_since(APP, before));
-    assert_eq!(overlay.mark(), before + 2);
+    assert!(overlay.written_or_undone_since("other", written));
+    assert!(overlay.written_or_undone_since(APP, written));
 }

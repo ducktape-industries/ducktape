@@ -22,6 +22,7 @@ use commonware_storage::Context;
 use runtime::{Code, Fault, Ran, Recipe, Runtime, Side, Suspended, price};
 use state::{Committed, Overlay, Reads, View};
 
+use crate::answers::{self, Answers, Question};
 use crate::clock::{Clock, Entered, Owner, Wait};
 use crate::limits::{Allowance, Limits};
 use crate::namespace::Body;
@@ -746,6 +747,7 @@ where
     pub height: u64,
     pub time: u64,
     pub recorder: Option<&'a Recorder>,
+    pub(crate) answers: Option<&'a Answers>,
     pub brings: Option<&'a dyn Brings>,
     pub runs: Runs,
     pub clock: Option<&'a Clock>,
@@ -1432,6 +1434,48 @@ where
 }
 
 async fn read<'a, E>(
+    world: World<'a, E>,
+    layers: Vec<&'a Overlay>,
+    stage: &'a Stage,
+    stack: Vec<ProgramId>,
+    env: Env,
+    call: ProgramCall,
+    fuel: &mut Option<u64>,
+) -> Result<std::result::Result<Vec<u8>, Refusal>>
+where
+    E: Context + Spawner,
+{
+    let (answers, overlay) = match (world.answers, world.runs, layers.as_slice()) {
+        (Some(answers), Runs::Chain, [overlay]) => (answers, *overlay),
+        _ => return read_anew(world, layers, stage, stack, env, call, fuel).await,
+    };
+    let question = Question::new(&stack, &env, &call);
+    if let Some(answer) = answers.again(&question, overlay, fuel) {
+        world.note(|reads| reads.union(answer.reads.clone()));
+        return Ok(answer.reply.clone());
+    }
+    let (before, writes_and_undos) = (*fuel, overlay.writes_and_undos());
+    let recorder = Recorder::default();
+    let recorded = World {
+        recorder: Some(&recorder),
+        ..world
+    };
+    let reply = read_anew(recorded, layers, stage, stack, env, call, fuel).await?;
+    let reads = recorder.into_reads();
+    world.note(|noted| noted.union(reads.clone()));
+    if let Some(price) = answers::Price::of(before, *fuel) {
+        let answer = answers::Answer {
+            reply: reply.clone(),
+            reads,
+            price,
+            writes_and_undos,
+        };
+        answers.keep(question, answer);
+    }
+    Ok(reply)
+}
+
+async fn read_anew<'a, E>(
     world: World<'a, E>,
     layers: Vec<&'a Overlay>,
     stage: &'a Stage,

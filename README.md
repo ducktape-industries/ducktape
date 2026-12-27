@@ -408,6 +408,13 @@ contract crate in the programs repository (`crates/system/<name>/contract`, `cra
 abi keeps only what the kernel and the carrier send it (`abi::kernel`, `abi::carrier`), and the walk
 through them is programs `docs/roles.md`.
 
+While one block runs, the host works out a question once (`answers.rs` in the host crate). What the
+kernel or a program asks of a program is kept with the programs whose rows the answer read, and is
+given again until a row of one of them is written or a write of one is undone. Whoever is given it
+pays the fuel it burned the first time, or nothing where the network sets no limits and counts no
+fuel, so a frame's receipt, its fuel and the block's root are the ones that asking anew would give.
+An answer out of a blob is not kept.
+
 Egress delivery can answer whole, deliver events individually, or deliver batches of
 ready events. Both streaming modes use the same node-side SSE transport; the egress
 program owns callback encoding and ordered delivery.

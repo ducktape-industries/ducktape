@@ -17,8 +17,8 @@ type Kept = Option<Bytes>;
 pub struct Overlay {
     programs: OrdMap<ProgramId, OrdMap<Bytes, Kept>>,
     undo: Vector<Undo>,
-    writes: u64,
-    written: OrdMap<ProgramId, u64>,
+    writes_and_undos: u64,
+    last_written_or_undone: OrdMap<ProgramId, u64>,
 }
 
 #[derive(Clone)]
@@ -75,16 +75,23 @@ impl Overlay {
             key,
             before,
         });
-        self.writes += 1;
-        self.written.insert(program.to_owned(), self.writes);
+        self.note_write_or_undo(program);
     }
 
-    pub fn mark(&self) -> u64 {
-        self.writes
+    fn note_write_or_undo(&mut self, program: &str) {
+        self.writes_and_undos += 1;
+        self.last_written_or_undone
+            .insert(program.to_owned(), self.writes_and_undos);
     }
 
-    pub fn written_since(&self, program: &str, mark: u64) -> bool {
-        self.written.get(program).is_some_and(|at| *at > mark)
+    pub fn writes_and_undos(&self) -> u64 {
+        self.writes_and_undos
+    }
+
+    pub fn written_or_undone_since(&self, program: &str, writes_and_undos: u64) -> bool {
+        self.last_written_or_undone
+            .get(program)
+            .is_some_and(|at| *at > writes_and_undos)
     }
 
     pub fn checkpoint(&self) -> Checkpoint {
@@ -103,6 +110,7 @@ impl Overlay {
                 Some(slot) => writes.insert(undo.key, slot),
                 None => writes.remove(&undo.key),
             };
+            self.note_write_or_undo(&undo.program);
         }
     }
 

@@ -16,6 +16,7 @@ use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use state::{Committed, Overlay, Pinned, Reads, Totals, View};
 
+use crate::answers::Answers;
 use crate::clock::{Clock, Entered, Owner};
 use crate::limits::{Limits, Meter};
 use crate::reads::{ReadSet, Recorder};
@@ -53,6 +54,7 @@ where
     pub(crate) kernel_from: u64,
     pub(crate) schedule: crate::protocol::Schedule,
     pub(crate) recorder: Option<&'a Recorder>,
+    pub(crate) answers: Option<&'a Answers>,
     pub(crate) brings: Option<&'a dyn Brings>,
 }
 
@@ -469,6 +471,13 @@ where
             .ok_or(Error::BlobUnavailable(*id))
     }
 
+    pub(crate) fn keeping(self, answers: &'a Answers) -> Source<'a, E> {
+        Source {
+            answers: Some(answers),
+            ..self
+        }
+    }
+
     pub(crate) fn entered(&self, owner: Owner) -> Option<Entered<'a>> {
         self.clock.map(|clock| clock.enter(owner))
     }
@@ -485,6 +494,7 @@ where
             height,
             time,
             recorder: self.recorder,
+            answers: self.answers,
             brings: self.brings,
             runs: Runs::Chain,
             clock: self.clock,
@@ -794,6 +804,7 @@ where
             preconfirmed: Some(&self.preconfirmed),
             schedule: self.schedule,
             recorder: None,
+            answers: None,
             brings: None,
             layout_from: self.layout_from,
             reads_from: self.reads_from,
@@ -816,8 +827,10 @@ where
         let before = self.preconfirmed.clone();
         let mut preconfirmed = std::mem::take(&mut self.preconfirmed);
         let working = Arc::make_mut(&mut preconfirmed);
+        let answers = Answers::default();
         let predicted = self
             .source()
+            .keeping(&answers)
             .predict(submissions, height, time, working)
             .await;
         self.preconfirmed = match predicted {

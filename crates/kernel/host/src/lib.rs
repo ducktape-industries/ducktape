@@ -1,4 +1,5 @@
 mod answering;
+mod answers;
 mod as_one;
 mod clock;
 mod crypto;
@@ -45,6 +46,7 @@ use state::{
     valid_program_id,
 };
 
+use crate::answers::Answers;
 use crate::clock::Clock;
 use crate::limits::{Allowance, Meter};
 use crate::parked::Waiter;
@@ -622,17 +624,17 @@ struct Asked {
     code: Option<BlobId>,
     reply: std::result::Result<Option<AccountNumber>, Refusal>,
     reads: ReadSet,
-    mark: u64,
+    writes_and_undos: u64,
 }
 
 impl Asked {
     fn holds(&self, code: Option<BlobId>, overlay: &Overlay) -> bool {
         let same_code = self.code == code;
-        let unwritten = self
+        let unmoved = self
             .reads
             .programs()
-            .all(|program| !overlay.written_since(program, self.mark));
-        same_code && unwritten
+            .all(|program| !overlay.written_or_undone_since(program, self.writes_and_undos));
+        same_code && unmoved
     }
 }
 
@@ -1337,6 +1339,7 @@ where
             roles: &self.roles,
             preconfirmed: None,
             recorder: self.reading.as_ref(),
+            answers: None,
             brings: self.brings.as_deref(),
             schedule: self.protocol.schedule,
             layout_from: self.layout_from,
@@ -1676,6 +1679,7 @@ where
         let mut records = Vec::new();
         let mut slowest: Option<Slowest> = None;
         let mut accounts = Accounts::default();
+        let answers = Answers::default();
         for (place, submission) in block.submissions.into_iter().enumerate() {
             if !self.meter.room() {
                 unbegun.push(place);
@@ -1687,6 +1691,7 @@ where
             let target = submission.target.clone();
             let submitted = self
                 .source()
+                .keeping(&answers)
                 .submit(
                     submission,
                     block.height,
@@ -1708,6 +1713,7 @@ where
                         applied: matches!(receipt.outcome, Outcome::Applied { .. }),
                     };
                     self.source()
+                        .keeping(&answers)
                         .tell(&mut hooks, &record, block.time, &mut overlay, &mut stage)
                         .await?;
                     self.meter.spend(hook_fuel);
@@ -1731,6 +1737,7 @@ where
         }
         let framed = self.store.clock().current();
         self.source()
+            .keeping(&answers)
             .tell_batched(
                 &mut hooks,
                 &records,
@@ -1744,16 +1751,20 @@ where
         self.log_hooks(block.height, hooks);
         self.meter.open_step();
         let ran = self
+            .source()
+            .keeping(&answers)
             .run_scheduled(block.height, block.time, &mut overlay, &mut stage)
             .await?;
         let ran_at = self.store.clock().current();
         self.log_scheduler(block.height, ran.refusals);
         self.meter.open_step();
         self.source()
+            .keeping(&answers)
             .expire_reads(block.height, block.time, &mut overlay, &mut stage)
             .await?;
         self.meter.open_step();
         self.source()
+            .keeping(&answers)
             .settle(0, block.height, block.time, &mut overlay, &mut stage)
             .await?;
         let expired = self.store.clock().current();
@@ -2237,7 +2248,7 @@ where
         {
             return Ok(known.reply.clone());
         }
-        let mark = overlay.mark();
+        let writes_and_undos = overlay.writes_and_undos();
         let recorder = Recorder::default();
         let world = World {
             recorder: Some(&recorder),
@@ -2251,7 +2262,7 @@ where
             code,
             reply: reply.clone(),
             reads: recorder.into_reads(),
-            mark,
+            writes_and_undos,
         };
         accounts.0.insert(key, known);
         Ok(reply)
@@ -4500,7 +4511,7 @@ mod tests {
             code,
             reply: Ok(Some(5)),
             reads,
-            mark: overlay.mark(),
+            writes_and_undos: overlay.writes_and_undos(),
         };
         overlay.set("probe", b"k2".to_vec(), b"v".to_vec());
         assert!(asked.holds(code, &overlay));

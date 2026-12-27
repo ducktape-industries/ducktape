@@ -128,6 +128,7 @@ where
     fn world_under<'w>(&'w self, roles: &'w Roles, height: u64, time: u64) -> World<'w, E> {
         World {
             roles,
+            answers: None,
             ..self.world(height, time)
         }
     }
