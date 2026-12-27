@@ -119,6 +119,7 @@ pub mod route {
     pub const SYNC: &str = "/v1/sync";
     pub const SYNC_HOLD: &str = "/v1/sync/hold";
     pub const SNAPSHOT: &str = "/v1/snapshot";
+    pub const SNAPSHOT_LOGS: &str = "/v1/snapshot?logs";
     pub const NETWORK: &str = "/v1/network";
     pub const HALO_SELF: &str = "/v1/halo/self";
     pub const HALO_DOOR: &str = "/v1/halo/door";

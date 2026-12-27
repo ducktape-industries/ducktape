@@ -13,15 +13,16 @@ use commonware_runtime::{Runner as _, Supervisor as _, tokio};
 use futures::{Stream, StreamExt as _};
 use host::Tip;
 use state::{Commitment, Storage, Store, Touched, Writes, commitment_name};
-use statesync::{Anchor, Head, Manifest};
+use statesync::{Anchor, Head, Manifest, Place as _};
 
 use super::keeper::Event;
-use super::place::{discarded, moved};
+use super::place::{Placing, discarded, moved};
 use super::{
-    ANCHOR, DIR, Keeper, Lender, MANIFEST, RUNTIME, Reflink, Refused, Snapshots, fetched, resumed,
-    served,
+    ANCHOR, DIR, Keeper, Lender, MANIFEST, Parts, RUNTIME, Reflink, Refused, Snapshots, fetched,
+    resumed, served,
 };
 use crate::turns::tests::stranger;
+use crate::wire::route;
 use crate::wire::snapshot::{Ask, Part, Resume};
 
 const STORE: &str = "s";
@@ -488,11 +489,14 @@ fn a_node_seated_as_a_validator_notes_nothing_and_copies_anew_once_it_follows_ag
 }
 
 const FILES: [(&str, &[u8]); 4] = [
-    ("a-log/0000", b"the first section of a's log"),
-    ("a-log/0001", b"a's second"),
-    ("a-meta/0", b""),
     (
-        "b-log/0000",
+        "commitment-a-log_data/0000",
+        b"the first section of a's log",
+    ),
+    ("commitment-a-log_data/0001", b"a's second"),
+    ("commitment-a-merkle-meta/0", b""),
+    (
+        "commitment-b-log_data/0000",
         b"b's only section, a little longer than the others",
     ),
 ];
@@ -536,6 +540,14 @@ fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     files
 }
 
+fn logs(mut files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    files.retain(|file, _| {
+        let partition = file.split('/').next().unwrap();
+        state::copy_of(partition).is_some()
+    });
+    files
+}
+
 fn framed(bytes: &[u8]) -> Vec<u8> {
     let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
     framed.extend_from_slice(bytes);
@@ -543,8 +555,12 @@ fn framed(bytes: &[u8]) -> Vec<u8> {
 }
 
 async fn answered(lender: &Lender, ask: Ask) -> Vec<u8> {
+    answered_with(lender, ask, Parts::Logs).await
+}
+
+async fn answered_with(lender: &Lender, ask: Ask, parts: Parts) -> Vec<u8> {
     let held = lender.lent().await.unwrap();
-    let mut answer = Box::pin(served(held, ask, stranger()).await.unwrap());
+    let mut answer = Box::pin(served(held, ask, parts, stranger()).await.unwrap());
     let mut bytes = Vec::new();
     while let Some(piece) = answer.next().await {
         bytes.extend_from_slice(&piece.unwrap());
@@ -638,7 +654,11 @@ fn a_stalled_download_reads_its_snapshot_whole_however_many_newer_ones_land_and_
         let whole = tree(&rig.files(15));
         let manifest = rig.head().manifest();
         let held = rig.lender().lent().await.unwrap();
-        let mut stalled = Box::pin(served(held, Ask::default(), stranger()).await.unwrap());
+        let mut stalled = Box::pin(
+            served(held, Ask::default(), Parts::Logs, stranger())
+                .await
+                .unwrap(),
+        );
         let mut read = Vec::new();
         for _ in 0..3 {
             read.push(stalled.next().await.unwrap().unwrap());
@@ -652,7 +672,7 @@ fn a_stalled_download_reads_its_snapshot_whole_however_many_newer_ones_land_and_
         let rest = stalled.map(|piece| piece.map_err(crate::Error::from));
         let answer = futures::stream::iter(read.into_iter().map(Ok)).chain(rest);
         assert_eq!(fetched(answer, &into).await.unwrap().manifest(), manifest);
-        assert_eq!(tree(&into.join(RUNTIME)), whole);
+        assert_eq!(tree(&into.join(RUNTIME)), logs(whole));
         rig.settled();
         assert_eq!(rig.kept(), ["39"], "its snapshot goes once its answer ends");
         rig.closed(47).await;
@@ -702,7 +722,60 @@ fn a_download_resumed_after_a_newer_snapshot_took_over_holds_the_newer_one_alone
         let rest = answered(&lender, Ask { resume }).await;
         let read = fetched(pieces(&rest, rest.len()), &into).await.unwrap();
         assert_eq!(read, rig.head());
-        assert_eq!(tree(&into.join(RUNTIME)), tree(&rig.files(23)));
+        assert_eq!(tree(&into.join(RUNTIME)), logs(tree(&rig.files(23))));
+    });
+}
+
+fn sent(mut answer: &[u8]) -> BTreeMap<String, u64> {
+    let mut frame = || {
+        let len = u32::from_le_bytes(*answer.first_chunk().unwrap()) as usize;
+        let (frame, after) = answer[4..].split_at(len);
+        answer = after;
+        let part = (len > 0).then(|| abi::decode::<Part>(frame));
+        if let Some(Ok(part)) = &part {
+            answer = &answer[(part.len - part.from) as usize..];
+        }
+        part
+    };
+    frame();
+    std::iter::from_fn(frame)
+        .map(|part| part.unwrap())
+        .map(|part| (part.path, part.len))
+        .collect()
+}
+
+#[test]
+fn a_join_and_its_source_agree_on_the_logs_whichever_of_them_is_the_older_build() {
+    on_a_node(|context, dir| async move {
+        let mut rig = Rig::open(context, &dir, copied).await;
+        rig.closed(7).await;
+        rig.closed(15).await;
+        let (lender, held) = (rig.lender(), tree(&rig.files(15)));
+        let lens = |files: &BTreeMap<String, Vec<u8>>| {
+            let len = |(file, bytes): (&String, &Vec<u8>)| (file.clone(), bytes.len() as u64);
+            files.iter().map(len).collect::<BTreeMap<_, _>>()
+        };
+        let (older, asks) = route::SNAPSHOT_LOGS.split_once('?').unwrap();
+        assert_eq!(older, route::SNAPSHOT);
+        let to_an_older = answered_with(&lender, Ask::default(), Parts::asked(None)).await;
+        assert_eq!(sent(&to_an_older), lens(&held));
+        let logs = logs(held);
+        for asks in [asks, &format!("{asks}&a_later_word")] {
+            let to_this = answered_with(&lender, Ask::default(), Parts::asked(Some(asks))).await;
+            assert_eq!(sent(&to_this), lens(&logs), "asked {asks}");
+        }
+
+        let from_an_older = to_an_older;
+        for cut in [from_an_older.len() / 3, from_an_older.len() * 2 / 3] {
+            let into = dir.join(format!("into-{cut}"));
+            let short = fetched(pieces(&from_an_older[..cut], 7), &into).await;
+            assert!(short.is_err());
+            let resume = resumed(&into).await.unwrap();
+            let rest = answered_with(&lender, Ask { resume }, Parts::Every).await;
+            let head = fetched(pieces(&rest, 1 << 12), &into).await.unwrap();
+            assert_eq!(head, rig.head());
+            assert_eq!(tree(&into.join(RUNTIME)), logs, "cut at {cut}");
+        }
     });
 }
 
@@ -780,43 +853,55 @@ fn file_at(path: PathBuf, bytes: &[u8]) {
 }
 
 #[test]
-fn a_placed_snapshot_replaces_the_stores_commitments_in_the_runtime_and_a_discard_removes_them() {
+fn a_placed_snapshot_lays_the_logs_its_head_names_in_place_of_the_store_and_a_discard_removes_them()
+{
     let temp = tempfile::tempdir().unwrap();
     let staging = temp.path().join("joining");
     let runtime = temp.path().join("runtime");
     let downloaded = staging.join(RUNTIME);
+    let file = |program: &str, kind: &str| format!("{}{kind}/0", prefix(program));
+    let copy = |program: &str, kind: &str| {
+        let partition = format!("{}{kind}", prefix(program));
+        format!("{}/0", state::copy_of(&partition).unwrap())
+    };
+    file_at(downloaded.join(file("a", "log_data")), b"the snapshot's");
+    file_at(downloaded.join(file("a", "merkle-meta")), b"its start");
     file_at(
-        downloaded.join(format!("{}log", prefix("a"))).join("0000"),
-        b"the snapshot's",
+        downloaded.join(file("unnamed", "log_data")),
+        b"no program's",
     );
-    file_at(downloaded.join("unnamed-log").join("0000"), b"no program's");
     file_at(staging.join(MANIFEST), b"manifest");
-    file_at(
-        runtime.join(format!("{}log", prefix("a"))).join("0001"),
-        b"an earlier join's",
-    );
-    file_at(
-        runtime
-            .join(format!("{}merkle-meta", prefix("b")))
-            .join("0"),
-        b"an earlier join's",
-    );
-    file_at(runtime.join("elsewhere").join("0"), b"the node's");
+    file_at(runtime.join(file("a", "log_data")), b"an earlier join's");
+    file_at(runtime.join(file("b", "merkle-meta")), b"an earlier join's");
+    file_at(runtime.join("elsewhere/0"), b"the node's");
 
-    moved(&staging, &runtime, STORE).unwrap();
+    moved(&staging, &runtime, STORE, vec!["a".to_owned()]).unwrap();
     assert!(!staging.exists(), "the download stays after its move");
     let placed = BTreeMap::from([
-        (
-            format!("{}log/0000", prefix("a")),
-            b"the snapshot's".to_vec(),
-        ),
+        (copy("a", "log_data"), b"the snapshot's".to_vec()),
+        (copy("a", "merkle-meta"), b"its start".to_vec()),
         ("elsewhere/0".to_owned(), b"the node's".to_vec()),
     ]);
     assert_eq!(tree(&runtime), placed);
 
+    file_at(runtime.join(file("a", "log_data")), b"half taken in");
     file_at(staging.join(MANIFEST), b"a later download");
     discarded(&staging, &runtime, Some(STORE)).unwrap();
     assert!(!staging.exists(), "the download stays after a discard");
+    let left = BTreeMap::from([("elsewhere/0".to_owned(), b"the node's".to_vec())]);
+    assert_eq!(tree(&runtime), left);
+}
+
+#[::tokio::test(crate = "::tokio")]
+async fn a_join_begins_with_none_of_the_copies_one_cut_off_left() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("runtime");
+    let copy = state::copy_of(&format!("{}log_data", prefix("a"))).unwrap();
+    file_at(runtime.join(copy).join("0"), b"a cut join's");
+    file_at(runtime.join("elsewhere/0"), b"the node's");
+    let unreachable = crate::Client::new("http://127.0.0.1:1");
+    let mut placing = Placing::new(unreachable, temp.path(), runtime.clone());
+    placing.place(STORE).await.unwrap_err();
     let left = BTreeMap::from([("elsewhere/0".to_owned(), b"the node's".to_vec())]);
     assert_eq!(tree(&runtime), left);
 }

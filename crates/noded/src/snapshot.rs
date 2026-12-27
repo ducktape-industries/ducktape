@@ -21,13 +21,13 @@ mod stream;
 use keeper::{Cut, Event, Told, cloned, files_of, forgotten, removed};
 pub(crate) use keeper::{Held, Keeper, Lender};
 pub(crate) use place::Placing;
-pub(crate) use stream::{fetched, resumed, served};
+pub(crate) use stream::{Parts, fetched, resumed, served};
 
 pub async fn fetch(client: &crate::Client, into: &Path) -> crate::Result<Head> {
     use futures::StreamExt as _;
     let resume = resumed(into).await?;
     let ask = crate::wire::snapshot::Ask { resume };
-    let route = crate::wire::route::SNAPSHOT;
+    let route = crate::wire::route::SNAPSHOT_LOGS;
     let response = client.opened(route, abi::encode(&ask)).await?;
     let answer = response
         .bytes_stream()

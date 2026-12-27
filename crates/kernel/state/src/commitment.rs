@@ -405,8 +405,11 @@ impl Default for Tuning {
     }
 }
 
+const COMMITMENT: &str = "commitment-";
+const COPY: &str = "copied-";
+
 pub fn partition_prefix(name: &str) -> String {
-    format!("commitment-{name}-")
+    format!("{COMMITMENT}{name}-")
 }
 
 const PARTITIONS: [&str; 8] = [
@@ -420,6 +423,32 @@ const PARTITIONS: [&str; 8] = [
     "merkle-meta",
 ];
 
+const COPIED: [&str; 5] = [
+    "log_data",
+    "log_offsets",
+    "log_offsets-blobs",
+    "log_offsets-metadata",
+    "merkle-meta",
+];
+
+pub(crate) fn copy_prefix(name: &str) -> String {
+    format!("{COPY}{name}-")
+}
+
+pub fn copy_of(partition: &str) -> Option<String> {
+    let held = partition.strip_prefix(COMMITMENT)?;
+    let is_taken_in = COPIED.iter().any(|kind| held.ends_with(kind));
+    is_taken_in.then(|| format!("{COPY}{held}"))
+}
+
+pub(crate) async fn remove_copy(context: &impl Partitioned, name: &str) -> Result<()> {
+    let prefix = copy_prefix(name);
+    for partition in COPIED {
+        removed(context, &format!("{prefix}{partition}")).await?;
+    }
+    Ok(())
+}
+
 async fn removed(context: &impl Partitioned, partition: &str) -> Result<()> {
     match context.remove(partition, None).await {
         Ok(()) | Err(commonware_runtime::Error::PartitionMissing(_)) => Ok(()),
@@ -428,8 +457,11 @@ async fn removed(context: &impl Partitioned, partition: &str) -> Result<()> {
 }
 
 pub(crate) fn config(name: &str) -> engine::Config {
+    config_under(&partition_prefix(name))
+}
+
+pub(crate) fn config_under(prefix: &str) -> engine::Config {
     let tuning = Tuning::default();
-    let prefix = partition_prefix(name);
     let page_cache = CacheRef::new(tuning.page_size, tuning.page_cache_pages);
     engine::Config {
         nodes: full::Config {

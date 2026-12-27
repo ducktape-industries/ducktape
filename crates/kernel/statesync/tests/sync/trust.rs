@@ -3,6 +3,7 @@
 use abi::Root;
 use light::Accepted;
 
+use super::placed::snapshot_of;
 use super::*;
 
 async fn joining(
@@ -206,7 +207,7 @@ fn a_join_whose_trust_is_past_its_snapshot_syncs_what_changed_since_before_it_ad
     deterministic::Runner::default().start(|context| async move {
         let mut network = found(&context).await;
         network.advance_to(1).await;
-        let snapshot = snapshot_of(&context, &network, "joiner", None).await;
+        let snapshot = snapshot_of(&context, &network).await;
         let discards = snapshot.discards.clone();
         let dir = fixture_wasm::home();
         let joined = join_with(

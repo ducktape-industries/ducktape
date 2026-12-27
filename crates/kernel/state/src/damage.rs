@@ -14,6 +14,7 @@ pub fn damage(error: &Error) -> Damage {
         }
         Error::Commitment(error) => log_damage(error),
         Error::Unopened { source, .. } => log_damage(source),
+        Error::Copied { source, .. } => damage(source),
         Error::Sync(_)
         | Error::Lost(_)
         | Error::Unindexed

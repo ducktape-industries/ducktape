@@ -34,6 +34,7 @@ use crate::catalog::online::Framed;
 use crate::changes::{self, Fanout, Newest, Published, Subscription, Watched, Writing};
 use crate::ctx::{Ctx, Stopped};
 use crate::readers::{Pass, Read as Reading};
+use crate::snapshot::Parts;
 use crate::standing::{Watching, shared};
 use crate::turns::Asker;
 use crate::view::View;
@@ -1991,7 +1992,7 @@ fn keys_asked(query: Option<&str>) -> bool {
     asked(query, "keys")
 }
 
-fn asked(query: Option<&str>, word: &str) -> bool {
+pub(crate) fn asked(query: Option<&str>, word: &str) -> bool {
     query.is_some_and(|query| query.split('&').any(|asked| asked == word))
 }
 
@@ -2607,7 +2608,11 @@ fn length_framed(bytes: &[u8]) -> Vec<u8> {
     framed
 }
 
-async fn snapshot<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
+async fn snapshot<E: Context>(
+    ctx: Ctx<E>,
+    RawQuery(query): RawQuery,
+    Capped(body): Capped,
+) -> Response {
     let ask: crate::wire::snapshot::Ask = match abi::decode(&body) {
         Ok(ask) => ask,
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
@@ -2616,7 +2621,8 @@ async fn snapshot<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Response {
         let none = Refusal::new(reason::NOT_FOUND, "this node keeps no snapshot");
         return Reply::<()>::Refused(none).into_response();
     };
-    match crate::snapshot::served(held, ask, ctx.asker().clone()).await {
+    let parts = Parts::asked(query.as_deref());
+    match crate::snapshot::served(held, ask, parts, ctx.asker().clone()).await {
         Ok(answer) => coding::as_it_is((StatusCode::OK, Body::from_stream(answer))),
         Err(error) => failed::<()>(error).into_response(),
     }

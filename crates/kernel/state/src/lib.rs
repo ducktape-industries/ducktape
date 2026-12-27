@@ -1,5 +1,6 @@
 mod behind;
 mod commitment;
+mod copied;
 mod damage;
 mod keys;
 mod overlay;
@@ -21,12 +22,13 @@ use behind::Witness;
 pub use behind::{Behind, Reached, cut_back};
 pub use commitment::{
     Commitment, Family, Files, Index, Location, Log, OpProof, Reopened, RowAt, Rows, Serving,
-    Steps, Touched, Tuning, digest, partition_prefix,
+    Steps, Touched, Tuning, copy_of, digest, partition_prefix,
 };
+pub use copied::taken_in;
 pub use damage::damage;
 use keys::Keys;
 pub use overlay::{Checkpoint, Entry, Overlay, Slot};
-pub use place::{commitments, discard, unreadable};
+pub use place::{commitments, copies, discard, unreadable};
 pub use receiving::Receiving;
 pub use state_proof::Op;
 pub use storage::{RESERVED_PREFIX, Reads, Storage, Totals, reserved, valid_program_id};
@@ -50,6 +52,12 @@ pub enum Error {
         program: ProgramId,
         #[source]
         source: commonware_runtime::Error,
+    },
+    #[error("the copy of {program}: {source}")]
+    Copied {
+        program: ProgramId,
+        #[source]
+        source: Box<Error>,
     },
     #[error("state is corrupt: {0}")]
     Corrupt(String),
@@ -211,7 +219,7 @@ where
             .open_commitments(programs.into_iter().collect(), fresh)
             .await?;
         store.index_commitments().await?;
-        Box::pin(store.reconcile()).await?;
+        store.reconcile().await?;
         store.whole()?;
         Ok(store)
     }
@@ -410,7 +418,7 @@ where
             let behind = committed.is_none_or(|committed| committed < height);
             if behind {
                 let writes = self.storage.written(program, keys)?;
-                commitment.apply(height, &writes).await?;
+                Box::pin(commitment.apply(height, &writes)).await?;
             }
         }
         Ok(())

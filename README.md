@@ -688,7 +688,7 @@ touched since the snapshot before it. The keeper, a thread of its own off the
 block CPUs, lays those clones over that snapshot, takes out the files the epoch
 removed and the partitions of programs that are gone, and writes its
 `manifest`, a borsh `statesync::Manifest`: the tip and each program's sync
-target, the root and op range its copy opens at. Beside it, `anchor` holds the
+target, the root and op range its operations give. Beside it, `anchor` holds the
 borsh `statesync::Anchor` that finalized that tip, captured by the writer.
 The snapshot appears whole by a rename, and the node serves it from then on,
 in place of the one it was laid over. A download reads a snapshot that does not
@@ -717,13 +717,20 @@ that finalized the tip, kept beside the manifest), then each file under the
 snapshot's `runtime/` in
 the order of its path, as a length-framed `wire::snapshot::Part` (its path, its
 length and where its bytes start) followed by those bytes, then an empty
-frame. A download holds the snapshot it reads until its answer ends, however
+frame. With `?logs` the files are those a joining node takes in: each program's
+log, where each operation lies in it, and where the tree over it begins (the
+partitions `state::copy_of` answers a name for), without the tree, which a joiner
+makes itself. `logs` may stand among other words (`?logs&…`), and one a node does
+not know changes nothing. A node built before `?logs` sends every file to that ask too, so a
+download writes the ones it takes in whatever else it is sent, and a joiner that
+asks as earlier builds do is sent them all.
+A download holds the snapshot it reads until its answer ends, however
 many newer snapshots land meanwhile, so a slow download reads the snapshot it
 started whole; the snapshot goes once no answer reads it and a newer one serves.
 An `Ask` whose `resume` names the snapshot's height,
 the last file a broken-off download holds and that file's length is answered from
 there; one naming another height gets the newest snapshot whole.
-`noded::fetch_snapshot` writes a snapshot into a directory (its `manifest` and
+`noded::fetch_snapshot` asks so and writes what it takes into a directory (`manifest` and
 `runtime/`), resumes from whatever that directory holds and answers the head. Nothing fsyncs a
 snapshot, so a node that restarts serves its newest one only if its manifest
 decodes and names that height and its anchor decodes (`snapshot_unserved`
@@ -1270,13 +1277,19 @@ commitment at once, then follows each one's log into the store a step at a time
 (`state_indexed` for each program with its keys and how long it took, then
 `state_adopted`). It asks its
 source for a snapshot first: it downloads it into `joining/` in its workspace
-(a cut download resumes), moves each program's commitment files into its
-runtime storage, opens each and compares the root and op range it opens at
-with the target the snapshot's head names. A commitment that opens anywhere
-else refuses the whole snapshot before anything is adopted (a copy short of
-its newest log section opens cleanly at an older root): the join logs
+(a cut download resumes) and moves each program's log into its runtime storage
+as a copy, under `copied-` in place of `commitment-`. Then it takes every copy in
+at once (`copy_taken_in` for each program, with its operations and how long it
+took): it reads the copy's operations through into a log of its own, removes the
+copy, hashes every operation of that log into a tree of its own, and compares the
+root and op range they give with the target the snapshot's head names. Of the
+source's word it goes by nothing else: the nodes that stand for what lies before
+the log are part of that root. A commitment that gives anything else refuses the
+whole snapshot before anything is adopted: the join logs
 `join_snapshot_refused`, removes what it moved and syncs the state by proof, as
-it does from a source that keeps no snapshot. A snapshot sits at an epoch's
+it does from a source that keeps no snapshot. A join cut off while it takes copies
+in starts over, and the next begins by removing what is left of them.
+A snapshot sits at an epoch's
 last block, so a node that adopted one still has the blocks after it to apply, or
 what they changed to take (below).
 Before it adopts anything the join reads its source's protocol record, the

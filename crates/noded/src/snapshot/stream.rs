@@ -1,6 +1,6 @@
 // A kept snapshot as one answer: its head (its manifest with its tip's anchor), then each file under
-// its runtime in path order as a header and its bytes, then an empty frame. A download writes the
-// same tree and resumes from the last file it holds, at that file's length.
+// its runtime in path order as a header and its bytes, then an empty frame. A download writes those a
+// join takes in, whatever else it is sent, and resumes from the last one it holds, at that file's length.
 
 use std::cmp::Ordering;
 use std::io;
@@ -22,6 +22,23 @@ use crate::{Error, Result};
 
 const END: [u8; 4] = 0u32.to_le_bytes();
 
+/// Which of its files a snapshot's answer holds.
+#[derive(Clone, Copy)]
+pub(crate) enum Parts {
+    Every,
+    /// Those a join takes in: each log, and no tree over one.
+    Logs,
+}
+
+impl Parts {
+    pub(crate) fn asked(query: Option<&str>) -> Parts {
+        match crate::server::asked(query, "logs") {
+            true => Parts::Logs,
+            false => Parts::Every,
+        }
+    }
+}
+
 struct Listed {
     name: String,
     path: PathBuf,
@@ -31,12 +48,16 @@ struct Listed {
 pub(crate) async fn served(
     held: Held,
     ask: Ask,
+    parts: Parts,
     asker: Asker,
 ) -> Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static> {
     let kept = &held.kept;
     let head = Bytes::from(framed(&abi::encode(&kept.head)));
     let runtime = kept.dir.join(RUNTIME);
-    let listed = asker.offload(move || walked(&runtime)).await??;
+    let mut listed = asker.offload(move || walked(&runtime)).await??;
+    if let Parts::Logs = parts {
+        listed.retain(|file| is_taken_in(&file.name));
+    }
     let parts = futures::stream::iter(sent(listed, &ask, kept.height)).flat_map(part);
     let pieces = futures::stream::once(ready(Ok(head)))
         .chain(parts)
@@ -57,6 +78,11 @@ struct Answer {
 async fn next_piece(mut answer: Answer) -> Option<(io::Result<Bytes>, Answer)> {
     let piece = answer.pieces.next().await?;
     Some((piece, answer))
+}
+
+fn is_taken_in(path: &str) -> bool {
+    let partition = path.split('/').next();
+    partition.and_then(state::copy_of).is_some()
 }
 
 fn sent(listed: Vec<Listed>, ask: &Ask, height: u64) -> Vec<(Listed, u64)> {
@@ -224,7 +250,7 @@ pub(crate) async fn fetched(
     };
     let fetched = fetch.read(&mut answer).await;
     if let Some(writing) = &mut fetch.writing {
-        let _ = writing.file.flush().await;
+        let _ = writing.flush().await;
     }
     fetched
 }
@@ -236,9 +262,27 @@ struct Fetch {
     writing: Option<Writing>,
 }
 
+/// The bytes of one part still to come, with no file where the join takes no part of its kind.
 struct Writing {
-    file: tokio::fs::File,
+    file: Option<tokio::fs::File>,
     left: u64,
+}
+
+impl Writing {
+    async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.left -= bytes.len() as u64;
+        match &mut self.file {
+            Some(file) => file.write_all(bytes).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        match &mut self.file {
+            Some(file) => file.flush().await,
+            None => Ok(()),
+        }
+    }
 }
 
 impl Fetch {
@@ -262,7 +306,7 @@ impl Fetch {
         loop {
             if let Some(writing) = &mut self.writing {
                 if writing.left == 0 {
-                    writing.file.flush().await?;
+                    writing.flush().await?;
                     self.writing = None;
                     continue;
                 }
@@ -272,8 +316,7 @@ impl Fetch {
                 let take = usize::try_from(writing.left)
                     .map_or(self.held.len(), |left| left.min(self.held.len()));
                 let bytes = self.held.split_to(take);
-                writing.file.write_all(&bytes).await?;
-                writing.left -= take as u64;
+                writing.write(&bytes).await?;
                 continue;
             }
             let Some(frame) = frame(&mut self.held)? else {
@@ -309,7 +352,11 @@ impl Fetch {
                 part.path, part.from, part.len
             )));
         }
+        let left = part.len - part.from;
         let path = inside(&self.into.join(RUNTIME), &part.path)?;
+        if !is_taken_in(&part.path) {
+            return Ok(Writing { file: None, left });
+        }
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -331,8 +378,8 @@ impl Fetch {
             }
         };
         Ok(Writing {
-            file,
-            left: part.len - part.from,
+            file: Some(file),
+            left,
         })
     }
 }

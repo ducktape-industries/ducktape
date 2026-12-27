@@ -179,6 +179,7 @@ pub trait Install: Send {
     fn install(&mut self, id: BlobId, framed: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
 }
 
+/// Lays a source's snapshot where [state::taken_in] takes it in from.
 pub trait Place: Send {
     type Error: Fault;
 
@@ -720,16 +721,16 @@ async fn placed<E: Context, X: Exchange, P: Place>(
         };
         return refused(&mut place, unanchored).await;
     }
-    let commitments = match opened(context, name, &head.targets).await {
+    let commitments = match state::taken_in(context, name, &head.targets).await {
         Ok(commitments) => commitments,
-        Err(unmatched) => return refused(&mut place, unmatched).await,
+        Err(error) => return refused(&mut place, untaken(error)).await,
     };
     tracing::info!(
         target: "ducktape::sync",
         event = "join_snapshot_opened",
         height = head.tip.height,
         programs = commitments.len(),
-        "every commitment of the source's snapshot opens at the target its head names; the join adopts them"
+        "the join wrote every program's operations from the source's snapshot into a log of its own, and each gives the target the snapshot's head names; it adopts them"
     );
     Ok(Some((head, commitments)))
 }
@@ -754,38 +755,21 @@ async fn refused<P: Place, T>(place: &mut P, unmatched: Unmatched) -> Result<Opt
     Ok(None)
 }
 
-async fn opened<E: Context>(
-    context: &E,
-    name: &str,
-    targets: &BTreeMap<ProgramId, SyncTarget>,
-) -> std::result::Result<BTreeMap<ProgramId, Commitment<E>>, Unmatched> {
-    let mut commitments = BTreeMap::new();
-    for (program, target) in targets {
-        let unopened = |error: state::Error| Unmatched {
-            reason: "snapshot_unopened",
-            sentence: format!("{program}: {error}"),
-        };
-        let commitment = Commitment::open(
-            context
-                .child("snapshot")
-                .with_attribute("program", program.as_str()),
-            &commitment_name(name, program),
-        )
-        .await
-        .map_err(unopened)?;
-        let opened_at = commitment.target().map_err(unopened)?;
-        let at_the_heads_target = opened_at == *target;
-        if !at_the_heads_target {
-            return Err(Unmatched {
-                reason: "snapshot_target",
-                sentence: format!(
-                    "{program} opens at {opened_at:?}, and the snapshot's head names {target:?}"
-                ),
-            });
+fn untaken(error: state::Error) -> Unmatched {
+    let ends_elsewhere = match &error {
+        state::Error::Copied { source, .. } => {
+            matches!(**source, state::Error::RootMismatch { .. })
         }
-        commitments.insert(program.clone(), commitment);
+        _ => false,
+    };
+    let reason = match ends_elsewhere {
+        true => "snapshot_target",
+        false => "snapshot_unopened",
+    };
+    Unmatched {
+        reason,
+        sentence: error.to_string(),
     }
-    Ok(commitments)
 }
 
 async fn adopted_head<E: Context, X: Exchange>(

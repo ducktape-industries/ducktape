@@ -7,23 +7,30 @@ use std::path::{Path, PathBuf};
 
 use commonware_runtime::Storage;
 
-use crate::commitment::partition_prefix;
+use crate::commitment::{copy_prefix, partition_prefix};
 
 pub(crate) fn file(partition: &str, name: &[u8]) -> PathBuf {
     Path::new(partition).join(abi::hex(name))
 }
 
 pub fn commitments(runtime: &Path, name: &str) -> io::Result<Vec<String>> {
+    partitions(runtime, &partition_prefix(&abi::hex(name.as_bytes())))
+}
+
+pub fn copies(runtime: &Path, name: &str) -> io::Result<Vec<String>> {
+    partitions(runtime, &copy_prefix(&abi::hex(name.as_bytes())))
+}
+
+fn partitions(runtime: &Path, of_the_store: &str) -> io::Result<Vec<String>> {
     let entries = match std::fs::read_dir(runtime) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let of_the_store = partition_prefix(&abi::hex(name.as_bytes()));
     let mut held = Vec::new();
     for entry in entries {
         let partition = entry?.file_name().into_string().ok();
-        held.extend(partition.filter(|partition| partition.starts_with(&of_the_store)));
+        held.extend(partition.filter(|partition| partition.starts_with(of_the_store)));
     }
     Ok(held)
 }
@@ -41,7 +48,8 @@ pub async fn discard(
     if let Some(parent) = database.parent() {
         File::open(parent)?.sync_all()?;
     }
-    for partition in commitments(runtime, name)? {
+    let placed = copies(runtime, name)?;
+    for partition in commitments(runtime, name)?.into_iter().chain(placed) {
         let removed = context.remove(&partition, None).await;
         removed.map_err(io::Error::other)?;
     }
