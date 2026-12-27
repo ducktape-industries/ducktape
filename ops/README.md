@@ -102,6 +102,10 @@ each node and halo as (`/v1/core`), into the
 which is all a node reads a pack from, and the download page
 (`https://dl.ducktape.industries/app/index.html`) lists it beside the app's channels.
 
+The `docs` check looks up each screen word that `ducktape.industries/docs` names (landing `docs/labels.py`) in
+the programs and app this release publishes, since a release is when the screens people have change. Nothing
+waits for it. A red one lists the lines of the docs to rewrite, by a change in landing.
+
 Two folders of earlier channels stay up for the nodes built for them, since a node reads the folder its build
 names. `ducktape/nightly/`, the channel that became the stable release (spec page 1796825384), holds its last
 release. `ducktape/development/` held a node built at each landing in `main` until task 2184, and holds one

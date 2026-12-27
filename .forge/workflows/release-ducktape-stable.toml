@@ -87,6 +87,13 @@ COSTS_REPO = "core"
 COSTS_DISPATCH = "stable"
 
 [[jobs]]
+id = "docs"
+inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "app", forge = {repo = "app", rev = "main"}}, {path = "landing", forge = {repo = "landing", rev = "main"}}]
+runs-on = ["after-landing"]
+image = "rust-1.96.1"
+steps = ["python3 \"$WORK/landing/docs/labels.py\" \"$WORK/programs\" \"$WORK/app\""]
+
+[[jobs]]
 id = "source"
 inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "app", forge = {repo = "app", rev = "main"}}]
 runs-on = ["after-landing"]
