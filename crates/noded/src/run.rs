@@ -3544,15 +3544,39 @@ fn vouched<E: Context>(writing: &Writing<E>, block: &Block) -> Result<()> {
     let Some((_, settled)) = carried else {
         return Ok(());
     };
-    let held = writing.node.host().root()?.0;
+    let host = writing.node.host();
+    let held = host.root()?.0;
     if held == settled.root {
         return Ok(());
     }
-    Err(Error::Diverged {
-        height: block.height,
-        held: abi::hex(&held),
-        carried: abi::hex(&settled.root),
-    })
+    Err(off_the_network(
+        block.height,
+        host.unmade()?,
+        &held,
+        &settled.root,
+    ))
+}
+
+/// Why the state is another than the network's: a program it runs that this computer cannot, which
+/// a state taken anew would not mend, or else damage.
+fn off_the_network(
+    height: u64,
+    unmade: Option<(abi::ProgramId, abi::BlobId)>,
+    held: &[u8],
+    carried: &[u8],
+) -> Error {
+    match unmade {
+        Some((program, code)) => Error::Unmade {
+            height,
+            program,
+            code: abi::hex(code.digest()),
+        },
+        None => Error::Diverged {
+            height,
+            held: abi::hex(held),
+            carried: abi::hex(carried),
+        },
+    }
 }
 
 async fn finalized_by<E: Context>(writing: &Writing<E>, block: &Block) -> Option<Certificate> {
@@ -4344,6 +4368,20 @@ mod tests {
             assert!(!of_the_state);
             let ended = super::outcome(Some(broke), Ok(7), 7).unwrap_err();
             assert!(matches!(ended, crate::Error::Broke { again: true, .. }));
+        }
+    }
+
+    #[test]
+    fn a_state_off_the_network_for_a_code_this_computer_cannot_compile_is_no_damaged_one() {
+        let code = abi::BlobId::Sha256([7; 32]);
+        for (unmade, damage) in [
+            (Some(("p".to_owned(), code)), Damage::None),
+            (None, Damage::Found),
+        ] {
+            let error = super::off_the_network(40, unmade, &[1], &[2]);
+            assert_eq!(error.state_damage(), damage, "{error}");
+            let ended = super::outcome(Some(super::Ended::of(error)), Ok(7), 7).unwrap_err();
+            assert!(matches!(ended, crate::Error::Broke { again: false, .. }));
         }
     }
 

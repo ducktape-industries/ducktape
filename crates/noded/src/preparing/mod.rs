@@ -260,6 +260,9 @@ impl Desk {
             Some(Past::Stack) => {
                 tracing::warn!(target: TARGET, event = "preparation_hopeless", reason = "past_the_stack", code = named, "a code's functions keep more on the stack than a run is given, so the node does not sign that it prepared it")
             }
+            Some(Past::Compiler) => {
+                tracing::warn!(target: TARGET, event = "preparation_hopeless", reason = "past_the_compiler", code = named, "this computer's compiler makes no module of a code that is valid, so the node does not sign that it prepared it")
+            }
         }
         true
     }

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
 use runtime::heap;
-use runtime::prepare::{Job, TOO_DEEP};
+use runtime::prepare::{Job, TOO_DEEP, UNMADE};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
@@ -24,13 +24,15 @@ pub(super) enum Ended {
     Cut,
 }
 
-/// What a code asks for that no node gives it.
+/// What a code asks for that this node does not give it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Past {
     /// More memory to compile than the validators allow.
     Memory,
     /// A deeper stack to run than each counted run has.
     Stack,
+    /// More than this computer's compiler takes on.
+    Compiler,
 }
 
 pub(super) async fn prepare(binary: PathBuf, images: PathBuf, job: Job) -> Ended {
@@ -61,6 +63,7 @@ fn ended(status: ExitStatus) -> Ended {
     match status.code() {
         Some(heap::PAST | PANICKED) => Ended::Hopeless(Past::Memory),
         Some(TOO_DEEP) => Ended::Hopeless(Past::Stack),
+        Some(UNMADE) => Ended::Hopeless(Past::Compiler),
         _ => Ended::Cut,
     }
 }
@@ -100,6 +103,7 @@ mod tests {
         assert_eq!(exited(heap::PAST), Ended::Hopeless(Past::Memory));
         assert_eq!(exited(PANICKED), Ended::Hopeless(Past::Memory));
         assert_eq!(exited(TOO_DEEP), Ended::Hopeless(Past::Stack));
+        assert_eq!(exited(UNMADE), Ended::Hopeless(Past::Compiler));
         for code in [0, 1, 2] {
             assert_eq!(exited(code), Ended::Cut);
         }

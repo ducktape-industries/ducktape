@@ -1,6 +1,7 @@
 //! The preparation process: compiles one code on every engine a node may run it on, on one thread
-//! and within a bound on the bytes it holds, and ends when the node that asked does. A code whose
-//! runs need a deeper stack than each has is kept, for a block that must run it, but not prepared.
+//! and within a bound on the bytes it holds, and ends when the node that asked does. What it makes
+//! of a code whose runs need a deeper stack than each has, or that this computer's compiler gives
+//! up on, is kept for a block that meets it, but the code is not prepared.
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -11,6 +12,7 @@ use crate::{Prepared, Recipe, Runtime, compile, heap};
 const LAST: i32 = 19;
 
 pub const TOO_DEEP: i32 = 4;
+pub const UNMADE: i32 = 5;
 
 /// One code to prepare, as the node writes it to the process's stdin and leaves it open.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -31,9 +33,14 @@ impl Job {
         prepared.all(|prepared| prepared == Some(Prepared::Fits))
     }
 
-    fn is_too_deep(&self, images: &Path) -> bool {
-        let mut prepared = self.prepared(images);
-        prepared.any(|prepared| prepared == Some(Prepared::TooDeep))
+    /// How the process ends where an engine kept something of the code that prepares it not.
+    fn unprepared(&self, images: &Path) -> Option<i32> {
+        let mut prepared = self.prepared(images).flatten();
+        prepared.find_map(|prepared| match prepared {
+            Prepared::Fits => None,
+            Prepared::TooDeep => Some(TOO_DEEP),
+            Prepared::Unmade => Some(UNMADE),
+        })
     }
 
     fn prepared(&self, images: &Path) -> impl Iterator<Item = Option<Prepared>> {
@@ -63,8 +70,8 @@ pub fn serve(mut asked: impl Read + Send + 'static, images: &Path) -> io::Result
     });
     heap::bound(job.memory_bytes);
     job.run(images)?;
-    if job.is_too_deep(images) {
-        std::process::exit(TOO_DEEP);
+    if let Some(end) = job.unprepared(images) {
+        std::process::exit(end);
     }
     Ok(())
 }
@@ -74,28 +81,67 @@ mod tests {
     use super::*;
     use crate::Limits;
 
-    #[test]
-    fn a_code_that_needs_a_deeper_stack_than_each_run_has_is_kept_and_not_prepared() {
-        let images = tempfile::tempdir().unwrap();
-        let runtimes = [Runtime::counted(Limits::default()), Runtime::bounded(1, 1)];
-        let job = Job {
+    fn runtimes() -> [Runtime; 2] {
+        [Runtime::counted(Limits::default()), Runtime::bounded(1, 1)]
+    }
+
+    fn job(runtimes: &[Runtime], wasm: Vec<u8>) -> Job {
+        Job {
             code: "aa".to_owned(),
             engines: runtimes.iter().map(Runtime::recipe).collect(),
             memory_bytes: u64::MAX,
-            wasm: wat::parse_str("(module (func))").unwrap(),
-        };
-        assert!(!job.is_kept(images.path()) && !job.is_too_deep(images.path()));
+            wasm,
+        }
+    }
+
+    #[test]
+    fn a_code_this_compiler_does_not_make_is_kept_as_that_and_not_prepared() {
+        let images = tempfile::tempdir().unwrap();
+        let runtimes = runtimes();
+        let job = job(&runtimes, wat::parse_str("(module (func))").unwrap());
+        for runtime in &runtimes {
+            let source = runtime.source(&job.wasm).unwrap();
+            let place = runtime.place(images.path(), &job.code);
+            let gives_up = |_: &_, _: &[u8]| Err(wasmtime::Error::msg("past the compiler"));
+            place.made(&runtime.engine, &source, gives_up).1.unwrap();
+        }
         job.run(images.path()).unwrap();
-        assert!(job.is_kept(images.path()) && !job.is_too_deep(images.path()));
+        assert!(!job.is_kept(images.path()));
+        assert_eq!(job.unprepared(images.path()), Some(UNMADE));
+        let kept = runtimes[1].kept(crate::Side::Chain, images.path(), &job.code);
+        assert!(matches!(kept, Some(Err(crate::Fault::Unmade(_)))));
+    }
+
+    #[test]
+    fn a_code_no_node_runs_is_prepared() {
+        let images = tempfile::tempdir().unwrap();
+        let runtimes = runtimes();
+        let job = job(&runtimes, b"not a module".to_vec());
+        job.run(images.path()).unwrap();
+        assert!(job.is_kept(images.path()));
+        assert_eq!(job.unprepared(images.path()), None);
+        let kept = runtimes[1].kept(crate::Side::Chain, images.path(), &job.code);
+        assert!(matches!(kept, Some(Err(crate::Fault::Load(_)))));
+    }
+
+    #[test]
+    fn a_code_that_needs_a_deeper_stack_than_each_run_has_is_kept_and_not_prepared() {
+        let images = tempfile::tempdir().unwrap();
+        let runtimes = runtimes();
+        let job = job(&runtimes, wat::parse_str("(module (func))").unwrap());
+        let stands = || (job.is_kept(images.path()), job.unprepared(images.path()));
+        assert_eq!(stands(), (false, None));
+        job.run(images.path()).unwrap();
+        assert_eq!(stands(), (true, None));
 
         let [_, bounded] = &runtimes;
         let rewritten = crate::kept::digest(&bounded.source(&job.wasm).unwrap().wasm);
         let has = bounded.engine.get_max_wasm_stack();
         let place = bounded.place(images.path(), &job.code);
         place.note(&rewritten, has).unwrap();
-        assert!(job.is_kept(images.path()) && !job.is_too_deep(images.path()));
+        assert_eq!(stands(), (true, None));
         place.note(&rewritten, has + 1).unwrap();
-        assert!(!job.is_kept(images.path()) && job.is_too_deep(images.path()));
+        assert_eq!(stands(), (false, Some(TOO_DEEP)));
         assert!(
             bounded
                 .kept(crate::Side::Chain, images.path(), &job.code)

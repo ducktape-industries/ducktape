@@ -15,27 +15,53 @@ use crate::{Measured, Source};
 
 pub(crate) const UNREAD: &str = "unread";
 const PART: &str = ".part";
-const REFUSED: &str = ".refused";
+const INVALID: &str = ".invalid";
+const UNMADE: &str = ".unmade";
 const REWRITTEN: &str = ".rewritten";
 const SUM: &str = ".sum";
 
 static PARTS: AtomicU64 = AtomicU64::new(0);
 
-/// What an engine made of a code: the image a node maps, or the compiler's refusal, which the next
+/// Why an engine has no module of a code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The code is no wasm the network runs, which every computer finds alike.
+    Invalid,
+    /// It is, and this computer does not make a module of it. Another may.
+    Unmade,
+}
+
+impl Refused {
+    fn of(engine: &Engine, wasm: &[u8]) -> Refused {
+        match Module::validate(engine, wasm) {
+            Ok(()) => Refused::Unmade,
+            Err(_) => Refused::Invalid,
+        }
+    }
+
+    fn mark(self) -> &'static str {
+        match self {
+            Refused::Invalid => INVALID,
+            Refused::Unmade => UNMADE,
+        }
+    }
+}
+
+/// What an engine made of a code: the image a node maps, or why there is none, which the next
 /// asker reads instead of compiling the code to the same end.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Kept {
     Image(PathBuf),
-    Refused,
+    Refused(Refused),
 }
 
 impl Kept {
-    fn module(&self, engine: &Engine) -> Option<Option<Module>> {
+    fn module(&self, engine: &Engine) -> Option<Result<Module, Refused>> {
         match self {
             Kept::Image(path) => unsafe { Module::deserialize_file(engine, path) }
                 .ok()
-                .map(Some),
-            Kept::Refused => Some(None),
+                .map(Ok),
+            Kept::Refused(refused) => Some(Err(*refused)),
         }
     }
 }
@@ -92,14 +118,14 @@ impl Place<'_> {
         }
         let (rewritten, stack) = said.split_once(' ')?;
         let kept = match rewritten == UNREAD {
-            true => Kept::Refused,
+            true => Kept::Refused(Refused::Invalid),
             false => self.held(rewritten)?,
         };
         let stack = stack.parse().ok()?;
         Some(Known { kept, stack })
     }
 
-    pub(crate) fn known_module(&self, engine: &Engine) -> Option<Option<Measured>> {
+    pub(crate) fn known_module(&self, engine: &Engine) -> Option<Result<Measured, Refused>> {
         let Known { kept, stack } = self.known()?;
         let module = kept.module(engine)?;
         Some(module.map(|module| Measured { module, stack }))
@@ -110,15 +136,19 @@ impl Place<'_> {
         engine: &Engine,
         source: &Source<'_>,
         compile: impl FnOnce(&Engine, &[u8]) -> wasmtime::Result<Vec<u8>>,
-    ) -> (Option<Measured>, io::Result<()>) {
+    ) -> (Result<Measured, Refused>, io::Result<()>) {
         let rewritten = digest(&source.wasm);
         let read = || self.held(&rewritten)?.module(engine);
         let (module, kept) = match read() {
             Some(module) => (module, Ok(())),
             None => {
-                let made = compile(engine, &source.wasm);
+                let made = compile(engine, &source.wasm)
+                    .map_err(|error| (Refused::of(engine, &source.wasm), error));
                 let kept = self.keep(&rewritten, &made);
-                let unkept = || unsafe { Module::deserialize(engine, made.ok()?) }.ok();
+                let unkept = || {
+                    let image = made.map_err(|(refused, _)| refused)?;
+                    unsafe { Module::deserialize(engine, image) }.map_err(|_| Refused::Unmade)
+                };
                 (read().unwrap_or_else(unkept), kept)
             }
         };
@@ -131,8 +161,10 @@ impl Place<'_> {
     pub(crate) fn held(&self, digest: &str) -> Option<Kept> {
         let folder = self.folder();
         let name = self.image_name(digest);
-        if folder.join(format!("{name}{REFUSED}")).exists() {
-            return Some(Kept::Refused);
+        for refused in [Refused::Invalid, Refused::Unmade] {
+            if folder.join(format!("{name}{}", refused.mark())).exists() {
+                return Some(Kept::Refused(refused));
+            }
         }
         let path = folder.join(&name);
         let image = fs::read(&path).ok()?;
@@ -141,7 +173,11 @@ impl Place<'_> {
         intact.then_some(Kept::Image(path))
     }
 
-    fn keep(&self, digest: &str, made: &wasmtime::Result<Vec<u8>>) -> io::Result<()> {
+    fn keep(
+        &self,
+        digest: &str,
+        made: &Result<Vec<u8>, (Refused, wasmtime::Error)>,
+    ) -> io::Result<()> {
         let folder = self.folder();
         fs::create_dir_all(&folder)?;
         let name = self.image_name(digest);
@@ -151,9 +187,9 @@ impl Place<'_> {
                 replace(&folder, &format!("{name}{SUM}"), &sum)?;
                 replace(&folder, &name, image)?;
             }
-            Err(refusal) => {
-                let refusal = refusal.to_string();
-                replace(&folder, &format!("{name}{REFUSED}"), refusal.as_bytes())?;
+            Err((refused, error)) => {
+                let mark = format!("{name}{}", refused.mark());
+                replace(&folder, &mark, error.to_string().as_bytes())?;
             }
         }
         Ok(())
@@ -170,7 +206,8 @@ impl Place<'_> {
         let kept = [
             note,
             format!("{name}{SUM}"),
-            format!("{name}{REFUSED}"),
+            format!("{name}{INVALID}"),
+            format!("{name}{UNMADE}"),
             name,
         ];
         let this_code = format!("{}.", self.code);
@@ -342,12 +379,12 @@ mod tests {
         }
     }
 
-    fn made(place: &Place<'_>, engine: &Engine, wasm: &[u8]) -> Option<Module> {
+    fn made(place: &Place<'_>, engine: &Engine, wasm: &[u8]) -> Result<Module, Refused> {
         let (made, _) = place.made(engine, &source(wasm), compile::image);
         made.map(|made| made.module)
     }
 
-    fn load(engine: &Engine, root: &Path, code: &str) -> Option<Module> {
+    fn load(engine: &Engine, root: &Path, code: &str) -> Result<Module, Refused> {
         made(
             &place(root, &engine_name(engine), code),
             engine,
@@ -445,7 +482,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let place = place(root.path(), "engine", "aa");
         place.note(UNREAD, 0).unwrap();
-        assert_eq!(known(&place), Some(Kept::Refused));
+        assert_eq!(known(&place), Some(Kept::Refused(Refused::Invalid)));
         assert_eq!(names(&place.folder()), [place.note_name()]);
     }
 
@@ -520,17 +557,18 @@ mod tests {
         let name = engine_name(&engine);
         let wasm = b"not a module";
         let place = place(root.path(), &name, "aa");
-        assert!(made(&place, &engine, wasm).is_none());
-        let refusal = format!("aa.{}{REFUSED}", digest(wasm));
+        assert_eq!(made(&place, &engine, wasm).err(), Some(Refused::Invalid));
+        let refusal = format!("aa.{}{INVALID}", digest(wasm));
         let folder = root.path().join(&name);
         assert_eq!(names(&folder), vec![refusal.clone(), place.note_name()]);
         let written = fs::metadata(folder.join(&refusal))
             .unwrap()
             .modified()
             .unwrap();
-        assert!(made(&place, &engine, wasm).is_none());
-        assert_eq!(place.held(&digest(wasm)), Some(Kept::Refused));
-        assert_eq!(known(&place), Some(Kept::Refused));
+        assert_eq!(made(&place, &engine, wasm).err(), Some(Refused::Invalid));
+        let refused = || Some(Kept::Refused(Refused::Invalid));
+        assert_eq!(place.held(&digest(wasm)), refused());
+        assert_eq!(known(&place), refused());
         let again = fs::metadata(folder.join(&refusal)).unwrap();
         assert_eq!(again.modified().unwrap(), written);
         sweep(
@@ -540,6 +578,41 @@ mod tests {
         )
         .unwrap();
         assert!(names(&folder).is_empty());
+    }
+
+    #[test]
+    fn a_wasm_this_compiler_does_not_make_is_told_from_one_no_node_runs() {
+        let gives_up = |_: &Engine, _: &[u8]| Err(wasmtime::Error::msg("past the compiler"));
+        let engine = Engine::default();
+        let name = engine_name(&engine);
+        for (wasm, refused) in [
+            (&ONE_EMPTY_FUNCTION[..], Refused::Unmade),
+            (b"not a module", Refused::Invalid),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let place = place(root.path(), &name, "aa");
+            let (made, kept) = place.made(&engine, &source(wasm), gives_up);
+            kept.unwrap();
+            assert_eq!(made.err(), Some(refused));
+            assert_eq!(known(&place), Some(Kept::Refused(refused)));
+            let again = place.known_module(&engine).unwrap();
+            assert_eq!(again.err(), Some(refused));
+        }
+    }
+
+    #[test]
+    fn a_refusal_an_earlier_release_kept_says_not_whose_it_is_and_is_judged_again() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::default();
+        let name = engine_name(&engine);
+        let place = place(root.path(), &name, "aa");
+        let refusal = format!("{}.refused", kept_name("aa"));
+        fs::create_dir_all(place.folder()).unwrap();
+        fs::write(place.folder().join(refusal), b"x").unwrap();
+        place.note(&digest(&ONE_EMPTY_FUNCTION), 0).unwrap();
+        assert_eq!(place.known(), None);
+        load(&engine, root.path(), "aa").unwrap();
+        assert_eq!(names(&place.folder()), kept_names("aa"));
     }
 
     #[test]

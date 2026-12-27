@@ -21,6 +21,7 @@ use abi::{HostOp, HostReply, Invocation, ProgramReply};
 use borsh::{BorshDeserialize, BorshSerialize};
 use depth::{Bulk, Charges, Counted};
 use futures::future::{Either, select};
+use kept::{Kept, Known, Refused};
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use wasmtime::{
     AsContextMut, Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel,
@@ -36,6 +37,9 @@ pub struct Limits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
     Load(String),
+    /// The code is valid, and this computer makes no module of it: a node's own fault, which it
+    /// shares with no other.
+    Unmade(String),
     Trap(String),
     Protocol(String),
 }
@@ -43,7 +47,9 @@ pub enum Fault {
 impl core::fmt::Display for Fault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Fault::Load(sentence) => write!(f, "program does not load: {sentence}"),
+            Fault::Load(sentence) | Fault::Unmade(sentence) => {
+                write!(f, "program does not load: {sentence}")
+            }
             Fault::Trap(sentence) => write!(f, "program trapped: {sentence}"),
             Fault::Protocol(sentence) => write!(f, "program broke the contract: {sentence}"),
         }
@@ -201,12 +207,14 @@ struct Measured {
     stack: usize,
 }
 
-/// What is kept of a code for an engine: its runs fit the stack each counted run has, or they need
-/// a deeper one.
+/// What is kept of a code for an engine: what every computer finds of it, with runs that fit the
+/// stack each counted run has; a module whose runs need a deeper one; or that this computer makes
+/// none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Prepared {
     Fits,
     TooDeep,
+    Unmade,
 }
 
 const COUNTED_NATIVE_STACK: usize = 256 << 20;
@@ -414,7 +422,7 @@ impl Runtime {
         let place = self.place(root, code);
         let Ok(source) = self.source(bytes) else {
             place.warn_unkept(place.note(kept::UNREAD, 0));
-            return self.loaded(None, side, code);
+            return self.loaded(Err(Refused::Invalid), side, code);
         };
         let (made, kept) = place.made(&self.engine, &source, compile::image);
         place.warn_unkept(kept);
@@ -427,8 +435,16 @@ impl Runtime {
         Some(self.loaded(module, side, code))
     }
 
-    fn loaded(&self, made: Option<Measured>, side: Side, code: &str) -> Result<Code, Fault> {
-        let made = made.ok_or_else(|| Fault::Load(NOT_A_MODULE.into()))?;
+    fn loaded(
+        &self,
+        made: Result<Measured, Refused>,
+        side: Side,
+        code: &str,
+    ) -> Result<Code, Fault> {
+        let made = made.map_err(|refused| match refused {
+            Refused::Invalid => Fault::Load(NOT_A_MODULE.into()),
+            Refused::Unmade => Fault::Unmade(NOT_A_MODULE.into()),
+        })?;
         let module = self.on_its_stack(made);
         perf::note(&module, &self.perf_name(code));
         Ok(self.code(module, side))
@@ -472,10 +488,12 @@ impl Runtime {
     }
 
     fn prepared(&self, root: &Path, code: &str) -> Option<Prepared> {
-        let known = self.place(root, code).known()?;
-        Some(match self.gives(known.stack) {
-            true => Prepared::Fits,
-            false => Prepared::TooDeep,
+        let Known { kept, stack } = self.place(root, code).known()?;
+        let is_unmade = kept == Kept::Refused(Refused::Unmade);
+        Some(match (is_unmade, self.gives(stack)) {
+            (true, _) => Prepared::Unmade,
+            (false, true) => Prepared::Fits,
+            (false, false) => Prepared::TooDeep,
         })
     }
 

@@ -159,6 +159,14 @@ pub enum Error {
         held: String,
         carried: String,
     },
+    #[error(
+        "this computer cannot compile code {code}, which {program} runs on the network, so the node follows it no further than block {height}"
+    )]
+    Unmade {
+        height: u64,
+        program: ProgramId,
+        code: String,
+    },
     #[error(transparent)]
     Client(#[from] node_client::Error),
     #[error("the node cannot tell whether its source's state is its network's: {0}")]

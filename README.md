@@ -268,7 +268,11 @@ that changes those rows. A role given to a program that waits stays with the one
 that fills it, which runs on for that long even where the roster names it no
 more. A code nobody can finish is one nobody signs: it never lands and stops
 nothing. Nor does a node sign a code whose runs need a deeper native stack than
-the 256 MiB each counted run has (`frames.rs`, below). Code some program runs in
+the 256 MiB each counted run has (`frames.rs`, below), or one that is valid wasm
+and that its own compiler makes no module of: what a compiler takes on differs by
+processor, so that refusal is the computer's and not the code's. A code that is no
+valid wasm every node finds so alike, so they sign it, and it lands as one that does
+not load. Code some program runs in
 the block it would land in needs no signature, nor does the code its program ran
 just before. That is settled in that block and no earlier, since what runs may
 have changed by then, so the nodes prepare and sign every code a change waits to
@@ -4140,6 +4144,9 @@ epoch, is not the root the next epoch's first finalized block carries for it
 while it applies a block logs `state_corrupt`, removes both halves and stops
 with an error, so its supervisor starts it again and it joins again;
 one met as the node opens its state is joined over at once.
+A state whose root is another because the network runs a program this computer cannot
+compile is not damaged, and one taken anew would come to the same. That node keeps
+its state and stops, and names the program and its code (`Error::Unmade`).
 
 What a failed read says of the disk is told in one place (`crates/disk`), and each
 store asks it of its own errors alone, so a bad sector under one store never throws
@@ -4757,7 +4764,9 @@ all that wait once another program fills a role, and it has each of their codes,
 one that runs already too, compiled for every engine the node may
 use, those with limits and those without, by a process of its own (`ducktape prepare`, hidden: one thread, the lowest priority, the wasm
 on its stdin). The process writes the modules here, or the refusal of a code that
-does not load, and where the node is seated the node then signs. The bytes one
+is no valid wasm (`.invalid`), and where the node is seated the node then signs. A
+valid code that this computer's compiler makes no module of is kept as that
+(`.unmade`), and the node does not sign it. The bytes one
 process may hold are the network's `preparation_memory` setting, 1 GiB
 (`abi::kernel::validators::PREPARATION_BYTES`) until the vote sets it: a node with
 more to spare must not sign what the others cannot prepare. One that asks for more

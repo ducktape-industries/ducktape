@@ -201,7 +201,7 @@ async fn a_signature_the_chain_could_not_be_asked_about_is_made_at_a_later_block
 
 #[tokio::test]
 async fn a_hopeless_code_is_not_signed_and_prepared_again_only_once_all_is_told_anew() {
-    for past in [Past::Memory, Past::Stack] {
+    for past in [Past::Memory, Past::Stack, Past::Compiler] {
         let mut played = Played::new(&[1, 2]).await;
         let (_, ends) = played.starts().unwrap();
         assert!(played.ends(ends, Ended::Hopeless(past)).await.is_empty());

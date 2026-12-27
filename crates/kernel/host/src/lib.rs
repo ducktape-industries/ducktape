@@ -1471,6 +1471,13 @@ where
         self.source().missing_blobs()
     }
 
+    /// A program the network runs, and its code, that this computer cannot run in the next block.
+    pub fn unmade(&self) -> Result<Option<(ProgramId, BlobId)>> {
+        let next = self.next_height()?;
+        let unmade = self.loaded.unmade(next);
+        Ok(unmade.map(|(program, code)| (program.clone(), code)))
+    }
+
     pub async fn close(&mut self) -> Result<()> {
         let dropped = dropped_in(self.store.storage())?;
         Ok(self.store.close(&dropped).await?)

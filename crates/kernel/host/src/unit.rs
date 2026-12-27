@@ -338,6 +338,19 @@ impl Loaded {
         }
     }
 
+    /// A program that runs, and its code, of which this computer makes no module for a block at
+    /// `height` to run.
+    pub fn unmade(&self, height: u64) -> Option<(&ProgramId, BlobId)> {
+        let rules = self.rules_at(height);
+        self.programs.iter().find_map(|(program, slot)| {
+            let Slot::Running { code, compiled } = slot else {
+                return None;
+            };
+            let made = locked(compiled.under(rules));
+            matches!(&*made, Some(Err(Fault::Unmade(_)))).then_some((program, *code))
+        })
+    }
+
     pub fn awaiting(&self, program: &str) -> Option<BlobId> {
         match self.programs.get(program)? {
             Slot::Running { .. } => None,
@@ -815,7 +828,9 @@ where
 
 pub fn refusal_of(fault: Fault) -> Refusal {
     match fault {
-        Fault::Load(sentence) => Refusal::new(reason::UNSUPPORTED, sentence),
+        Fault::Load(sentence) | Fault::Unmade(sentence) => {
+            Refusal::new(reason::UNSUPPORTED, sentence)
+        }
         Fault::Trap(sentence) => Refusal::new(reason::TRAP, sentence),
         Fault::Protocol(sentence) => Refusal::new(reason::PROTOCOL, sentence),
     }
@@ -2401,8 +2416,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
-    use super::{Error, Limits, Loaded, Rules, Rulings, Slot};
-    use abi::HashKind;
+    use super::{Error, Limits, Loaded, Rules, Rulings, Slot, refusal_of};
+    use abi::{HashKind, Refusal, reason};
     use blob::{Blobs, Layered, Stage};
 
     const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0";
@@ -2569,6 +2584,46 @@ mod tests {
             assert_eq!(compiled(&loaded, "a"), runs);
             assert_eq!(compiled(&loaded, "b"), runs);
         }
+    }
+
+    /// Leaves what a compiler that gives up on every code leaves in place of its images.
+    fn unmake(images: &Path) {
+        for engine in std::fs::read_dir(images).unwrap() {
+            for file in std::fs::read_dir(engine.unwrap().path()).unwrap() {
+                let path = file.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy();
+                let is_image = !name.ends_with(".sum") && !name.ends_with(".rewritten");
+                if is_image {
+                    std::fs::rename(&path, format!("{}.unmade", path.display())).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_code_that_runs_and_this_computer_cannot_compile_is_named_and_refused_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let wanted = BTreeMap::from([("a".to_owned(), code)]);
+        let started = || {
+            let mut loaded = limited(&dir);
+            loaded.sync(&wanted, &BTreeMap::new(), 1, &blobs).unwrap();
+            loaded
+        };
+        let made = started();
+        assert_eq!(made.unmade(1), None);
+        unmake(&made.images);
+        let unmade = started();
+        assert_eq!(unmade.unmade(1), Some((&"a".to_owned(), code)));
+        let ran = unmade.module_at("a", 1, &blobs, &Stage::default());
+        let Ok(Some(Err(fault))) = ran else {
+            panic!("the code compiled");
+        };
+        let refusal = Refusal::new(
+            reason::UNSUPPORTED,
+            "the code is not a wasm module this network runs",
+        );
+        assert_eq!(refusal_of(fault), refusal);
     }
 
     #[test]
