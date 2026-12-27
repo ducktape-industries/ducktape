@@ -67,8 +67,8 @@ changing what is built.
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
-| `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | nothing: it passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later` (`ducktape-found` ends 0) |
-| `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached spent on its programs then, this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
+| `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | `told.json`, what the node of the network the run reached told at `/v1/health` before the release was out, which only `cost` reads. It passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later` (`ducktape-found` ends 0) |
+| `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached had spent on its programs by then (`founds`' `told.json`), this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
 | `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` at the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
@@ -293,16 +293,20 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 
 ## What a network's programs cost
 
-- `used.py NODE FILE` tells whether a program grows slower where people use it, which no throwaway network shows: the
-  `cost` check runs it last, on the node it reaches, and it adds to the newest release of `costs.json` what that node
-  told at `/v1/health` ([`../README.md`](../README.md)) since the release before: every block's time, each program's
-  runs with their time, and the queries asked of each with their fuel. The check's log shows a program a line, most time
-  first, and what one run and one query of it cost that day (UTC) beside the last day before it. Time moves with the
-  machine's load and fuel does not.
+- `used.py` tells whether a program grows slower where people use it, which no throwaway network shows.
+  `used.py told NODE` prints what a node tells at `/v1/health` ([`../README.md`](../README.md)), and
+  `used.py added TOLD FILE` adds to the newest release of `costs.json` what the node had spent by then since the release
+  before: every block's time, each program's runs with their time, and the queries asked of each with their fuel. The
+  `cost` check runs the second last, and its log shows a program a line, most time first, and what one run and one
+  query of it cost that day (UTC) beside the last day before it. Time moves with the machine's load and fuel does not.
+- A node counts in memory, so what it told is gone once it starts again, as it does to run the release that `mirror`
+  puts out. `founds`, which `mirror` needs, therefore asks it at its end and keeps the answer (`told.json`): `cost`
+  takes a quarter of an hour, and the node is often on the new release before it ends.
 - The list holds a day once, in the day's last release: what the day's releases each found is added up in `spent`,
   `costs` in it is what one run and one query cost, the numbers a chart is drawn from, and `least` the cheapest each
-  was. The record is made only as a release is, so what a day with none spent is in the next release's day, and what a
-  node spent between a release and the node's next start is in none.
+  was. The record is made only as a release is, so what a day with none spent is in the next release's day. What a
+  node spent after a release asked it and before it starts again, for that release or for anything else, is in none, so
+  a day tells what a run cost and never how much the network did.
 - It fails the check, so whoever dispatched the release hears of it, where one run or one query of a program costs
   twice what it did at its cheapest. That cost is then what the next ones are held to, so a growth is said once and the
   slow kind is said too, however many releases it took. Where most programs take twice their time at once, it says that

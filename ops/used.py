@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""What a network in use spends on its programs, day after day: adds what its node told at `/v1/health` since the
-release before to the newest release of the list `cost.py --releases` wrote, prints the day beside the last one, and
-ends 1 where a program costs twice what it did at its cheapest. ops/README.md § What a network's programs cost."""
+"""What a network in use spends on its programs, day after day: `told` prints what its node tells at `/v1/health` now,
+and `added` adds that, counted since the release before, to the newest release of the list `cost.py --releases` wrote,
+prints the day beside the last one, and ends 1 where a program costs twice what it did at its cheapest. ops/README.md
+§ What a network's programs cost."""
 import argparse
 import json
 import statistics
@@ -19,7 +20,7 @@ RUN, QUERY = "ms a run", "million fuel a query"
 
 def told(node):
     asked = urllib.request.Request(f"{node.rstrip('/')}/v1/health", headers={"user-agent": "ducktape-cost"})
-    return json.load(urllib.request.urlopen(asked))
+    return urllib.request.urlopen(asked).read().decode()
 
 
 def sums(health):
@@ -104,10 +105,16 @@ def table(used, before):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("node", help="a node of the network, as a URL")
-    parser.add_argument("releases", type=Path, help="the JSON list whose newest release this joins")
+    does = parser.add_subparsers(dest="does", required=True)
+    does.add_parser("told").add_argument("node", help="a node of the network, as a URL")
+    adds = does.add_parser("added")
+    adds.add_argument("told", type=Path, help="what `told` printed")
+    adds.add_argument("releases", type=Path, help="the JSON list whose newest release this joins")
     asked = parser.parse_args()
-    health = told(asked.node)
+    if asked.does == "told":
+        print(told(asked.node))
+        return
+    health = json.loads(asked.told.read_text())
     if "applied" not in health:
         print(f"{health['network']}'s node is from before it told what each program costs")
         return

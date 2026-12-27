@@ -1,4 +1,5 @@
 # The node's stable release: a Dispatch of "stable" at core's main packs programs' main with the web app of app's main in it and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/.
+# mirror puts the release out, and a network's node that takes it starts its sums anew, so founds, which mirror needs, keeps what that node told until then, and cost reads it there.
 # A cut release is stable: nothing promotes it and nothing builds it again; mirror is the signer's ducktape-mirror with CHANNEL stable (ops/README.md § A ducktape release).
 name = "release-ducktape-stable"
 
@@ -75,7 +76,7 @@ steps = ["ops/release-ducktape.sh founds \"$OUT\""]
 [[jobs]]
 id = "cost"
 runs-on = ["udp", "after-landing"]
-needs = ["programs", "linux-x86_64"]
+needs = ["programs", "linux-x86_64", "founds"]
 image = "rust-1.96.1"
 keep = "files"
 steps = ["ops/release-ducktape.sh cost \"$OUT\""]

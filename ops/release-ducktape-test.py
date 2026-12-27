@@ -1,4 +1,4 @@
-"""A release's `founding` step hands on what programs' checkout built, `programs` packs that with the web app and builds nothing, `founds` passes only when its own node, programs and ducktape-found finish a founding, and `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files."""
+"""A release's `founding` step hands on what programs' checkout built, `programs` packs that with the web app and builds nothing, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which both what puts the release out and what counts it wait for, and `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files."""
 import functools
 import http.server
 import json
@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import tomllib
 
 SCRIPT = pathlib.Path(__file__).with_name("release-ducktape.sh").resolve()
 NODE = """#!/bin/sh
@@ -66,8 +67,19 @@ def packs():
         return (root / "out" / "programs-0.tar.zst").read_text(), json.loads((root / "out" / "release.json").read_text())
 
 
+class Told(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.path.encode())
+
+    def log_message(self, *said):
+        pass
+
+
 def founds(shown, ends):
-    with tempfile.TemporaryDirectory() as temp:
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Told) as node, tempfile.TemporaryDirectory() as temp:
+        threading.Thread(target=node.serve_forever, daemon=True).start()
         root = pathlib.Path(temp)
         built = root / "needs" / "linux-x86_64"
         packed = root / "needs" / "programs"
@@ -81,14 +93,17 @@ def founds(shown, ends):
         )
         pack = subprocess.run(["zstd", "-q"], input=tar.stdout, check=True, stdout=subprocess.PIPE)
         (packed / "programs-0.tar.zst").write_bytes(pack.stdout)
-        env = {**os.environ, "NEEDS": str(root / "needs"), "TMPDIR": temp}
+        reached = f"http://127.0.0.1:{node.server_port}"
+        env = {**os.environ, "NEEDS": str(root / "needs"), "TMPDIR": temp, "DUCKTAPE_NODE": reached}
         ran = subprocess.run(
             [SCRIPT, "founds", str(root / "out")], env=env, capture_output=True, text=True
         )
         assert (root / "asked").read_text() == "http://127.0.0.1:1\n" * 2, ran.stderr
         assert (root / "pack").read_text() == "this release", ran.stderr
         assert (root / "node").read_text() == "start\nstop\n", ran.stderr
-        return ran
+        node.shutdown()
+        kept = root / "out" / "told.json"
+        return ran, kept.read_text() if kept.exists() else None
 
 
 class Served(http.server.SimpleHTTPRequestHandler):
@@ -140,9 +155,13 @@ packed, record = packs()
 source()
 assert packed == "the programs, the coordinators, the web app", packed
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
-finished = founds(ASKED, ends=0)
-assert finished.returncode == 0, finished.stderr
+finished, told = founds(ASKED, ends=0)
+assert (finished.returncode, told) == (0, "/v1/health\n"), (told, finished.stderr)
 for shown, ends in ((ASKED, 1), (ASKED, 3), (FAILED, 0), (STOPPED, 0)):
-    unfinished = founds(shown, ends)
+    unfinished, _ = founds(shown, ends)
     assert unfinished.returncode == 1, unfinished.stdout
     assert "nobody could found a network with this release" in unfinished.stderr
+workflow = SCRIPT.parent.parent / ".forge" / "workflows" / "release-ducktape-stable.toml"
+needs = {job["id"]: job.get("needs", []) for job in tomllib.loads(workflow.read_text())["jobs"]}
+early = "a node that takes the release starts its sums anew, so what it told is kept before the release is out"
+assert "founds" in needs["mirror"] and "founds" in needs["cost"], early
