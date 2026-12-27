@@ -52,7 +52,8 @@ impl Config {
 pub struct Storage {
     /// The namespace lock of each partition this instance has touched. Every namespace
     /// operation changes the entries of one partition, so operations on different partitions
-    /// run together: all they share is the storage root, which each syncs after its own change.
+    /// run together: all they share is the storage root, which each syncs after its own change
+    /// to it.
     locks: Arc<Registry<HashMap<String, Arc<Mutex<Partitions>>>>>,
     /// Filesystem root and permitted on-disk header layouts.
     cfg: Config,
@@ -70,7 +71,11 @@ struct Partitions {
     /// removal restores it once the partition directory is synced.
     #[cfg(not(target_os = "linux"))]
     synced: HashSet<PathBuf>,
-    #[cfg(all(test, not(target_os = "linux")))]
+    /// Whether this instance synced the storage root since the partition directory was made. A
+    /// directory found on disk says nothing of that: whoever made it may have died before
+    /// syncing the root.
+    root_entry_durable: bool,
+    #[cfg(test)]
     sync_hook: tests::SyncHook,
 }
 
@@ -78,9 +83,33 @@ impl Partitions {
     /// Makes storage root entry changes durable, with test hooks to pause or fail
     /// before the filesystem sync.
     fn sync_root(&mut self, root: &Path) -> Result<(), Error> {
-        #[cfg(all(test, not(target_os = "linux")))]
-        self.sync_hook.run()?;
+        #[cfg(test)]
+        self.sync_hook.run(root)?;
         sync_dir(root)
+    }
+
+    /// Makes the partition directory where it is missing. One made anew has a new entry in the
+    /// storage root, whoever removed the last one: a snapshot's join takes partitions away
+    /// beside this storage.
+    fn make(&mut self, directory: &Path) -> std::io::Result<()> {
+        if directory.is_dir() {
+            return Ok(());
+        }
+
+        self.root_entry_durable = false;
+        fs::create_dir_all(directory)
+    }
+
+    /// Makes the partition's own entry in the storage root durable, once for as long as the
+    /// directory stands.
+    fn sync_root_entry(&mut self, root: &Path) -> Result<(), Error> {
+        if self.root_entry_durable {
+            return Ok(());
+        }
+
+        self.sync_root(root)?;
+        self.root_entry_durable = true;
+        Ok(())
     }
 
     /// Make a partition's directory entries durable before caching it. Supply
@@ -90,11 +119,11 @@ impl Partitions {
         path: impl AsRef<Path> + Into<PathBuf>,
         root: Option<&Path>,
     ) -> Result<(), Error> {
-        #[cfg(all(test, not(target_os = "linux")))]
-        self.sync_hook.run()?;
+        #[cfg(test)]
+        self.sync_hook.run(path.as_ref())?;
         sync_dir(path.as_ref())?;
         if let Some(root) = root {
-            self.sync_root(root)?;
+            self.sync_root_entry(root)?;
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -226,7 +255,8 @@ impl crate::Storage for Storage {
                 };
 
                 // Create the partition directory, if it does not exist
-                fs::create_dir_all(parent)
+                partitions
+                    .make(parent)
                     .map_err(|_| Error::PartitionCreationFailed(partition.clone()))?;
 
                 // Open the file, creating it if it doesn't exist
@@ -418,19 +448,22 @@ mod tests {
         task::{Context, Poll},
     };
 
-    /// One-shot pause and failure controls applied before a directory sync.
-    #[cfg(not(target_os = "linux"))]
+    /// One-shot pause and failure controls applied before a directory sync, and a record of
+    /// the directories synced.
     #[derive(Default)]
     pub(super) struct SyncHook {
         /// Announces entry and waits for release before the filesystem sync.
         pause: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
         /// Error returned in place of the next filesystem sync.
         fail: Option<Error>,
+        /// Directory whose next sync alone fails, and the error returned in its place.
+        fail_at: Option<(PathBuf, Error)>,
+        /// Every directory that went on to its filesystem sync, in order.
+        ran: Vec<PathBuf>,
     }
 
-    #[cfg(not(target_os = "linux"))]
     impl SyncHook {
-        pub(super) fn run(&mut self) -> Result<(), Error> {
+        pub(super) fn run(&mut self, directory: &Path) -> Result<(), Error> {
             if let Some((entered, released)) = self.pause.take() {
                 let _ = entered.send(());
                 let _ = released.recv();
@@ -438,6 +471,10 @@ mod tests {
             if let Some(error) = self.fail.take() {
                 return Err(error);
             }
+            if let Some((_, error)) = self.fail_at.take_if(|(at, _)| at == directory) {
+                return Err(error);
+            }
+            self.ran.push(directory.to_owned());
             Ok(())
         }
     }
@@ -807,6 +844,135 @@ mod tests {
         assert!(matches!(result, Err(crate::Error::BlobCorrupt(_, _, _))));
 
         let _ = std::fs::remove_dir_all(&storage_directory);
+    }
+
+    /// The directories synced for `partition` since this was last asked, in order.
+    async fn directories_synced(storage: &Storage, partition: &str) -> Vec<PathBuf> {
+        std::mem::take(&mut storage.namespace(partition).lock().await.sync_hook.ran)
+    }
+
+    /// Creating a blob syncs the storage root only while the partition's own entry there may
+    /// not be durable: once for a new partition, and not again for later blobs or removed ones.
+    #[tokio::test]
+    async fn test_partition_root_entry_syncs_once() {
+        let root = env::temp_dir().join(format!("storage_tokio_root_entry_{}", random_suffix()));
+        let storage = Storage::new(Config::new(root.clone(), Layout::ALL));
+
+        for partition in ["first", "second"] {
+            let directory = root.join(partition);
+            drop(storage.open(partition, b"1").await.unwrap());
+            assert_eq!(
+                directories_synced(&storage, partition).await,
+                [directory.clone(), root.clone()]
+            );
+
+            drop(storage.open(partition, b"2").await.unwrap());
+            storage.remove(partition, Some(b"1")).await.unwrap();
+            drop(storage.open(partition, b"3").await.unwrap());
+            assert_eq!(
+                directories_synced(&storage, partition).await,
+                [directory.clone(), directory.clone(), directory]
+            );
+        }
+
+        drop(storage);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A partition directory an instance finds may be one whose maker died before it synced the
+    /// storage root, so the first blob each instance creates there syncs it.
+    #[tokio::test]
+    async fn test_found_partition_syncs_root_entry() {
+        let root = env::temp_dir().join(format!("storage_tokio_root_found_{}", random_suffix()));
+        let directory = root.join("partition");
+        fs::create_dir_all(&directory).unwrap();
+
+        for names in [[b"1", b"2"], [b"3", b"4"]] {
+            let storage = Storage::new(Config::new(root.clone(), Layout::ALL));
+            for name in names {
+                drop(storage.open("partition", name).await.unwrap());
+            }
+            assert_eq!(
+                directories_synced(&storage, "partition").await,
+                [directory.clone(), root.clone(), directory.clone()]
+            );
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A partition made anew has a new entry in the storage root, so its first blob syncs the
+    /// root again.
+    #[tokio::test]
+    async fn test_recreated_partition_syncs_root_entry() {
+        let root = env::temp_dir().join(format!("storage_tokio_root_anew_{}", random_suffix()));
+        let directory = root.join("partition");
+        let storage = Storage::new(Config::new(root.clone(), Layout::ALL));
+        let recreated = [directory.clone(), root.clone()];
+        drop(storage.open("partition", b"1").await.unwrap());
+        assert_eq!(directories_synced(&storage, "partition").await, recreated);
+
+        storage.remove("partition", None).await.unwrap();
+        assert_eq!(
+            directories_synced(&storage, "partition").await,
+            [root.clone()]
+        );
+        drop(storage.open("partition", b"1").await.unwrap());
+        assert_eq!(directories_synced(&storage, "partition").await, recreated);
+
+        // The removal lands, then its own sync of the root fails.
+        storage.namespace("partition").lock().await.sync_hook.fail = Some(Error::WriteFailed);
+        assert!(matches!(
+            storage.remove("partition", None).await,
+            Err(Error::WriteFailed)
+        ));
+        drop(storage.open("partition", b"1").await.unwrap());
+        assert_eq!(directories_synced(&storage, "partition").await, recreated);
+
+        // The directory is taken away beside the storage.
+        fs::remove_dir_all(&directory).unwrap();
+        drop(storage.open("partition", b"2").await.unwrap());
+        assert_eq!(directories_synced(&storage, "partition").await, recreated);
+
+        drop(storage);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A storage root sync that fails leaves the blob without a header and is made again by the
+    /// next creation in the partition, whichever blob that is.
+    #[rstest::rstest]
+    #[case(b"1")]
+    #[case(b"2")]
+    #[tokio::test]
+    async fn test_failed_root_entry_sync_is_made_again(#[case] next: &[u8]) {
+        let root = env::temp_dir().join(format!("storage_tokio_root_fail_{}", random_suffix()));
+        let directory = root.join("partition");
+        let storage = Storage::new(Config::new(root.clone(), Layout::ALL));
+        storage
+            .namespace("partition")
+            .lock()
+            .await
+            .sync_hook
+            .fail_at = Some((root.clone(), Error::WriteFailed));
+
+        assert!(matches!(
+            storage.open("partition", b"1").await,
+            Err(Error::WriteFailed)
+        ));
+        assert_eq!(fs::metadata(directory.join(hex(b"1"))).unwrap().len(), 0);
+        assert_eq!(
+            directories_synced(&storage, "partition").await,
+            [directory.clone()]
+        );
+
+        drop(storage.open("partition", next).await.unwrap());
+        assert_eq!(
+            directories_synced(&storage, "partition").await,
+            [directory, root.clone()]
+        );
+
+        drop(storage);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A namespace operation waits for others on its own partition alone, so blobs of
