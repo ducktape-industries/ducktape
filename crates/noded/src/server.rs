@@ -66,7 +66,8 @@ impl Rpc {
             None => node_home::cpus::usable()?,
         };
         let threads = cpus.len();
-        tracing::info!(target: "ducktape::http", event = "rpc_cores", rpc = threads, pinned, "the rpc runtime runs beside the block threads");
+        let listed = node_home::CpuList::of(cpus.clone());
+        tracing::info!(target: "ducktape::http", event = "rpc_cores", rpc = threads, cpus = %listed, pinned, "the rpc runtime runs beside the block threads");
         let cpus = Arc::new(cpus);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(threads)

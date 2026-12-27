@@ -1,6 +1,6 @@
 //! The CPUs the node's threads run on: `pin_block_threads` pins the starting thread to the
 //! `block_cpus` setting before the block runtime starts, so every thread that orders, applies and
-//! stores blocks runs there, and the node's open and the RPC runtime take every other CPU.
+//! stores blocks runs there, and the node's open and the RPC runtime take the CPUs of other cores.
 
 use node_home::CpuList;
 use node_home::cpus::pin;
@@ -13,7 +13,7 @@ pub fn pin_block_threads(block: &CpuList) -> std::io::Result<Vec<usize>> {
         let sentence = format!("block_cpus names CPU {cpu}, which this process may not run on");
         return Err(std::io::Error::other(sentence));
     }
-    let rpc = block.others()?;
+    let rpc = block.on_other_cores()?;
     node_home::cpus::pin_first(block.cpus())?;
     Ok(rpc)
 }
@@ -202,9 +202,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_thread_started_after_pinning_runs_on_the_block_cpus_and_rpc_takes_the_rest() {
+    fn a_thread_started_after_pinning_runs_on_the_block_cpus_and_rpc_takes_the_other_cores() {
         let all = usable().unwrap();
         let block = CpuList::of(vec![all[0]]);
+        let other_cores = block.on_other_cores().unwrap();
         let (rpc, inherited) = std::thread::spawn(move || {
             let rpc = pin_block_threads(&block).unwrap();
             let inherited = std::thread::spawn(|| usable().unwrap()).join().unwrap();
@@ -213,9 +214,7 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(inherited, vec![all[0]]);
-        let rest: Vec<usize> = all[1..].to_vec();
-        let expected = if rest.is_empty() { all.clone() } else { rest };
-        assert_eq!(rpc, expected);
+        assert_eq!(rpc, other_cores);
     }
 
     #[cfg(target_os = "linux")]

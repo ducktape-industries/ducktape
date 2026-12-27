@@ -2355,12 +2355,22 @@ the block runtime starts, so every thread that orders, applies and stores
 blocks inherits them. Applying the blocks has one of those threads to itself,
 so a vote or a link's answer is never left on a thread that is busy with a
 block. The RPC runtime, the blob store's tidy thread and the
-node's open take every other CPU the process may use: the open reads the
+node's open take the CPUs the process may use on every other core: the open reads the
 state's commitments, the blob store and the programs' code side by side, and
-every thread it starts, the state store's own among them, stays there. Fence the same CPUs off from everything else on the host (a cpuset,
-or the static CPU manager for a Guaranteed pod; for what a halo runs, its
-`run_cpus`), or other work still lands on them. A CPU the process may not use
-stops the node. `[load]`
+every thread it starts, the state store's own among them, stays there.
+
+A core with two threads is two CPUs to Linux, and what runs on one of them slows
+the other. `/sys/devices/system/cpu/cpu0/topology/thread_siblings_list` names
+the CPUs of CPU 0's core, such as `0,28`. So the node keeps its other threads off
+the second threads of `block_cpus` too. Only where `block_cpus` take a thread of
+every core it may use do they run on the CPUs `block_cpus` leave, or on all of them
+where it leaves none. The log names their CPUs as the node starts (`rpc_cores`).
+Fence the same cores, second threads included, off from everything else on the host
+(a cpuset, or the static CPU manager for a Guaranteed pod; for what a halo runs, its
+`run_cpus`), or other work still slows the blocks. A CPU the process may not use
+stops the node.
+
+`[load]`
 says how much work the node takes on at once and how fast it sends over
 halo; "Reach a node" describes each of its keys, and `ducktape run --help`
 shows each default. A count in `[load]` is above zero, and every count but
@@ -3107,8 +3117,8 @@ keeps it from one another `halo enter` has made and not entered yet. Where the h
 `keepers`, a command's keeper stays in the halo's own cgroup.
 
 On Linux `run_cpus` in the halo's `halo-node.toml` keeps what the halo runs on CPUs of
-its own. It is a CPU list, such as `run_cpus = "6-55"`. Every run and every command a
-program starts takes those CPUs: a keeper as it goes through `halo enter`, and a
+its own. It is a CPU list, such as `run_cpus = "7-27,35-55"`.
+Every run and every command a program starts takes those CPUs: a keeper as it goes through `halo enter`, and a
 command that ends with the halo as it starts. A file call is the halo's own work. A
 `halo` process keeps its threads on every other CPU it may use, or on all of them
 where the list leaves none. A halo in another program's process (a node's own, or one
@@ -3118,8 +3128,12 @@ root nor the cpuset controller, which systemd does not hand a `--user` unit by i
 (without it, `AllowedCPUs=` there does nothing). So it holds with no cgroup and no
 bubblewrap too: a halo that runs no confined work still starts its commands on
 `run_cpus`, and one started on fewer CPUs (`CPUAffinity=`, `taskset`) still starts its
-runs on theirs. Without `run_cpus`, a run
-takes the CPUs its halo has. The halo reads the setting as it starts: a run already
+runs on theirs. Beside a node with `block_cpus`, neither the halo nor its runs belong on a
+core the blocks are made on, and the CPUs `run_cpus` leave include those: start the halo on
+a core of its own. On a computer of 28 cores, whose CPUs 28-55 are the second threads of
+0-27, and a node with `block_cpus = "0-5"`, the list above leaves the halo core 6, which
+`CPUAffinity=6,34` in its unit gives it.
+Without `run_cpus`, a run takes the CPUs its halo has. The halo reads the setting as it starts: a run already
 going keeps the CPUs it started on, and a CPU this computer does not let the halo use
 stops the halo.
 

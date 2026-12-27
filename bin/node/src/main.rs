@@ -558,7 +558,7 @@ struct RunArgs {
         value_parser = CpuList::parse,
         help = setting(
             "the CPUs, such as 0-5, that the threads ordering, applying and storing blocks run on; \
-             the rpc runtime takes every other CPU. Unset, both run on every CPU",
+             the rpc runtime takes the CPUs of other cores. Unset, both run on every CPU",
             "block_cpus"
         )
     )]

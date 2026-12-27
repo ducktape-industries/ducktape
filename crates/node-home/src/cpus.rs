@@ -1,11 +1,14 @@
 //! A CPU list as node.toml or halo-node.toml names one, such as `0-3,8`: the CPUs a setting pins
-//! threads to; and the calling thread's own, read and set. A process that pins its first thread keeps
-//! the CPUs it started with for the program it becomes.
+//! threads to, and the CPUs it leaves to other threads; and the calling thread's own, read and set. A
+//! process that pins its first thread keeps the CPUs it started with for the program it becomes.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
+use std::path::Path;
 use std::sync::OnceLock;
+
+const TOPOLOGY: &str = "/sys/devices/system/cpu";
 
 static STARTED_WITH: OnceLock<Vec<usize>> = OnceLock::new();
 
@@ -48,16 +51,44 @@ impl CpuList {
 
     pub fn others(&self) -> io::Result<Vec<usize>> {
         let usable = usable()?;
-        let others: Vec<usize> = usable
-            .iter()
-            .copied()
-            .filter(|cpu| !self.0.contains(cpu))
-            .collect();
-        match others.is_empty() {
-            true => Ok(usable),
-            false => Ok(others),
-        }
+        Ok(left(&usable, &self.0).unwrap_or(usable))
     }
+
+    /// The CPUs this process may use on the cores this list takes no thread of, since the threads of
+    /// one core slow each other; the `others` where it takes one of every core.
+    pub fn on_other_cores(&self) -> io::Result<Vec<usize>> {
+        Ok(self.apart(usable()?, Path::new(TOPOLOGY)))
+    }
+
+    fn apart(&self, usable: Vec<usize>, topology: &Path) -> Vec<usize> {
+        let cores: Vec<usize> = self
+            .0
+            .iter()
+            .flat_map(|cpu| core_of(*cpu, topology))
+            .collect();
+        left(&usable, &cores)
+            .or_else(|| left(&usable, &self.0))
+            .unwrap_or(usable)
+    }
+}
+
+fn left(usable: &[usize], taken: &[usize]) -> Option<Vec<usize>> {
+    let left: Vec<usize> = usable
+        .iter()
+        .copied()
+        .filter(|cpu| !taken.contains(cpu))
+        .collect();
+    (!left.is_empty()).then_some(left)
+}
+
+/// Every CPU that is a thread of `cpu`'s core, as Linux lists them, or `cpu` alone where nothing
+/// lists any.
+fn core_of(cpu: usize, topology: &Path) -> Vec<usize> {
+    let threads = topology.join(format!("cpu{cpu}/topology/thread_siblings_list"));
+    std::fs::read_to_string(threads)
+        .ok()
+        .and_then(|listed| CpuList::parse(&listed).ok())
+        .map_or_else(|| vec![cpu], |core| core.0)
 }
 
 impl fmt::Display for CpuList {
@@ -142,6 +173,30 @@ mod tests {
         let rest: Vec<usize> = all[1..].to_vec();
         let left = if rest.is_empty() { all.clone() } else { rest };
         assert_eq!(CpuList::of(vec![all[0]]).others().unwrap(), left);
+    }
+
+    #[test]
+    fn a_second_thread_of_a_listed_core_is_left_out_while_another_core_is_left() {
+        let topology = tempfile::tempdir().unwrap();
+        for (cpu, core) in [(0, "0,2\n"), (1, "1,3\n"), (2, "0,2\n"), (3, "1,3\n")] {
+            let folder = topology.path().join(format!("cpu{cpu}/topology"));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("thread_siblings_list"), core).unwrap();
+        }
+        let left_by = |block: &[usize], usable: &[usize]| {
+            CpuList::of(block.to_vec()).apart(usable.to_vec(), topology.path())
+        };
+        assert_eq!(left_by(&[0], &[0, 1, 2, 3]), [1, 3]);
+        assert_eq!(left_by(&[0], &[0, 2]), [2], "no other core is usable");
+        assert_eq!(left_by(&[0, 1], &[0, 1, 2, 3]), [2, 3]);
+        assert_eq!(left_by(&[0, 1, 2, 3], &[0, 1, 2, 3]), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_computer_that_lists_no_threads_leaves_every_cpu_a_list_does() {
+        let bare = tempfile::tempdir().unwrap();
+        let left = CpuList::of(vec![0]).apart(vec![0, 1, 2, 3], bare.path());
+        assert_eq!(left, [1, 2, 3]);
     }
 
     #[test]
