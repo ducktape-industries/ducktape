@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use abi::Root;
-use chain_frame::block::{Load, Settled};
+use chain_frame::block::Settled;
 use chain_frame::finalized::{OwnBlocks as _, Vouched};
 use clock::Steady;
 use commonware_codec::varint::UInt;
@@ -41,13 +41,7 @@ impl Chain for Told {
         true
     }
 
-    async fn propose(
-        &mut self,
-        _: Arc<Block>,
-        _: impl Ancestry<Block>,
-        _: u64,
-        _: Load,
-    ) -> Option<Block> {
+    async fn propose(&mut self, _: Arc<Block>, _: impl Ancestry<Block>, _: u64) -> Option<Block> {
         None
     }
 

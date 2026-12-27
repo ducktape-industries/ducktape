@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chain_frame::block::{Block, Load};
+use chain_frame::block::Block;
 use chain_frame::finalized::{Anchor, Certificate};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
@@ -42,13 +42,7 @@ impl Chain for Held {
         true
     }
 
-    async fn propose(
-        &mut self,
-        _: Arc<Block>,
-        _: impl Ancestry<Block>,
-        _: u64,
-        _: Load,
-    ) -> Option<Block> {
+    async fn propose(&mut self, _: Arc<Block>, _: impl Ancestry<Block>, _: u64) -> Option<Block> {
         None
     }
 

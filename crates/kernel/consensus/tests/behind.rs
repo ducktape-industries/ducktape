@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chain_frame::block::{Block, Load, Settled};
+use chain_frame::block::{Block, Settled};
 use chain_frame::finalized::{Anchor, Certificate, OwnBlocks as _, Vouched};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
@@ -47,7 +47,6 @@ impl Chain for Taking {
         parent: Arc<Block>,
         _: impl Ancestry<Block>,
         time: u64,
-        _: Load,
     ) -> Option<Block> {
         let block = Block::next(parent.tip(), time, Vec::new());
         let _ = self.proposed.unbounded_send(block.height);

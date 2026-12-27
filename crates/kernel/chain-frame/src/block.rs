@@ -57,61 +57,34 @@ pub struct Block {
     pub frames: Vec<Bytes>,
 }
 
-/// The bytes whoever makes a block lets it hold, within what a block may carry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Load {
-    /// With several frames in it.
-    pub together: usize,
-    /// With one.
-    pub alone: usize,
-}
-
-impl Load {
-    /// All a block may carry.
-    pub const WHOLE: Load = Load {
-        together: BLOCK_BYTES,
-        alone: BLOCK_BYTES,
-    };
-
-    fn of(&self, frames: usize) -> usize {
-        let most = match frames {
-            0 | 1 => self.together.max(self.alone),
-            _ => self.together,
-        };
-        most.min(BLOCK_BYTES)
-    }
-}
-
 /// How full a block is, while the frames it is to carry are picked.
 #[derive(Clone, Copy, Debug)]
 pub struct Filling {
     size: usize,
     frames: usize,
-    load: Load,
 }
 
 impl Filling {
-    pub fn of(block: &Block, load: Load) -> Filling {
+    pub fn of(block: &Block) -> Filling {
         Filling {
             size: block.encode_size(),
             frames: block.frames.len(),
-            load,
         }
     }
 
-    /// Counts `frame` in, unless a block with it, once sealed, would hold more than it is let.
+    /// Counts `frame` in, unless a block with it could not be sealed.
     pub fn takes(&mut self, frame: &Bytes) -> bool {
         let grown = self.with(frame.len());
-        let fits = grown.size + Settled::room(grown.frames) <= self.load.of(grown.frames);
-        if fits {
+        let sealable = grown.size + Settled::room(grown.frames) <= BLOCK_BYTES;
+        if sealable {
             *self = grown;
         }
-        fits
+        sealable
     }
 
     /// Whether a chain carries the block that `head` is with frames of these lengths.
     pub fn fits(head: &Block, lengths: impl IntoIterator<Item = usize>) -> bool {
-        let empty = Filling::of(head, Load::WHOLE);
+        let empty = Filling::of(head);
         let filled = lengths.into_iter().fold(empty, Filling::with);
         filled.size <= BLOCK_BYTES
     }
@@ -122,7 +95,6 @@ impl Filling {
         Filling {
             size: self.size + counted + length.encode_size() + length,
             frames,
-            load: self.load,
         }
     }
 }
@@ -155,7 +127,7 @@ impl Block {
 
     pub fn packed(parent: Tip, time: u64, frames: impl IntoIterator<Item = Bytes>) -> Block {
         let mut block = Block::next(parent, time, Vec::new());
-        let mut filling = Filling::of(&block, Load::WHOLE);
+        let mut filling = Filling::of(&block);
         let fit = frames.into_iter().take_while(|frame| filling.takes(frame));
         block.frames.extend(fit);
         block

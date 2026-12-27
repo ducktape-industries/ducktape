@@ -11,8 +11,8 @@ use fixture_wasm::{ACCESS, AWAITS, BLOBS, HALO, IDENTITY, PROBE, PROGRAMS, RELAY
 use host::{ANCHOR_WINDOW, Founding, Genesis, Layer, Limits, Tip};
 use node::pool::Weights;
 use node::{
-    BLOCK_BYTES, Block, Body, Error, FRAME_NAMESPACE, Frame, Load, Mempool, Node, Preconfirm,
-    Sequenced, Signing as _, Source, Taken, verify,
+    BLOCK_BYTES, Block, Body, Error, FRAME_NAMESPACE, Frame, Mempool, Node, Preconfirm, Sequenced,
+    Signing as _, Source, Taken, verify,
 };
 
 const NETWORK: &[u8] = b"net";
@@ -81,7 +81,7 @@ impl TestNode {
         unapplied: impl IntoIterator<Item = &'a Block>,
         time: u64,
     ) -> Block {
-        self.mempool.build(parent, unapplied, time, Load::WHOLE)
+        self.mempool.build(parent, unapplied, time)
     }
 
     fn tip(&self) -> node::Result<Tip> {

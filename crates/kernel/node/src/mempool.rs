@@ -9,7 +9,7 @@ use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use host::{ANCHOR_WINDOW, Flushed, Snapshot, Submission, SubmissionId, Tip};
 
-use crate::block::{Block, Digest, Filling, Load};
+use crate::block::{Block, Digest, Filling};
 use crate::flushes::Flushes;
 use crate::frame::{Checked, Frame};
 use crate::pool::{Before, Order, Pool, Weights};
@@ -221,7 +221,6 @@ where
         parent: Tip,
         unapplied: impl IntoIterator<Item = &'a Block>,
         time: u64,
-        load: Load,
     ) -> Block {
         let weights = self.weights;
         let carried = |block: &Block| carried_by(block, weights);
@@ -231,7 +230,7 @@ where
             blocks: self.carrying.of(&above),
             running: applied + 1,
         };
-        let filling = Filling::of(&Block::next(parent, time, Vec::new()), load);
+        let filling = Filling::of(&Block::next(parent, time, Vec::new()));
         let height = parent.height + 1;
         let frames = (self.pool).next_block(height, filling, &before, self.order());
         Block::packed(parent, time, frames.into_iter().map(|held| held.shared()))

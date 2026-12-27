@@ -1,7 +1,6 @@
 use super::*;
 use crate::chain::{App, Chain, Opening};
-use crate::{Ancestry, Cadence, Line, Pace, SimMesh, Timeouts, Votes};
-use chain_frame::block::Load;
+use crate::{Ancestry, Cadence, Pace, SimMesh, Timeouts, Votes};
 use commonware_consensus::marshal::standard::Inline;
 use commonware_consensus::simplex::types::{
     Activity, Context as Proposing, Finalization, Finalize, Proposal,
@@ -37,7 +36,6 @@ impl Chain for Building {
         parent: Arc<Block>,
         _: impl Ancestry<Block>,
         time: u64,
-        _: Load,
     ) -> Option<Block> {
         Some(Block::next(parent.tip(), time, Vec::new()))
     }
@@ -95,7 +93,6 @@ fn a_finalization_the_engine_reports_releases_a_staged_proposal_without_a_broadc
             App::<deterministic::Context, _>::new(
                 chain.clone(),
                 Pace::new(cadence),
-                Line::new(cadence),
                 opening,
                 Votes::default(),
             ),

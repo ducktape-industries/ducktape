@@ -26,7 +26,7 @@ use futures::{Stream, StreamExt as _};
 use host::Tip;
 use host::protocol::{CURRENT, OLDEST, Recovery};
 use light::{Followed, Trust};
-use node::{Block, Frame, Load, Node, Preconfirm, Signing as _, Steady};
+use node::{Block, Frame, Node, Preconfirm, Signing as _, Steady};
 use statesync::{Anchor, Error, Exchange, Request, Response, join, rejoin};
 
 const WEIGHTS: node::pool::Weights = node::pool::Weights {
@@ -153,8 +153,7 @@ async fn sealed(context: &Ctx, node: &mut Node<Ctx>, frames: Vec<Vec<u8>>) -> (B
         assert!(applies, "{receipt:?}");
     }
     let tip = node.tip().unwrap();
-    let time = TIME + (tip.height + 1) * 1000;
-    let block = pool.build(tip, std::iter::empty(), time, Load::WHOLE);
+    let block = pool.build(tip, std::iter::empty(), TIME + (tip.height + 1) * 1000);
     drop(pool);
     node.apply(&block).await.unwrap();
     (block, node.host().root().unwrap())

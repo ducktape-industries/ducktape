@@ -24,7 +24,6 @@ use crate::Network;
 use crate::chain::{App, Chain, Opening};
 use crate::elector::{Continuing, Makers};
 use crate::lanes::EngineLanes;
-use crate::line::Line;
 use crate::marshal::MarshalMailbox;
 use crate::naming::Naming;
 use crate::pace::Pace;
@@ -50,7 +49,6 @@ pub(crate) struct Epoch {
     pub proposals: proposals::Mailbox,
     pub opening: Opening,
     pub pace: Pace,
-    pub line: Line,
     pub listening: Listening<PublicKey>,
 }
 
@@ -91,17 +89,10 @@ impl Engine {
         let marshal = marshal.clone();
         let handle = context.spawn(move |context| async move {
             let pace = epoch.pace.among(epoch.scheme.participants().len());
-            let line = epoch.line.among(epoch.scheme.participants().len());
             let cadence = pace.cadence();
             let inline = Inline::new(
                 context.child("inline"),
-                App::<E, C>::new(
-                    chain,
-                    pace,
-                    line.clone(),
-                    epoch.opening,
-                    epoch.votes.clone(),
-                ),
+                App::<E, C>::new(chain, pace, epoch.opening, epoch.votes.clone()),
                 marshal.clone(),
                 FixedEpocher::new(
                     NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),
@@ -114,10 +105,9 @@ impl Engine {
             );
             let elector = Continuing::new(epoch.number, epoch.previous);
             let makers = Makers::among(epoch.scheme.participants().clone(), elector.clone());
-            let hearing = line.hearing(context.child("line"), makers.clone(), inline.clone());
             let reporter = epoch
                 .votes
-                .recorder(hearing, epoch.scheme.participants().clone());
+                .recorder(inline.clone(), epoch.scheme.participants().clone());
             let engine = commonware_consensus::simplex::Engine::new(
                 context.child("simplex"),
                 Config {

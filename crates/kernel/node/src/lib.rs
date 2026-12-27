@@ -20,7 +20,7 @@ use state::{Commitment, Storage, View};
 
 pub use chain_frame::{admissible, block, frame, played};
 
-pub use block::{BLOCK_BYTES, Block, Digest, Load, MESSAGE_BYTES, Settled};
+pub use block::{BLOCK_BYTES, Block, Digest, MESSAGE_BYTES, Settled};
 pub use clock::{Dates, Steady};
 pub use frame::{
     Body, Checked, EGRESS_READ_NAMESPACE, FORWARD_NAMESPACE, FRAME_NAMESPACE, Frame,

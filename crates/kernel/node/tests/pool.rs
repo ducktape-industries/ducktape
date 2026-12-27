@@ -9,7 +9,7 @@ use keyscheme::testkit::{eth_key, eth_proof, eth_pubkey};
 use node::block::Filling;
 use node::pool::{Before, Order, Weights};
 use node::{
-    Block, Body, Checked, FRAME_NAMESPACE, Frame, Load, Preconfirm, Signing as _, Source, Verified,
+    Block, Body, Checked, FRAME_NAMESPACE, Frame, Preconfirm, Signing as _, Source, Verified,
 };
 
 type Pool = node::pool::Pool<u64>;
@@ -77,11 +77,7 @@ fn large(pool: &mut Pool, signer: u64, from: u8, n: u8, bytes: usize) -> Vec<Sub
 }
 
 fn filling() -> Filling {
-    filling_of(Load::WHOLE)
-}
-
-fn filling_of(load: Load) -> Filling {
-    Filling::of(&Block::next(tip(0), 0, Vec::new()), load)
+    Filling::of(&Block::next(tip(0), 0, Vec::new()))
 }
 
 fn ordered(pool: &Pool) -> Vec<Submission> {
@@ -397,40 +393,4 @@ fn a_frame_a_client_gave_is_told_by_its_number_and_a_relayed_one_never_is() {
 
     pool.remove(&[first.submission().id()]);
     assert_eq!(given(&pool, 0), [(1, last.shared())]);
-}
-
-#[test]
-fn a_frame_larger_than_several_may_be_goes_by_itself_and_the_others_in_the_blocks_around_it() {
-    let (mut pool, _) = empty();
-    let alice = large(&mut pool, ALICE, 0, 2, MIB / 4);
-    let bob = large(&mut pool, BOB, 0, 1, 2 * MIB);
-    let carol = large(&mut pool, CAROL, 0, 1, MIB / 4);
-    let load = Load {
-        together: MIB,
-        alone: 4 * MIB,
-    };
-    let next = |pool: &Pool| -> Vec<SubmissionId> {
-        let carried = pool.next_block(1, filling_of(load), &Before::default(), Order::Arrival);
-        carried.into_iter().map(|held| held.id).collect()
-    };
-    assert_eq!(next(&pool), [&alice[..], &carol[..]].concat());
-    pool.remove(&alice);
-    assert_eq!(next(&pool), bob);
-    pool.remove(&bob);
-    assert_eq!(next(&pool), carol);
-}
-
-#[test]
-fn a_frame_larger_than_one_may_be_waits_and_holds_nobody_else_back() {
-    let (mut pool, _) = empty();
-    let alice = large(&mut pool, ALICE, 0, 1, 2 * MIB);
-    let bob = large(&mut pool, BOB, 0, 2, MIB / 4);
-    let load = Load {
-        together: MIB,
-        alone: MIB,
-    };
-    let carried = pool.next_block(1, filling_of(load), &Before::default(), Order::Arrival);
-    let carried: Vec<_> = carried.into_iter().map(|held| held.id).collect();
-    assert_eq!(carried, bob);
-    assert!(pool.get(&alice[0]).is_some());
 }

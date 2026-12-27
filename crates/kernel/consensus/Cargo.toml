@@ -33,6 +33,5 @@ tracing = { workspace = true }
 sim = []
 
 [dev-dependencies]
-bytes = "1"
 consensus = { path = ".", features = ["sim"] }
 tempfile = { workspace = true }
