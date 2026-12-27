@@ -1527,6 +1527,29 @@ pub mod role {
             } = 9,
         }
 
+        /// What an age file sealed to a halo's own key holds: the program it is for, the only one
+        /// `SecretAsk::Open` opens it for, and the value that program is handed.
+        #[derive(Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Sealed {
+            pub program: crate::ProgramId,
+            pub value: Vec<u8>,
+        }
+
+        /// The value a program is handed once it is opened, where the program takes one only for
+        /// what it was sealed for: `to` is the name the program gives that, such as one account's
+        /// one secret, so what somebody else copies off the chain is kept for nothing of theirs.
+        #[derive(Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct Bound {
+            pub to: String,
+            pub value: Vec<u8>,
+        }
+
+        impl Bound {
+            pub fn value_for(self, to: &str) -> Option<Vec<u8>> {
+                (self.to == to).then_some(self.value)
+            }
+        }
+
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
@@ -1538,9 +1561,8 @@ pub mod role {
                 name: String,
                 value: Vec<u8>,
             } = 1,
-            /// Opens an age file sealed to the halo's own key, whose plain bytes are borsh of the
-            /// program it is for and a value; answered with the value alone, and only to that
-            /// program.
+            /// Opens an age file sealed to the halo's own key, whose plain bytes are borsh of a
+            /// `Sealed`; answered with its value alone, and only to the program it names.
             Open {
                 sealed: Vec<u8>,
             } = 2,

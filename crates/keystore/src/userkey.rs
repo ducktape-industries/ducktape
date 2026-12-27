@@ -1,6 +1,6 @@
 //! A person's key at rest: its seed sealed under a password (argon2id, XChaCha20-Poly1305) in one line that names its
-//! scheme, and the words a seed is read from: 24 are the seed's own bytes, 12 are 16 bytes it is derived from. A line
-//! sealed before the scheme was named is an ed25519 key's, read and never written.
+//! scheme, the words a seed is read from (24 are the seed's own bytes, 12 are 16 bytes it is derived from), and the
+//! secret its holder opens sealed values with. A line sealed before the scheme was named is an ed25519 key's.
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +33,8 @@ const ED25519_KEY: usize = 32;
 
 const TWELVE_WORDS: usize = 16;
 const TWELVE_WORDS_LABEL: &[u8] = b"ducktape-keystore/12-words/v1";
+
+const RECIPIENT_LABEL: &[u8] = b"ducktape-keystore/recipient/v1";
 
 const DEFAULT_COST: Cost = Cost {
     kib: 65536,
@@ -359,6 +361,17 @@ pub fn open_user_key_at(path: &Path, password: &str) -> Result<Arc<dyn Signer>, 
 /// The seed itself, for a device that keeps the key in its own store from now on.
 pub fn user_key_seed_at(path: &Path, password: &str) -> Result<(Kind, Seed), String> {
     seed_of(&read_key_line(path)?, password)
+}
+
+/// The X25519 secret that opens what is sealed to this key's holder: the key's words bring it back
+/// with the key, and it signs nothing.
+pub fn recipient_secret_at(path: &Path, password: &str) -> Result<Seed, String> {
+    let (_, seed) = user_key_seed_at(path, password)?;
+    let mut secret = Zeroizing::new([0; SEED]);
+    Hkdf::<Sha256>::new(None, seed.as_slice())
+        .expand(RECIPIENT_LABEL, secret.as_mut_slice())
+        .expect("32 bytes are one HKDF block");
+    Ok(secret)
 }
 
 pub fn words_of_user_key_at(

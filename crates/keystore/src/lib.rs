@@ -12,7 +12,7 @@ pub use kind::Kind;
 
 /// Writes `bytes` to a new file at `path`: born 0600 beside it, synced, then given its name, so a
 /// stop at any moment leaves the whole file or none, and never over one already there.
-fn new_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn new_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
     let folder = parent.unwrap_or(std::path::Path::new("."));

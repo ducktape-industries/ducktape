@@ -38,10 +38,11 @@ const ANSWER: &str = "answer";
 const PUT: &str = "put";
 const WRITING: &str = "new";
 const FOLDER: &str = "asks";
+const SEAL: &str = "seal";
 const RUNNING: &str = "running";
 const BLOBS: &str = "blobs";
 const PLACE_DIGITS: usize = 16;
-const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path> | ducktape left | ducktape end <pid> [--now]";
+const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path> | ducktape seal <program> <node> [<for>] < <the value> | ducktape left | ducktape end <pid> [--now]";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -406,7 +407,11 @@ pub(crate) fn ducktape(_: NoVerb) -> Option<ExitCode> {
         return None;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match told(Path::new(&at), &args) {
+    let answered = match args.split_first() {
+        Some((verb, of)) if verb == SEAL => sealed(of, io::stdin().lock()),
+        _ => told(Path::new(&at), &args),
+    };
+    match answered {
         Ok(answer) => {
             println!("{answer}");
             Some(ExitCode::SUCCESS)
@@ -416,6 +421,16 @@ pub(crate) fn ducktape(_: NoVerb) -> Option<ExitCode> {
             Some(ExitCode::FAILURE)
         }
     }
+}
+
+fn sealed(words: &[String], value: impl io::Read) -> Result<String, String> {
+    let (program, node, to) = match words {
+        [program, node] => (program, node, None),
+        [program, node, to] => (program, node, Some(to.as_str())),
+        _ => return Err(USAGE.to_owned()),
+    };
+    let value = super::sealing::value_given(value)?;
+    super::sealing::sealed_for(node, program, to, value).map(hex::encode)
 }
 
 pub(super) fn told(at: &Path, words: &[String]) -> Result<String, String> {

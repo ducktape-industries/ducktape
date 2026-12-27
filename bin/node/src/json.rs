@@ -161,7 +161,17 @@ fn sections_of(
     Ok(Sections { schema, tools })
 }
 
-pub fn parse(text: &str, what: &str) -> Result<Value, String> {
+pub fn given(words: &str, what: &str) -> Result<Value, String> {
+    match words {
+        "-" => {
+            let read = std::io::read_to_string(std::io::stdin());
+            parse(&read.sentence()?, what)
+        }
+        json => parse(json, what),
+    }
+}
+
+fn parse(text: &str, what: &str) -> Result<Value, String> {
     serde_json::from_str(text).map_err(|fault| format!("the {what} is no JSON: {fault}"))
 }
 

@@ -1,5 +1,8 @@
 use std::collections::BTreeSet;
 
+use commonware_codec::Encode as _;
+use commonware_cryptography::Signer as _;
+
 use super::*;
 
 fn mailbox() -> (tempfile::TempDir, PathBuf) {
@@ -37,7 +40,7 @@ fn no_verb_lent_to_a_command_is_a_word_a_halo_starts_its_own_program_with() {
         .collect();
     assert_eq!(
         lent,
-        BTreeSet::from(["blob", "call", "end", "left", "query"])
+        BTreeSet::from(["blob", "call", "end", "left", "query", "seal"])
     );
     assert!(lent.is_disjoint(&BTreeSet::from(crate::CHILD_VERBS)));
 }
@@ -287,6 +290,23 @@ fn a_put_copied_in_as_a_link_is_refused_and_not_kept() {
     assert!(taken(&staged, &into, "any").is_err());
     assert!(std::fs::symlink_metadata(&into).is_err());
     assert_eq!(std::fs::read_to_string(&secret).unwrap(), "key");
+}
+
+#[test]
+fn a_value_is_sealed_in_the_command_and_asks_nobody() {
+    let node = commonware_cryptography::ed25519::PrivateKey::from_seed(5);
+    let public = hex::encode(node.public_key());
+    let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let asked = words(&format!("model {public} 15/key"));
+    let file = hex::decode(sealed(&asked, &b"token"[..]).unwrap()).unwrap();
+    let seed: [u8; delivery::KEY] = node.encode()[..].try_into().unwrap();
+    let opened = delivery::open_as_node(&seed, &file).unwrap();
+    let inside: abi::role::halo::Sealed = abi::decode(&opened).unwrap();
+    assert_eq!(inside.program, "model");
+    assert_eq!(
+        sealed(&words("model"), &b"token"[..]),
+        Err(USAGE.to_owned())
+    );
 }
 
 #[test]

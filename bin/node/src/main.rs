@@ -7,9 +7,11 @@ mod json;
 mod lifetime;
 mod lineage;
 mod mcp;
+mod sealed;
 #[cfg(unix)]
 mod service;
 mod told;
+mod typed;
 #[cfg(unix)]
 mod voted;
 #[cfg(test)]
@@ -234,6 +236,7 @@ enum Verb {
     )]
     Op {
         program: String,
+        #[arg(help = GIVEN_ASK)]
         op: String,
         #[arg(long, help = PRECONFIRM)]
         preconfirm: bool,
@@ -247,10 +250,37 @@ enum Verb {
     )]
     Encode {
         program: String,
+        #[arg(help = GIVEN_ASK)]
         op: String,
         #[arg(long, help = "write the bytes themselves to stdout in place of hex")]
         raw: bool,
     },
+    #[command(
+        about = "seal a value to a node, for one program there, and print it in hex, the way an op \
+                 that takes a sealed value takes it: it leaves this computer locked, and only \
+                 that program on that node opens it. The value is asked for unseen on a terminal, \
+                 one line of any length, and else read from stdin byte for byte, as a key file of \
+                 several lines is given. It is never an argument: a shell keeps those in its \
+                 history and the process list shows them. It asks no node"
+    )]
+    Seal {
+        #[arg(help = "the program that opens it, by the name `ducktape schema` lists it under")]
+        program: String,
+        #[arg(help = "the key of the node it opens it on, in hex, as that program names it")]
+        node: String,
+        #[arg(
+            value_name = "FOR",
+            help = "what in that program the value is for, written as the op's description says; \
+                    left out for an op whose description names none"
+        )]
+        to: Option<String>,
+    },
+    #[command(
+        about = "open a value sealed to the active wallet's `wallet recipient`, and write its \
+                 bytes to stdout, or to a file with --to; on a terminal only with --show. It asks \
+                 no node"
+    )]
+    Open(sealed::Opening),
     #[command(
         about = "print an op's bytes, given as hex, as the JSON its program's schema reads: the \
                  shape `op` takes, so bytes someone asks you to sign (an approval request's \
@@ -264,7 +294,7 @@ enum Verb {
     )]
     Query {
         program: String,
-        #[arg(required_unless_present = "raw", conflicts_with = "raw")]
+        #[arg(required_unless_present = "raw", conflicts_with = "raw", help = GIVEN_ASK)]
         query: Option<String>,
         #[arg(
             long,
@@ -416,6 +446,7 @@ enum ForkVerb {
         #[arg(help = "the signer's public key, in hex")]
         signer: String,
         program: String,
+        #[arg(help = GIVEN_ASK)]
         op: String,
         #[arg(long, conflicts_with = "land", help = PRECONFIRM)]
         preconfirm: bool,
@@ -426,6 +457,7 @@ enum ForkVerb {
     Advance { height: u64 },
 }
 
+const GIVEN_ASK: &str = "the JSON itself, or - for stdin, where one past a shell's bound fits";
 const PRECONFIRM: &str = "have the node run it now, ahead of its block, and print what it predicts";
 const LAND: &str = "wait for the block that carries it and print what it did there";
 
@@ -1176,6 +1208,12 @@ enum WalletVerb {
     #[command(about = "make a key the one that signs")]
     Use { name: String },
     #[command(
+        about = "print the key others seal a value to for the active wallet, X25519 in hex, the \
+                 same each time and brought back by the wallet's words; `open` opens what is \
+                 sealed to it"
+    )]
+    Recipient,
+    #[command(
         about = "sign with the active key, or with --node-key the node's own, a consent to a key \
                  joining an account, and print it as the JSON identity's add_key op takes as its \
                  consent"
@@ -1348,6 +1386,8 @@ fn execute(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+        Verb::Seal { program, node, to } => sealed::seal(&program, &node, to.as_deref()),
+        Verb::Open(opening) => sealed::open(&workspace, opening),
         Verb::Wallet(verb) if !matches!(verb, WalletVerb::Consent { .. }) => {
             wallet(&workspace, verb)
         }
@@ -1688,7 +1728,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         } => {
             let key = signer(workspace)?;
             let interface = json::followed(workspace, client, || Ok(key.clone()), &program).await?;
-            let payload = interface.encode_op(&json::parse(&op, "op")?).sentence()?;
+            let payload = interface.encode_op(&json::given(&op, "op")?).sentence()?;
             let status = client.status().await.sentence()?;
             let frame = Frame::sign_as(
                 CLIENT,
@@ -1734,7 +1774,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         Verb::Encode { program, op, raw } => {
             let signer = || reader(workspace);
             let interface = json::followed(workspace, client, signer, &program).await?;
-            let bytes = interface.encode_op(&json::parse(&op, "op")?).sentence()?;
+            let bytes = interface.encode_op(&json::given(&op, "op")?).sentence()?;
             if raw {
                 return emit(&bytes);
             }
@@ -1765,7 +1805,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let key = signer(workspace)?;
             let interface = json::followed(workspace, client, || Ok(key.clone()), &program).await?;
             let request = interface
-                .encode_query(&json::parse(&query, "query")?)
+                .encode_query(&json::given(&query, "query")?)
                 .sentence()?;
             let status = client.status().await.sentence()?;
             let answer =
@@ -1782,7 +1822,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         }) => {
             let asker = || workspace.identity().sentence();
             let interface = json::followed(workspace, client, asker, &program).await?;
-            let payload = interface.encode_op(&json::parse(&op, "op")?).sentence()?;
+            let payload = interface.encode_op(&json::given(&op, "op")?).sentence()?;
             let status = client.status().await.sentence()?;
             let anchor = status.anchor();
             let body = node::Body {
@@ -2025,6 +2065,8 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         | Verb::Enroll { .. }
         | Verb::Run(_)
         | Verb::Founded
+        | Verb::Seal { .. }
+        | Verb::Open(_)
         | Verb::Fork(ForkVerb::New { .. })
         | Verb::Wallet(_) => unreachable!("handled before the client is built"),
     }
@@ -2847,6 +2889,10 @@ fn wallet(workspace: &Workspace, verb: WalletVerb) -> Result<(), String> {
             Ok(())
         }
         WalletVerb::Use { name } => keystore::wallet::activate(workspace.dir(), &name),
+        WalletVerb::Recipient => {
+            println!("{}", sealed::recipient(workspace)?);
+            Ok(())
+        }
         WalletVerb::Consent { .. } => unreachable!("a consent asks the node, so talk signs it"),
     }
 }
@@ -3689,6 +3735,19 @@ mod tests {
             panic!("not a new wallet");
         };
         assert_eq!(scheme, keystore::Kind::MlDsa65);
+    }
+
+    #[test]
+    fn a_value_to_seal_is_no_argument_and_an_opened_one_goes_one_way() {
+        let takes = |args: &[&str]| {
+            let asked = ["ducktape"].into_iter().chain(args.iter().copied());
+            Cli::try_parse_from(asked).is_ok()
+        };
+        assert!(takes(&["seal", "model", "0c6f"]));
+        assert!(takes(&["seal", "model", "0c6f", "15/key"]));
+        assert!(!takes(&["seal", "model", "0c6f", "15/key", "token"]));
+        assert!(takes(&["open", "0c6f", "--to", "token"]));
+        assert!(!takes(&["open", "0c6f", "--show", "--to", "token"]));
     }
 
     #[test]

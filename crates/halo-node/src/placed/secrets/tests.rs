@@ -1,12 +1,18 @@
 use std::os::unix::fs::PermissionsExt as _;
 
-use abi::role::halo::SecretAsk;
+use abi::role::halo::{Bound, SecretAsk};
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::ed25519::{PrivateKey, Signature};
 use commonware_cryptography::{Signer as _, Verifier as _};
 
+use crate::placed::sealing::sealed_for;
+
 fn node() -> PrivateKey {
     PrivateKey::from_seed(5)
+}
+
+fn public() -> String {
+    hex::encode(node().public_key().encode())
 }
 
 fn ask(folder: &std::path::Path, ask: SecretAsk) -> Result<Vec<u8>, abi::Refusal> {
@@ -80,18 +86,7 @@ fn a_name_that_could_leave_the_folder_or_hide_is_refused() {
 
 #[test]
 fn a_value_sealed_to_this_node_opens_for_the_program_it_names_alone() {
-    let mut public = [0; delivery::KEY];
-    public.copy_from_slice(&node().public_key().encode());
-    let recipient = delivery::node_recipient(&public).unwrap();
-    let seeds = delivery::Seeds {
-        ephemeral: [1; delivery::KEY],
-        file_key: [2; delivery::FILE_KEY],
-        nonce: [3; delivery::PAYLOAD_NONCE],
-    };
-    let sealed = |program: &str| {
-        let value = abi::encode(&(program.to_owned(), b"accounts".to_vec()));
-        delivery::seal(recipient, &seeds, &value).unwrap()
-    };
+    let sealed = |program| sealed_for(&public(), program, None, b"accounts".to_vec()).unwrap();
     let folder = tempfile::tempdir().unwrap();
     let open = |sealed| ask(folder.path(), SecretAsk::Open { sealed });
     let opened: Vec<u8> = abi::decode(&open(sealed("model")).unwrap()).unwrap();
@@ -114,6 +109,17 @@ fn a_value_sealed_to_this_node_opens_for_the_program_it_names_alone() {
         !folder.path().join("secrets").exists(),
         "opening keeps nothing"
     );
+}
+
+#[test]
+fn a_value_sealed_for_one_thing_of_a_program_reaches_it_naming_that_thing() {
+    let folder = tempfile::tempdir().unwrap();
+    let sealed = sealed_for(&public(), "model", Some("15/key"), b"token".to_vec()).unwrap();
+    let opened = ask(folder.path(), SecretAsk::Open { sealed }).unwrap();
+    let handed: Vec<u8> = abi::decode(&opened).unwrap();
+    let bound: Bound = abi::decode(&handed).unwrap();
+    assert_eq!(bound.clone().value_for("15/key"), Some(b"token".to_vec()));
+    assert_eq!(bound.value_for("17/key"), None);
 }
 
 #[test]
@@ -199,18 +205,7 @@ fn a_signature_is_the_halo_key_over_the_placed_programs_own_view_statement() {
 
 #[test]
 fn a_value_sealed_for_a_name_the_program_had_before_a_rename_opens_for_it() {
-    let mut public = [0; delivery::KEY];
-    public.copy_from_slice(&node().public_key().encode());
-    let recipient = delivery::node_recipient(&public).unwrap();
-    let seeds = delivery::Seeds {
-        ephemeral: [1; delivery::KEY],
-        file_key: [2; delivery::FILE_KEY],
-        nonce: [3; delivery::PAYLOAD_NONCE],
-    };
-    let sealed = |program: &str| {
-        let value = abi::encode(&(program.to_owned(), b"key".to_vec()));
-        delivery::seal(recipient, &seeds, &value).unwrap()
-    };
+    let sealed = |program| sealed_for(&public(), program, None, b"key".to_vec()).unwrap();
     let renamed = super::NodeKey::new(&node(), "o/rank", &["rank".to_owned()]);
     for name in ["rank", "o/rank"] {
         let opened: Vec<u8> = abi::decode(&renamed.open(&sealed(name)).unwrap()).unwrap();

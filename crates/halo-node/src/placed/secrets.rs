@@ -5,13 +5,15 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use abi::role::halo::SecretAsk;
+use abi::role::halo::{Sealed, SecretAsk};
 use abi::{ProgramId, Refusal, reason};
 use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
+
+use super::sealing::fresh_seeds;
 
 pub(super) const SECRETS: &str = "secrets";
 const KEYS: &str = ".keys";
@@ -49,7 +51,7 @@ impl NodeKey {
                 format!("the sealed value does not open: {refused}"),
             )
         })?;
-        let (program, value): (ProgramId, Vec<u8>) = abi::decode(&opened)?;
+        let Sealed { program, value } = abi::decode(&opened)?;
         match program == self.program || self.earlier.contains(&program) {
             true => Ok(abi::encode(&value)),
             false => Err(Refusal::new(
@@ -170,15 +172,7 @@ fn sealed(to: &[u8], plain: &[u8]) -> Result<Vec<u8>, Refusal> {
             delivery::KEY
         ))
     })?;
-    let mut seeds = delivery::Seeds {
-        ephemeral: [0; delivery::KEY],
-        file_key: [0; delivery::FILE_KEY],
-        nonce: [0; delivery::PAYLOAD_NONCE],
-    };
-    OsRng.fill_bytes(&mut seeds.ephemeral);
-    OsRng.fill_bytes(&mut seeds.file_key);
-    OsRng.fill_bytes(&mut seeds.nonce);
-    let file = delivery::seal(recipient, &seeds, plain)
+    let file = delivery::seal(recipient, &fresh_seeds(), plain)
         .map_err(|refused| invalid(format!("the value does not seal: {refused}")))?;
     Ok(abi::encode(&file))
 }

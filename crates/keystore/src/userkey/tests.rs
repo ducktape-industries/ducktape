@@ -181,6 +181,26 @@ fn the_same_words_give_the_same_seed_for_good() {
 }
 
 #[test]
+fn the_same_words_open_what_was_sealed_to_them_for_good_under_any_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected = [
+        0x0e, 0xa1, 0x67, 0xff, 0xf2, 0xd5, 0xa4, 0x6f, 0x25, 0x56, 0x4c, 0x3e, 0xae, 0xad, 0xcf,
+        0xf7, 0xf0, 0x08, 0x6e, 0xc3, 0xa4, 0x5f, 0x87, 0xd1, 0x98, 0xfc, 0xd6, 0xe9, 0x0b, 0x70,
+        0xbc, 0x65,
+    ];
+    for (name, password) in [
+        ("one.key", "correct horse"),
+        ("other.key", "battery staple"),
+    ] {
+        let path = dir.path().join(name);
+        restore_user_key_at(&path, Kind::MlDsa65, TWENTY_FOUR, password).unwrap();
+        let secret = recipient_secret_at(&path, password).unwrap();
+        assert_eq!(*secret, expected);
+        assert!(recipient_secret_at(&path, "wrong password").is_err());
+    }
+}
+
+#[test]
 fn a_seed_that_12_words_made_is_the_same_seed_written_as_24() {
     let seed = seed_of_mnemonic(TWELVE).unwrap();
     let written = mnemonic_of_seed(&seed);

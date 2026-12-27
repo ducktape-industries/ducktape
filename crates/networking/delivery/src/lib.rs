@@ -89,6 +89,29 @@ pub struct Seeds {
     pub nonce: [u8; PAYLOAD_NONCE],
 }
 
+impl Seeds {
+    pub const DRAWN: usize = KEY + FILE_KEY + PAYLOAD_NONCE;
+
+    /// `drawn` is fresh from the caller's own randomness and spent on this one seal.
+    pub fn of(drawn: &[u8; Seeds::DRAWN]) -> Seeds {
+        let mut seeds = Seeds {
+            ephemeral: [0; KEY],
+            file_key: [0; FILE_KEY],
+            nonce: [0; PAYLOAD_NONCE],
+        };
+        let (ephemeral, rest) = drawn.split_at(KEY);
+        let (file_key, nonce) = rest.split_at(FILE_KEY);
+        seeds.ephemeral.copy_from_slice(ephemeral);
+        seeds.file_key.copy_from_slice(file_key);
+        seeds.nonce.copy_from_slice(nonce);
+        seeds
+    }
+}
+
+pub fn seal_to_node(ed25519: &[u8; KEY], seeds: &Seeds, value: &[u8]) -> Result<Vec<u8>, Refused> {
+    seal(node_recipient(ed25519)?, seeds, value)
+}
+
 pub fn seal(recipient: [u8; KEY], seeds: &Seeds, value: &[u8]) -> Result<Vec<u8>, Refused> {
     let to = age::Recipient {
         key: recipient,

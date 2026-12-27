@@ -2044,7 +2044,9 @@ network lists see it at, its router's where one stands before it, and an IPv6 ad
 as NAT64, 6to4 and Teredo write them. The router's is known only while a coordinator holds a direct link to this
 halo, and nothing tells apart another computer beside this one at a public IPv4 address of its own),
 `secrets` (files of the placement's own, values
-sealed to this node for the program or a name a rename moved it from, `Seal`: a value sealed as an age file
+sealed to this node for the program or a name a rename moved it from, each an age file to the
+node's key of borsh (the program's id, the value), where a program that takes a value for one
+thing of its own alone has the value be borsh (what it is for, the value), `Seal`: a value sealed as an age file
 to a recipient the program names, with the halo's own randomness, `Make`:
 a secret of the halo's randomness made once under a name and answered from then
 on, `Random`: fresh bytes of it kept nowhere, `Sign`: the halo's key over
@@ -3503,17 +3505,19 @@ in it, never replace it or anything above it), named to it in `DUCKTAPE_WORKSPAC
 program, which a confined command reads and runs but never writes: on Linux a link
 kept in the command's own folder, so a command that outlives its halo's update goes
 on with the one it was lent. That `ducktape` is not the command line of
-this repository but five verbs, none of them a word the halo starts its own program with;
+this repository but six verbs, none of them a word the halo starts its own program with;
 its name and that env tell it from the command line. `call <program> <op>`, `query <program> <query>`
 and `blob put <kind> <path>` (which first copies its file in, read as the command itself reads it)
-are answered by the placed program. `left` and `end <pid>` the halo answers itself:
+are answered by the placed program. `seal <program> <node> [<for>]` nobody answers: it seals
+its stdin to that node right there, as the command line's does, so a value a command made
+stands in no ask. `left` and `end <pid>` the halo answers itself:
 `left` lists what the env's earlier commands left running, which a command confined to
 its folder may not signal, and `end` asks one of those to stop, or
 with `--now` stops it at once. A process was left when it carries the env's folder as
 its home and the asks folder of a command of that placement that has ended, by the
 halo's own record of what it runs; nothing else is listed or signalled, and only Linux
 tells a halo that much of a process. An unconfined command is
-sent to `ps` and `kill`, which reach them. Each verb writes an ask,
+sent to `ps` and `kill`, which reach them. Each verb but `seal` writes an ask,
 wakes the halo through the folder's `asks` FIFO and waits on a FIFO of its own,
 so no unix socket is needed where a confined shell may open none. An ask is named
 by its place, one after the highest in the folder, so `NextIn` answers the first
@@ -3581,6 +3585,7 @@ ducktape schema identity                # a program's ops and queries, a line ea
 ducktape schema identity --op create_agent  # one op: its shape, what it returns and an example to edit
 ducktape op identity '{"create_agent": {"name": "chief"}}' --land  # send it as JSON; prints the block and what it returned
 ducktape encode identity '{"create_agent": {"name": "chief"}}'  # the bytes that op is sent as, in hex; --raw writes them as they are, for `vote role` and `submit`
+ducktape op identity - --land < op.json   # the op from stdin, which holds one past the length a shell gives an argument; `encode` and `query` read `-` so too
 ducktape submit ping request.bin        # sign a frame with the active wallet and pool it; --preconfirm prints its predicted receipt; --land waits for its block's receipt; both do each for the one frame
 ducktape decode identity 0a0b...        # an op's bytes, as hex, printed as the JSON `op` takes, read by the program's live schema
 ducktape changes ducktape-industries/files  # follow a program's confirmed writes
@@ -3589,6 +3594,9 @@ ducktape query ping --raw request.bin   # the same with borsh bytes, from a file
 ducktape account Ada --access 'duck://#…'  # the active key an account of this network, by the invite in the text `ducktape access` printed, which it uses up; prints its number. An open network takes one without --access
 ducktape device join                    # the active key onto an account you have: shows a code of 8 letters, waits until you type it on a device of that account and prints the account's number
 ducktape device add KQ4M-9XPT           # the device that shows this code, in a terminal or an app, onto the active key's account: says which key asks and signs once you agree; --fingerprint "1A2B 3C4D" agrees to that key alone, without asking
+ducktape seal <program> <node> <for>    # a value typed unseen on one line, or piped in byte for byte, sealed to a node for one program there, in hex: what stands in an op in place of the value. It asks no node
+ducktape wallet recipient               # the key somebody seals a value to for the active wallet, X25519 in hex, the same each time and restored by the wallet's words
+ducktape open <sealed> --to token.txt   # what was sealed to that key, in hex or on stdin, in a new file this user alone reads; --show prints it on a terminal, and a pipe takes its bytes
 ducktape wallet consent --account 18    # the active key's consent to a key joining account 18, as AddKey's JSON
 ducktape wallet consent --node-key --account 75  # identity.key's consent to joining account 75, as AddKey's JSON
 ducktape mcp                            # the Model Context Protocol on stdio for any MCP client: network_schema, network_query, network_call, files_read, files_write, signed by the active key, which must act as an agent account
@@ -3604,6 +3612,14 @@ without go by a bare name (`identity`, `valset`), every other by its owner's too
 code, read from the node, so it is right for the version that runs there; `op`,
 `query` and `encode` read the same description. A program updated under you
 shows its new shape on the next call.
+
+Whatever a frame carries, anyone may read, so a value for one node or one
+person alone goes into an op sealed, and sealing it is the one step no frame
+can do. `seal` does it for a program on a node, in the form the halo's
+`secrets` grant opens (above), and `open` opens what a program had sealed to
+`wallet recipient`. Neither knows any program: an op that takes a sealed value
+says in its description which node it is for and what it is bound to, and a
+client that is not this one seals the same bytes itself.
 
 Every answer, at the node's own door or on the halo lane, travels in the content
 coding its request's `accept-encoding` takes: brotli, or gzip for a reader that

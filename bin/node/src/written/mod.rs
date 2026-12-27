@@ -61,7 +61,9 @@ fn misspoken(verb: Verb) -> Option<String> {
         | Verb::Fork(ForkVerb::As { program, op, .. }) => (program, Some(op)),
         Verb::Query { program, query, .. } => (program, query),
         Verb::Schema { program, .. } => (program?, None),
-        Verb::Decode { program, .. } | Verb::Changes { program } => (program, None),
+        Verb::Decode { program, .. } | Verb::Changes { program } | Verb::Seal { program, .. } => {
+            (program, None)
+        }
         _ => return None,
     };
     let owned_name = program.contains('/');
@@ -74,7 +76,9 @@ fn misspoken(verb: Verb) -> Option<String> {
         return Some(format!("a new network runs no program named {program}"));
     }
     let spoken = spoken?;
-    if stands_in(&spoken) && !spoken.contains('{') {
+    let read_from_stdin = spoken == "-";
+    let left_to_the_reader = stands_in(&spoken) && !spoken.contains('{');
+    if read_from_stdin | left_to_the_reader {
         return None;
     }
     let ran = spoken.split_once("$(").and_then(|(before, rest)| {
