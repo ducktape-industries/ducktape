@@ -45,6 +45,9 @@ pub struct Record {
     /// Connection status of the peer.
     status: Status,
 
+    /// If `true`, the reserved or active connection is our own dial's.
+    dialed: bool,
+
     /// If `true`, the reserved or active connection state was created before the latest address.
     stale_connection: bool,
 
@@ -57,7 +60,7 @@ pub struct Record {
     /// If `true`, the record should persist even if the peer is not part of any peer sets.
     persistent: bool,
 
-    /// The earliest time we are willing to reserve this peer again.
+    /// The earliest time we are willing to reserve this peer again for a connection it opens.
     next_reservable_at: SystemTime,
 
     /// The earliest time we are willing to dial this peer.
@@ -70,6 +73,7 @@ impl Record {
         Self {
             address: Address::Known(addr),
             status: Status::Inert,
+            dialed: false,
             stale_connection: false,
             primary_sets: 0,
             secondary_sets: 0,
@@ -84,6 +88,7 @@ impl Record {
         Self {
             address: Address::Myself,
             status: Status::Inert,
+            dialed: false,
             stale_connection: false,
             primary_sets: 0,
             secondary_sets: 0,
@@ -132,7 +137,7 @@ impl Record {
         self.secondary_sets = self.secondary_sets.checked_sub(1).unwrap();
     }
 
-    /// Attempt to reserve the peer for connection.
+    /// Attempt to reserve the peer for a connection it opened.
     ///
     /// Checks that the peer is not ourselves, is currently inert, and that
     /// `next_reservable_at` has passed. On success, computes a jittered
@@ -142,17 +147,48 @@ impl Record {
         context: &mut (impl Rng + Clock),
         interval: Duration,
     ) -> ReserveResult {
+        let result = self.hold(context, interval, self.next_reservable_at);
+        if result == ReserveResult::Reserved {
+            self.next_reservable_at = context.current().saturating_add_ext(interval);
+        }
+        result
+    }
+
+    /// Attempt to reserve the peer for our dial, once `next_dial_at` has passed.
+    ///
+    /// Leaves `next_reservable_at` as it is: how often we dial the peer says nothing of how often
+    /// it dials us.
+    pub fn reserve_dial(
+        &mut self,
+        context: &mut (impl Rng + Clock),
+        interval: Duration,
+    ) -> ReserveResult {
+        let result = self.hold(context, interval, self.next_dial_at);
+        if result == ReserveResult::Reserved {
+            self.dialed = true;
+        }
+        result
+    }
+
+    fn hold(
+        &mut self,
+        context: &mut (impl Rng + Clock),
+        interval: Duration,
+        due: SystemTime,
+    ) -> ReserveResult {
         if matches!(self.address, Address::Myself) || !matches!(self.status, Status::Inert) {
             return ReserveResult::Unavailable;
         }
         let now = context.current();
-        if now < self.next_reservable_at {
+        if now < due {
             return ReserveResult::RateLimited;
         }
         self.status = Status::Reserved;
+        self.dialed = false;
         self.stale_connection = false;
-        self.next_reservable_at = now.saturating_add_ext(interval);
-        self.next_dial_at = self.next_reservable_at.add_jittered(context, interval / 2);
+        self.next_dial_at = now
+            .saturating_add_ext(interval)
+            .add_jittered(context, interval / 2);
         ReserveResult::Reserved
     }
 
@@ -188,6 +224,11 @@ impl Record {
     /// Returns `true` while a connection is reserved or active.
     pub const fn is_reserved_or_connected(&self) -> bool {
         !matches!(self.status, Status::Inert)
+    }
+
+    /// Returns `true` while our own dial holds the peer, under way or connected.
+    pub const fn held_by_dial(&self) -> bool {
+        self.is_reserved_or_connected() && self.dialed
     }
 
     /// Returns `true` when reserved or active connection state should be torn down.
@@ -249,7 +290,12 @@ impl Record {
     /// - The source IP matches the expected egress IP for this peer (if not bypass_ip_check)
     /// - We are not already connected or reserved
     pub fn acceptable(&self, source_ip: IpAddr, bypass_ip_check: bool) -> bool {
-        if !self.eligible() || self.status != Status::Inert {
+        self.status == Status::Inert && self.admits(source_ip, bypass_ip_check)
+    }
+
+    /// Returns `true` if this peer is eligible and connects from where it should, whatever holds it.
+    pub fn admits(&self, source_ip: IpAddr, bypass_ip_check: bool) -> bool {
+        if !self.eligible() {
             return false;
         }
         if bypass_ip_check {

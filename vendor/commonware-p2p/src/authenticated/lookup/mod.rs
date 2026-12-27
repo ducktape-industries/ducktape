@@ -82,7 +82,7 @@
 //! - `max_concurrent_handshakes`: The maximum number of concurrent handshake attempts allowed.
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
-//! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
+//! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts. An outbound attempt does not hold back an inbound one.
 //! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
 //!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
 //!   with the number of connected peers.
@@ -2648,6 +2648,44 @@ mod tests {
     async fn wait_for_counter(context: &impl Clock, counter: &AtomicUsize) {
         while counter.load(Ordering::Relaxed) == 0 {
             context.sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Members that start together dial each other at once. Each pair must be linked by those first
+    /// dials alone, since the next ones come an hour later.
+    #[test_traced]
+    fn test_crossing_dials_leave_one_connection() {
+        const MEMBERS: u64 = 5;
+        for seed in 0..24 {
+            deterministic::Runner::seeded(seed).start(|context| async move {
+                let address = |i: u16| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_300 + i);
+                let signers: Vec<_> = (0..MEMBERS).map(ed25519::PrivateKey::from_seed).collect();
+                let peers: Vec<(_, Address)> = signers
+                    .iter()
+                    .zip(0..)
+                    .map(|(signer, i)| (signer.public_key(), address(i).into()))
+                    .collect();
+
+                let mut members = Vec::new();
+                for (signer, i) in signers.into_iter().zip(0..) {
+                    let mut config = Config::test(signer, address(i), MAX_MESSAGE_SIZE);
+                    config.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(1_000));
+                    config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(1_000));
+                    config.peer_connection_cooldown = Duration::from_hours(1);
+                    config.dial_frequency = Duration::from_millis(1);
+                    let context = context.child("member").with_attribute("index", i);
+                    let (mut network, mut oracle) = Network::new(context, config);
+                    oracle.track(0, Map::try_from(peers.clone()).unwrap());
+                    let channel = network.register(0, Quota::per_second(NZU32!(100)));
+                    members.push((channel, network.start()));
+                }
+
+                context.sleep(Duration::from_secs(10)).await;
+                for ((sender, _), _) in &mut members {
+                    let linked = sender.send(Recipients::All, b"linked".to_vec(), false);
+                    assert_eq!(linked.len() as u64, MEMBERS - 1, "seed {seed}");
+                }
+            });
         }
     }
 

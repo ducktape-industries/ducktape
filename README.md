@@ -2473,7 +2473,8 @@ traffic both ways, so a node need not be reachable: one that joins or is
 founded without an address dials the others and is never dialed. Two such
 nodes meet over the halo link between them, which the network's coordinators
 introduce, on the same `/v1/p2p` a `wss://` address serves. Only that pair does:
-where either names an address the other dials it.
+where either names an address the other dials it. Two that dial each other at once
+keep the connection the lower key opened.
 
 - `tcp://host:port`: the `--listen` socket.
 - `tls://host:port`: the `--tls` socket. The node presents a certificate it

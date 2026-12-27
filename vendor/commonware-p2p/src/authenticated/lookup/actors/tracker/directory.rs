@@ -48,6 +48,9 @@ pub struct Config {
 pub struct Directory<E: Rng + Clock + RuntimeMetrics, C: PublicKey> {
     context: E,
 
+    /// The local node.
+    myself: C,
+
     /// The maximum number of peer sets to track.
     max_sets: NonZeroUsize,
 
@@ -88,13 +91,14 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     pub fn init(context: E, myself: C, cfg: Config, releaser: Releaser<C>) -> Self {
         // Create the list of peers and add myself.
         let mut peers = HashMap::new();
-        peers.insert(myself, Record::myself());
+        peers.insert(myself.clone(), Record::myself());
 
         let metrics = Metrics::init(&context);
         let _ = metrics.tracked.try_set(peers.len() - 1); // Exclude self
 
         Self {
             context,
+            myself,
             max_sets: cfg.max_sets,
             allow_private_ips: cfg.allow_private_ips,
             allow_dns: cfg.allow_dns,
@@ -314,6 +318,14 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
         self.reserve(Metadata::Listener(peer.clone()))
     }
 
+    /// Returns `true` if our own dial, which holds the peer, makes way for the connection it opens.
+    ///
+    /// Two that dial each other at once must both keep the same one of the two connections. They keep
+    /// the one the lower key opened, and the other's dial ends.
+    pub fn makes_way(&self, peer: &C) -> bool {
+        *peer < self.myself && self.peers.get(peer).is_some_and(Record::held_by_dial)
+    }
+
     /// Returns `true` if the peer is actively blocked (entry exists and has not expired).
     fn is_blocked(&self, peer: &C) -> bool {
         self.blocked
@@ -412,13 +424,13 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
     /// Returns true if this peer is acceptable (can accept an incoming connection from them).
     ///
     /// Checks eligibility (peer set membership), blocked status, egress IP match (if not bypass_ip_check),
-    /// and connection status.
+    /// and connection status, which a dial of ours that [makes way](Self::makes_way) does not change.
     pub fn acceptable(&self, peer: &C, source_ip: IpAddr) -> bool {
         !self.is_blocked(peer)
-            && self
-                .peers
-                .get(peer)
-                .is_some_and(|record| record.acceptable(source_ip, self.bypass_ip_check))
+            && self.peers.get(peer).is_some_and(|record| {
+                record.acceptable(source_ip, self.bypass_ip_check)
+                    || (self.makes_way(peer) && record.admits(source_ip, self.bypass_ip_check))
+            })
     }
 
     /// Return egress IPs we should listen for (accept incoming connections from).
@@ -494,7 +506,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Directory<E, C> {
 
         // Reserve
         let record = self.peers.get_mut(peer).unwrap();
-        match record.reserve(&mut self.context, self.peer_connection_cooldown) {
+        let interval = self.peer_connection_cooldown;
+        let result = match metadata {
+            Metadata::Dialer(_) => record.reserve_dial(&mut self.context, interval),
+            Metadata::Listener(_) => record.reserve(&mut self.context, interval),
+        };
+        match result {
             ReserveResult::Reserved => {
                 self.metrics.reserved.inc();
                 Some(Reservation::new(metadata, self.releaser.clone()))

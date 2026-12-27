@@ -6,7 +6,7 @@ use crate::{
         Mailbox,
         lookup::{
             actors::{
-                spawner,
+                peer, spawner,
                 tracker::{self, Metadata, Reservation},
             },
             metrics,
@@ -21,7 +21,8 @@ use commonware_runtime::{
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::SystemTimeExt;
+use commonware_utils::{NZUsize, SystemTimeExt, channel::ring};
+use futures::StreamExt as _;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_core::CryptoRng;
 use std::{sync::Arc, time::Duration};
@@ -95,11 +96,12 @@ where
         }
     }
 
-    /// Dial a peer for which we have a reservation.
+    /// Dial a peer for which we have a reservation, until the tracker kills the dial.
     fn dial_peer(
         &mut self,
         reservation: Reservation<U::PublicKey>,
         ingress: Ingress,
+        mut killed: ring::Receiver<peer::Message>,
         supervisor: &mut SupervisorMailbox<E, U>,
     ) {
         // Extract metadata from the reservation
@@ -157,6 +159,9 @@ where
 
                 select! {
                     _ = dial => {},
+                    _ = killed.next() => {
+                        debug!(?peer, ?ingress, "dial attempt killed");
+                    },
                     _ = timeout => {
                         debug!(?peer, ?ingress, "dial attempt timed out");
                     },
@@ -209,8 +214,9 @@ where
 
                 // Pop through peers until we can reserve and dial one.
                 while let Some(peer) = self.queue.pop() {
-                    if let Some((reservation, ingress)) = tracker.dial(peer).await {
-                        self.dial_peer(reservation, ingress, &mut supervisor);
+                    let (mailbox, killed) = peer::Mailbox::new(NZUsize!(1));
+                    if let Some((reservation, ingress)) = tracker.dial(peer, mailbox).await {
+                        self.dial_peer(reservation, ingress, killed, &mut supervisor);
                         break;
                     }
                 }
@@ -296,8 +302,10 @@ mod tests {
                     NZUsize!(1),
                 );
 
+            let (_mailbox, killed) = peer::Mailbox::new(NZUsize!(1));
+
             let start = context.current();
-            dialer.dial_peer(reservation, ingress, &mut supervisor);
+            dialer.dial_peer(reservation, ingress, killed, &mut supervisor);
 
             // The outer dial timeout must cancel the pending handshake and drop its reservation
             // before the much longer handshake timeout can fire.
@@ -394,6 +402,7 @@ mod tests {
                         Some(tracker::Message::Dial {
                             public_key,
                             reservation,
+                            ..
                         }) => {
                             dial_count += 1;
                             let metadata = Metadata::Dialer(public_key);
@@ -565,6 +574,7 @@ mod tests {
                         Some(tracker::Message::Dial {
                             public_key,
                             reservation,
+                            ..
                         }) => {
                             dial_count += 1;
                             let metadata = Metadata::Dialer(public_key);

@@ -74,6 +74,9 @@ pub enum Message<C: PublicKey> {
         /// The public key of the peer to reserve.
         public_key: C,
 
+        /// The mailbox of the dial, which ends once it is killed.
+        peer: peer::Mailbox,
+
         /// Sender to respond with the reservation and ingress address.
         reservation: oneshot::Sender<Option<(Reservation<C>, Ingress)>>,
     },
@@ -94,7 +97,8 @@ pub enum Message<C: PublicKey> {
     ///
     /// The tracker will respond with an [`Option<Reservation<C>>`], which will be `None` if  the
     /// reservation cannot be granted (e.g., if the peer is already connected, blocked or already
-    /// has an active reservation).
+    /// has an active reservation). Where a dial of ours to the peer makes way, the response comes
+    /// once that dial is over.
     Listen {
         /// The public key of the peer to reserve.
         public_key: C,
@@ -147,10 +151,15 @@ impl<C: PublicKey> Mailbox<C> {
     /// Send a `Dial` message to the tracker.
     ///
     /// Returns `None` if the tracker is shut down.
-    pub(crate) async fn dial(&self, public_key: C) -> Option<(Reservation<C>, Ingress)> {
+    pub(crate) async fn dial(
+        &self,
+        public_key: C,
+        peer: peer::Mailbox,
+    ) -> Option<(Reservation<C>, Ingress)> {
         let (reservation, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Dial {
             public_key,
+            peer,
             reservation,
         });
         receiver.await.ok().flatten()

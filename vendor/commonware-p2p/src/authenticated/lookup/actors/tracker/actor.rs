@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{
     PeerSetUpdate,
-    authenticated::lookup::actors::{listener, peer, tracker::ingress::Releaser},
+    authenticated::lookup::actors::{
+        listener, peer,
+        tracker::{Reservation, ingress::Releaser},
+    },
 };
 use commonware_actor::mailbox;
 use commonware_cryptography::PublicKey;
@@ -14,11 +17,11 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics as RuntimeMetrics, Spawner, spawn_cell,
 };
 use commonware_utils::{
-    channel::{fallible::FallibleExt, mpsc, ring},
+    channel::{fallible::FallibleExt, mpsc, oneshot, ring},
     ordered::Set,
 };
 use rand_core::Rng;
-use std::collections::HashMap;
+use std::{collections::HashMap, net::IpAddr};
 use tracing::debug;
 
 /// The tracker actor that manages peer discovery and connection reservations.
@@ -37,9 +40,13 @@ pub struct Actor<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> {
     /// Tracks peer sets and peer connectivity information.
     directory: Directory<E, C>,
 
-    /// Maps a peer's public key to its mailbox.
-    /// Set when a peer connects and cleared when it is blocked or released.
+    /// Maps a peer's public key to its mailbox, or to that of our dial to it.
+    /// Set when we dial a peer and when it connects, and cleared when it is blocked or released.
     mailboxes: HashMap<C, peer::Mailbox>,
+
+    /// Peers whose own connection takes the place of our dial, each with who waits to hear that the
+    /// dial is over. A peer is held by one connection at a time.
+    replacing: HashMap<C, (IpAddr, oneshot::Sender<Option<Reservation<C>>>)>,
 
     /// Subscribers to peer set updates.
     subscribers: Vec<mpsc::UnboundedSender<PeerSetUpdate<C>>>,
@@ -77,6 +84,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
                 directory,
                 listener: cfg.listener,
                 mailboxes: HashMap::new(),
+                replacing: HashMap::new(),
                 subscribers: Vec::new(),
                 blocked_subscribers: Vec::new(),
             },
@@ -186,7 +194,8 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
                 }
 
                 // Promote the reservation unless it was invalidated before Connect arrived.
-                if !self.directory.connect(&public_key) {
+                if self.replacing.contains_key(&public_key) || !self.directory.connect(&public_key)
+                {
                     peer.kill();
                     return;
                 }
@@ -197,9 +206,14 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
             }
             Message::Dial {
                 public_key,
+                peer,
                 reservation,
             } => {
-                let _ = reservation.send(self.directory.dial(&public_key));
+                let dial = self.directory.dial(&public_key);
+                if dial.is_some() {
+                    self.mailboxes.insert(public_key, peer);
+                }
+                let _ = reservation.send(dial);
             }
             Message::Acceptable {
                 public_key,
@@ -213,6 +227,13 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
                 source_ip,
                 reservation,
             } => {
+                if self.directory.makes_way(&public_key)
+                    && self.directory.acceptable(&public_key, source_ip)
+                {
+                    self.kill_peer(&public_key);
+                    self.replacing.insert(public_key, (source_ip, reservation));
+                    return;
+                }
                 let _ = reservation.send(self.directory.listen(&public_key, source_ip));
             }
             Message::Block { public_key } => {
@@ -236,10 +257,16 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
             }
             Message::Release { metadata } => {
                 // Clear the peer handle if it exists
-                self.mailboxes.remove(metadata.public_key());
+                let public_key = metadata.public_key().clone();
+                self.mailboxes.remove(&public_key);
 
                 // Release the peer
                 self.directory.release(metadata);
+
+                // Hand the peer to the connection our dial made way for
+                if let Some((source_ip, reservation)) = self.replacing.remove(&public_key) {
+                    let _ = reservation.send(self.directory.listen(&public_key, source_ip));
+                }
             }
         }
     }
@@ -320,6 +347,21 @@ mod tests {
         actor.start();
 
         TestHarness { mailbox, oracle }
+    }
+
+    async fn dial(
+        mailbox: &Mailbox<PublicKey>,
+        peer: &PublicKey,
+    ) -> Option<(Reservation<PublicKey>, Ingress)> {
+        let (dial, _) = peer::Mailbox::new(NZUsize!(1));
+        mailbox.dial(peer.clone(), dial).await
+    }
+
+    /// Two members, the lower key first.
+    fn by_key() -> [(PrivateKey, PublicKey); 2] {
+        let mut members = [new_signer_and_pk(0), new_signer_and_pk(1)];
+        members.sort_by(|a, b| a.1.cmp(&b.1));
+        members
     }
 
     #[test]
@@ -659,7 +701,7 @@ mod tests {
                 Map::<_, crate::Address>::try_from([(boot_pk.clone(), boot_addr.into())]).unwrap(),
             );
 
-            let result = mailbox.dial(boot_pk.clone()).await;
+            let result = dial(&mailbox, &boot_pk).await;
             assert!(result.is_some());
             if let Some((res, ingress)) = result {
                 match res.metadata() {
@@ -672,7 +714,7 @@ mod tests {
             }
 
             let (_unknown_signer, unknown_pk) = new_signer_and_pk(100);
-            let no_reservation = mailbox.dial(unknown_pk).await;
+            let no_reservation = dial(&mailbox, &unknown_pk).await;
             assert!(no_reservation.is_none());
         });
     }
@@ -726,7 +768,7 @@ mod tests {
             let dialable = mailbox.dialable().await;
             assert!(dialable.peers.iter().any(|peer| peer == &primary_pk));
             assert!(!dialable.peers.iter().any(|peer| peer == &secondary_pk));
-            assert!(mailbox.dial(secondary_pk.clone()).await.is_none());
+            assert!(dial(&mailbox, &secondary_pk).await.is_none());
             assert!(mailbox.acceptable(secondary_pk, secondary_addr.ip()).await);
         });
     }
@@ -1014,8 +1056,7 @@ mod tests {
             let registered_ips = listener_receiver.next().await.unwrap();
             assert!(registered_ips.contains(&addr_a.ip()));
 
-            let (reservation, ingress) =
-                mailbox.dial(pk.clone()).await.expect("peer should reserve");
+            let (reservation, ingress) = dial(&mailbox, &pk).await.expect("peer should reserve");
             assert_eq!(reservation.metadata().public_key(), &pk);
             assert_eq!(ingress, Ingress::Socket(addr_a));
 
@@ -1059,8 +1100,7 @@ mod tests {
             let registered_ips = listener_receiver.next().await.unwrap();
             assert!(registered_ips.contains(&addr_a.ip()));
 
-            let (reservation, ingress) =
-                mailbox.dial(pk.clone()).await.expect("peer should reserve");
+            let (reservation, ingress) = dial(&mailbox, &pk).await.expect("peer should reserve");
             assert_eq!(reservation.metadata().public_key(), &pk);
             assert_eq!(ingress, Ingress::Socket(addr_a));
 
@@ -1174,7 +1214,7 @@ mod tests {
             );
             context.sleep(Duration::from_millis(10)).await;
 
-            let result = mailbox.dial(pk.clone()).await;
+            let result = dial(&mailbox, &pk).await;
             assert!(result.is_some());
             let (_, ingress) = result.unwrap();
             assert_eq!(ingress, Ingress::Socket(addr_1));
@@ -1183,7 +1223,7 @@ mod tests {
 
             context.sleep(Duration::from_millis(1010)).await;
 
-            let result = mailbox.dial(pk.clone()).await;
+            let result = dial(&mailbox, &pk).await;
             assert!(result.is_some());
             let (_, ingress) = result.unwrap();
             assert_eq!(ingress, Ingress::Socket(addr_2));
@@ -1422,6 +1462,115 @@ mod tests {
                 ),
                 "Unchanged peer should not receive kill"
             );
+        });
+    }
+
+    #[test]
+    fn test_dial_makes_way_for_the_connection_of_the_lower_key() {
+        deterministic::Runner::default().start(|context| async move {
+            let [(_, lower), (signer, _)] = by_key();
+            let (cfg, _) = test_config(signer, false);
+            let TestHarness {
+                mailbox,
+                mut oracle,
+            } = setup_actor(context.child("actor"), cfg);
+            let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9001);
+            oracle.track(
+                0,
+                Map::<_, crate::Address>::try_from([(lower.clone(), addr.into())]).unwrap(),
+            );
+
+            let (dial, mut dial_rx) = peer::Mailbox::new(NZUsize!(1));
+            let (dialing, _) = mailbox
+                .dial(lower.clone(), dial)
+                .await
+                .expect("peer should reserve");
+            assert!(mailbox.acceptable(lower.clone(), addr.ip()).await);
+
+            // The dial ends first, with the connection it had just finished, and only then is the
+            // peer the other connection's.
+            let ending = async {
+                assert!(matches!(dial_rx.next().await, Some(peer::Message::Kill)));
+                let (finished, mut finished_rx) = peer::Mailbox::new(NZUsize!(1));
+                let _ = mailbox.connect(lower.clone(), finished);
+                assert!(matches!(
+                    finished_rx.next().await,
+                    Some(peer::Message::Kill)
+                ));
+                drop(dialing);
+            };
+            let (reservation, ()) =
+                futures::join!(mailbox.listen(lower.clone(), addr.ip()), ending);
+            let reservation = reservation.expect("the lower key's connection takes the peer");
+            assert!(matches!(
+                reservation.metadata(),
+                super::super::Metadata::Listener(_)
+            ));
+
+            // That one is kept like any other.
+            let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
+            let _ = mailbox.connect(lower.clone(), peer_mailbox);
+            assert!(!mailbox.acceptable(lower.clone(), addr.ip()).await);
+            assert!(mailbox.listen(lower, addr.ip()).await.is_none());
+            assert!(peer_rx.next().now_or_never().is_none());
+        });
+    }
+
+    #[test]
+    fn test_connected_dial_makes_way_for_the_connection_of_the_lower_key() {
+        deterministic::Runner::default().start(|context| async move {
+            let [(_, lower), (signer, _)] = by_key();
+            let (cfg, _) = test_config(signer, false);
+            let TestHarness {
+                mailbox,
+                mut oracle,
+            } = setup_actor(context.child("actor"), cfg);
+            let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9001);
+            oracle.track(
+                0,
+                Map::<_, crate::Address>::try_from([(lower.clone(), addr.into())]).unwrap(),
+            );
+
+            let (dialed, _) = dial(&mailbox, &lower).await.expect("peer should reserve");
+            let (peer_mailbox, mut peer_rx) = peer::Mailbox::new(NZUsize!(1));
+            let _ = mailbox.connect(lower.clone(), peer_mailbox);
+
+            let ending = async {
+                assert!(matches!(peer_rx.next().await, Some(peer::Message::Kill)));
+                drop(dialed);
+            };
+            let (reservation, ()) = futures::join!(mailbox.listen(lower, addr.ip()), ending);
+            assert!(reservation.is_some());
+        });
+    }
+
+    #[test]
+    fn test_dial_of_the_lower_key_stands_and_its_end_lets_the_peer_connect_at_once() {
+        deterministic::Runner::default().start(|context| async move {
+            let [(signer, _), (_, higher)] = by_key();
+            let (cfg, _) = test_config(signer, false);
+            let TestHarness {
+                mailbox,
+                mut oracle,
+            } = setup_actor(context.child("actor"), cfg);
+            let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9001);
+            oracle.track(
+                0,
+                Map::<_, crate::Address>::try_from([(higher.clone(), addr.into())]).unwrap(),
+            );
+
+            let (dial, mut dial_rx) = peer::Mailbox::new(NZUsize!(1));
+            let (dialing, _) = mailbox
+                .dial(higher.clone(), dial)
+                .await
+                .expect("peer should reserve");
+            assert!(!mailbox.acceptable(higher.clone(), addr.ip()).await);
+            assert!(mailbox.listen(higher.clone(), addr.ip()).await.is_none());
+            assert!(dial_rx.next().now_or_never().is_none());
+
+            // No cooldown of our dial's holds back what the peer opens.
+            drop(dialing);
+            assert!(mailbox.listen(higher, addr.ip()).await.is_some());
         });
     }
 }

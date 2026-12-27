@@ -95,7 +95,8 @@ pub struct Config<U: Upgrader> {
     /// peer reservation cannot be held indefinitely.
     pub dial_timeout: Duration,
 
-    /// Minimum time between connection reservations for a single peer.
+    /// Minimum time between connection reservations for a single peer. Our own dials to it do not
+    /// hold back the connections it opens.
     pub peer_connection_cooldown: Duration,
 
     /// Maximum number of concurrent handshake attempts allowed.
