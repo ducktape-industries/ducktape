@@ -10,7 +10,7 @@ use tokio::runtime::Runtime;
 use crate::Failure;
 use crate::chain::Remote;
 use crate::forge::{Bounds, Query, Reply, Repo, Service};
-use crate::node::{Node, git_key, reader_key};
+use crate::node::{Node, reader_key};
 
 pub fn run(url: &str) -> Result<(), String> {
     let remote = Remote::parse(url)?;
@@ -28,10 +28,9 @@ pub fn run(url: &str) -> Result<(), String> {
         match line.trim_end() {
             "capabilities" => say(&mut output, b"connect\n\n")?,
             "connect git-receive-pack" => {
-                let node = match crate::workspace::runs_here() {
-                    true => runtime.block_on(Node::through_workspace(&remote.chain))?,
-                    false => runtime.block_on(Node::of(&remote.chain, git_key(&remote.chain)?))?,
-                };
+                let then = "the push goes on by itself";
+                let signing = crate::link::signing(&remote.chain, then, "the push");
+                let node = runtime.block_on(signing)?;
                 say(&mut output, b"\n")?;
                 return crate::push::receive_pack(
                     &runtime,
@@ -42,12 +41,13 @@ pub fn run(url: &str) -> Result<(), String> {
                 );
             }
             "connect git-upload-pack" => {
-                let node = runtime.block_on(Node::of(&remote.chain, reader_key()))?;
+                let (node, repo) = reading(&runtime, &remote)?;
                 say(&mut output, b"\n")?;
                 return crate::fetch::upload_pack(
                     &runtime,
                     &node,
                     &remote,
+                    &repo,
                     &mut input,
                     &mut output,
                 );
@@ -60,6 +60,22 @@ pub fn run(url: &str) -> Result<(), String> {
             }
         }
     }
+}
+
+fn reading(runtime: &Runtime, remote: &Remote) -> Result<(Node, Repo), String> {
+    let stranger = runtime.block_on(Node::of(&remote.chain, reader_key()))?;
+    let (node, read) = match repository(runtime, &stranger, remote) {
+        Err(Failure::Refused(refusal)) if refusal.reason == reason::UNAUTHORIZED => {
+            let again = format!("`git ls-remote {}`", remote.link());
+            let signing = crate::link::signing(&remote.chain, "git goes on by itself", &again);
+            let node = runtime.block_on(signing)?;
+            let read = repository(runtime, &node, remote);
+            (node, read)
+        }
+        read => (stranger, read),
+    };
+    let (repo, _) = read.map_err(|failure| unheld(remote, failure))?;
+    Ok((node, repo))
 }
 
 pub(crate) fn say(output: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
@@ -136,20 +152,25 @@ pub(crate) fn repository(
     runtime: &Runtime,
     node: &Node,
     remote: &Remote,
-) -> Result<(Repo, Bounds), String> {
+) -> Result<(Repo, Bounds), Failure> {
     let query = Query::Repo {
         repo: remote.repo.clone(),
     };
-    match reply(runtime, node, remote, &query) {
-        Ok(Reply::Repo { repo, bounds }) => Ok((repo.repo, bounds)),
-        Ok(other) => Err(format!("forge answered {other:?}")),
-        Err(Failure::Refused(refusal)) if refusal.reason == reason::NOT_FOUND => Err(format!(
+    match reply(runtime, node, remote, &query)? {
+        Reply::Repo { repo, bounds } => Ok((repo.repo, bounds)),
+        other => Err(Failure::Host(format!("forge answered {other:?}"))),
+    }
+}
+
+pub(crate) fn unheld(remote: &Remote, failure: Failure) -> String {
+    match failure {
+        Failure::Refused(refusal) if refusal.reason == reason::NOT_FOUND => format!(
             "forge on {} holds no repository {}: create it with `git duck create {}`",
             remote.chain,
             remote.repo,
             remote.link()
-        )),
-        Err(failure) => Err(failure.to_string()),
+        ),
+        failure => failure.to_string(),
     }
 }
 

@@ -1,5 +1,6 @@
-// `git duck`: setting git up for duck:// remotes. `login` records which node serves a chain in
-// git's config (duck.<label>-<salt>.node) and puts this machine's git key on an account.
+// `git duck`: setting git up for duck:// remotes by hand, where a clone and a first push do not do it by themselves: a
+// server, a bot's key, another node. `login` records which node serves a chain in git's config
+// (duck.<label>-<salt>.node) and puts this machine's git key on an account.
 
 use std::process::{Command, ExitCode};
 
@@ -8,10 +9,12 @@ use clap::{Args, Parser, Subcommand};
 use ducklink::ChainId;
 use keystore::Kind;
 
-use crate::chain::{Remote, config_key, forge_link, recorded, serves};
+use crate::chain::{Remote, config_key, forge_link, node_of};
 use crate::keys;
 use crate::link;
-use crate::node::{Node, git_key};
+use crate::node::Node;
+
+const KNOWN: &str = r"^(duck\..*\.node|remote\..*\.(push)?url)$";
 
 #[derive(Parser)]
 #[command(
@@ -48,13 +51,13 @@ impl Scope {
 #[derive(Subcommand)]
 enum Verb {
     #[command(
-        about = "record NODE_URL as its chain's node, then put this machine's git key on your account: approve it from a device already on it"
+        about = "record NODE_URL as its chain's node, then put this machine's git key on your account, as the first push does by itself: type the code it shows in the app"
     )]
     Login {
         node_url: String,
         #[command(flatten)]
         scope: Scope,
-        #[arg(long, help = "record the node only: clone and fetch need no key")]
+        #[arg(long, help = "record the node only, and put no key on an account")]
         read_only: bool,
         #[arg(
             long,
@@ -70,7 +73,9 @@ enum Verb {
         )]
         scheme: Option<Kind>,
     },
-    #[command(about = "each chain git knows a node of: the node, its key here, the account")]
+    #[command(
+        about = "each chain git knows here, by its settings and this repository's remotes: the node, its key here, the account"
+    )]
     Status,
     #[command(about = "forget CHAIN's node and this machine's git key for it")]
     Logout {
@@ -151,7 +156,7 @@ async fn login(
     );
     if read_only {
         println!(
-            "clone and fetch need no key: git clone {}",
+            "a clone reads from it: git clone {}",
             forge_link(
                 chain.authority(),
                 status.roles.get(abi::role::FORGE).map(String::as_str),
@@ -188,64 +193,40 @@ async fn login(
         println!("this machine's git key ({fingerprint}) is on agent {agent} as \"{label}\"");
         return Ok(());
     }
-    let request = link::Request::make(&node).await?;
-    println!("On a device already on your account, add another device and type:");
-    println!();
-    println!("    {}", request.code());
-    println!();
-    println!("Check that it shows this key's fingerprint: {fingerprint}");
-    println!("Waiting for the approval. The code works for as long as this waits…");
-    let label = link::label();
-    let asked = request.number();
-    let ended = tokio::select! {
-        joined = request.join(&label) => joined,
-        Ok(()) = tokio::signal::ctrl_c() => Err("stopped before a device approved the key".into()),
-    };
-    let account = match ended {
-        Ok(account) => link::called(&node, account).await,
-        Err(sentence) => {
-            link::stop_asking(&node, asked).await;
-            return Err(sentence);
-        }
-    };
-    println!("this machine's git key is on account {account} as \"{label}\"");
-    println!("If that account is not yours, take the key off: git duck logout --remove {chain}");
-    Ok(())
+    link::join(&node, &chain, "this ends by itself").await
 }
 
 async fn status() -> Result<(), String> {
-    let chains = recorded_chains()?;
+    let chains = known_chains()?;
     if chains.is_empty() {
-        println!("git knows no node of any chain: git duck login <node-url>");
+        println!(
+            "git knows no network here: run this in a repository whose remote is a duck:// link"
+        );
         return Ok(());
     }
-    for (chain, base) in chains {
+    for chain in chains {
         println!("{chain}");
-        let reached = crate::node::client(base.clone())?.status().await;
+        let reached = node_of(&chain).await;
         match &reached {
-            Ok(status) if serves(status, &chain) => {
-                println!("  node     {base} (height {})", status.height)
+            Ok((client, status)) => {
+                println!("  node     {} (height {})", client.base(), status.height)
             }
-            Ok(_) => println!("  node     {base} (serves another chain)"),
-            Err(error) => println!(
-                "  node     {base} (did not answer: {})",
-                crate::with_causes(error)
-            ),
+            Err(sentence) => println!("  node     {sentence}"),
         }
         let key = keys::open(&chain);
         match &key {
             Ok(Some(key)) => {
                 println!("  key      {}", device_code::fingerprint(&key.public_key()))
             }
-            Ok(None) => println!("  key      none here (read only): git duck login {base}"),
+            Ok(None) => println!("  key      none here yet: the first push makes one"),
             Err(sentence) => println!("  key      {sentence}"),
         }
         let account = match (reached, key) {
-            (Ok(status), Ok(Some(key))) if serves(&status, &chain) => {
+            (Ok(_), Ok(Some(key))) => {
                 let node = Node::of(&chain, key).await?;
                 match link::account_of(&node, node.key()).await? {
                     Some(account) => format!("{account}"),
-                    None => format!("not linked: git duck login {base}"),
+                    None => "none yet: the next push asks to join yours".into(),
                 }
             }
             _ => "unknown".into(),
@@ -312,12 +293,11 @@ async fn create(repo: &str) -> Result<(), String> {
             (remote.chain.clone(), Some(remote))
         }
         false => {
-            let chains = recorded_chains()?;
-            let [(chain, _)] = chains.as_slice() else {
-                let known: Vec<String> =
-                    chains.iter().map(|(chain, _)| chain.to_string()).collect();
+            let chains = known_chains()?;
+            let [chain] = chains.as_slice() else {
+                let known: Vec<String> = chains.iter().map(ChainId::to_string).collect();
                 return Err(format!(
-                    "git knows a node of {} chains ({}): name the repository by its link, git duck create {}",
+                    "git knows {} chains here ({}): name the repository by its link, git duck create {}",
                     known.len(),
                     known.join(", "),
                     forge_link("<label>-<salt>", None, repo)
@@ -326,7 +306,8 @@ async fn create(repo: &str) -> Result<(), String> {
             (chain.clone(), None)
         }
     };
-    let node = Node::of(&chain, git_key(&chain)?).await?;
+    let again = format!("`git duck create {repo}`");
+    let node = link::signing(&chain, "the repository is made right after", &again).await?;
     let remote = match linked {
         Some(remote) => remote,
         None => match node.forge() {
@@ -340,13 +321,6 @@ async fn create(repo: &str) -> Result<(), String> {
             }
         },
     };
-    if link::account_of(&node, node.key()).await?.is_none() {
-        return Err(format!(
-            "this machine's git key is on no account of {}: git duck login {}",
-            remote.chain,
-            node.base()
-        ));
-    }
     let hash = object_format()?;
     match created(&node, &remote, hash).await? {
         true => println!(
@@ -391,39 +365,34 @@ fn format_name(hash: HashKind) -> &'static str {
     }
 }
 
-fn recorded_chains() -> Result<Vec<(ChainId, String)>, String> {
+fn known_chains() -> Result<Vec<ChainId>, String> {
     let output = Command::new("git")
-        .args(["config", "--get-regexp", r"^duck\..*\.node$"])
+        .args(["config", "--get-regexp", KNOWN])
         .output()
         .map_err(|error| format!("git config: {error}"))?;
-    if output.status.code() == Some(1) {
-        return Ok(Vec::new());
-    }
-    if !output.status.success() {
-        return Err(format!(
+    match output.status.code() {
+        Some(0) => Ok(chains_in(&String::from_utf8_lossy(&output.stdout))),
+        Some(1) => Ok(Vec::new()),
+        _ => Err(format!(
             "git config: {}",
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        )),
     }
+}
+
+fn chains_in(settings: &str) -> Vec<ChainId> {
     let mut chains = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some((key, _)) = line.split_once(' ') else {
-            continue;
-        };
-        let Some(authority) = key
+    for (key, value) in settings.lines().filter_map(|line| line.split_once(' ')) {
+        let named = key
             .strip_prefix("duck.")
-            .and_then(|rest| rest.strip_suffix(".node"))
-        else {
-            continue;
+            .and_then(|rest| rest.strip_suffix(".node"));
+        let chain = match named {
+            Some(authority) => authority.parse().ok(),
+            None => Remote::parse(value).ok().map(|remote| remote.chain),
         };
-        if let Ok(chain) = authority.parse::<ChainId>()
-            && let Some(base) = recorded(&chain)?
-            && !chains.iter().any(|(known, _)| *known == chain)
-        {
-            chains.push((chain, base));
-        }
+        chains.extend(chain.filter(|chain| !chains.contains(chain)));
     }
-    Ok(chains)
+    chains
 }
 
 fn git_config(args: &[&str]) -> Result<(), String> {
@@ -453,8 +422,8 @@ async fn created(node: &Node, remote: &Remote, hash: abi::HashKind) -> Result<bo
                 repo: remote.repo.clone(),
                 hash: hash.into(),
             };
-            node.land(&remote.program, &create)
-                .await
+            let made = node.returned::<serde_json::Value>(&remote.program, &create);
+            made.await
                 .map_err(|failure| format!("create {}: {failure}", remote.repo))?;
             Ok(true)
         }
@@ -495,6 +464,18 @@ mod tests {
             _ => false,
         };
         (!stands).then(|| error.to_string())
+    }
+
+    #[test]
+    fn git_knows_a_chain_by_a_node_its_settings_name_and_by_a_remote_once() {
+        let settings = "duck.dognet-b5b6ea90.node http://127.0.0.1:1\n\
+                        remote.origin.url duck://catnet-725bcad1/@ducktape-industries/forge/site\n\
+                        remote.origin.pushurl duck://dognet-b5b6ea90/forge/site\n\
+                        remote.other.url git@example.com:site.git\n\
+                        remote.empty.url\n";
+        let chains = chains_in(settings);
+        let named: Vec<String> = chains.iter().map(ChainId::authority).collect();
+        assert_eq!(named, ["dognet-b5b6ea90", "catnet-725bcad1"]);
     }
 
     #[test]

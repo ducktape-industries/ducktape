@@ -14,19 +14,19 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::chain::Remote;
-use crate::forge::{Query, Reply};
+use crate::forge::{Query, Reply, Repo};
 use crate::node::Node;
-use crate::remote::{ask, hash_of, io, read_request, repository, say};
+use crate::remote::{ask, hash_of, io, read_request, say};
 
 pub fn upload_pack(
     runtime: &Runtime,
     node: &Node,
     remote: &Remote,
+    repo: &Repo,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<(), String> {
-    let (repo, _) = repository(runtime, node, remote)?;
-    let hash = hash_of(&repo);
+    let hash = hash_of(repo);
     say(output, &offered(hash))?;
     while let Some(request) = read_request(input)? {
         let command =

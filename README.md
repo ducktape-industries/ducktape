@@ -35,7 +35,10 @@ make install-node
 
 This puts the `ducktape` binary in `~/.cargo/bin`, with `git-remote-duck` and
 `git-duck` linked to it: `ducktape` and `halo` run as git's remote helper for
-`duck://` links (`crates/git-remote-duck`) when they are called by either name.
+`duck://` links (`crates/git-remote-duck`) when they are called by either name. A
+release also has the helper as a small binary of its own, `git-remote-duck-<platform>`,
+for a computer that only uses git: save it on `PATH` as `git-remote-duck` and link
+`git-duck` to it.
 Nothing it builds is fetched from a ducktape network.
 
 On Linux GNU targets, the node binary links jemalloc for Rust and native
@@ -1685,13 +1688,26 @@ the desktop app runs, where a link `nodes/<id>` stands for a workspace a person
 kept elsewhere and had the app take over (the home itself, say, or one
 `service install` registered); `halos/`, its halos' `halo` binary and a workspace
 `<network>-<founded>/` for each; `remotes/` and `secrets/`, the app's keys; and
-`git/`, the keys `git duck login` made. git-remote-duck asks each node of a
-link's network whose workspace stands there, so a network founded in the app is
-cloned from on that computer with no `git duck login`. A `git push` signs with the
-key made there, except in a command a workspace runs (`DUCKTAPE_WORKSPACE` below):
-the command works for an agent and the keys are the computer's owner's, so the push
-goes through the command's own `ducktape` as that agent, whatever keys the computer
-holds. It needs a forge that takes a push in runs (its op `Receive`).
+`git/`, the keys git pushes with, one a network. git-remote-duck asks each node of a
+link's network whose workspace stands there, and each halo, which answers the node API
+for the member it goes through. So a repository of a network the app founded or joined
+is cloned on that computer with no node named, while the app is open. It finds a
+node by the address its run wrote (`http`), and a halo by the `http` its `node.toml`
+keeps, so a host that runs a halo in `halos/` gives it no other. Any other network's
+node is named once in git's config, `duck.<label>-<salt>.node`, which goes before both.
+
+A `git push` signs with the computer's own git key for the network. A clone or a fetch
+reads under a key made for that one command, and under the git key where the network
+answers its own accounts alone. The first command that needs the git key makes it,
+shows a code in the terminal and waits while its person types the code in the app on a
+device of their account ("Add a device…", as for any device) and approves the key
+there; then it goes on. Where no terminal shows the code, it fails at once and says so.
+`git duck login` does the same by hand, and puts a bot's key on an agent.
+
+A command a workspace runs (`DUCKTAPE_WORKSPACE` below) pushes otherwise: it works for
+an agent and the keys are the computer's owner's, so the push goes through the
+command's own `ducktape` as that agent, whatever keys the computer holds. It needs a
+forge that takes a push in runs (its op `Receive`).
 
 ### What a run may spend
 
@@ -3723,7 +3739,8 @@ as an account and to a member. A read with no pass reads as the empty key. `/v1/
 so a client learns the network and tip to anchor its pass at. `ducktape run` (join, rejoin) and the CLI sign their pass with the workspace's
 node key. In a workspace without one, the CLI signs it with the active wallet's key where
 the network answers its own alone, so it asks for that password only there;
-git-remote-duck signs it with this machine's git key.
+git-remote-duck signs a fetch's with this machine's git key there too, and elsewhere with one
+made for that command.
 
 A stop at any moment, a power cut included, leaves a workspace that runs or one
 that can be founded or joined again. Every file `node_home::Workspace` keeps

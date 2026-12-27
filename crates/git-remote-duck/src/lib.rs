@@ -1,6 +1,6 @@
-// git-remote-duck: git's remote helper for a forge repository's duck:// link (a push put on the
-// network as held parts, a fetch listed by forge and read from the node's blobs), and git duck, which
-// sets git up for them (a chain's node in git's config, this machine's git key on an account).
+// git-remote-duck: git's remote helper for a forge repository's duck:// link (a push put on the network as held
+// parts, a fetch listed by forge and read from the node's blobs), which puts this machine's git key on an account the
+// first time something needs one; and git duck, which does by hand what git's own commands do by themselves.
 
 #[macro_use]
 extern crate node_home;
@@ -17,6 +17,7 @@ pub mod node;
 pub mod push;
 pub mod remote;
 pub mod split;
+mod stops;
 mod workspace;
 
 use std::process::ExitCode;

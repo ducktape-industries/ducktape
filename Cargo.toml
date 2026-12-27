@@ -248,7 +248,7 @@ disk = { path = "crates/disk" }
 # objects and wire, and a running node's program asked through its live interface.
 borsh-json = { path = "crates/borsh-json" }
 ducklink = { path = "crates/ducklink" }
-# the 8 letters a new device joins an account by, for `git duck login` and the app.
+# the 8 letters a new device joins an account by, for git-remote-duck and the app.
 device-code = { path = "crates/device-code" }
 gitcore = { path = "crates/gitcore" }
 program-client = { path = "crates/program-client" }

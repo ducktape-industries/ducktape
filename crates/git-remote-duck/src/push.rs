@@ -17,7 +17,7 @@ use crate::Failure;
 use crate::chain::Remote;
 use crate::forge::{Blob, Op, PACK_KIND, PackFrom, Received, RefMove, Service};
 use crate::node::Node;
-use crate::remote::{advertisement, hash_of, io, read_request, repository, say};
+use crate::remote::{advertisement, hash_of, io, read_request, repository, say, unheld};
 use crate::split::split;
 
 pub const SLICE: usize = 16 << 20;
@@ -29,7 +29,8 @@ pub fn receive_pack(
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<(), String> {
-    let (repo, bounds) = repository(runtime, node, remote)?;
+    let (repo, bounds) =
+        repository(runtime, node, remote).map_err(|failure| unheld(remote, failure))?;
     let hash = hash_of(&repo);
     say(
         output,
@@ -104,7 +105,6 @@ impl Push<'_> {
             true => take(input)?,
             false => None,
         };
-        self.signs_for_an_account()?;
         let mut objects = match taken {
             Some((dir, len)) => Some(split(dir, len, self.hash, SLICE)?),
             None => None,
@@ -181,23 +181,6 @@ impl Push<'_> {
         }
         out.extend_from_slice(&report_status(None, &landed.refs, sideband));
         Ok(out)
-    }
-
-    fn signs_for_an_account(&self) -> Result<(), String> {
-        if !self.node.signs() {
-            return Ok(());
-        }
-        let key = self.node.key();
-        let account = crate::link::account_of(self.node, key.clone());
-        match self.runtime.block_on(account)? {
-            Some(_) => Ok(()),
-            None => Err(format!(
-                "this machine's git key ({}) is on no account of {}: `git duck login {}` puts it on yours",
-                device_code::fingerprint(&key),
-                self.remote.chain,
-                self.node.base()
-            )),
-        }
     }
 
     fn steps(&self, request: &PushRequest) -> Result<Vec<(usize, Vec<Oid>)>, String> {

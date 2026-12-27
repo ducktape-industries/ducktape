@@ -1,7 +1,7 @@
 # device-code
 
 The code of 8 letters a new device shows and a device already on the account takes, and the exchange
-those letters open. `git duck login` and the app link it on both sides, so the two never differ in a
+those letters open. git-remote-duck and the app link it on both sides, so the two never differ in a
 byte. It sends nothing: a request and its answers are ops of the program in the `identity` role,
 whose README says who may answer and what ends a request.
 

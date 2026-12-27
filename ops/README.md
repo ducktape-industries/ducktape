@@ -41,7 +41,8 @@ that folder when it exits, passed or failed, so no step leaves its build in the
 machine's `TMPDIR`; only `<out>` keeps what it made.
 Each platform step builds `ducktape-found`, the founding CLI (app
 `crates/found`), from the app commit Forge pinned for the whole run, the one the
-`web` check packs. The node they found on comes from
+`web` check packs, and `git-remote-duck` alone from core, for a computer that only
+uses git. The node they found on comes from
 core's commit and the programs it founds from programs' commit, so `founds`
 founds a network with the three the release built, to the founding's end: when
 it does not finish, nothing is published. It never takes the pack the channel
@@ -53,7 +54,7 @@ step sources
 `ops/neutral-paths.sh` and maps the app checkout too, so the compilers write
 the cargo home, the core checkout, the app checkout, the target dir and `$HOME`
 as `/cargo`, `/core`, `/app`, `/target` and `/home`, and it fails when any of
-its three binaries still holds one of the build machine's own paths.
+its four binaries still holds one of the build machine's own paths.
 cargo's git sources and registry stay in `CARGO_HOME`, which the compute
 toolchain points at that cache: they are kept by commit and checksum, so a warm
 one saves the fetch (about 6 minutes of a `founding` check, task 1242) without
@@ -64,9 +65,9 @@ changing what is built.
 | `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built at the pinned programs commit, which only `programs` reads |
 | `programs` | a compute machine, building nothing | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, and the app commit and time its web app was built from, `page` and `page_time`) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` and app `ops/web/pack.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed) |
-| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) with its `.sha256` |
-| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64` and `ducktape-found-linux-aarch64`, each with its `.sha256` |
-| `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64` and `ducktape-found-macos-aarch64`, each with its `.sha256` |
+| `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) and `git-remote-duck-linux-x86_64` (git's helper for `duck://` links alone, `crates/git-remote-duck`), each with its `.sha256` |
+| `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64`, `ducktape-found-linux-aarch64` and `git-remote-duck-linux-aarch64`, each with its `.sha256` |
+| `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64`, `ducktape-found-macos-aarch64` and `git-remote-duck-macos-aarch64`, each with its `.sha256` |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | `told.json`, what the node of the network the run reached told at `/v1/health` before the release was out, which only `cost` reads. It passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later` (`ducktape-found` ends 0) |
 | `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached had spent on its programs by then (`founds`' `told.json`), this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
 | `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` at the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
@@ -74,7 +75,7 @@ changing what is built.
 
 The four Linux checks that build, and `programs`, want `after-landing`, the label of machines the merge line does not use ([`../README.md`](../README.md) § Develop), so no landing waits behind a release. A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
 
-A compute run reads neither its machine user's home nor the machine's `/etc/gitconfig`, so a host's `git duck login` and any node its git config names are invisible to it. No job names a node either: app's and programs' `duck://` dependencies come from the one the machine's halo hands the run in `DUCKTAPE_NODE` ([`../README.md`](../README.md), where a step's environment is described), which git-remote-duck reads for cargo, so any compute machine builds a release with no git config of its own. A `duck.<network>.node` set in a job's env would be asked first, past the halo's direct link.
+A compute run reads neither its machine user's home nor the machine's `/etc/gitconfig`, so a host's git key and any node its git config names are invisible to it. No job names a node either: app's and programs' `duck://` dependencies come from the one the machine's halo hands the run in `DUCKTAPE_NODE` ([`../README.md`](../README.md), where a step's environment is described), which git-remote-duck reads for cargo, so any compute machine builds a release with no git config of its own. A `duck.<network>.node` set in a job's env would be asked first, past the halo's direct link.
 
 Whoever has no account on the network whose forge holds these repositories may be refused there (README § Who may
 read what a node answers), so each release brings its own source: `https://dl.ducktape.industries/source/<repo>`

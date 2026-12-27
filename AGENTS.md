@@ -279,7 +279,8 @@ under `ops/`.
   `PATH` (a link named `git-remote-duck` to a `ducktape` or `halo` binary, which
   `make install-node` makes): `git remote add forge duck://<network>/forge/core`
   and `git config duck.<network>.node <a node's URL>`. `git fetch forge` needs
-  nothing more. A push signs with a git key on an account of that network.
+  nothing more while the network answers anyone. A push signs with the computer's git
+  key for that network, which the first one asks its person's account to let in.
 - A program reaches a hosted network as a build of a commit on programs' `main`,
   which holds only merged work: `make wasm-program P=<program>` builds it once
   and the network Sets the code it built. Never deploy code of a branch that is

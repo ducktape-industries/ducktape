@@ -386,14 +386,6 @@ fn failure(error: node_client::Error) -> Failure {
     }
 }
 
-pub fn git_key(chain: &ducklink::ChainId) -> Result<Arc<dyn Signer>, String> {
-    crate::keys::open(chain)?.ok_or_else(|| {
-        format!(
-            "this machine has no git key for {chain}: `git duck login <node-url>` makes one and puts it on your account"
-        )
-    })
-}
-
 pub fn reader_key() -> Arc<dyn Signer> {
     keystore::Kind::Ed25519.signer(&keystore::kind::new_seed())
 }

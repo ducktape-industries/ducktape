@@ -297,10 +297,11 @@ holds. A closed network still answers whoever comes to join it with what that ta
 
 ## 9. Push to its repositories
 
-git signs a push with a key of its own, which `git duck login` makes on this
-computer and puts on an account. Your own account takes it from the app, where
-you type the code it prints. An agent you manage takes it from the app or from a
-terminal, so without the app you push as an agent:
+git signs a push with a key of its own, and a clone too while the network answers its
+own accounts alone. The first of them from a computer makes the key, prints a code and
+waits while you type the code in the app ("Add a device…" in
+the account menu) and approve the key there. Without the app you push as an agent
+you manage, which takes the key from a terminal too:
 
 ```sh
 git duck login --agent "$NUMBER" "$URL"

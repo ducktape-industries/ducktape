@@ -19,7 +19,10 @@ pub fn root() -> Result<PathBuf, String> {
 }
 
 pub fn workspaces(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut halos = folders_in(&home.join(HALOS))?;
+    halos.sort();
     let mut workspaces = made_workspaces(home)?;
+    workspaces.append(&mut halos);
     workspaces.retain(|workspace| workspace != home);
     workspaces.insert(0, home.to_owned());
     Ok(workspaces)
@@ -122,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn the_workspaces_are_the_home_then_the_local_one_where_it_is_then_each_folder_under_nodes() {
+    fn the_workspaces_are_the_home_then_the_local_one_where_it_is_then_each_node_then_each_halo() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         assert_eq!(made_workspaces(home).unwrap(), Vec::<PathBuf>::new());
@@ -132,7 +135,9 @@ mod tests {
             std::fs::create_dir_all(workspace).unwrap();
         }
         std::fs::write(nodes(home).join("stray"), b"").unwrap();
-        std::fs::create_dir_all(halo_workspace(home, "duckpond", 7)).unwrap();
+        let halo = halo_workspace(home, "duckpond", 7);
+        std::fs::create_dir_all(&halo).unwrap();
+        std::fs::write(halo_binary(home), b"").unwrap();
         std::fs::create_dir_all(git_keys(home)).unwrap();
         assert_eq!(
             made_workspaces(home).unwrap(),
@@ -146,7 +151,7 @@ mod tests {
         );
         assert_eq!(
             workspaces(home).unwrap(),
-            [home.to_owned(), local, first, second]
+            [home.to_owned(), local, first, second, halo]
         );
     }
 

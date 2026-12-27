@@ -1,10 +1,11 @@
-// Putting this machine's git key on an account: by a code a device already on it takes, or on an
-// agent by a key request its manager pastes.
+// Putting this machine's git key on an account: a push, and a clone of a network that answers its own accounts alone,
+// asks for it by itself and waits while its person types the code it shows in the app, as they add any device; or on an
+// agent, by a key request its manager pastes. All it says while it waits goes to stderr, since stdout is git's own.
 
 use abi::kernel::identity::{Admission, CONSENT_NAMESPACE, Consent};
 use abi::reason;
 use device_code::{Asker, Code, NewKey};
-use futures::stream::LocalBoxStream;
+use ducklink::ChainId;
 use futures::{Stream, StreamExt as _};
 use keyscheme::KeyScheme;
 use node_client::wire::Head;
@@ -12,8 +13,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::Failure;
 use crate::node::Node;
+use crate::stops::Stops;
+use crate::{Failure, keys};
 
 const NO_END: u64 = u64::MAX;
 
@@ -41,13 +43,90 @@ struct Profile {
     name: String,
 }
 
-/// This machine's request to join an account, as it stands on the network.
-pub struct Request<'a> {
+fn a_person_reads_this() -> bool {
+    use std::io::IsTerminal as _;
+    let told = std::env::var("GIT_TERMINAL_PROMPT");
+    told.map_or(true, |told| prompts(&told)) && std::io::stderr().is_terminal()
+}
+
+fn prompts(told: &str) -> bool {
+    !["", "0", "false", "no", "off"].contains(&told.to_ascii_lowercase().as_str())
+}
+
+pub async fn signing(chain: &ChainId, then: &str, again: &str) -> Result<Node, String> {
+    if crate::workspace::runs_here() {
+        return Node::through_workspace(chain).await;
+    }
+    let kept = match keys::open(chain)? {
+        Some(key) => Some(Node::of(chain, key).await?),
+        None => None,
+    };
+    let account = match &kept {
+        Some(node) => account_of(node, node.key()).await?,
+        None => None,
+    };
+    if let (Some(node), Some(_)) = (&kept, account) {
+        return Ok(node.clone());
+    }
+    if !a_person_reads_this() {
+        return Err(unread(chain, again));
+    }
+    let node = match kept {
+        Some(node) => node,
+        None => Node::of(chain, keys::open_or_make(chain, None)?).await?,
+    };
+    join(&node, chain, then).await?;
+    Ok(node)
+}
+
+fn unread(chain: &ChainId, again: &str) -> String {
+    format!(
+        "git on this computer is on no account of {} yet, and no terminal shows the code that connects it: run {again} once in a terminal. A bot's key goes on with `git duck login --agent <number> <node-url>`",
+        chain.label
+    )
+}
+
+pub async fn join(node: &Node, chain: &ChainId, then: &str) -> Result<(), String> {
+    let mut stops = Stops::listened_for()?;
+    let request = Request::make(node).await?;
+    let ended = tokio::select! {
+        joined = request.join(&chain.label, then) => joined,
+        () = stops.heard() => Err("stopped while it waited to be approved".into()),
+    };
+    match ended {
+        Ok(account) => {
+            stops.end_the_program_from_here_on();
+            let account = called(node, account).await;
+            eprintln!("duck: approved, git on this computer now acts as {account}");
+            eprintln!(
+                "duck: if that is not you, take the key off again: git duck logout --remove {}",
+                chain.authority()
+            );
+            Ok(())
+        }
+        Err(sentence) => {
+            request.take_back().await;
+            Err(sentence)
+        }
+    }
+}
+
+fn asks(network: &str, code: &Code, key: &str, then: &str) -> String {
+    format!(
+        "duck: git on this computer is on no account of {network} yet\n\
+         duck: in the Ducktape app, open the account menu, choose \"Add a device\u{2026}\" and type\n\n    \
+         {code}\n\n\
+         duck: it shows this key before you approve it: {key}\n\
+         duck: waiting, {then}"
+    )
+}
+
+/// This machine's request to join an account, standing on the network from the moment it is made:
+/// whoever made it takes it back unless it ends in a join.
+struct Request<'a> {
     node: &'a Node,
     asker: Asker,
-    request: u64,
-    code: Code,
-    heads: LocalBoxStream<'static, node_client::Result<Head>>,
+    asked: Asked,
 }
 
 /// What to do next about a request, by what stands at its place.
@@ -72,9 +151,7 @@ fn next(standing: Option<&Asking>, request: u64, read: u32) -> Next {
 }
 
 impl<'a> Request<'a> {
-    pub async fn make(node: &'a Node) -> Result<Request<'a>, String> {
-        let heads = node.heads().await;
-        let heads = heads.map_err(|error| crate::with_causes(&error))?;
+    async fn make(node: &'a Node) -> Result<Request<'a>, String> {
         let scheme = node.signer().scheme();
         let asker = Asker::new(NewKey {
             network: node.network().as_bytes().to_vec(),
@@ -85,86 +162,92 @@ impl<'a> Request<'a> {
             .returned(node.identity(), &ask_to_join(scheme, &asker.hello()))
             .await
             .map_err(unasked)?;
-        let code = asker.code(asked.place).ok_or_else(|| {
-            format!(
-                "identity answered the place {}, which no code of 8 letters names",
-                asked.place
-            )
-        })?;
-        Ok(Request {
-            node,
-            asker,
-            request: asked.request,
-            code,
-            heads: heads.boxed_local(),
-        })
+        Ok(Request { node, asker, asked })
     }
 
-    pub fn code(&self) -> &Code {
-        &self.code
-    }
-
-    pub fn number(&self) -> u64 {
-        self.request
-    }
-
-    pub async fn join(mut self, label: &str) -> Result<u64, String> {
+    async fn join(&self, network: &str, then: &str) -> Result<u64, String> {
+        let heads = self.node.heads().await;
+        let mut heads = heads.map_err(|error| crate::with_causes(&error))?;
+        let code = self.code().await?;
+        let key = device_code::fingerprint(&self.node.key());
+        eprintln!("{}", asks(network, &code, &key, then));
+        let label = label();
         let mut read = 0;
         loop {
-            let place = asking(self.code.place());
-            let standing: Option<Asking> = said(self.node, &place, "asking").await?;
-            match next(standing.as_ref(), self.request, read) {
+            match self.next(&code, read).await? {
                 Next::Read => {
-                    if let Some(account) = self.joined_by(read, label).await? {
+                    if let Some(account) = self.joined_by(read, &label).await? {
                         return Ok(account);
                     }
                     read += 1;
                 }
                 Next::Wait => {
-                    heard(self.heads.next().await)?;
+                    heard(heads.next().await)?;
                 }
                 Next::Full => {
                     return Err(
-                        "others tried this code as often as it takes answers: log in again for a new one"
+                        "others tried this code as often as it takes answers: run this again for a new one"
                             .into(),
                     );
                 }
                 Next::Gone => {
                     let held = account_of(self.node, self.node.key()).await?;
                     return held.ok_or_else(|| {
-                        "a later request took this code's place: log in again for a new one".into()
+                        "a later request took this code's place: run this again for a new one"
+                            .into()
                     });
                 }
             }
         }
     }
 
+    async fn code(&self) -> Result<Code, String> {
+        let place = self.asked.place;
+        let code = self.asker.code(place).ok_or_else(|| {
+            format!("identity answered the place {place}, which no code of 8 letters names")
+        })?;
+        match self.next(&code, 0).await? {
+            Next::Gone => Err("no device would find this code, since this git-remote-duck is older than the network: update it".into()),
+            _ => Ok(code),
+        }
+    }
+
+    async fn next(&self, code: &Code, read: u32) -> Result<Next, String> {
+        let standing: Option<Asking> = said(self.node, &asking(code.place()), "asking").await?;
+        Ok(next(standing.as_ref(), self.asked.request, read))
+    }
+
+    async fn take_back(self) {
+        let stop = stop_asking_of(self.asked.request);
+        let ended = self.node.land(self.node.identity(), &stop).await;
+        if let Err(Failure::Host(error)) = ended {
+            eprintln!("duck: the code still stands, and nothing here answers to it: {error}");
+        }
+    }
+
     async fn joined_by(&self, nth: u32, label: &str) -> Result<Option<u64>, String> {
         let Some(consent) = self.opened(nth).await? else {
-            println!(
-                "The code typed on the other device does not match. Check it and type it there again."
+            eprintln!(
+                "duck: the code typed on the other device does not match: check it and type it there again"
             );
             return Ok(None);
         };
         let add = add_key(label, self.node.signer().scheme(), &consent);
         match self.node.land(self.node.identity(), &add).await {
             Ok(_) => Ok(Some(consent.account)),
-            Err(Failure::Refused(refusal)) => {
-                println!(
-                    "Account {} did not take the key: {}. Approve it on the other device again.",
-                    consent.account, refusal.sentence
-                );
-                Ok(None)
-            }
+            Err(Failure::Refused(refusal)) => Err(format!(
+                "account {} did not take the key: {}",
+                consent.account, refusal.sentence
+            )),
             Err(failure) => Err(failure.to_string()),
         }
     }
 
     async fn opened(&self, nth: u32) -> Result<Option<Consent>, String> {
-        let one = asking_answer(self.request, nth);
+        let one = asking_answer(self.asked.request, nth);
         let told: Result<Value, Failure> = self.node.told(self.node.identity(), &one).await;
         match told {
-            Ok(told) => Ok(read_answer(&self.asker, self.request, &told)),
+            Ok(told) => Ok(read_answer(&self.asker, self.asked.request, &told)),
             Err(Failure::Refused(_)) => Ok(None),
             Err(failure) => Err(failure.to_string()),
         }
@@ -188,13 +271,6 @@ fn unasked(failure: Failure) -> String {
     }
 }
 
-pub async fn stop_asking(node: &Node, request: u64) {
-    let ended = node.land(node.identity(), &stop_asking_of(request)).await;
-    if let Err(Failure::Host(error)) = ended {
-        eprintln!("git duck: the code still stands, and nothing here answers to it: {error}");
-    }
-}
-
 async fn said<R>(node: &Node, query: &Value, reply: &str) -> Result<R, String>
 where
     R: DeserializeOwned,
@@ -214,12 +290,12 @@ pub async fn account_of(node: &Node, key: Vec<u8>) -> Result<Option<u64>, String
     said(node, &of_key(&key), "number").await
 }
 
-pub async fn called(node: &Node, account: u64) -> String {
+async fn called(node: &Node, account: u64) -> String {
     let profile: Result<Option<Profile>, String> =
         said(node, &profile_of(account), "profile").await;
     match profile {
-        Ok(Some(profile)) => format!("{account} ({})", profile.name),
-        _ => account.to_string(),
+        Ok(Some(profile)) => format!("{} (account {account})", profile.name),
+        _ => format!("account {account}"),
     }
 }
 
@@ -340,7 +416,7 @@ where
 }
 
 fn heard<T>(said: Option<node_client::Result<T>>) -> Result<T, String> {
-    said.ok_or("the node closed the connection; log in again")?
+    said.ok_or("the node closed the connection; run this again")?
         .map_err(|error| crate::with_causes(&error))
 }
 
@@ -377,6 +453,14 @@ mod tests {
         let unheld = async || Ok(None);
         let refused = joined(unheld, stream::empty(), AGENT).await;
         assert!(refused.unwrap_err().contains("closed the connection"));
+    }
+
+    #[test]
+    fn a_script_that_turns_gits_prompts_off_is_not_waited_on() {
+        for told in ["0", "false", "No", "off", ""] {
+            assert!(!prompts(told), "{told:?}");
+        }
+        assert!(prompts("1"));
     }
 
     #[test]

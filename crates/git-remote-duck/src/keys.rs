@@ -1,6 +1,6 @@
 // This machine's git key for a chain: its own key, neither the app's device key nor the CLI's
-// wallet, made by `git duck login` and kept where keystore keeps a device's key. keystore says what
-// stopped one, and git's words for it are here.
+// wallet, made by the first push there and kept where keystore keeps a device's key. keystore says
+// what stopped one, and git's words for it are here.
 
 use std::path::Path;
 use std::sync::Arc;
