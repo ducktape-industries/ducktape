@@ -1,6 +1,7 @@
 // The p2p mesh's connections: the runtime's own, or the node's, which arrive at the port it was handed or are dialed from here. Each is read and written in pieces so a link dies after a stretch with no bytes moving, never while a long message is still moving.
 // `Mesh::start` hands `Linked` to commonware p2p in place of the runtime context, so commonware's one bind takes that port.
 // One that arrives counts among the node's connections until the mesh speaks to it as to a member, and is the node's own work from then on.
+// How many the mesh had and the bytes they carried is counted here alone, for `/metrics` (`Counts`).
 
 use std::future::Future;
 use std::io;
@@ -12,7 +13,7 @@ use arc_swap::ArcSwapOption;
 use std::time::{Duration, SystemTime};
 
 use commonware_runtime::signal::Signal;
-use commonware_runtime::telemetry::metrics::{Metric, Registered};
+use commonware_runtime::telemetry::metrics::{Counter, Metric, Registered, raw};
 use commonware_runtime::{
     Clock, Error, Handle, IoBufs, Metrics, Name, Network, Resolver, SinkOf, Spawner, StreamOf,
     Supervisor,
@@ -34,6 +35,34 @@ pub struct Linked<E> {
     context: E,
     idle: Duration,
     sockets: Sockets,
+    counts: Counts,
+}
+
+/// What every connection of the mesh adds to, whichever side dialed it and whichever door it came by.
+#[derive(Clone)]
+struct Counts {
+    dialed: Counter,
+    arrived: Counter,
+    bytes_in: Counter,
+    bytes_out: Counter,
+}
+
+impl Counts {
+    fn of(context: &impl Metrics) -> Counts {
+        let counter = |name, help| context.register(name, help, raw::Counter::default());
+        Counts {
+            dialed: counter(
+                "connections_dialed",
+                "connections dialed to members, those no member answered too",
+            ),
+            arrived: counter(
+                "connections_arrived",
+                "connections that reached the mesh, strangers' too",
+            ),
+            bytes_in: counter("bytes_in", "bytes read from the mesh's connections"),
+            bytes_out: counter("bytes_out", "bytes written to the mesh's connections"),
+        }
+    }
 }
 
 /// Whose sockets a mesh meets its members over: its runtime's, or the node's, which hold little
@@ -151,6 +180,7 @@ pub struct Listener<L, C> {
     inner: Door<L>,
     clock: C,
     idle: Duration,
+    counts: Counts,
 }
 
 /// Where a listener accepts: the runtime's own socket, or the port the node was handed.
@@ -193,37 +223,44 @@ pub struct Sink<S, C> {
     inner: S,
     clock: C,
     idle: Duration,
+    bytes: Counter,
 }
 
 pub struct Stream<S, C> {
     inner: S,
     clock: C,
     idle: Duration,
+    bytes: Counter,
 }
 
-impl<E> Linked<E> {
+impl<E: Metrics> Linked<E> {
     pub fn new(context: E, idle: Duration) -> Linked<E> {
-        Linked {
-            context,
-            idle,
-            sockets: Sockets::Runtime,
-        }
+        Linked::over(context, idle, Sockets::Runtime)
     }
 
     /// A `Linked` over the node's own sockets, whose bind takes `port`, which the caller bound.
     pub fn handing(context: E, idle: Duration, port: Port) -> Linked<E> {
-        Linked {
-            context,
-            idle,
-            sockets: Sockets::Node(Arc::new(ArcSwapOption::from_pointee(port))),
-        }
+        let handed = Arc::new(ArcSwapOption::from_pointee(port));
+        Linked::over(context, idle, Sockets::Node(handed))
     }
 
+    fn over(context: E, idle: Duration, sockets: Sockets) -> Linked<E> {
+        Linked {
+            counts: Counts::of(&context),
+            context,
+            idle,
+            sockets,
+        }
+    }
+}
+
+impl<E> Linked<E> {
     fn map(self, f: impl FnOnce(E) -> E) -> Linked<E> {
         Linked {
             context: f(self.context),
             idle: self.idle,
             sockets: self.sockets,
+            counts: self.counts,
         }
     }
 
@@ -232,6 +269,7 @@ impl<E> Linked<E> {
             context,
             idle: self.idle,
             sockets: self.sockets.clone(),
+            counts: self.counts.clone(),
         }
     }
 }
@@ -251,16 +289,19 @@ fn wrapped<S, T, C: Supervisor>(
     (sink, stream): (S, T),
     clock: &C,
     idle: Duration,
+    counts: &Counts,
 ) -> (Sink<S, C>, Stream<T, C>) {
     let sink = Sink {
         inner: sink,
         clock: clock.child("sink"),
         idle,
+        bytes: counts.bytes_out.clone(),
     };
     let stream = Stream {
         inner: stream,
         clock: clock.child("stream"),
         idle,
+        bytes: counts.bytes_in.clone(),
     };
     (sink, stream)
 }
@@ -280,6 +321,7 @@ impl<E: Network + Clock + Supervisor> Network for Linked<E> {
             inner,
             clock: self.context.child("listener"),
             idle: self.idle,
+            counts: self.counts.clone(),
         })
     }
 
@@ -301,7 +343,8 @@ impl<E: Network + Clock + Supervisor> Network for Linked<E> {
                 (Half::Handed(sink), Half::Handed(stream))
             }
         };
-        Ok(wrapped(dialed, &self.context, self.idle))
+        self.counts.dialed.inc();
+        Ok(wrapped(dialed, &self.context, self.idle, &self.counts))
     }
 }
 
@@ -336,7 +379,8 @@ impl<L: commonware_runtime::Listener, C: Clock + Supervisor> commonware_runtime:
                 (address, Half::Handed(sink), Half::Handed(stream))
             }
         };
-        let (sink, stream) = wrapped((sink, stream), &self.clock, self.idle);
+        self.counts.arrived.inc();
+        let (sink, stream) = wrapped((sink, stream), &self.clock, self.idle, &self.counts);
         Ok((address, sink, stream))
     }
 
@@ -391,7 +435,9 @@ impl<S: commonware_runtime::Sink, C: Clock> commonware_runtime::Sink for Sink<S,
         let mut unsent = bufs.into();
         while !unsent.is_empty() {
             let piece = unsent.split_to(unsent.len().min(PIECE_BYTES));
+            let bytes = piece.len() as u64;
             moving(&self.clock, self.idle, self.inner.send(piece)).await?;
+            self.bytes.inc_by(bytes);
         }
         Ok(())
     }
@@ -404,6 +450,7 @@ impl<S: commonware_runtime::Stream, C: Clock> commonware_runtime::Stream for Str
             let buffered = self.inner.peek(len - received.len()).len();
             let piece = buffered.max(1);
             let bytes = moving(&self.clock, self.idle, self.inner.recv(piece)).await?;
+            self.bytes.inc_by(piece as u64);
             received.append(bytes.coalesce());
         }
         Ok(received)
@@ -443,12 +490,13 @@ impl<E: Spawner> Spawner for Linked<E> {
         Fut: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let (idle, sockets) = (self.idle, self.sockets);
+        let (idle, sockets, counts) = (self.idle, self.sockets, self.counts);
         self.context.spawn(move |context| {
             f(Linked {
                 context,
                 idle,
                 sockets,
+                counts,
             })
         })
     }

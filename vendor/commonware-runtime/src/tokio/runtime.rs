@@ -3,10 +3,7 @@ use crate::Pacer;
 use crate::{
     BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, SinkOf,
     StreamOf, child_label,
-    network::{
-        metered::Network as MeteredNetwork,
-        tokio::{Config as TokioNetworkConfig, Network as TokioNetwork},
-    },
+    network::tokio::{Config as TokioNetworkConfig, Network as TokioNetwork},
     prefixed_name,
     process::metered::Metrics as MeteredProcess,
     signal::Signal,
@@ -447,7 +444,7 @@ impl crate::Runner for Runner {
             .with_write_timeout(self.cfg.network_cfg.read_write_timeout)
             .with_tcp_nodelay(self.cfg.network_cfg.tcp_nodelay)
             .with_zero_linger(self.cfg.network_cfg.zero_linger);
-        let network = MeteredNetwork::new(TokioNetwork::new(config), &mut runtime_registry);
+        let network = TokioNetwork::new(config);
 
         // Initialize executor
         let executor = Arc::new(Executor {
@@ -509,7 +506,7 @@ impl crate::Runner for Runner {
 }
 
 type Storage = MeteredStorage<TokioStorage>;
-type Network = MeteredNetwork<TokioNetwork>;
+type Network = TokioNetwork;
 
 /// Implementation of [crate::Spawner], [crate::Clock],
 /// [crate::Network], and [crate::Storage] for the `tokio`

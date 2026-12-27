@@ -8,9 +8,10 @@ use axum::routing::get;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::mocks::Channel;
+use commonware_runtime::telemetry::metrics::raw;
 use commonware_runtime::{
-    Clock as _, Error, IoBufs, Listener as _, Network as _, Runner as _, Sink as _, Spawner as _,
-    Stream as _, Supervisor as _, deterministic,
+    Clock as _, Error, IoBufs, Listener as _, Metrics as _, Network as _, Runner as _, Sink as _,
+    Spawner as _, Stream as _, Supervisor as _, deterministic,
 };
 use commonware_stream::Upgrader as _;
 use connections::Connections;
@@ -44,6 +45,7 @@ fn a_message_that_keeps_arriving_is_received_however_long_it_takes() {
             inner: receiver,
             clock: context.child("link"),
             idle: IDLE,
+            bytes: context.register("bytes", "bytes moved", raw::Counter::default()),
         };
         let sent = message(64 << 10);
         let trickle = sent.clone();
@@ -71,6 +73,7 @@ fn a_link_that_falls_silent_mid_message_dies_after_the_idle_limit() {
             inner: receiver,
             clock: context.child("link"),
             idle: IDLE,
+            bytes: context.register("bytes", "bytes moved", raw::Counter::default()),
         };
         sender.send(IoBufs::from(message(1 << 10))).await.unwrap();
         let start = context.current();
@@ -91,6 +94,7 @@ fn a_send_to_a_peer_that_keeps_reading_finishes_however_long_it_takes() {
             inner: sender,
             clock: context.child("link"),
             idle: IDLE,
+            bytes: context.register("bytes", "bytes moved", raw::Counter::default()),
         };
         let sent = message(1 << 20);
         let len = sent.len();
@@ -120,6 +124,7 @@ fn a_send_to_a_peer_that_stops_reading_dies_after_the_idle_limit() {
             inner: sender,
             clock: context.child("link"),
             idle: IDLE,
+            bytes: context.register("bytes", "bytes moved", raw::Counter::default()),
         };
         let start = context.current();
 
@@ -321,5 +326,39 @@ fn a_dial_over_the_nodes_own_socket_carries_bytes_both_ways() {
         dialed.write_all(&heard).await.unwrap();
         let answer = stream.recv(5).await.unwrap().coalesce();
         assert_eq!(answer.as_ref(), heard);
+    });
+}
+
+#[test]
+fn a_connection_is_counted_with_its_bytes_whichever_side_dialed_it() {
+    commonware_runtime::tokio::Runner::default().start(|context| async move {
+        let listener = bound();
+        let at = listener.local_addr().unwrap();
+        let (port, _carrying) = Port::new(listener, Arc::default());
+        let linked = Linked::handing(context.child("mesh"), IDLE, port);
+        let mut door = linked.bind(at).await.unwrap();
+        let (mut there, mut answers) = linked.dial(at).await.unwrap();
+        let (_, mut back, mut arrives) = door.accept().await.unwrap();
+
+        there.send(vec![7; 5]).await.unwrap();
+        arrives.recv(5).await.unwrap();
+        back.send(vec![7; 3]).await.unwrap();
+        answers.recv(3).await.unwrap();
+
+        let told = context.encode();
+        for counted in [
+            "mesh_connections_dialed_total 1",
+            "mesh_connections_arrived_total 1",
+            "mesh_bytes_out_total 8",
+            "mesh_bytes_in_total 8",
+        ] {
+            assert!(
+                told.lines().any(|line| line == counted),
+                "{counted}: {told}"
+            );
+        }
+        let untold = ["runtime_inbound_", "runtime_outbound_"];
+        let empty = untold.iter().find(|name| told.contains(*name));
+        assert_eq!(empty, None, "a count nothing adds to says there is nothing");
     });
 }
