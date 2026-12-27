@@ -1,6 +1,7 @@
-//! What a validator lets its next block hold. Its own line carries a copy of each block it makes to
-//! every other, and what became of the blocks before is all that tells how much it carries in time. A
-//! validator starts from little, lets a block hold more as its blocks arrive and less where one was late.
+//! What a validator lets its next block hold. Its own line carries each block it makes to every other,
+//! whole or as the list of its frames with those the other lacks, and what became of the blocks before
+//! is all that tells how large a one arrives in time. A validator starts from little, lets a block hold
+//! more as its blocks arrive and less where one was late.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -39,7 +40,7 @@ pub struct Line {
 pub(crate) type Kept = Arc<Mutex<Known>>;
 
 pub(crate) struct Known {
-    /// The bytes this validator's line carries to a quorum in time.
+    /// How large a block its line brings to a quorum in time.
     carries: usize,
     made: Option<Made>,
     /// The rounds not over yet in which a block was proposed, and its maker.

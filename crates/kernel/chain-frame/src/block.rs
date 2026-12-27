@@ -101,14 +101,29 @@ impl Filling {
 
     /// Counts `frame` in, unless a block with it, once sealed, would hold more than it is let.
     pub fn takes(&mut self, frame: &Bytes) -> bool {
-        let counted = (self.frames + 1).encode_size() - self.frames.encode_size();
-        let grown = self.size + counted + frame.encode_size();
-        let fits = grown + Settled::room(self.frames + 1) <= self.load.of(self.frames + 1);
+        let grown = self.with(frame.len());
+        let fits = grown.size + Settled::room(grown.frames) <= self.load.of(grown.frames);
         if fits {
-            self.size = grown;
-            self.frames += 1;
+            *self = grown;
         }
         fits
+    }
+
+    /// Whether a chain carries the block that `head` is with frames of these lengths.
+    pub fn fits(head: &Block, lengths: impl IntoIterator<Item = usize>) -> bool {
+        let empty = Filling::of(head, Load::WHOLE);
+        let filled = lengths.into_iter().fold(empty, Filling::with);
+        filled.size <= BLOCK_BYTES
+    }
+
+    fn with(self, length: usize) -> Filling {
+        let frames = self.frames + 1;
+        let counted = frames.encode_size() - self.frames.encode_size();
+        Filling {
+            size: self.size + counted + length.encode_size() + length,
+            frames,
+            load: self.load,
+        }
     }
 }
 
@@ -169,6 +184,21 @@ impl Block {
 
     pub fn settle(&mut self, settled: Settled) {
         self.frames.push(Bytes::from(settled.frame()));
+    }
+
+    /// Whether a block's maker writes `frame` itself, so that no pool holds it.
+    pub fn makes(frame: &[u8]) -> bool {
+        Settled::read(frame).is_some()
+    }
+
+    /// The block with none of its frames.
+    pub fn head(&self) -> Block {
+        Block {
+            height: self.height,
+            parent: self.parent,
+            time: self.time,
+            frames: Vec::new(),
+        }
     }
 
     pub fn records(&self) -> impl Iterator<Item = (usize, Settled)> + '_ {

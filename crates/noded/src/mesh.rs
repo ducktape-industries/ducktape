@@ -11,7 +11,7 @@ use commonware_p2p::{Address, AddressableManager as _, AddressableTrackedPeers, 
 use commonware_runtime::{Handle, Quota};
 use commonware_utils::ordered::Map;
 use commonware_utils::{NZU32, NZUsize, hostname};
-use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, RELAY, RESOLVER, VOTE};
+use consensus::channel::{BACKFILL, BROADCAST, CERTIFICATE, LISTS, RELAY, RESOLVER, VOTE};
 use consensus::{EngineChannels, MarshalLanes};
 
 use crate::handshake;
@@ -86,6 +86,7 @@ impl<E: Context> Mesh<E> {
         let quota = Quota::per_second(NZU32!(QUOTA_PER_SECOND));
         let marshal = MarshalLanes {
             broadcast: network.register(BROADCAST, quota),
+            lists: network.register_stated(LISTS, quota),
             backfill: network.register_stated(BACKFILL, quota),
         };
         let engine = EngineChannels {

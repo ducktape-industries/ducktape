@@ -109,6 +109,7 @@ fn a_stopped_marshal_closes_its_archives_and_their_next_open_consumes_the_record
                 provider: mesh.provider(),
                 blocker: mesh.blocker(),
                 lanes: mesh.marshal_lanes().await,
+                arrived: Arrived::default(),
             },
             Idle,
         )

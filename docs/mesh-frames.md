@@ -58,5 +58,37 @@ token:
   no deadline. It is asked again at once when it was refused or its link ended, and after the
   usual pause when the member has no reader for it. A request over a link that does not state the
   channel keeps the published crate's deadline.
+- **A channel only newer builds have.** Credit for a channel a node did not register is read and
+  passed over, and it gives none for it. So `Sender::states` alone tells a build that has the
+  channel from one that does not, and a new stated channel needs no new declared name.
 - **Channels that are not stated.** They are sent and received as the published crate does it. So
   is everything on its discovery network and its simulated one.
+
+## A block as the list of its frames
+
+Channel 6 (`consensus::channel::LISTS`) is stated, and carries what two members say of a block one
+of them proposed. The block's maker writes a list to each of the epoch's validators whose link
+states the channel, and those write back to it alone. What a member says there that has no seat in
+the two newest epochs is passed over. `consensus` `proposals/message.rs` owns the bytes, whose first
+is the message's kind:
+
+| First byte | Message | Says |
+| --- | --- | --- |
+| 0 | list: round, id, head, parts | the block with this id, proposed in this round. The head is the block written with no frames. Each part is one frame: 0, its sha256 and its length, or 1 and its bytes, for one the maker wrote itself |
+| 1 | ask: id, places | the reader of that list lacks the frames at these places, each named once and in order |
+| 2 | answer: id, frames | those frames, or none where the maker holds the block no more or the places are none of its |
+
+- A frame's name is the sha256 of all its bytes. A submission's id leaves its signature out, and
+  the block's id does not.
+- A list is held to the length a block may have before anything is asked for, and a frame that is
+  not as long as the list says ends the list.
+- A reader takes the whole of a message or none of it, and passes over one it does not read. So a
+  message never gains a field: one that says more is a new kind, takes the next number and is
+  written only to a member that is known to read it.
+- A list says nothing of what consensus proposed. A validator hands followers the block of a round
+  when its own engine names it and the round's leader listed it, once a round.
+- A maker answers for a block it listed, and for no other it holds.
+- A list that turns out wrong is dropped and its sender is not blocked: it costs the round what a
+  leader that sends nothing costs it.
+- An ask that was refused or whose link ended is asked again over the next link. One that was
+  answered, or that the maker has no reader for, is not.

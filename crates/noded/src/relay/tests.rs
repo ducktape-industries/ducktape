@@ -1,19 +1,25 @@
 // The relay against a scripted sender.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use bytes::Bytes;
 use commonware_actor::{Feedback, Unreliable};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use commonware_p2p::{CheckedSender, Fate, LimitedSender, Recipients, Refusal, Token};
+use commonware_p2p::{CheckedSender, Delivery, Fate, LimitedSender, Recipients, Refusal, Token};
 use commonware_runtime::IoBufs;
+use futures::channel::oneshot;
+use futures::{FutureExt as _, StreamExt as _};
 use host::Tip;
 use node::pool::Weights;
 use node::{Checked, Frame, Preconfirm, Signing as _, Source, Verified};
+use tokio::sync::mpsc;
 
-use super::Relay;
+use super::{Relay, Relayed, checked};
 use crate::turns::Party;
 
 type Pool = node::pool::Pool<Party>;
@@ -266,4 +272,37 @@ fn where_a_validator_has_not_room_for_all_a_crowd_is_handed_beside_the_others() 
     relay.hear(credited(&validator, 1, 2));
     relay.send(&pool, 0);
     assert_eq!(sender.take(), to(&validator, &[&second, &third]));
+}
+
+#[test]
+fn relayed_frames_are_checked_beside_each_other_and_taken_in_the_order_they_came() {
+    let (reading, read) = mpsc::channel(3);
+    for byte in [1, 2, 3] {
+        let relayed = Relayed {
+            peer: key(1),
+            frame: Bytes::from(vec![byte]),
+            delivery: Delivery::none(),
+        };
+        assert!(reading.try_send(relayed).is_ok());
+    }
+    drop(reading);
+    let begun = RefCell::new(Vec::new());
+    let (over, slow) = oneshot::channel::<()>();
+    let slow = slow.shared();
+    let check = |frame: Bytes| {
+        begun.borrow_mut().push(frame[0]);
+        let waits = (frame[0] == 1).then(|| slow.clone());
+        async move {
+            if let Some(slow) = waits {
+                let _ = slow.await;
+            }
+        }
+    };
+    let mut taken = pin!(checked(read, 2, check));
+    assert!(taken.next().now_or_never().is_none());
+    assert_eq!(*begun.borrow(), [1, 2]);
+    over.send(()).unwrap();
+    let order = taken.map(|(relayed, ())| relayed.frame[0]).collect();
+    let order: Vec<u8> = order.now_or_never().unwrap();
+    assert_eq!(order, [1, 2, 3]);
 }

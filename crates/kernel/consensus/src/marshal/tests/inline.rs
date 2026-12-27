@@ -84,6 +84,7 @@ fn a_finalization_the_engine_reports_releases_a_staged_proposal_without_a_broadc
                 provider: mesh.provider(),
                 blocker: mesh.blocker(),
                 lanes: mesh.marshal_lanes().await,
+                arrived: Arrived::default(),
             },
             chain.clone(),
         )

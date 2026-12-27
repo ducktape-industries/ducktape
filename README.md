@@ -1417,10 +1417,11 @@ gives its leader or more does not say when it was made, so on such a parent it
 rests one block time from when its turn comes.
 
 **A validator puts no more into a block than its own line carries to the others in
-time.** It sends each block it makes to every other validator itself, so a block takes
-its line as often as there are others. Nobody tells a node how much that is: it learns it
-from what became of the blocks it made (`consensus` `line.rs`), each validator for itself,
-and starts over when it restarts. How large a block may be is no rule: every validator
+time.** It sends each block it makes to every other validator itself, whole or as a list
+with what the other lacks of it (below), so a block takes its line as often as there are
+others. Nobody tells a node how large a one arrives in time: it learns it from what became
+of the blocks it made (`consensus` `line.rs`), each validator for itself, and starts over
+when it restarts. How large a block may be is no rule: every validator
 votes for one of any size up to 16 MiB, so nothing is voted on and there is nothing to set.
 
 - A validator starts with 64 KiB. A block that a quorum notarized within what a view gives
@@ -1482,6 +1483,29 @@ is then written none until the records are read again. The exchange is
 `crates/networking/stated-delivery`, which the vendored commonware p2p and
 resolver crates call (`vendor/README.md`), and
 [docs/mesh-frames.md](docs/mesh-frames.md) says what each frame and fate means.
+
+A leader sends a validator its block as the list of the frames it holds, a sha256
+and a length for each, since every validator is handed those frames before a
+block carries them (`noded` `relay.rs`). A node finds a frame by that hash from
+the moment its bytes arrive, before its signature is checked, for as long as
+anything holds them (`consensus` `arrived.rs`). So a validator puts the block
+together from what it has, and asks the leader once for what it lacks
+(`consensus` `proposals.rs`). Only a whole block whose bytes hash to the id it
+was proposed under goes on to marshal, so a vote promises what it does with a
+block sent whole: its voter holds it. A frame the leader itself wrote, as a
+`Settled` record is, goes whole in the list, and a block goes whole where its
+list would be no shorter. A validator whose link gives no credit for the lists'
+channel, as one of an older build, is sent the block whole. Followers hold no
+frames waiting for a block, so they are sent it whole too: the validators share
+them out among themselves, each reckoning the same turns from the view's number,
+and the leader hands it to those of a validator it sent no list. A validator
+hands its share a block once its engine names that block as the round's proposal
+(`consensus` `naming.rs`) and the round's leader has listed it there, and it does
+so once a round: a list by itself makes nobody send a block. A follower that is
+missed, because its validator is down, is still catching up or counts other
+members, fetches the finalized block as it does any it lacks.
+`block_frames_asked`, at `debug`, says how many of a block's frames a node
+lacked.
 
 Membership changes only by the validators' vote. The door starts closed, so
 a stranger needs an invite a validator signed: `ducktape invite` prints one,
@@ -3769,7 +3793,9 @@ took is sent again because blocks passed. For each validator the node's pool kee
 which of its clients' frames that validator's link has taken
 (`noded` `relay.rs`): a link that starts takes every frame still held, as does
 a validator newly seated, and a link whose reader made room takes the next. A
-validator counts a relayed frame as its signer's and refuses one it has no room
+validator reads the relayed frames as they come, checks as many beside each other
+as a line of its turns runs, and takes them in the order they came. It
+counts a relayed frame as its signer's and refuses one it has no room
 for, which the node hands it again after the next block, since blocks alone make
 room. A validator that has not yet applied the block a relayed frame is anchored
 to keeps the frame until it has. A validator whose link states nothing (its node
@@ -4914,7 +4940,7 @@ once.
 
 | Layer | Where | What |
 | --- | --- | --- |
-| Kernel | `crates/kernel/` | `abi` (the bytes ABI, the signed frame as a client writes it, and which of its languages a speaker uses to a reader), `chain-frame` (signing and checking a frame, a block's layout, and what a finalized block is), `clock` (the clock deadlines are kept on, and the one dates are read from), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `stored` (how a node or a halo writes a record it keeps on its own disk, so every later release reads it), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame; its `query` module serves every host call a query makes, over the kernel's own rows or the proven ones a halo reads), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section, and whose `home()` is the folder a test's node opens in, with what earlier tests' nodes compiled of them |
+| Kernel | `crates/kernel/` | `abi` (the bytes ABI, the signed frame as a client writes it, and which of its languages a speaker uses to a reader), `chain-frame` (signing and checking a frame, a block's layout, and what a finalized block is), `clock` (the clock deadlines are kept on, and the one dates are read from), `program` (the small program SDK the fixtures compile against), `runtime` (the wasmtime embedding), `state-proof` (the bytes state is committed in, and the checks of a proof against them), `state` (the authenticated store and its commitments), `stored` (how a node or a halo writes a record it keeps on its own disk, so every later release reads it), `host` (the sandbox: submit, query, and the messages a frame emits, run in that frame; its `query` module serves every host call a query makes, over the kernel's own rows or the proven ones a halo reads), `node` (frames, blocks, the mempool), `consensus` (Simplex BFT over marshal, a proposed block as the list of its frames, per-epoch engines, catch-up), `statesync` (a joiner adopts a network's state); `fixtures/` is its own workspace of wasm32 test programs, which `fixture-wasm` compiles from source whenever the test suites build, packing the interface a fixture declares as its `ducktape.schema` section, and whose `home()` is the folder a test's node opens in, with what earlier tests' nodes compiled of them |
 | Programs | the `programs` repository | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Disk | `crates/disk/` | `disk`: how much room the disk has, and what a failed read says of the disk, for every store a node keeps: a database's errors, and the rows it lays again once damaged (feature `table`), and the errors of the logs under the commitments and the marshal (feature `logs`) |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |

@@ -16,8 +16,8 @@ use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::ordered::Set;
 use commonware_utils::{NZU32, NZUsize};
 use consensus::{
-    Ancestry, Cadence, Chain, EngineMux, Finalized, Marshal, Membership, Network, Roster, SimMesh,
-    Standing, Stores, Timeouts, Transport,
+    Ancestry, Arrived, Cadence, Chain, EngineMux, Finalized, Marshal, Membership, Network, Roster,
+    SimMesh, Standing, Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -146,6 +146,7 @@ async fn running(context: &Ctx, stores: Stores, anchor: Anchor, reached: u64) ->
             provider: mesh.provider(),
             blocker: mesh.blocker(),
             lanes: mesh.marshal_lanes().await,
+            arrived: Arrived::default(),
         },
         taking.clone(),
     )

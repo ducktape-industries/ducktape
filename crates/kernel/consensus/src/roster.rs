@@ -65,6 +65,17 @@ impl Roster {
         Some(recorded)
     }
 
+    /// Whether an epoch kept here seats `member`.
+    pub(crate) fn seats(&self, member: &PublicKey) -> bool {
+        let epochs = self
+            .epochs
+            .read()
+            .expect("the roster lock is never poisoned");
+        epochs
+            .values()
+            .any(|seats| seats.position(member).is_some())
+    }
+
     pub fn scheme(&self, epoch: u64) -> Option<Scheme> {
         let validators = self.seated(epoch)?;
         let me = self.me.as_ref()?;
@@ -133,6 +144,18 @@ mod tests {
         let keyless = Roster::new(b"ns".to_vec(), None, |_| None);
         keyless.seat(3, seats(&[1, 2]));
         assert_eq!(standing_of(&keyless, 3), Some(Standing::Follower));
+    }
+
+    #[test]
+    fn a_member_has_a_seat_while_one_of_the_two_newest_epochs_seats_it() {
+        let roster = Roster::new(b"ns".to_vec(), None, |_| None);
+        let has_a_seat = |seed| roster.seats(&key(seed).public_key());
+        assert!(!has_a_seat(1));
+        roster.seat(3, seats(&[1]));
+        roster.seat(4, seats(&[2]));
+        assert!(has_a_seat(1) && has_a_seat(2));
+        roster.seat(5, seats(&[2]));
+        assert!(!has_a_seat(1) && has_a_seat(2));
     }
 
     #[test]

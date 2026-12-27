@@ -161,6 +161,11 @@ impl<P: PublicKey, T: Control> Outbox<P, T> {
         Ok(())
     }
 
+    /// How many payloads the batch still takes.
+    pub(crate) const fn room(&self) -> usize {
+        self.size.saturating_sub(self.batch.len())
+    }
+
     /// Removes and returns the batched payloads.
     pub(crate) fn drain(&mut self) -> Drain<'_, IoBufs> {
         self.batch.drain(..)

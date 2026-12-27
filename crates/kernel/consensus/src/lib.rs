@@ -1,3 +1,4 @@
+mod arrived;
 mod cadence;
 mod catchup;
 mod chain;
@@ -8,10 +9,13 @@ mod lent;
 mod line;
 mod marshal;
 mod membership;
+mod naming;
 mod pace;
+mod proposals;
 mod roster;
 mod votes;
 
+pub use arrived::Arrived;
 pub use cadence::{Cadence, CadenceError, Timeouts};
 pub use chain::{App, Chain, Opening, unapplied};
 pub use commonware_consensus::marshal::ancestry::Ancestry;

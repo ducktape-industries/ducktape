@@ -238,6 +238,7 @@ halo-lane = { path = "crates/networking/halo-lane" }
 seating = { path = "crates/networking/seating" }
 routes = { path = "crates/networking/routes" }
 router-port = { path = "crates/networking/router-port" }
+stated-delivery = { path = "crates/networking/stated-delivery" }
 # the live wire: what a client and a node say over QUIC or a websocket to
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }

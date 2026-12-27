@@ -8,7 +8,6 @@ use abi::chain::Tip;
 use chain_frame::block::{Block, Digest};
 use chain_frame::finalized::{Anchor, Certificate};
 use clock::Context;
-use commonware_broadcast::buffered;
 use commonware_consensus::marshal::core::{Actor, Mailbox};
 use commonware_consensus::marshal::resolver::p2p as backfill;
 use commonware_consensus::marshal::standard::Standard;
@@ -25,16 +24,17 @@ use commonware_utils::NonZeroDuration;
 use commonware_utils::vec::NonEmptyVec;
 
 use crate::Network;
+use crate::arrived::Arrived;
 use crate::chain::{Chain, Delivery};
 use crate::lanes::MarshalLanes;
 use crate::lent::{Loan, lend};
+use crate::proposals;
 use crate::roster::Roster;
 pub(crate) use stores::Mark;
 use stores::{BUFFER, ITEMS_PER_SECTION, Opened, page_cache};
 pub use stores::{Finalized, Stores};
 
 const MAILBOX: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
-const DEQUE: usize = 16;
 const VIEW_RETENTION: u64 = 10;
 const REPAIR_BATCH: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
 const PENDING_ACKS: NonZeroUsize = NonZeroUsize::new(1).expect("nonzero");
@@ -57,10 +57,7 @@ pub struct Marshal {
     held: u64,
 }
 
-type Fed = (
-    buffered::Mailbox<PublicKey, Block>,
-    backfill::Mailbox<Digest, PublicKey>,
-);
+type Fed = (proposals::Mailbox, backfill::Mailbox<Digest, PublicKey>);
 
 impl Drop for Marshal {
     fn drop(&mut self) {
@@ -75,6 +72,7 @@ pub struct Transport<S, R, P, B> {
     pub provider: P,
     pub blocker: B,
     pub lanes: MarshalLanes<S, R>,
+    pub arrived: Arrived,
 }
 
 impl Marshal {
@@ -112,20 +110,20 @@ impl Marshal {
             closed("blocks", archive.close().await)
         });
 
-        let (broadcast_engine, buffer) = buffered::Engine::new(
+        let (broadcast, buffer) = proposals::start(
             context.child("broadcast"),
-            buffered::Config {
-                public_key: transport.me.clone(),
-                mailbox_size: MAILBOX,
-                deque_size: DEQUE,
-                priority: false,
-                codec_config: (),
-                peer_provider: transport.provider.clone(),
+            proposals::Config {
+                me: transport.me.clone(),
+                provider: transport.provider.clone(),
                 blocker: transport.blocker.clone(),
-                strategy: Sequential,
+                roster: roster.clone(),
+                arrived: transport.arrived,
+            },
+            proposals::Lanes {
+                whole: transport.lanes.broadcast,
+                lists: transport.lanes.lists,
             },
         );
-        let broadcast = broadcast_engine.start(transport.lanes.broadcast);
 
         let config = backfill::Config {
             public_key: transport.me,
@@ -194,6 +192,11 @@ impl Marshal {
 
     pub(crate) fn mailbox(&self) -> &MarshalMailbox {
         &self.mailbox
+    }
+
+    pub(crate) fn proposals(&self) -> proposals::Mailbox {
+        let (proposals, _) = self.fed.as_ref().expect("a running marshal is fed");
+        proposals.clone()
     }
 
     pub fn anchor(&self) -> &Anchor {

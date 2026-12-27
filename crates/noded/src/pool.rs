@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use abi::Refusal;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::Fate;
+use consensus::Arrived;
 use host::{SubmissionId, Tip};
 use node::pool::{Order, Weights};
 use node::{Block, Checked, Load, Mempool, Preconfirm, Source, Taken, Verified};
@@ -193,7 +194,7 @@ struct Pool<E: Context> {
     based: Based<E>,
     relay: Relay<Outbound<E>>,
     network: Vec<u8>,
-    posts: blob::service::Posts,
+    kept: Kept,
 }
 
 struct Based<E: Context> {
@@ -238,13 +239,20 @@ pub(crate) struct Publishing<E: Context> {
     pub(crate) changes: Changes<E>,
 }
 
+/// Where the node's own receipts are kept: among the frames that arrived, as any other, and with the
+/// blobs they speak of.
+pub(crate) struct Kept {
+    pub(crate) arrived: Arrived,
+    pub(crate) posts: blob::service::Posts,
+}
+
 pub(crate) fn start<E: Context>(
     context: E,
     verified: Verified,
     base: Arc<View<E>>,
     publishing: Publishing<E>,
     relay: Relay<Outbound<E>>,
-    posts: blob::service::Posts,
+    kept: Kept,
     tips: watch::Receiver<u64>,
 ) -> Result<Pooling<E>> {
     let Publishing { published, changes } = publishing;
@@ -280,7 +288,7 @@ pub(crate) fn start<E: Context>(
         based,
         relay,
         network,
-        posts,
+        kept,
     };
     let wakes = Wakes {
         closes: closing,
@@ -512,6 +520,7 @@ fn hold<E: Context>(
 }
 
 fn own<E: Context>(pool: &mut Pool<E>, frame: Vec<u8>) -> Answer {
+    let frame = pool.kept.arrived.keep(frame.into());
     let checked = match node::admissible(frame, &pool.network) {
         Ok(checked) => checked,
         Err(refusal) => return Ok(Err(refusal)),
@@ -548,7 +557,7 @@ fn receipted<E: Context>(pool: &mut Pool<E>, receipt: Receipt) -> Flow {
     }
     match own(pool, fresh.clone()) {
         Ok(Ok(Taken::New(_))) => {
-            pool.posts.posted(&says, fresh);
+            pool.kept.posts.posted(&says, fresh);
         }
         Ok(Ok(Taken::Held(_) | Taken::Unanchored)) | Err(_) => {}
         Ok(Err(refusal)) => tracing::debug!(

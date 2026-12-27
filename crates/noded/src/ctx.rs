@@ -155,6 +155,7 @@ impl<E: Context> Ctx<E> {
         frame: bytes::Bytes,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
+        let frame = self.daemon.arrived.keep(frame);
         let admissible = |frame: bytes::Bytes, network: &[u8]| node::admissible(frame, network);
         let proven = self.daemon.proven(&self.asker, frame, admissible);
         let (checked, asker) = match proven.await? {

@@ -109,6 +109,7 @@ fn the_stores_a_marshal_wrote_open_with_the_types_they_are_checked_with() {
                 provider: mesh.provider(),
                 blocker: mesh.blocker(),
                 lanes: mesh.marshal_lanes().await,
+                arrived: Arrived::default(),
             },
             Told(told),
         )

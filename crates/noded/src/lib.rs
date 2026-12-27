@@ -308,6 +308,8 @@ pub struct Daemon<E: Context> {
     recognised: Arc<readers::Recognised>,
     writer: writer::Writer,
     pool: pool::Pooling<E>,
+    /// What a listed block is put together from: every door frames come in by keeps them here.
+    arrived: consensus::Arrived,
     changes: Changes<E>,
     pub descriptor: Descriptor,
     pub network: Network,
@@ -441,7 +443,8 @@ impl<E: Context> Daemon<E> {
         frame: Vec<u8>,
         preconfirm: Preconfirm,
     ) -> Result<std::result::Result<Taken, Refusal>> {
-        let checked = match self.admit(frame.into()).await? {
+        let frame = self.arrived.keep(frame.into());
+        let checked = match self.admit(frame).await? {
             Ok(checked) => checked,
             Err(refusal) => return Ok(Err(refusal)),
         };

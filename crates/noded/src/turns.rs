@@ -129,6 +129,11 @@ impl Turns {
         }
     }
 
+    /// How many asks run beside each other in one line.
+    pub(crate) fn at_once(&self) -> usize {
+        self.at_once
+    }
+
     /// An ask of `body` bytes, a stranger's until a signature says whose it is.
     pub(crate) fn asked(self: &Arc<Self>, body: usize) -> Asker {
         Asker {

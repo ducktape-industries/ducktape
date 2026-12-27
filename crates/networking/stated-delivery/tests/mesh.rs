@@ -20,12 +20,14 @@ use commonware_utils::{NZU32, NZUsize};
 use stated_delivery::Link;
 
 const CHANNEL: u64 = 0;
+const NEWER: u64 = 1;
 const SETTLED: Duration = Duration::from_secs(10);
 
 struct Member {
     key: PublicKey,
     sender: Sender<PublicKey, Context>,
     receiver: Receiver<PublicKey>,
+    newer: Option<(Sender<PublicKey, Context>, Receiver<PublicKey>)>,
     declared: Declared<PublicKey>,
     running: Handle<()>,
     oracle: Oracle<PublicKey>,
@@ -40,6 +42,10 @@ fn address(seed: u16) -> SocketAddr {
 }
 
 fn member(context: Context, seed: u16, listen: SocketAddr) -> Member {
+    member_reading(context, seed, listen, false)
+}
+
+fn member_reading(context: Context, seed: u16, listen: SocketAddr, newer: bool) -> Member {
     let sake = Sake {
         signer: key(seed),
         synchrony_bound: Duration::from_secs(5),
@@ -58,11 +64,13 @@ fn member(context: Context, seed: u16, listen: SocketAddr) -> Member {
     let members = [1, 2].map(|seed| (key(seed).public_key(), Address::from(address(seed))));
     let _ = oracle.track(0, Map::try_from(members).unwrap());
     let (sender, receiver) = network.register_stated(CHANNEL, Quota::per_second(NZU32!(1)));
+    let newer = newer.then(|| network.register_stated(NEWER, Quota::per_second(NZU32!(1))));
     let declared = network.declared();
     Member {
         key: key(seed).public_key(),
         sender,
         receiver,
+        newer,
         declared,
         running: network.start(),
         oracle,
@@ -204,5 +212,33 @@ fn a_member_whose_link_ended_with_no_answer_is_written_none_until_declared_again
             writes.send_plain(&context, &peer).await;
         }
         again.credited(&context, &writes.declared).await;
+    });
+}
+
+#[test]
+fn a_member_whose_build_knows_no_such_channel_keeps_its_link_and_is_stated_none_on_it() {
+    Runner::default().start(|context| async move {
+        let mut newer = member_reading(context.child("newer"), 1, address(1), true);
+        let mut older = member(context.child("older"), 2, address(2));
+        let (peer, asker) = (older.key.clone(), newer.key.clone());
+        newer.credited(&context, &older.declared).await;
+        let (link, _) = older.credited(&context, &newer.declared).await;
+
+        let (sender, _) = newer.newer.as_mut().unwrap();
+        assert!(!sender.states(&peer));
+        let sent = sender.send_stated(peer.clone(), IoBuf::from(b"newer"), false);
+        assert_eq!(sent, Err(Refusal::NotStated));
+
+        let stated = IoBuf::from(b"stated");
+        let sent = newer.sender.send_stated(peer, stated.clone(), false);
+        sent.unwrap();
+        assert_eq!(older.message().await.0, stated);
+        let sent = older.sender.send_stated(asker.clone(), stated, false);
+        let queued = Fate::Queued {
+            peer: asker,
+            token: sent.unwrap(),
+            link,
+        };
+        assert_eq!(older.fate().await, queued);
     });
 }

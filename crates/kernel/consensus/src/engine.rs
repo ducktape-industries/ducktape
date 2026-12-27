@@ -26,7 +26,9 @@ use crate::elector::{Continuing, Makers};
 use crate::lanes::EngineLanes;
 use crate::line::Line;
 use crate::marshal::MarshalMailbox;
+use crate::naming::Naming;
 use crate::pace::Pace;
+use crate::proposals;
 use crate::votes::Votes;
 
 const MAILBOX: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
@@ -44,6 +46,8 @@ pub(crate) struct Epoch {
     pub floor: EngineFloor,
     /// The book the engine counts each finalize vote it hears into.
     pub votes: Votes,
+    /// Told what each round of the epoch proposes.
+    pub proposals: proposals::Mailbox,
     pub opening: Opening,
     pub pace: Pace,
     pub line: Line,
@@ -110,7 +114,7 @@ impl Engine {
             );
             let elector = Continuing::new(epoch.number, epoch.previous);
             let makers = Makers::among(epoch.scheme.participants().clone(), elector.clone());
-            let hearing = line.hearing(context.child("line"), makers, inline.clone());
+            let hearing = line.hearing(context.child("line"), makers.clone(), inline.clone());
             let reporter = epoch
                 .votes
                 .recorder(hearing, epoch.scheme.participants().clone());
@@ -120,7 +124,7 @@ impl Engine {
                     scheme: epoch.scheme,
                     elector,
                     blocker: lanes.blocker,
-                    automaton: inline.clone(),
+                    automaton: Naming::new(inline.clone(), makers, epoch.proposals),
                     relay: inline,
                     reporter,
                     strategy: Sequential,

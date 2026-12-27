@@ -20,7 +20,7 @@ use crate::marshal::{Marshal, MarshalMailbox};
 use crate::pace::{self, Pace};
 use crate::roster::Roster;
 use crate::votes::Votes;
-use crate::{Cadence, Network};
+use crate::{Cadence, Network, proposals};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -50,6 +50,7 @@ pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     roster: Roster,
     lanes: Lanes<S, R, B>,
     marshal: MarshalMailbox,
+    proposals: proposals::Mailbox,
     anchor: Anchor,
     chain: C,
     votes: Votes,
@@ -103,6 +104,7 @@ where
             roster,
             lanes,
             marshal: marshal.mailbox().clone(),
+            proposals: marshal.proposals(),
             anchor: marshal.anchor().clone(),
             chain,
             votes: Votes::default(),
@@ -212,6 +214,7 @@ where
                 previous,
                 floor,
                 votes: self.votes.clone(),
+                proposals: self.proposals.clone(),
                 opening,
                 pace: Pace::keeping(cadence, self.seen.clone()),
                 line: Line::keeping(cadence, self.known.clone()),

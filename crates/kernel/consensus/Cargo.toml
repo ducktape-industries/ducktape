@@ -10,16 +10,18 @@ abi = { workspace = true }
 chain-frame = { workspace = true }
 clock = { workspace = true }
 disk = { workspace = true, features = ["logs"] }
-commonware-broadcast = "2026.11.0"
+bytes = "1"
 commonware-consensus = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-p2p = { workspace = true }
 commonware-parallel = { workspace = true }
 commonware-utils = { workspace = true }
 commonware-actor = { workspace = true }
+commonware-macros = { workspace = true }
 commonware-runtime = { workspace = true }
 commonware-storage = { workspace = true }
 commonware-codec = { workspace = true }
+stated-delivery = { workspace = true }
 zstd = { workspace = true }
 futures = { workspace = true }
 rand_core = { workspace = true }

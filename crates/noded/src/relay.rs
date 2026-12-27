@@ -2,9 +2,11 @@
 // validator from where its link stands: a link that starts takes them all, and one whose reader
 // made room takes the next, in the turns their senders take in the pool where it has not room for
 // all. One a validator's pool had no room for is handed again once a block has made some. Frames
-// members relay here go to this node's own pool, each for whoever signed it.
+// members relay here are kept as they are read, for a block that lists them, and go to this node's
+// own pool once they are checked, each for whoever signed it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::pin::pin;
 use std::sync::Arc;
 
 use abi::Refusal;
@@ -14,9 +16,12 @@ use commonware_p2p::authenticated::lookup::Receiver;
 use commonware_p2p::{
     Delivery, Fate, Heard, LimitedSender, Link, Receiver as _, Recipients, Sender as _, Token,
 };
+use futures::stream::{self, Stream};
+use futures::{FutureExt as _, StreamExt as _};
 use host::{Submission, SubmissionId};
 use node::pool::{Held, Pool};
 use node::{Checked, Preconfirm, Source, Taken};
+use tokio::sync::mpsc;
 
 use crate::turns::Party;
 use crate::{Context, Daemon, Error};
@@ -196,18 +201,76 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
     }
 }
 
-pub async fn serve<E: Context>(daemon: Arc<Daemon<E>>, mut receiver: Receiver<PublicKey>) {
+/// A frame a member relayed here.
+struct Relayed {
+    peer: PublicKey,
+    frame: Bytes,
+    delivery: Delivery,
+}
+
+/// Each frame is kept from the moment it is read, so a block that carries it finds it while its
+/// signature still waits to be checked. As many wait as the channel itself holds.
+pub async fn serve<E: Context>(daemon: Arc<Daemon<E>>, receiver: Receiver<PublicKey>) {
+    let (reading, read) = mpsc::channel(receiver.capacity().get());
+    let admitting = daemon.clone();
+    let admit = move |frame| {
+        let daemon = admitting.clone();
+        async move { daemon.admit(frame).await }
+    };
+    let mut checked = pin!(checked(read, daemon.turns.at_once(), admit));
+    let taking = async {
+        while let Some((relayed, admitted)) = checked.next().await {
+            take(&daemon, relayed, admitted).await;
+        }
+    };
+    futures::join!(hear(&daemon, receiver, reading), taking);
+}
+
+async fn hear<E: Context>(
+    daemon: &Daemon<E>,
+    mut receiver: Receiver<PublicKey>,
+    reading: mpsc::Sender<Relayed>,
+) {
     while let Ok(heard) = receiver.recv_stated().await {
-        match heard {
-            Heard::Fate(fate) => daemon.pool.relayed(fate),
-            Heard::Message((peer, message), delivery) => {
-                take(&daemon, peer, Bytes::from(message), delivery).await;
+        let (peer, message, delivery) = match heard {
+            Heard::Fate(fate) => {
+                daemon.pool.relayed(fate);
+                continue;
             }
+            Heard::Message((peer, message), delivery) => (peer, message, delivery),
+        };
+        let relayed = Relayed {
+            peer,
+            frame: daemon.arrived.keep(Bytes::from(message)),
+            delivery,
+        };
+        if reading.send(relayed).await.is_err() {
+            return;
         }
     }
 }
 
-async fn take<E: Context>(daemon: &Daemon<E>, peer: PublicKey, frame: Bytes, delivery: Delivery) {
+/// Checks `at_once` frames beside each other and answers them in the order they came, which is the
+/// order each signer means them in.
+fn checked<Checking: Future>(
+    mut read: mpsc::Receiver<Relayed>,
+    at_once: usize,
+    check: impl Fn(Bytes) -> Checking,
+) -> impl Stream<Item = (Relayed, Checking::Output)> {
+    stream::poll_fn(move |context| read.poll_recv(context))
+        .map(move |relayed| {
+            let checking = check(relayed.frame.clone());
+            checking.map(|admitted| (relayed, admitted))
+        })
+        .buffered(at_once)
+}
+
+async fn take<E: Context>(
+    daemon: &Daemon<E>,
+    relayed: Relayed,
+    admitted: crate::Result<std::result::Result<Checked, Refusal>>,
+) {
+    let Relayed { peer, delivery, .. } = relayed;
     let role = match daemon.view() {
         Ok(view) => view.source().roles().get(abi::role::BLOBS).cloned(),
         Err(error) => {
@@ -215,7 +278,7 @@ async fn take<E: Context>(daemon: &Daemon<E>, peer: PublicKey, frame: Bytes, del
             return;
         }
     };
-    let taken = match daemon.admit(frame).await {
+    let taken = match admitted {
         Ok(Ok(checked)) => take_for_its_signer(daemon, checked.clone())
             .await
             .map(|taken| taken.map(|taken| (taken, checked))),

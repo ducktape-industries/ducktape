@@ -19,8 +19,8 @@ use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::vec::NonEmptyVec;
 use commonware_utils::{NZU32, NZUsize, probability};
 use consensus::{
-    Ancestry, App, Cadence, Chain, EngineMux, Line, Marshal, Membership, Network, Opening, Pace,
-    Roster, SimMesh, Stores, Timeouts, Transport,
+    Ancestry, App, Arrived, Cadence, Chain, EngineMux, Line, Marshal, Membership, Network, Opening,
+    Pace, Roster, SimMesh, Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -246,6 +246,7 @@ async fn marshal(
         provider: mesh.provider(),
         blocker: mesh.blocker(),
         lanes: mesh.marshal_lanes().await,
+        arrived: Arrived::default(),
     };
     Marshal::start(
         context.child("marshal"),

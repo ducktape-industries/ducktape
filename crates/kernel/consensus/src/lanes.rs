@@ -12,6 +12,7 @@ use futures::{Stream, StreamExt as _};
 
 pub struct MarshalLanes<S, R> {
     pub broadcast: (S, R),
+    pub lists: (S, R),
     pub backfill: (S, R),
 }
 
@@ -200,6 +201,7 @@ pub mod channel {
     pub const CERTIFICATE: u64 = 3;
     pub const RESOLVER: u64 = 4;
     pub const RELAY: u64 = 5;
+    pub const LISTS: u64 = 6;
 }
 
 #[cfg(feature = "sim")]
@@ -211,7 +213,7 @@ mod sim {
     use commonware_p2p::simulated::{Control, Manager, Oracle, Receiver, Sender};
     use commonware_runtime::{Clock, Quota};
 
-    use super::channel::{BACKFILL, BROADCAST, CERTIFICATE, RESOLVER, VOTE};
+    use super::channel::{BACKFILL, BROADCAST, CERTIFICATE, LISTS, RESOLVER, VOTE};
     use super::{EngineChannels, MarshalLanes};
 
     pub struct SimMesh<E: Clock> {
@@ -242,6 +244,7 @@ mod sim {
         ) -> MarshalLanes<Sender<PublicKey, E>, Receiver<PublicKey>> {
             MarshalLanes {
                 broadcast: self.register(BROADCAST).await,
+                lists: self.register(LISTS).await,
                 backfill: self.register(BACKFILL).await,
             }
         }

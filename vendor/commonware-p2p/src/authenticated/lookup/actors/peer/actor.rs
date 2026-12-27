@@ -145,22 +145,6 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                             .map_err(Error::SendFailed)?;
                         deadline = context.current() + self.ping_frequency;
                     },
-                    // Write what the stated lane has for the peer.
-                    turned = lane.turned() => {
-                        let written = turned.ok_or(connection::Error::Disconnected)??;
-                        for message in written {
-                            match message {
-                                Written::Message(data) => outbox.push(Prioritized::Data(data))?,
-                                Written::Frame(frame) => {
-                                    outbox.append(types::Message::Stated(frame).encode_iobufs());
-                                }
-                            }
-                        }
-                        conn_sender
-                            .send_many(outbox.drain())
-                            .await
-                            .map_err(Error::SendFailed)?;
-                    },
                     // Await any outbound message (control, high, or low), then
                     // drain already-queued messages into one `send_many` call.
                     msg = outbox.recv() => {
@@ -170,6 +154,30 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                             .send_many(outbox.drain())
                             .await
                             .map_err(Error::SendFailed)?;
+                    },
+                    // Write what the stated lane has for the peer a batch at a time, each after
+                    // what is queued by then, so an outbound message waits for one batch at most.
+                    turned = lane.turned() => {
+                        let written = turned.ok_or(connection::Error::Disconnected)??;
+                        let mut written = written.into_iter().peekable();
+                        while written.peek().is_some() {
+                            outbox.fill()?;
+                            for message in written.by_ref().take(outbox.room()) {
+                                match message {
+                                    Written::Message(data) => {
+                                        outbox.push(Prioritized::Data(data))?;
+                                    }
+                                    Written::Frame(frame) => {
+                                        let frame = types::Message::Stated(frame);
+                                        outbox.append(frame.encode_iobufs());
+                                    }
+                                }
+                            }
+                            conn_sender
+                                .send_many(outbox.drain())
+                                .await
+                                .map_err(Error::SendFailed)?;
+                        }
                     },
                 }
 
@@ -223,7 +231,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::{data::Data, router};
+    use crate::{
+        Fate, Heard, Receiver as _,
+        authenticated::{data::Data, router},
+    };
     use commonware_codec::Encode;
     use commonware_cryptography::{
         ChaCha20Poly1305, Signer,
@@ -239,7 +250,8 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZUsize, sync::Mutex};
+    use stated_delivery::Frame;
     use std::{
         num::NonZeroU32,
         sync::{
@@ -266,6 +278,24 @@ mod tests {
     impl<S: commonware_runtime::Sink> commonware_runtime::Sink for CountingSink<S> {
         async fn send(&mut self, bufs: impl Into<IoBufs> + Send) -> Result<(), RuntimeError> {
             self.sends.fetch_add(1, Ordering::Relaxed);
+            self.inner.send(bufs).await
+        }
+    }
+
+    type Once = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    /// A sink that runs what `during` holds as its next write begins.
+    struct MeetingSink<S> {
+        inner: S,
+        during: Once,
+    }
+
+    impl<S: commonware_runtime::Sink> commonware_runtime::Sink for MeetingSink<S> {
+        async fn send(&mut self, bufs: impl Into<IoBufs> + Send) -> Result<(), RuntimeError> {
+            let during = self.during.lock().take();
+            if let Some(during) = during {
+                during();
+            }
             self.inner.send(bufs).await
         }
     }
@@ -588,6 +618,108 @@ mod tests {
                 matches!(result, Err(Error::Connection(connection::Error::Killed(_)))),
                 "unexpected result: {result:?}"
             );
+        });
+    }
+
+    #[test]
+    fn a_message_queued_while_a_stated_batch_is_written_goes_before_the_next_batch() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(1);
+            let remote_signer = PrivateKey::from_seed(2);
+            let local_pk = signer.public_key();
+            let remote_pk = remote_signer.public_key();
+            let (local_sink, remote_stream) = mocks::Channel::init();
+            let (remote_sink, local_stream) = mocks::Channel::init();
+            let during = Once::default();
+            let remote_sink = MeetingSink {
+                inner: remote_sink,
+                during: during.clone(),
+            };
+            let remote_handshake = handshake(remote_signer);
+            let listener = context.child("listener").spawn(move |ctx| async move {
+                remote_handshake
+                    .listen(
+                        ctx,
+                        STREAM_NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        |_| async { true },
+                        remote_stream,
+                        remote_sink,
+                    )
+                    .await
+                    .map(|(_, sender, receiver)| (sender, receiver))
+            });
+            let (mut local_sender, mut local_receiver) = handshake(signer)
+                .dial(
+                    context.child("dialer"),
+                    STREAM_NAMESPACE,
+                    MAX_MESSAGE_SIZE,
+                    remote_pk,
+                    local_stream,
+                    local_sink,
+                )
+                .await
+                .expect("dial failed");
+            let remote = listener
+                .await
+                .expect("listen failed")
+                .expect("listen result failed");
+
+            let cfg = Config {
+                send_batch_size: NZUsize!(2),
+                ..default_peer_config(context.child("config"))
+            };
+            let (peer_actor, _peer_mailbox, relay) =
+                Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
+            let mut channels = create_channels(context.child("channels"));
+            let quota = commonware_runtime::Quota::per_second(NonZeroU32::new(100).unwrap());
+            let (_sender, mut fates) = channels.register_stated(0, quota, context.child("stated"));
+            let _votes = channels.register(1, quota, context.child("votes"));
+            channels.lanes.declared().declare([local_pk.clone()]);
+            let _peer_handle = context.child("task").spawn(move |_context| async move {
+                peer_actor.run(local_pk, remote, channels).await
+            });
+
+            let credit = |amount| types::Message::Stated(Frame::Credit { channel: 0, amount });
+            let opened = local_sender.send(credit(0).encode()).await;
+            opened.expect("credit failed");
+            while !matches!(
+                fates.recv_stated().await.expect("receiver closed"),
+                Heard::Fate(Fate::Credited { .. })
+            ) {}
+            for token in 0..5 {
+                let message = EncodedData::new(0, IoBufs::from(IoBuf::from(b"stated")));
+                let handed = Handed {
+                    channel: 0,
+                    token,
+                    message,
+                };
+                assert!(relay.send_stated(handed).is_none(), "stated send failed");
+                let queued = fates.recv_stated().await.expect("receiver closed");
+                assert!(matches!(queued, Heard::Fate(Fate::Queued { .. })));
+            }
+            let granted = local_receiver.recv().await.expect("recv failed");
+            let len = granted.len();
+            let granted = types::Message::decode_cfg(granted, &len).expect("decode failed");
+            assert!(matches!(granted, types::Message::Stated(_)));
+
+            let votes = relay.clone();
+            *during.lock() = Some(Box::new(move || {
+                let vote = EncodedData::new(1, IoBufs::from(IoBuf::from(b"vote")));
+                assert!(votes.send(vote, true).accepted(), "vote send failed");
+            }));
+            let released = local_sender.send(credit(5).encode()).await;
+            released.expect("credit failed");
+            let mut order = Vec::new();
+            while order.len() < 6 {
+                let frame = local_receiver.recv().await.expect("recv failed");
+                let len = frame.len();
+                let frame = types::Message::decode_cfg(frame, &len).expect("decode failed");
+                if let types::Message::Data(data) = frame {
+                    order.push(data.channel);
+                }
+            }
+            assert_eq!(order, [0, 0, 1, 0, 0, 0]);
         });
     }
 

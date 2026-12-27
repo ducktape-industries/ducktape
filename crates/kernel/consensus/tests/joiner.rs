@@ -17,7 +17,7 @@ use commonware_utils::acknowledgement::Exact;
 use commonware_utils::iter::NonEmpty;
 use commonware_utils::ordered::Set;
 use commonware_utils::{NZU32, NZUsize};
-use consensus::{Ancestry, Chain, Marshal, Network, Roster, SimMesh, Stores, Transport};
+use consensus::{Ancestry, Arrived, Chain, Marshal, Network, Roster, SimMesh, Stores, Transport};
 use futures::channel::mpsc;
 
 type Ctx = deterministic::Context;
@@ -120,6 +120,7 @@ async fn join(
             provider: mesh.provider(),
             blocker: mesh.blocker(),
             lanes: mesh.marshal_lanes().await,
+            arrived: Arrived::default(),
         },
         Held(inbox),
     )

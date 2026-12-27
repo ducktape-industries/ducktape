@@ -26,8 +26,8 @@ use commonware_runtime::telemetry::metrics::{Gauge, Histogram, MetricsExt as _, 
 use commonware_utils::Acknowledgement as _;
 use commonware_utils::acknowledgement::Exact;
 use consensus::{
-    Ancestry, Cadence, Chain, EngineMux, Finalized, Marshal, MarshalReader, Membership, Network,
-    Roster, Stores, Timeouts, Transport,
+    Ancestry, Arrived, Cadence, Chain, EngineMux, Finalized, Marshal, MarshalReader, Membership,
+    Network, Roster, Stores, Timeouts, Transport,
 };
 use disk::Damage;
 use futures::StreamExt as _;
@@ -1051,6 +1051,7 @@ async fn start<E: Context>(
     let (changes, fanout) = Changes::new(network.clone());
     let (tips, _) = watch::channel(tip.height);
     let relay = Relay::new(identity.public_key(), relay_sender, voters.as_ref());
+    let arrived = Arrived::default();
     let pooling = pool::start(
         context.child("pool"),
         node.verified(),
@@ -1060,7 +1061,10 @@ async fn start<E: Context>(
             changes: changes.clone(),
         },
         relay,
-        blobs.posts(),
+        pool::Kept {
+            arrived: arrived.clone(),
+            posts: blobs.posts(),
+        },
         tips.subscribe(),
     )?;
     let (inbox, deliveries) = mpsc::unbounded();
@@ -1111,6 +1115,7 @@ async fn start<E: Context>(
                     provider: mesh.oracle(),
                     blocker: mesh.oracle(),
                     lanes: marshal_lanes,
+                    arrived: arrived.clone(),
                 },
                 chain.clone(),
             )
@@ -1182,6 +1187,7 @@ async fn start<E: Context>(
         recognised,
         writer,
         pool: pooling,
+        arrived,
         changes,
         descriptor: descriptor.clone(),
         network,

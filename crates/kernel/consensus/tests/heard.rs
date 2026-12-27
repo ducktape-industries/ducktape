@@ -15,8 +15,8 @@ use commonware_runtime::{
 use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
 use commonware_utils::{NZU32, NZUsize, probability};
 use consensus::{
-    Ancestry, Cadence, Chain, EngineMux, Marshal, Membership, Network, Roster, SimMesh, Stores,
-    Timeouts, Transport,
+    Ancestry, Arrived, Cadence, Chain, EngineMux, Marshal, Membership, Network, Roster, SimMesh,
+    Stores, Timeouts, Transport,
 };
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -88,6 +88,7 @@ async fn validate(
         provider: mesh.provider(),
         blocker: mesh.blocker(),
         lanes: mesh.marshal_lanes().await,
+        arrived: Arrived::default(),
     };
     let marshal = Marshal::start(
         context.child("marshal"),
