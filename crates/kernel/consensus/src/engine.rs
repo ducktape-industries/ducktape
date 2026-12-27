@@ -94,7 +94,8 @@ impl Engine {
                 FixedEpocher::new(
                     NonZeroU64::new(network.epoch_length).expect("an epoch spans blocks"),
                 ),
-            );
+            )
+            .alone(alone(&epoch.scheme));
             let page_cache = CacheRef::new(
                 NonZeroU16::new(PAGE_SIZE).expect("nonzero"),
                 NonZeroUsize::new(PAGE_CACHE_PAGES).expect("nonzero"),
@@ -140,6 +141,12 @@ impl Engine {
         });
         Engine { handle }
     }
+}
+
+/// Whether this node is the only validator of the epoch `scheme` signs in. A node that follows one
+/// validator is not: that validator may serve it any block it voted for.
+fn alone(scheme: &Scheme) -> bool {
+    scheme.me().is_some() && scheme.participants().len() == 1
 }
 
 /// Who proposed the block a finalization certifies: the leader of the
@@ -259,11 +266,27 @@ pub(crate) async fn sweep<E: Context>(
 
 #[cfg(test)]
 mod tests {
+    use commonware_cryptography::Signer as _;
+    use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
     use commonware_runtime::{
         Blob as _, Runner as _, Storage as _, Supervisor as _, WriteOptions, deterministic,
     };
+    use commonware_utils::ordered::Set;
 
-    use super::{SWEPT, journal, sweep, swept};
+    use super::{SWEPT, alone, journal, sweep, swept};
+    use crate::roster::Roster;
+
+    #[test]
+    fn a_node_is_alone_where_it_holds_the_epochs_one_seat() {
+        let roster = Roster::new(b"ns".to_vec(), Some(PrivateKey::from_seed(1)), |_| None);
+        for (seeds, is_alone) in [(vec![1], true), (vec![2], false), (vec![1, 2], false)] {
+            let seat = |seed: &u64| PrivateKey::from_seed(*seed).public_key();
+            let seats: Vec<PublicKey> = seeds.iter().map(seat).collect();
+            roster.seat(0, Set::try_from(seats).unwrap());
+            let (scheme, _) = roster.standing(0).unwrap();
+            assert_eq!(alone(&scheme), is_alone, "seated: {seeds:?}");
+        }
+    }
 
     async fn held(context: &deterministic::Context, epoch: u64) -> bool {
         context.scan(&journal("p", epoch)).await.is_ok()

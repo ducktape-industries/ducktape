@@ -158,6 +158,7 @@ where
     marshal: Mailbox<S, Standard<B>>,
     epocher: ES,
     gates: Gates<B::Digest, Digested<B>>,
+    alone: bool,
 
     build_duration: Timed,
     proposal_parent_fetch_duration: Timed,
@@ -178,6 +179,7 @@ where
             marshal: self.marshal.clone(),
             epocher: self.epocher.clone(),
             gates: self.gates.clone(),
+            alone: self.alone,
             build_duration: self.build_duration.clone(),
             proposal_parent_fetch_duration: self.proposal_parent_fetch_duration.clone(),
             ancestor_fetch_duration: self.ancestor_fetch_duration.clone(),
@@ -228,10 +230,20 @@ where
             marshal,
             epocher,
             gates: Gates::new(),
+            alone: false,
             build_duration,
             proposal_parent_fetch_duration,
             ancestor_fetch_duration,
         }
+    }
+
+    /// Says whether this node is its epoch's only validator. The blocks it voted for are then its
+    /// own and no other validator voted for one, so [`CertifiableAutomaton::certify`] answers
+    /// `false` at once for a block the marshal does not hold, where it would wait for another
+    /// validator to serve it.
+    pub fn alone(mut self, alone: bool) -> Self {
+        self.alone = alone;
+        self
     }
 
     /// Runs the proposal checks for `consensus_context` and yields what the proposal path does
@@ -599,6 +611,7 @@ where
             self.marshal.hint_notarized(round, digest);
         }
         let marshal = self.marshal.clone();
+        let alone = self.alone;
         let (mut tx, rx) = oneshot::channel();
         let context = self
             .context
@@ -626,6 +639,14 @@ where
                         }
                         Ok(GateOutcome::Recover) | Err(_) => {}
                     }
+                }
+
+                // A lone validator that was killed after its journal had the vote and before the
+                // marshal had the block never certified it, so it never voted to finalize it either.
+                if alone && marshal.get_block(&digest).await.is_none() {
+                    debug!(%digest, "no validator holds the notarized block");
+                    tx.send_lossy(false);
+                    return;
                 }
 
                 // No local certification gate task (for example after an unclean restart):
@@ -911,6 +932,66 @@ mod tests {
                     panic!("certify should not hang when block is already available in marshal");
                 },
             }
+        });
+    }
+
+    #[test_traced("INFO")]
+    fn test_certify_refuses_what_a_lone_validator_does_not_hold() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let mut oracle = setup_network_with_participants(
+                context.child("network"),
+                NZUsize!(1),
+                participants.clone(),
+                1024 * 1024,
+            )
+            .await;
+            let me = participants[0].clone();
+            let setup = StandardHarness::setup_validator(
+                context.child("validator").with_attribute("index", 0),
+                &mut oracle,
+                me.clone(),
+                ConstantProvider::new(schemes[0].clone()),
+            )
+            .await;
+            let marshal = setup.mailbox;
+            let mock_app: MockVerifyingApp<B, S> = MockVerifyingApp::new();
+            let inline = Inline::new(
+                context.child("inline"),
+                mock_app,
+                marshal.clone(),
+                FixedEpocher::new(BLOCKS_PER_EPOCH),
+            );
+            let mut among_others = inline.clone();
+            let mut alone = inline.alone(true);
+
+            let genesis = make_raw_block(Sha256::hash(&[b""]), Height::zero(), 0);
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let proposing = Ctx {
+                round,
+                leader: me,
+                parent: (View::zero(), genesis.digest()),
+            };
+            let block = B::new::<Sha256>(proposing, genesis.digest(), Height::new(1), 100);
+            let digest = block.digest();
+
+            assert!(!alone.certify(round, digest).await.await.unwrap());
+            let mut waiting = among_others.certify(round, digest).await;
+            select! {
+                _ = &mut waiting => {
+                    panic!("another validator may still serve the block");
+                },
+                _ = context.sleep(Duration::from_secs(5)) => {},
+            }
+
+            assert!(marshal.verified(round, ready(block)).await);
+            assert!(alone.certify(round, digest).await.await.unwrap());
+            assert!(waiting.await.unwrap());
         });
     }
 

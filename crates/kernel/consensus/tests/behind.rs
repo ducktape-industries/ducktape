@@ -419,9 +419,9 @@ async fn next(running: &mut Running, tip: &Block) -> Block {
     }
 }
 
-/// A validator alone in its network, `moment` after it proposed the block above `height`: the
-/// newest block its state took, and the one it proposed if that was handed on by then.
-async fn alone(context: &Ctx, height: u64, moment: Duration) -> (Running, Block, Option<Handed>) {
+/// A validator alone in its network whose state took every block up to the one at `height`, which it
+/// answers.
+async fn alone(context: &Ctx, height: u64) -> (Running, Block) {
     let stores = Stores::alone(NAME, 0);
     let mut running = running(context, stores, Anchor::Genesis(genesis()), 0).await;
     let mut tip = genesis();
@@ -429,10 +429,13 @@ async fn alone(context: &Ctx, height: u64, moment: Duration) -> (Running, Block,
     while tip.height < height {
         tip = next(&mut running, &tip).await;
     }
-    while running.proposals.next().await != Some(height + 1) {}
+    (running, tip)
+}
+
+/// Lets the validator go on until `moment` after it proposed the block at `height`.
+async fn proposed(context: &Ctx, running: &mut Running, height: u64, moment: Duration) {
+    while running.proposals.next().await != Some(height) {}
     context.sleep(moment).await;
-    let handed = running.taken.try_recv().ok();
-    (running, tip, handed)
 }
 
 async fn stopped(running: Running) {
@@ -454,29 +457,22 @@ async fn goes_on(context: &Ctx, tip: &Block) -> Duration {
     waited
 }
 
-/// Stops a validator alone in its network at each step, a millisecond each, from its proposal until
-/// the block is handed on, for a block inside an epoch and for the one that closes it. `again`
-/// answers how long the validator then takes to go on, and whether the block was handed on before
-/// it stopped.
+/// Stops a validator alone in its network at each step, a millisecond each, after it proposed the
+/// block above `height`, for one inside an epoch and for the one that closes it. `again` answers how
+/// long the validator then takes to go on, and whether that was the last step.
 fn goes_on_from_every_step(again: impl Fn(u64, Duration) -> (Duration, bool)) {
     let two_blocks = Duration::from_secs(3);
     for height in [EPOCH_LENGTH + 1, 2 * EPOCH_LENGTH - 2] {
-        let mut late = Vec::new();
-        let mut steps = 0;
-        loop {
-            let (waited, handed) = again(height, Duration::from_millis(steps));
-            if waited > two_blocks {
-                late.push((steps, waited));
-            }
-            if handed {
+        for step in 0.. {
+            let (waited, last) = again(height, Duration::from_millis(step));
+            assert!(
+                waited <= two_blocks,
+                "above block {height}, stopped after {step} steps: {waited:?}"
+            );
+            if last {
                 break;
             }
-            steps += 1;
         }
-        assert!(
-            late.is_empty(),
-            "above block {height}, handed on after {steps} steps: {late:?}"
-        );
     }
 }
 
@@ -485,10 +481,12 @@ fn a_validator_alone_goes_on_at_once_whatever_step_it_stopped_at() {
     goes_on_from_every_step(|height, step| {
         deterministic::Runner::default().start(|context| async move {
             let first = context.child("first");
-            let (running, tip, handed) = alone(&first, height, step).await;
+            let (mut running, tip) = alone(&first, height).await;
+            proposed(&first, &mut running, height + 1, step).await;
+            let handed = running.taken.try_recv().is_ok();
             stopped(running).await;
             let waited = goes_on(&context.child("second"), &tip).await;
-            (waited, handed.is_some())
+            (waited, handed)
         })
     });
 }
@@ -498,11 +496,64 @@ fn a_validator_alone_goes_on_at_once_whatever_step_its_power_was_cut_at() {
     goes_on_from_every_step(|height, step| {
         let runner = deterministic::Runner::default();
         let ((tip, handed), left) = runner.start_and_recover(|context| async move {
-            let (_running, tip, handed) = alone(&context, height, step).await;
-            (tip, handed.is_some())
+            let (mut running, tip) = alone(&context, height).await;
+            proposed(&context, &mut running, height + 1, step).await;
+            (tip, running.taken.try_recv().is_ok())
         });
         let runner = deterministic::Runner::from(left);
         let waited = runner.start(|context| async move { goes_on(&context, &tip).await });
         (waited, handed)
+    });
+}
+
+/// A writer that ends while it applies a block lets the block go, and the node votes on until its
+/// stop reaches the engine.
+#[test]
+fn a_validator_alone_goes_on_at_once_whose_state_ended_a_block_before_it_stopped() {
+    goes_on_from_every_step(|height, step| {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            let first = context.child("first");
+            let (mut running, tip) = alone(&first, height - 1).await;
+            drop(running.taken.next().await);
+            proposed(&first, &mut running, height + 1, step).await;
+            let mut finalized = std::iter::from_fn(|| running.finalized.try_recv().ok());
+            let kept = finalized.any(|newest| newest > height);
+            stopped(running).await;
+            let waited = goes_on(&context.child("second"), &tip).await;
+            (waited, kept)
+        })
+    });
+}
+
+/// A marshal cut off before the validator's vote for a block leaves the vote and not the block, as
+/// a killed node may.
+#[test]
+fn a_validator_alone_goes_on_at_once_without_a_block_it_voted_for_and_lost() {
+    let voted_and_notarized = Duration::from_millis(10);
+    goes_on_from_every_step(|height, step| {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            let first = context.child("first");
+            let (mut running, tip) = alone(&first, height).await;
+            proposed(&first, &mut running, height + 1, Duration::ZERO).await;
+            drop(running.marshal);
+            first.sleep(step).await;
+            running.membership.stop().await;
+            let waited = goes_on(&context.child("second"), &tip).await;
+            (waited, step == voted_and_notarized)
+        })
+    });
+}
+
+#[test]
+fn a_marshal_keeps_what_its_engine_finalizes_past_a_block_the_state_let_go_of() {
+    deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+        let (mut running, _) = alone(&context, EPOCH_LENGTH).await;
+        drop(running.taken.next().await);
+        let later = 2 * EPOCH_LENGTH - 1;
+        let mut finalized = running.finalized;
+        while finalized.next().await != Some(later) {}
+        assert!(running.marshal.reader().block(later).await.is_some());
+        running.membership.stop().await;
+        running.marshal.stop().await;
     });
 }

@@ -9,8 +9,6 @@ use chain_frame::block::{Block, Digest};
 use chain_frame::finalized::{Anchor, Certificate};
 use clock::Context;
 use commonware_broadcast::buffered;
-#[cfg(feature = "sim")]
-use commonware_consensus::marshal::core::DigestFallback;
 use commonware_consensus::marshal::core::{Actor, Mailbox};
 use commonware_consensus::marshal::resolver::p2p as backfill;
 use commonware_consensus::marshal::standard::Standard;
@@ -233,17 +231,6 @@ impl Marshal {
 
     pub fn hint(&self, height: u64, peers: NonEmptyVec<PublicKey>) {
         self.mailbox.hint_finalized(Height::new(height), peers);
-    }
-
-    #[cfg(feature = "sim")]
-    pub fn ended(&self) -> impl Future<Output = ()> + use<> {
-        let never = commonware_cryptography::sha256::Digest([0xab; 32]);
-        let told = self
-            .mailbox
-            .subscribe_by_digest(never, DigestFallback::Wait);
-        async move {
-            let _ = told.await;
-        }
     }
 }
 

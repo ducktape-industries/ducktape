@@ -33,4 +33,3 @@ sim = []
 [dev-dependencies]
 consensus = { path = ".", features = ["sim"] }
 tempfile = { workspace = true }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }

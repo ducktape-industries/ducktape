@@ -2303,8 +2303,10 @@ vote against a leader the others hear splits the votes. Once so many voted to
 skip that the rest are fewer than a quorum, those who voted for the block skip
 too, and the view ends. A split that only the vote of a validator that is down
 could settle lasts until the certification timeout. A node that starts again
-publishes its votes for the view it stopped in once more, so a network with one
-validator goes on as soon as its node is back. The node keeps whom it has heard from one
+publishes its votes for the view it stopped in once more, and a validator alone
+in its epoch skips a view whose block it voted for and no longer holds, since no
+other validator voted for that block. So a network with one validator goes on as
+soon as its node is back, however it stopped. The node keeps whom it has heard from one
 epoch to the next (`Listening`, in `vendor/commonware-consensus`), so a new
 epoch does not start the listening over.
 
@@ -2353,7 +2355,9 @@ and once the state is closed the process ends with that error, never as a stop
 that was asked for, however well the rest closed (`Ended`, `Error::Broke`).
 Only the vote's own answers end it for its core instead (`core_adopted`), and
 the error alone says which end it is, whether a block or the core's landing
-met it (`Ended::of`). The workspace's record, which
+met it (`Ended::of`). A writer that ended takes no more blocks, but consensus
+votes on until the stop reaches it, and marshal stores each block it votes for
+(`chain::Taken`), so the next start is handed them all. The workspace's record, which
 `ducktape watch` and the app act on, says to start the node again if its state
 closed past the height it began at, or if it removed a corrupt state to join
 again. Otherwise, a state that did not close included, it says the node failed

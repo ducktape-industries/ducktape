@@ -1,6 +1,9 @@
+use std::convert::Infallible;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{self, Poll};
 
 use chain_frame::block::{Block, Digest, Settled};
 use clock::Dates;
@@ -14,7 +17,7 @@ use commonware_cryptography::Digested;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, Metrics, Spawner};
-use commonware_utils::acknowledgement::Exact;
+use commonware_utils::acknowledgement::{Acknowledgement, Exact, ExactWaiter};
 use futures::StreamExt as _;
 use rand_core::Rng;
 
@@ -157,6 +160,39 @@ impl Opening {
 
 #[derive(Clone)]
 pub struct Delivery<C>(pub C);
+
+/// What the marshal waits for before it hands on the next block. A chain that drops a block's
+/// acknowledgement lets go of that block and no more: the marshal ends only once it is stopped, after
+/// the engine, so it still stores each block the engine votes for.
+#[derive(Clone, Debug)]
+pub struct Taken(Exact);
+
+pub struct Taking(ExactWaiter);
+
+impl Acknowledgement for Taken {
+    type Waiter = Taking;
+    type Error = Infallible;
+
+    fn handle() -> (Taken, Taking) {
+        let (taken, taking) = Exact::handle();
+        (Taken(taken), Taking(taking))
+    }
+
+    fn acknowledge(self) {
+        self.0.acknowledge();
+    }
+}
+
+impl Future for Taking {
+    type Output = Result<(), Infallible>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut task::Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.0).poll(context) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
+        }
+    }
+}
 
 pub struct App<E, C> {
     chain: C,
@@ -305,12 +341,12 @@ where
 }
 
 impl<C: Chain> Reporter for Delivery<C> {
-    type Activity = Update<Block>;
+    type Activity = Update<Block, Taken>;
 
-    fn report(&mut self, update: Update<Block>) -> Feedback {
+    fn report(&mut self, update: Update<Block, Taken>) -> Feedback {
         let Delivery(chain) = self;
         match update {
-            Update::Block(block, ack) => chain.deliver(block.inner_shared(), ack),
+            Update::Block(block, Taken(ack)) => chain.deliver(block.inner_shared(), ack),
             Update::Tip(_, height, _) => chain.finalized(height.get()),
         }
         Feedback::Ok
