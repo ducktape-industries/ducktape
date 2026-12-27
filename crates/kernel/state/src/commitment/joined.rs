@@ -21,6 +21,15 @@ use crate::place;
 pub struct Partitions<E> {
     context: E,
     touches: Touches,
+    new_files: NewFiles,
+}
+
+/// When the disk is sure to hold a file that is made, with the header it begins with.
+#[derive(Clone, Copy)]
+pub(crate) enum NewFiles {
+    SureAtOnce,
+    /// Once a join has all of a program, which is signed unfinished until then.
+    SureAtTheEnd,
 }
 
 impl<E> Partitions<E> {
@@ -28,7 +37,12 @@ impl<E> Partitions<E> {
         Partitions {
             context,
             touches: touches.clone(),
+            new_files: NewFiles::SureAtOnce,
         }
+    }
+
+    pub(crate) fn making(self, new_files: NewFiles) -> Partitions<E> {
+        Partitions { new_files, ..self }
     }
 }
 
@@ -161,8 +175,11 @@ impl<E: Storage> Storage for Partitions<E> {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let opened = self.context.open_versioned(partition, name, versions);
-        let (blob, size, version) = opened.await?;
+        let context = &self.context;
+        let (blob, size, version) = match self.new_files {
+            NewFiles::SureAtOnce => context.open_versioned(partition, name, versions).await?,
+            NewFiles::SureAtTheEnd => context.open_unsynced(partition, name, versions).await?,
+        };
         let file = place::file(partition, name);
         let may_be_new = size == 0;
         if may_be_new {
@@ -210,13 +227,14 @@ impl<E: Supervisor> Supervisor for Partitions<E> {
     }
 
     fn child(&self, label: &'static str) -> Self {
-        Partitions::new(self.context.child(label), &self.touches)
+        Partitions::new(self.context.child(label), &self.touches).making(self.new_files)
     }
 
     fn with_attribute(self, key: &'static str, value: impl std::fmt::Display) -> Self {
         Partitions {
             context: self.context.with_attribute(key, value),
             touches: self.touches,
+            new_files: self.new_files,
         }
     }
 }

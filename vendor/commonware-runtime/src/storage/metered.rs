@@ -81,6 +81,16 @@ impl<S> Storage<S> {
     pub const fn inner(&self) -> &S {
         &self.inner
     }
+
+    /// Count an opened blob and what is done with it from now on.
+    fn opened<B>(&self, partition: &str, inner: B) -> Blob<B> {
+        self.metrics.open_blobs.inc();
+        Blob {
+            inner,
+            partition: partition.into(),
+            metrics: self.metrics.clone(),
+        }
+    }
 }
 
 impl<S: crate::Storage> crate::Storage for Storage<S> {
@@ -94,16 +104,18 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
         let (inner, len, blob_version) =
             self.inner.open_versioned(partition, name, versions).await?;
-        self.metrics.open_blobs.inc();
-        Ok((
-            Blob {
-                inner,
-                partition: partition.into(),
-                metrics: self.metrics.clone(),
-            },
-            len,
-            blob_version,
-        ))
+        Ok((self.opened(partition, inner), len, blob_version))
+    }
+
+    async fn open_unsynced(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        let (inner, len, blob_version) =
+            self.inner.open_unsynced(partition, name, versions).await?;
+        Ok((self.opened(partition, inner), len, blob_version))
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {

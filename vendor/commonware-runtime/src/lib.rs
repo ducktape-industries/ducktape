@@ -794,6 +794,25 @@ stability_scope!(BETA {
             versions: std::ops::RangeInclusive<BlobVersion>,
         ) -> impl Future<Output = Result<(Self::Blob, u64, BlobVersion), Error>> + Send;
 
+        /// [`Storage::open_versioned`], but a blob this creates need not be durable yet.
+        ///
+        /// A crash can lose such a blob, or leave less of it than its header. [`Blob::sync`] makes
+        /// the header durable with what was written. The name is durable once the partition is
+        /// scanned or a blob in it is opened by [`Storage::open_versioned`], as every name either
+        /// of them finds is. An owner that creates many blobs before any of them counts thereby
+        /// waits for the disk once per blob and once per partition. An existing blob opens as
+        /// [`Storage::open_versioned`] opens it.
+        ///
+        /// A storage that does not define this creates every blob durably.
+        fn open_unsynced(
+            &self,
+            partition: &str,
+            name: &[u8],
+            versions: std::ops::RangeInclusive<BlobVersion>,
+        ) -> impl Future<Output = Result<(Self::Blob, u64, BlobVersion), Error>> + Send {
+            self.open_versioned(partition, name, versions)
+        }
+
         /// Remove a blob from a given partition.
         ///
         /// If no `name` is provided, the entire partition is removed.

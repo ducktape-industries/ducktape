@@ -1,4 +1,6 @@
-use super::{Layout, Pending, create_header, hold::Hold, resolve_header, sync_dir};
+use super::{
+    Layout, Pending, create_header, hold::Hold, resolve_header, sync_dir, write_header,
+};
 use crate::{BlobVersion, Error};
 use commonware_formatting::{from_hex, hex};
 use commonware_utils::{channel::oneshot, sync::Mutex as Registry};
@@ -75,6 +77,9 @@ struct Partitions {
     /// directory found on disk says nothing of that: whoever made it may have died before
     /// syncing the root.
     root_entry_durable: bool,
+    /// Whether blobs were created here whose names no directory sync has covered yet. The next
+    /// open or scan that relies on a name syncs the directory first.
+    names_owed: bool,
     #[cfg(test)]
     sync_hook: tests::SyncHook,
 }
@@ -124,11 +129,22 @@ impl Partitions {
         sync_dir(path.as_ref())?;
         if let Some(root) = root {
             self.sync_root_entry(root)?;
+            self.names_owed = false;
         }
 
         #[cfg(not(target_os = "linux"))]
         self.synced.insert(path.into());
         Ok(())
+    }
+
+    /// Make the names of blobs created without a directory sync durable, if none has synced the
+    /// directory since.
+    fn sync_owed_names(&mut self, path: &Path, root: &Path) -> Result<(), Error> {
+        if !self.names_owed {
+            return Ok(());
+        }
+
+        self.sync(path, Some(root))
     }
 
     /// Retire a partition's durability record before changing its directory entries.
@@ -221,15 +237,23 @@ impl Storage {
     }
 }
 
-impl crate::Storage for Storage {
-    type Blob = blob::Blob;
+/// When a blob an open creates is durable.
+#[derive(Clone, Copy)]
+enum Creation {
+    /// Before the open returns.
+    Synced,
+    /// Once its handle is synced and its name found.
+    Owed,
+}
 
-    async fn open_versioned(
+impl Storage {
+    async fn open_as(
         &self,
         partition: &str,
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
-    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        creation: Creation,
+    ) -> Result<(blob::Blob, u64, BlobVersion), Error> {
         super::validate_partition_name(partition)?;
 
         // Construct the full path
@@ -285,12 +309,20 @@ impl crate::Storage for Storage {
                     pending.admit(&partition, &name, existing.is_some())?;
 
                 // Existing headers retain their layout. New headers become visible only after
-                // their namespace entries are durable.
+                // their namespace entries are durable, or leave those to whoever finds them.
+                let owes_creation = existing.is_none() && matches!(creation, Creation::Owed);
                 let (mut logical_size, blob_version, data_offset) = match existing {
                     Some(resolved) => {
                         // Make inherited directory entries durable before exposing the blob.
+                        partitions.sync_owed_names(parent, &storage_directory)?;
                         partitions.sync_once(parent)?;
                         resolved
+                    }
+                    None if owes_creation => {
+                        partitions.invalidate(parent);
+                        partitions.names_owed = true;
+                        write_header(&mut file, &blob_layouts, &versions, &generation)
+                            .inspect_err(|error| pending.fail(&generation, error.clone()))?
                     }
                     None => {
                         // Make the blob name and its partition durable before writing a parseable
@@ -311,7 +343,10 @@ impl crate::Storage for Storage {
                 }
 
                 // Construct the blob while still holding the namespace lock.
-                let blob = Self::Blob::new(file, data_offset, hold, generation);
+                let blob = blob::Blob::new(file, data_offset, hold, generation);
+                if owes_creation {
+                    blob.owe_header();
+                }
                 Ok((blob, logical_size, blob_version, wait, owed))
             })
             .await?;
@@ -323,6 +358,28 @@ impl crate::Storage for Storage {
             logical_size = blob.complete().await?;
         }
         Ok((blob, logical_size, blob_version))
+    }
+}
+
+impl crate::Storage for Storage {
+    type Blob = blob::Blob;
+
+    fn open_versioned(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: RangeInclusive<BlobVersion>,
+    ) -> impl Future<Output = Result<(Self::Blob, u64, BlobVersion), Error>> + Send {
+        self.open_as(partition, name, versions, Creation::Synced)
+    }
+
+    fn open_unsynced(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: RangeInclusive<BlobVersion>,
+    ) -> impl Future<Output = Result<(Self::Blob, u64, BlobVersion), Error>> + Send {
+        self.open_as(partition, name, versions, Creation::Owed)
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
@@ -352,6 +409,7 @@ impl crate::Storage for Storage {
             })?;
 
             pending.forget(&partition, None);
+            partitions.names_owed = false;
 
             // Sync the storage directory to ensure the removal is durable.
             partitions.sync_root(&storage_directory)
@@ -391,6 +449,7 @@ impl crate::Storage for Storage {
         super::validate_partition_name(partition)?;
 
         let path = self.cfg.storage_directory.join(partition);
+        let storage_directory = self.cfg.storage_directory.clone();
         let lock = partition;
         let partition = partition.to_string();
         self.dispatch(lock, move |partitions| {
@@ -401,6 +460,7 @@ impl crate::Storage for Storage {
             })?;
 
             // Make inherited directory entries durable before exposing their blob names.
+            partitions.sync_owed_names(&path, &storage_directory)?;
             partitions.sync_once(&path)?;
             let mut blobs = Vec::new();
             for entry in entries {
@@ -844,6 +904,81 @@ mod tests {
         assert!(matches!(result, Err(crate::Error::BlobCorrupt(_, _, _))));
 
         let _ = std::fs::remove_dir_all(&storage_directory);
+    }
+
+    async fn create_unsynced(storage: &Storage, name: &[u8]) -> blob::Blob {
+        let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
+        let created = storage.open_unsynced("partition", name, versions).await;
+        let (blob, len, _) = created.unwrap();
+        assert_eq!(len, 0);
+        blob
+    }
+
+    /// Blobs created unsynced wait for no directory: one scan makes all their names durable, and
+    /// each blob owes the disk its header until its own sync.
+    #[tokio::test]
+    async fn test_unsynced_creations_share_a_directory_sync() {
+        let root = env::temp_dir().join(format!("storage_tokio_unsynced_{}", random_suffix()));
+        let directory = root.join("partition");
+        let storage = Storage::new(Config::new(root.clone(), Layout::ALL));
+        let names = [b"1", b"2", b"3"];
+
+        let mut blobs = Vec::new();
+        for name in names {
+            blobs.push(create_unsynced(&storage, name).await);
+        }
+        assert!(directories_synced(&storage, "partition").await.is_empty());
+        for _ in 0..2 {
+            assert_eq!(storage.scan("partition").await.unwrap().len(), 3);
+        }
+        assert_eq!(
+            directories_synced(&storage, "partition").await,
+            [directory.clone(), root.clone()]
+        );
+        for blob in blobs {
+            blob.sync().await.unwrap();
+            assert_eq!(blob.skipped_syncs(), 0);
+        }
+        settle(&storage).await;
+        for name in names {
+            assert!(!storage.pending.owes("partition", name));
+        }
+
+        // A blob created durably syncs the directory, and with it the names owed there.
+        let unsynced = create_unsynced(&storage, b"4").await;
+        drop(storage.open("partition", b"5").await.unwrap());
+        assert_eq!(storage.scan("partition").await.unwrap().len(), 5);
+        assert_eq!(directories_synced(&storage, "partition").await, [directory]);
+
+        drop((unsynced, storage));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Whoever finds a blob that was created unsynced relies on it, so opening it again or
+    /// listing its partition makes it durable first.
+    #[tokio::test]
+    async fn test_found_unsynced_creation_is_made_durable() {
+        let root = env::temp_dir().join(format!("storage_tokio_found_{}", random_suffix()));
+        let directory = root.join("partition");
+        let storage = Storage::new(Config::new(root.clone(), Layout::ALL));
+
+        drop(create_unsynced(&storage, b"opened").await);
+        assert!(storage.pending.owes("partition", b"opened"));
+        let (opened, len) = storage.open("partition", b"opened").await.unwrap();
+        assert_eq!(len, 0);
+        assert!(!storage.pending.owes("partition", b"opened"));
+        assert_eq!(storage.pending.completions(), 1);
+        assert_eq!(
+            directories_synced(&storage, "partition").await,
+            [directory.clone(), root.clone()]
+        );
+
+        let listed = create_unsynced(&storage, b"listed").await;
+        assert_eq!(storage.scan("partition").await.unwrap().len(), 2);
+        assert_eq!(directories_synced(&storage, "partition").await, [directory]);
+
+        drop((opened, listed, storage));
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// The directories synced for `partition` since this was last asked, in order.

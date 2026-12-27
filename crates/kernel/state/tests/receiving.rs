@@ -1,5 +1,6 @@
-//! Bulk state reception resumes a cut, rejects altered roots and fills the adopted store. A sync
-//! that goes on in open files leaves the readers of what they held before unharmed.
+//! Bulk state reception goes on in open files, starts over after a cut, rejects altered roots and
+//! fills the adopted store. A sync that goes on in open files leaves the readers of what they held
+//! before unharmed.
 use std::{collections::BTreeMap, num::NonZeroU64, ops::Range};
 
 use abi::{Entry, Root};
@@ -29,7 +30,7 @@ fn writes(height: u64) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
 }
 
 #[test]
-fn a_cut_resumes_at_the_next_operation_and_adopts_the_held_root() {
+fn open_files_go_on_at_the_next_operation_and_a_cut_starts_over_to_the_held_root() {
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path()).unwrap();
@@ -62,16 +63,25 @@ fn a_cut_resumes_at_the_next_operation_and_adopts_the_held_root() {
             .unwrap();
         let next = receiving.size();
         assert_eq!(next, *target.range.start() + first.len() as u64);
+        let receiving = Commitment::receive(
+            context.child("resumed"),
+            &commitment_name("joined", "p"),
+            Some(receiving.into_files()),
+            target.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receiving.size(), next);
         drop(receiving);
         let mut receiving = Commitment::receive(
-            context.child("resumed"),
+            context.child("cut"),
             &commitment_name("joined", "p"),
             None,
             target.clone(),
         )
         .await
         .unwrap();
-        assert_eq!(receiving.size(), next);
+        assert_eq!(receiving.size(), *target.range.start());
         for height in 128..136 {
             source.apply(height, &writes(height)).await.unwrap();
         }

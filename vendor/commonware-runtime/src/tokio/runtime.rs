@@ -801,6 +801,15 @@ impl crate::Storage for Context {
         self.storage.open_versioned(partition, name, versions).await
     }
 
+    async fn open_unsynced(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: std::ops::RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        self.storage.open_unsynced(partition, name, versions).await
+    }
+
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         self.storage.remove(partition, name).await
     }

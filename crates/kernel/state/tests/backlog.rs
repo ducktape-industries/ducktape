@@ -5,15 +5,17 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
 
-use commonware_runtime::signal::Signal;
-use commonware_runtime::telemetry::metrics::{Metric, Registered};
 use commonware_runtime::{
-    BlobVersion, Clock, Error, Handle, Metrics, Name, Runner as _, Spawner, Storage, Supervisor,
+    BlobVersion, Clock, Error, Metrics, Runner as _, Spawner, Storage, Supervisor as _,
     deterministic,
 };
 use state::{Commitment, Rows};
+
+#[path = "common/over.rs"]
+mod over;
+
+use over::Over;
 
 const LOG: &str = "backlog";
 const KEYS: u32 = 4096;
@@ -29,25 +31,22 @@ struct Changes {
     torn: Option<usize>,
 }
 
-struct Dropping<E> {
-    context: E,
-    changes: Arc<Mutex<Changes>>,
+type Dropping<E> = Over<E, Arc<Mutex<Changes>>>;
+
+fn dropping<E>(context: E, torn: Option<usize>) -> Dropping<E> {
+    let changes = Changes {
+        dropped: Vec::new(),
+        torn,
+    };
+    Over {
+        context,
+        disk: Arc::new(Mutex::new(changes)),
+    }
 }
 
 impl<E> Dropping<E> {
-    fn over(context: E, torn: Option<usize>) -> Self {
-        let changes = Changes {
-            dropped: Vec::new(),
-            torn,
-        };
-        Dropping {
-            context,
-            changes: Arc::new(Mutex::new(changes)),
-        }
-    }
-
     fn tears(&self, names: usize) -> bool {
-        let mut changes = self.changes.lock().unwrap();
+        let mut changes = self.disk.lock().unwrap();
         let change = changes.dropped.len();
         changes.dropped.push(names);
         changes.torn == Some(change)
@@ -82,107 +81,6 @@ impl<E: Storage> Storage for Dropping<E> {
 
     fn scan(&self, partition: &str) -> impl Future<Output = Result<Vec<Vec<u8>>, Error>> + Send {
         self.context.scan(partition)
-    }
-}
-
-impl<E: Supervisor> Supervisor for Dropping<E> {
-    fn name(&self) -> Name {
-        self.context.name()
-    }
-
-    fn child(&self, label: &'static str) -> Self {
-        Dropping {
-            context: self.context.child(label),
-            changes: self.changes.clone(),
-        }
-    }
-
-    fn with_attribute(self, key: &'static str, value: impl std::fmt::Display) -> Self {
-        Dropping {
-            context: self.context.with_attribute(key, value),
-            changes: self.changes,
-        }
-    }
-}
-
-impl<E: Spawner> Spawner for Dropping<E> {
-    fn shared(self, blocking: bool) -> Self {
-        Dropping {
-            context: self.context.shared(blocking),
-            changes: self.changes,
-        }
-    }
-
-    fn dedicated(self) -> Self {
-        Dropping {
-            context: self.context.dedicated(),
-            changes: self.changes,
-        }
-    }
-
-    fn spawn<F, Fut, T>(self, f: F) -> Handle<T>
-    where
-        F: FnOnce(Self) -> Fut + Send + 'static,
-        Fut: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let changes = self.changes;
-        self.context
-            .spawn(move |context| f(Dropping { context, changes }))
-    }
-
-    fn stop(
-        self,
-        value: i32,
-        timeout: Option<Duration>,
-    ) -> impl Future<Output = Result<(), Error>> + Send {
-        self.context.stop(value, timeout)
-    }
-
-    fn stopped(&self) -> Signal {
-        self.context.stopped()
-    }
-}
-
-impl<E: Metrics> Metrics for Dropping<E> {
-    fn register<N: Into<String>, H: Into<String>, M: Metric>(
-        &self,
-        name: N,
-        help: H,
-        metric: M,
-    ) -> Registered<M> {
-        self.context.register(name, help, metric)
-    }
-
-    fn encode(&self) -> String {
-        self.context.encode()
-    }
-}
-
-impl<E: Clock> governor::clock::Clock for Dropping<E> {
-    type Instant = SystemTime;
-
-    fn now(&self) -> SystemTime {
-        self.context.current()
-    }
-}
-
-impl<E: Clock> governor::clock::ReasonablyRealtime for Dropping<E> {}
-
-impl<E: Clock> Clock for Dropping<E> {
-    fn current(&self) -> SystemTime {
-        self.context.current()
-    }
-
-    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static + use<E> {
-        self.context.sleep(duration)
-    }
-
-    fn sleep_until(
-        &self,
-        deadline: SystemTime,
-    ) -> impl Future<Output = ()> + Send + 'static + use<E> {
-        self.context.sleep_until(deadline)
     }
 }
 
@@ -237,8 +135,8 @@ fn a_backlog_of_sections_goes_in_one_change_of_each_folder() {
     let dir = tempfile::tempdir().unwrap();
     let rows = rows(&dir);
     deterministic::Runner::default().start(|context| async move {
-        let context = Dropping::over(context, None);
-        let changes = context.changes.clone();
+        let context = dropping(context, None);
+        let changes = context.disk.clone();
         let mut commitment = behind(context, &rows).await;
         let sections = commitment.floor().unwrap() / SECTION;
         assert!(sections > 4, "{sections} sections lie below the floor");
@@ -260,9 +158,9 @@ fn a_crash_that_brings_back_some_of_a_dropped_backlog_is_finished_on_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let rows = rows(&dir);
         deterministic::Runner::default().start(|context| async move {
-            let dropping = Dropping::over(context.child("torn"), None);
-            let changes = dropping.changes.clone();
-            let mut commitment = behind(dropping, &rows).await;
+            let torn_at = dropping(context.child("torn"), None);
+            let changes = torn_at.disk.clone();
+            let mut commitment = behind(torn_at, &rows).await;
             let start = commitment.floor().unwrap() / SECTION * SECTION;
             {
                 let mut changes = changes.lock().unwrap();

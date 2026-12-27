@@ -17,7 +17,7 @@ use futures::StreamExt as _;
 use state_proof::tree::Tree;
 
 use super::active::Active;
-use super::joined::Partitions;
+use super::joined::{NewFiles, Partitions};
 use super::rows::{Header, Index, Rows};
 use super::touched::Touches;
 use super::{Reopened, Tuning};
@@ -45,6 +45,7 @@ pub struct Engine<E: Context> {
 
 pub struct Files<E: Context> {
     pub(crate) touches: Touches,
+    pub(crate) new_files: NewFiles,
     pub(crate) log: Log<E>,
     pub(crate) nodes: Option<Nodes<E>>,
 }
@@ -93,7 +94,7 @@ impl<E: Context> Engine<E> {
     }
 
     pub async fn received(
-        context: E,
+        context: &E,
         config: full::Config<Sequential>,
         files: Files<E>,
         target: &SyncTarget,
@@ -102,6 +103,7 @@ impl<E: Context> Engine<E> {
     ) -> Result<Self> {
         let Files {
             touches,
+            new_files,
             log,
             nodes,
         } = files;
@@ -114,7 +116,7 @@ impl<E: Context> Engine<E> {
                     pinned_nodes: Some(pinned),
                 };
                 let files = Partitions::new(context.child("merkle"), &touches);
-                Nodes::init_sync(files, sync).await?
+                Nodes::init_sync(files.making(new_files), sync).await?
             }
         };
         let nodes = grown(nodes, &log).await?;
@@ -123,6 +125,7 @@ impl<E: Context> Engine<E> {
             Err(error) => {
                 *refused = Some(Files {
                     touches,
+                    new_files,
                     log,
                     nodes: Some(nodes),
                 });
@@ -139,8 +142,13 @@ impl<E: Context> Engine<E> {
         files: &Files<E>,
         target: &SyncTarget,
     ) -> Result<Option<Vec<Digest>>> {
-        let Files { touches, log, .. } = files;
-        let partitions = Partitions::new(context, touches);
+        let Files {
+            touches,
+            new_files,
+            log,
+            ..
+        } = files;
+        let partitions = Partitions::new(context, touches).making(*new_files);
         let nodes = match Nodes::init(partitions, &Tree::new(), config).await {
             Ok(nodes) => nodes,
             Err(merkle::Error::MissingNode(_)) => return Ok(None),
@@ -405,6 +413,7 @@ impl<E: Context> Engine<E> {
     pub fn into_files(self) -> Files<E> {
         Files {
             touches: self.touches,
+            new_files: NewFiles::SureAtOnce,
             log: self.log,
             nodes: Some(self.nodes),
         }

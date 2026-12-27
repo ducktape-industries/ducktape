@@ -9,7 +9,7 @@ use commonware_storage::{
     },
 };
 
-use crate::commitment::{Engine, Files, Partitions, Touches, config};
+use crate::commitment::{Engine, Files, NewFiles, Partitions, Touches, config, unfinished};
 use crate::{Commitment, Error, Op, Result, SyncTarget};
 
 pub struct Receiving<E: Context + Spawner> {
@@ -27,22 +27,9 @@ impl<E: Context + Spawner> Receiving<E> {
         target: SyncTarget,
     ) -> Result<Self> {
         let (start, end) = (*target.range.start(), *target.range.end());
-        let config = config(name).log;
         let left = match files {
             Some(files) => Some(files),
-            None => {
-                let touches = Touches::default();
-                let log = Partitions::new(context.child("log"), &touches);
-                match variable::Journal::init_at_most(log, config.clone(), end).await {
-                    Ok(log) => Some(Files {
-                        touches,
-                        log,
-                        nodes: None,
-                    }),
-                    Err(journal::Error::ItemPruned(_)) => None,
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            None => left_sure(&context, name, end).await?,
         };
         let covers = |files: &Files<E>| {
             let bounds = files.log.bounds();
@@ -50,19 +37,7 @@ impl<E: Context + Spawner> Receiving<E> {
         };
         let files = match left {
             Some(files) if covers(&files) => resumed(files, start).await?,
-            left => {
-                if let Some(left) = left {
-                    left.destroy().await?;
-                }
-                let touches = Touches::default();
-                let fresh = Partitions::new(context.child("fresh"), &touches);
-                let log = variable::Journal::init_at_size(fresh, config, start).await?;
-                Files {
-                    touches,
-                    log,
-                    nodes: None,
-                }
-            }
+            left => from_nothing(&context, name, left, start).await?,
         };
         Ok(Self {
             context,
@@ -130,8 +105,9 @@ impl<E: Context + Spawner> Receiving<E> {
         }
         self.files.log = self.files.log.sync().await?;
         let nodes = config(&self.name).nodes;
+        let new_files = self.files.new_files;
         let engine = Engine::received(
-            self.context,
+            &self.context,
             nodes,
             self.files,
             &self.target,
@@ -139,8 +115,58 @@ impl<E: Context + Spawner> Receiving<E> {
             refused,
         )
         .await?;
-        Commitment::over(self.name, engine).await
+        match new_files {
+            NewFiles::SureAtOnce => Commitment::over(self.name, engine).await,
+            NewFiles::SureAtTheEnd => {
+                drop(engine);
+                let context = self.context.child("found");
+                let found = Box::pin(Commitment::found(context, &self.name)).await?;
+                unfinished::ends(&self.context, &self.name).await?;
+                Ok(found)
+            }
+        }
     }
+}
+
+async fn left_sure<E: Context>(context: &E, name: &str, end: u64) -> Result<Option<Files<E>>> {
+    if unfinished::stands(context, name).await? {
+        return Ok(None);
+    }
+    let touches = Touches::default();
+    let files = Partitions::new(context.child("log"), &touches);
+    match variable::Journal::init_at_most(files, config(name).log, end).await {
+        Ok(log) => Ok(Some(Files {
+            touches,
+            new_files: NewFiles::SureAtOnce,
+            log,
+            nodes: None,
+        })),
+        Err(journal::Error::ItemPruned(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn from_nothing<E: Context + Spawner>(
+    context: &E,
+    name: &str,
+    left: Option<Files<E>>,
+    start: u64,
+) -> Result<Files<E>> {
+    if let Some(left) = left {
+        left.destroy().await?;
+    }
+    Commitment::destroy_named(context, name).await?;
+    unfinished::begins(context, name).await?;
+    let touches = Touches::default();
+    let new_files = NewFiles::SureAtTheEnd;
+    let files = Partitions::new(context.child("fresh"), &touches).making(new_files);
+    let log = variable::Journal::init_at_size(files, config(name).log, start).await?;
+    Ok(Files {
+        touches,
+        new_files,
+        log,
+        nodes: None,
+    })
 }
 
 /// A log whose tree is open belonged to a store that adopts again: it keeps every operation its

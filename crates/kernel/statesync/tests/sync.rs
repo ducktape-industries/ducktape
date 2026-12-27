@@ -1215,10 +1215,10 @@ fn a_founding_over_a_joined_dir_is_refused() {
     });
 }
 
-/// A join a source's refusal ended mid-sync resumes the sync when retried:
-/// it asks for less of probe than a whole sync of probe does.
+/// A join a source's refusal ended mid-sync asks for all of probe when
+/// retried: what it had of a program it did not finish is thrown away.
 #[test]
-fn a_join_a_source_refused_mid_sync_resumes_when_retried() {
+fn a_retried_join_starts_over_a_program_its_source_refused_the_rest_of() {
     deterministic::Runner::default().start(|context| async move {
         let some_operations = statesync::AnswerBounds { bytes: 4096 };
         let mut network = found_answering_as(&context, "source", some_operations).await;
@@ -1282,10 +1282,7 @@ fn a_join_a_source_refused_mid_sync_resumes_when_retried() {
         assert_eq!(joined.node.tip().unwrap(), tip);
         assert_eq!(joined.node.host().root().unwrap(), network.root().await);
         let retried = retried.load(Ordering::SeqCst);
-        assert!(
-            retried < whole,
-            "the retry asked {retried} times of {whole}"
-        );
+        assert_eq!(retried, whole);
     });
 }
 

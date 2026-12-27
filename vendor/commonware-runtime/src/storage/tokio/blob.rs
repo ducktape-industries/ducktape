@@ -292,6 +292,12 @@ impl Blob {
         }
     }
 
+    /// Owe a sync of the header this open's creation wrote and did not sync.
+    pub(super) fn owe_header(&self) {
+        self.shared.tracker.write();
+        self.shared.tracker.complete();
+    }
+
     /// Number of syncs this open skipped because it had nothing to persist.
     #[cfg(test)]
     pub(super) fn skipped_syncs(&self) -> u64 {

@@ -127,6 +127,21 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         versions: &RangeInclusive<BlobVersion>,
         generation: &Generation,
     ) -> Result<(u64, BlobVersion, u64), Error> {
+        let created = write_header(file, layouts, versions, generation)?;
+        let (partition, name) = &generation.key;
+        file.sync_all()
+            .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()))?;
+        Ok(created)
+    }
+
+    /// Write a fresh header without syncing it, returning the new blob's size, version, and data
+    /// offset.
+    pub(crate) fn write_header(
+        file: &mut File,
+        layouts: &RangeInclusive<Layout>,
+        versions: &RangeInclusive<BlobVersion>,
+        generation: &Generation,
+    ) -> Result<(u64, BlobVersion, u64), Error> {
         let (partition, name) = &generation.key;
         let (region, blob_version) = Header::create(layouts, versions);
         let data_offset = Widen::widen(region.len());
@@ -142,8 +157,6 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             return Err(Error::Closed);
         }
         file.write_all(&region).map_err(|_| Error::WriteFailed)?;
-        file.sync_all()
-            .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()))?;
         Ok((0, blob_version, data_offset))
     }
 

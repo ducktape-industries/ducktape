@@ -196,6 +196,15 @@ impl<E: Storage> Storage for Steady<E> {
         self.context.open_versioned(partition, name, versions)
     }
 
+    fn open_unsynced(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: RangeInclusive<BlobVersion>,
+    ) -> impl Future<Output = Result<(Self::Blob, u64, BlobVersion), Error>> + Send {
+        self.context.open_unsynced(partition, name, versions)
+    }
+
     fn remove(
         &self,
         partition: &str,

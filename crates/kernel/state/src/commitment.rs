@@ -29,18 +29,19 @@ use state_proof::tree::Tree;
 
 use crate::keys::Keys;
 use crate::sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
-use crate::{Error, Op, Receiving, Result, Slot, SyncFailure, damage};
+use crate::{Cut, Error, Op, Receiving, Result, Slot, SyncFailure, damage};
 
 mod active;
 mod engine;
 mod joined;
 mod rows;
 mod touched;
+pub(crate) mod unfinished;
 
 pub(crate) use engine::Engine;
 pub use engine::Files;
 use engine::Reader;
-pub(crate) use joined::Partitions;
+pub(crate) use joined::{NewFiles, Partitions};
 use rows::Header;
 pub use rows::{Index, Rows};
 pub use touched::Touched;
@@ -531,10 +532,10 @@ impl Steps {
 }
 
 /// A program's commitment in the runtime's storage, named for its store and
-/// program. A sync cut short leaves a log that starts past 0 with no merkle
-/// over it. The next sync of the same chain resumes it, one
-/// of another chain destroys it and starts over, and `open` cannot open it:
-/// a store that owns the name destroys it, then opens it empty.
+/// program. A sync cut short leaves its sign beside what it wrote: `open`
+/// refuses that, and the next sync removes it and starts over, as it does
+/// with a commitment of another chain. A store that owns the name destroys
+/// it, then opens it empty.
 pub struct Commitment<E>
 where
     E: Context + Spawner,
@@ -555,6 +556,13 @@ where
     /// Opens the commitment `name` as it was left, to be served or adopted by a store. It has no
     /// index, and takes no block.
     pub async fn open(context: E, name: &str) -> Result<Commitment<E>> {
+        if unfinished::stands(&context, name).await? {
+            return Err(Cut("a join stopped before it had all of the op log".into()).into());
+        }
+        Self::found(context, name).await
+    }
+
+    pub(crate) async fn found(context: E, name: &str) -> Result<Commitment<E>> {
         removed(&context, &format!("{}kept", partition_prefix(name))).await?;
         let engine = Engine::open(context, config(name)).await?;
         Self::over(name.to_owned(), engine).await
@@ -646,7 +654,7 @@ where
         for partition in PARTITIONS {
             removed(context, &format!("{prefix}{partition}")).await?;
         }
-        Ok(())
+        unfinished::ends(context, name).await
     }
 
     pub(crate) async fn cut_back(context: &E, name: &str, at: u64) -> Result<()> {
@@ -666,7 +674,8 @@ where
         }
     }
 
-    /// Syncs the commitment `name` to `target` from `source`, resuming what an earlier sync left.
+    /// Syncs the commitment `name` to `target` from `source`, resuming what an earlier sync left
+    /// whole.
     pub async fn sync_from<S: Source>(
         context: E,
         name: &str,

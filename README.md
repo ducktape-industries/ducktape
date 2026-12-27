@@ -1292,6 +1292,11 @@ whole snapshot before anything is adopted: the join logs
 `join_snapshot_refused`, removes what it moved and syncs the state by proof, as
 it does from a source that keeps no snapshot. A join cut off while it takes copies
 in starts over, and the next begins by removing what is left of them.
+Either way a program is written from nothing without waiting for the disk to hold each
+new file and its name, and until all of it is there and was opened from the disk, a sign
+stands beside its files (`commitment-<name>-unfinished`). Whoever finds the sign takes
+nothing of them, for a power cut may have left any part: a join that was stopped keeps
+the programs it had finished and writes the others from nothing again.
 A snapshot sits at an epoch's
 last block, so a node that adopted one still has the blocks after it to apply, or
 what they changed to take (below).
@@ -4244,9 +4249,9 @@ tells. That halo then
 leaves its socket to the one the node runs on. A node that knows no
 other member and joined at no address keeps the store and stops. Every join over a directory removes the state store it
 finds there before it adopts, keeping the blobs, so a damaged or half-written
-store never ends a join and is never read. What an earlier join synced of a
-commitment is gone on with, and synced once more from nothing when it does not
-read. A re-adoption that ends writes its anchor too, so a plain
+store never ends a join and is never read. A program an earlier join finished is
+gone on with, and synced once more from nothing when it does not read; one it did
+not finish is synced from nothing. A re-adoption that ends writes its anchor too, so a plain
 restart starts marshal from the adopted head, which marshal's own archive
 may not reach. A read of
 such a blob (`/v1/blob/get`, `/v1/blobs`) asks every member once, or none

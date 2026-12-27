@@ -1,20 +1,22 @@
-//! Where a store lies on a machine: its database in a directory, and each partition of its
-//! programs' commitments in a directory of its own among the runtime's. Whoever copies, moves or
-//! throws away a store takes both halves from here, so neither is left behind.
+//! Where a store lies on a machine: its database, and each partition of its programs' commitments
+//! among the runtime's. Whoever copies, moves or throws away a store takes both halves from here,
+//! and removes partitions in the order given, an unfinished program's sign after its files.
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use commonware_runtime::Storage;
 
-use crate::commitment::{copy_prefix, partition_prefix};
+use crate::commitment::{copy_prefix, partition_prefix, unfinished};
 
 pub(crate) fn file(partition: &str, name: &[u8]) -> PathBuf {
     Path::new(partition).join(abi::hex(name))
 }
 
 pub fn commitments(runtime: &Path, name: &str) -> io::Result<Vec<String>> {
-    partitions(runtime, &partition_prefix(&abi::hex(name.as_bytes())))
+    let mut held = partitions(runtime, &partition_prefix(&abi::hex(name.as_bytes())))?;
+    held.sort_by_key(|partition| unfinished::is_sign(partition));
+    Ok(held)
 }
 
 pub fn copies(runtime: &Path, name: &str) -> io::Result<Vec<String>> {
