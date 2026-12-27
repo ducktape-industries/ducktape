@@ -48,6 +48,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 use super::aside::in_turn;
+use super::blobs::Blobs;
 use super::follow::Follow;
 use super::lane::{Arrival, Doors, Held, Lanes, Lived};
 use super::query::Reader;
@@ -55,12 +56,12 @@ use super::tenancy::{Begun, Left, Tenancy, Work};
 use super::workdir::Reach;
 use super::{Slotted, TARGET, http, locks, process, retain, secrets, state, workdir};
 use crate::attached::OwnApi;
-use crate::mesh::vouched;
 use crate::{LightNode, Seek, Sought};
 
 pub(crate) struct Served {
     pub(crate) client: Client,
     pub(crate) own_api: OwnApi,
+    pub(crate) blobs: Blobs,
     pub(crate) key: PrivateKey,
     pub(crate) network: String,
     pub(crate) processes: process::Processes,
@@ -839,29 +840,8 @@ pub(super) async fn fetched_from(
     node: &Client,
     ids: &[BlobId],
 ) -> Result<Vec<Option<Blob>>, Refusal> {
-    let framed = served.asked("blobs", || node.blobs(ids)).await;
-    let framed = framed.map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
-    read_framed(ids, framed)
-}
-
-fn read_framed(
-    ids: &[BlobId],
-    framed: Vec<node_client::wire::Served>,
-) -> Result<Vec<Option<Blob>>, Refusal> {
-    let unread = |error: String| Refusal::new(reason::WRONG_STATE, error);
-    if framed.len() != ids.len() {
-        let short = format!("{} blobs answered for {}", framed.len(), ids.len());
-        return Err(unread(short));
-    }
-    let read = ids.iter().zip(framed).map(|(id, served)| {
-        let Some(framed) = served.held()? else {
-            return Ok(None);
-        };
-        let kind = blob::parse(&framed).map(|(header, _)| header.kind);
-        let body = vouched::joined(&[*id], vec![Some(framed)]).map_err(unread)?;
-        Ok(kind.map(|kind| Blob { kind, body }))
-    });
-    read.collect()
+    let ask = |ids: Vec<BlobId>| async move { served.asked("blobs", || node.blobs(&ids)).await };
+    served.blobs.read(ids, ask).await
 }
 
 #[async_trait::async_trait]
@@ -1377,6 +1357,7 @@ async fn process_asked(
     let talk = super::compute::Talk {
         client: served.client.clone(),
         own_api: served.own_api.clone(),
+        blobs: served.blobs.clone(),
         key: served.key.clone(),
         placing,
         heads: served.newest.subscribe(),
@@ -1530,6 +1511,7 @@ async fn blobs_put(
     let talk = super::compute::Talk {
         client: served.client.clone(),
         own_api: served.own_api.clone(),
+        blobs: served.blobs.clone(),
         key: served.key.clone(),
         placing: None,
         heads: served.newest.subscribe(),
@@ -1786,6 +1768,15 @@ impl Served {
         let at = pinned.pinned.head.height;
         let proven = proven_rows(&self.light, pinned.trust, program, rows, at, prove).await;
         proven.map_err(|why| Refusal::new(reason::WRONG_STATE, why))
+    }
+
+    pub(super) async fn blob_unless_away(
+        &self,
+        node: &Client,
+        id: BlobId,
+    ) -> Result<Option<Blob>, Refusal> {
+        let ask = |ids: Vec<BlobId>| async move { node.blobs(&ids).await };
+        Ok(self.blobs.read(&[id], ask).await?.pop().flatten())
     }
 
     pub(crate) async fn asked<T, F>(

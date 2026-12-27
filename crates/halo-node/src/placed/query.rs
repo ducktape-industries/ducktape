@@ -28,9 +28,8 @@ use node_client::wire::Head;
 use runtime::Code;
 use tokio::sync::{Mutex, watch};
 
-use super::run::{AtPin, LetGo, Served, Since, fetched, pinned_env};
+use super::run::{AtPin, LetGo, Served, Since, fetched, fetched_from, pinned_env};
 use super::tenancy::Tenancy;
-use crate::mesh::vouched::joined;
 use crate::{Seek, Sought};
 
 type Read<T> = Answer<T, Infallible>;
@@ -329,17 +328,11 @@ async fn code_of(
     if let Some(code) = compiled.running(program, &id) {
         return Ok(Some(code));
     }
-    let ids = [id];
-    let framed = (reader
-        .served
-        .asked("blobs", || pinned.node.blobs(&ids))
-        .await)
-        .map_err(|error| unread(error.to_string()))?
-        .into_iter()
-        .map(node_client::wire::Served::held)
-        .collect::<Result<Vec<_>, Refusal>>()?;
-    let module = joined(&ids, framed).map_err(unread)?;
-    let code = (reader.tenancy.runtime.load(&module)).map_err(|fault| unread(fault.to_string()))?;
+    let mut read = fetched_from(reader.served, pinned.node, &[id]).await?;
+    let module = (read.pop().flatten())
+        .ok_or_else(|| unread(format!("the node does not hold {program}'s code")))?;
+    let code =
+        (reader.tenancy.runtime.load(&module.body)).map_err(|fault| unread(fault.to_string()))?;
     compiled.keep(program, id, code.clone());
     Ok(Some(code))
 }

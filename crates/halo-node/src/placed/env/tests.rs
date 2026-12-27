@@ -9,6 +9,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 
 use super::*;
+use crate::placed::blobs::{Blobs, no_room};
 
 fn folder() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
@@ -328,6 +329,7 @@ async fn a_command_is_lent_its_computers_reads_only_where_the_network_is_closed(
         let talk = Talk {
             client,
             own_api: own_api.clone(),
+            blobs: Blobs::kept_in(Path::new("unbegun"), no_room),
             key: key.clone(),
             placing: None,
             heads: tokio::sync::watch::channel(None).1,

@@ -222,6 +222,10 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let app = app.into_make_service_with_connect_info::<Caller>();
     let serving = axum::serve(Listening(port), app).into_future();
     tokio::pin!(serving, stopped);
+    let room: placed::blobs::Room = match local.is_some() {
+        true => placed::blobs::no_room,
+        false => placed::blobs::disk_room,
+    };
     let joining = mesh::Mesh::join(
         context,
         key.clone(),
@@ -253,6 +257,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             placed::NodeApi {
                 client: client.clone(),
                 own: attached::OwnApi::new(bound, &key, mesh.path_in()),
+                blobs: placed::blobs::Blobs::kept_in(workspace.dir(), room),
             },
             light,
             key,

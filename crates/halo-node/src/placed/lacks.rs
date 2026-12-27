@@ -6,6 +6,8 @@ use borsh_json::Interface;
 use node_client::Client;
 use serde_json::json;
 
+use super::run::Served;
+
 pub(super) type Lacked = Vec<(Capability, String)>;
 
 pub(super) enum Unsaid {
@@ -13,19 +15,23 @@ pub(super) enum Unsaid {
     Unread(String),
 }
 
-pub(super) async fn told(client: &Client, lacked: &Lacked) -> Result<(String, Vec<u8>), Unsaid> {
+pub(super) async fn told(
+    served: &Served,
+    node: &Client,
+    lacked: &Lacked,
+) -> Result<(String, Vec<u8>), Unsaid> {
     let unread = |why: node_client::Error| Unsaid::Unread(why.to_string());
-    let status = client.status().await.map_err(unread)?;
+    let status = node.status().await.map_err(unread)?;
     let program = (status.roles.bound(role::HALO))
         .map_err(|refusal| Unsaid::Unread(refusal.sentence))?
         .to_owned();
-    let programs = client.programs().await.map_err(unread)?;
+    let programs = node.programs().await.map_err(unread)?;
     let absent = || Unsaid::Unread(format!("the node holds no code of {program}"));
     let code = programs.get(&program).ok_or_else(absent)?;
-    let framed = client.blob(*code).await.map_err(unread)?;
-    let framed = framed.ok_or_else(absent)?;
-    let (_, module) = blob::parse(&framed).ok_or_else(absent)?;
-    let section = schema(module).ok_or(Unsaid::Untaken)?;
+    let module = (served.blob_unless_away(node, *code).await)
+        .map_err(|refusal| Unsaid::Unread(refusal.sentence))?
+        .ok_or_else(absent)?;
+    let section = schema(&module.body).ok_or(Unsaid::Untaken)?;
     let interface =
         Interface::read(section).map_err(|unreadable| Unsaid::Unread(unreadable.to_string()))?;
     let op = op(&interface, lacked).ok_or(Unsaid::Untaken)?;

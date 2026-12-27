@@ -2007,8 +2007,9 @@ own program under its folder's rules, and a command it starts is read and stoppe
 only within that env). Every placement may read its own `Placement` and the `process` asks its
 halo takes (`process.takes`, their tags in ascending order), ask for a proof at
 its run's close (`prove`), wait until its node proves a close at a height it names
-(`prove.from`, below), read blobs by id in one ask of its node (`blobs.read`,
-each answered as its kind and bytes, or none where its node holds none), read its
+(`prove.from`, below), read blobs by id in one ask (`blobs.read`, each answered as
+its kind and bytes, from what the halo keeps of its reads, below, or from its node,
+or none where its node holds none), read its
 node's release offers (`catalog`, a borsh `halo::CatalogAsk` with a positive limit,
 paged at `halo::MAX_PAGE`, answered by the linked member over the halo lane
 from `/v1/catalog` under the same blob read policy as its own API, as `halo::CatalogPage`:
@@ -2135,7 +2136,22 @@ key), from the lowest height a read in flight reads at, else the newest
 head, renews it from there once half the anchor window has passed and, once
 refused, asks again in the next epoch; it logs `placed_reads_retained` when a hold opens after none was
 held, `placed_reads_retained_from_later` when its node had let some of those blobs go,
-and `placed_reads_unretained` when its node first takes none. Each extension is a program pair in programs
+and `placed_reads_unretained` when its node first takes none.
+
+A halo asks its node for a blob once and keeps what came as a file under
+`<halo home>/blobs-read/` (`crates/halo-node/src/placed/blobs.rs`). A `blobs.read`, the
+blobs a query reads, the code of a slot, the core the halo moves to and the inputs of a
+confined run are all read there first, and the node is asked only for the rest: a
+conversation a model is asked with again costs the line what was added to it. A
+kept blob answers nobody its node would not have, since a node judges the halo's own key
+and every placement may read any blob by id. It is checked against its id at every read,
+and one that is damaged or gone is asked for again. One that no read took for 1024 blocks
+leaves, and so does one the network let go of, since no row names it for a program to read.
+Those unread longest leave sooner where all that is kept would weigh more than the disk has
+left after it. A halo empties the folder as it starts and keeps blobs from its first head on, and one
+that runs in its node's own process keeps none, as its node's store is on the same disk.
+
+Each extension is a program pair in programs
 (`crates/halo-extension-<name>/{contract,chain,halo}`): the chain side keeps its
 own queue of work and the halo side, the placed code, finds its work there.
 
@@ -4524,8 +4540,9 @@ bare height, count, position or blob id has no shape to change
 (`core/<version>/node.blob` is one), nor has the digest beside a kept compiled
 module or a file that says in one word how a store was left
 (`<network>-marshal.mark`). What can be made again is: a snapshot that does not
-read is left for a new one, and the blob index and each commitment's index are
-rebuilt when their `LAYOUT` is another. Commonware's own journals are its to
+read is left for a new one, the blob index and each commitment's index are
+rebuilt when their `LAYOUT` is another, and the blobs a halo keeps of its reads
+go as it starts. Commonware's own journals are its to
 read.
 
 A node keeps the block history of its tip and the 1024 blocks below it (each

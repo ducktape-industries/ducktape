@@ -4,6 +4,7 @@ use commonware_cryptography::ed25519::PrivateKey;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
+use crate::placed::blobs::{Blobs, no_room};
 
 fn ready() -> Readiness {
     Readiness::Ready {
@@ -39,6 +40,7 @@ fn talk() -> Talk {
             &PrivateKey::from_seed(0),
             || None,
         ),
+        blobs: Blobs::kept_in(Path::new("unbegun"), no_room),
         key: PrivateKey::from_seed(0),
         placing: None,
         heads: tokio::sync::watch::channel(None).1,

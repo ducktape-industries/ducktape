@@ -1,7 +1,7 @@
-//! A light halo's checks: relays only from the members it proved, and a blob's bytes joined from
-//! its framed parts by id.
+//! A light halo's checks: relays only from the members it proved, and the roles and members its light
+//! node proves.
 
-use abi::{BlobId, ProgramId, Roles};
+use abi::{ProgramId, Roles};
 use commonware_cryptography::ed25519::PublicKey;
 use host::ROLES;
 
@@ -15,31 +15,6 @@ pub(super) fn relayable(
     let validates =
         proven.is_none_or(|keys| keys.iter().any(|proven| proven.as_slice() == key.as_ref()));
     validates && !distrusted.contains(key)
-}
-
-pub(crate) fn joined(
-    parts: &[BlobId],
-    framed: Vec<Option<Vec<u8>>>,
-) -> std::result::Result<Vec<u8>, String> {
-    if framed.len() != parts.len() {
-        return Err(format!(
-            "{} parts answered for {}",
-            framed.len(),
-            parts.len()
-        ));
-    }
-    let mut body = Vec::new();
-    for (part, framed) in parts.iter().zip(framed) {
-        let named = abi::hex(part.digest());
-        let framed = framed.ok_or_else(|| format!("part {named} is not served"))?;
-        let id = blob::id_of(part.kind(), &framed).map_err(|_| format!("part {named} collides"))?;
-        if id != *part {
-            return Err(format!("part {named} hashes to another blob"));
-        }
-        let (_, bytes) = blob::parse(&framed).ok_or_else(|| format!("part {named} is unframed"))?;
-        body.extend_from_slice(bytes);
-    }
-    Ok(body)
 }
 
 pub(crate) async fn proven_roles(light: &LightNode) -> std::result::Result<Roles, String> {

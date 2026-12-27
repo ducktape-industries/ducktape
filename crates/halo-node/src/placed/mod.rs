@@ -2,6 +2,7 @@
 //! when either moves and again on each head until every row is proven and loaded, one run per event.
 mod aside;
 mod asks;
+pub(crate) mod blobs;
 mod compute;
 mod core;
 mod follow;
@@ -64,7 +65,7 @@ use runtime::Side;
 use tokio::sync::{mpsc, watch};
 
 use crate::attached::OwnApi;
-use crate::mesh::vouched::{joined, keyed};
+use crate::mesh::vouched::keyed;
 use crate::{Error, LightNode, Result, Seek, Sought, TAKEN_OFF};
 use lane::{Arrival, Lanes};
 use run::{Handing, Placed, Served};
@@ -82,6 +83,7 @@ const UNDISPLAYED: &str = "this computer's halo was handed no display";
 pub(crate) struct NodeApi {
     pub(crate) client: Client,
     pub(crate) own: OwnApi,
+    pub(crate) blobs: blobs::Blobs,
 }
 
 pub(crate) struct Host {
@@ -266,6 +268,7 @@ impl Host {
         let served = Served {
             client: api.client,
             own_api: api.own,
+            blobs: api.blobs,
             key,
             network,
             processes: process::Processes::new(ready, run_cpus),
@@ -337,6 +340,9 @@ impl Host {
             ) => ended,
             () = run::carry_taken(&served) => Err(Error::Client(node_client::Error::Closed)),
             () = retain::held(&served) => Err(Error::Client(node_client::Error::Closed)),
+            () = served.blobs.tended(served.newest.subscribe()) => {
+                Err(Error::Client(node_client::Error::Closed))
+            }
             why = state => Err(Error::Setup(why)),
             ended = core => Err(ended),
             ended = tracked(
@@ -567,7 +573,7 @@ impl Host {
             return;
         }
         let node = self.served.node();
-        let said = match lacks::told(&node, &self.lacked).await {
+        let said = match lacks::told(&self.served, &node, &self.lacked).await {
             Ok((program, op)) => (self.served.land(&node, &program, op).await)
                 .map(drop)
                 .map_err(|refusal| refusal.sentence),
@@ -978,17 +984,13 @@ impl Host {
             placement, earlier, ..
         } = &slotted;
         let later = |error: String| Unloaded::Later(error);
-        let framed = self
-            .served
-            .client
-            .blobs(&[placement.code])
-            .await
-            .map_err(|error| later(error.to_string()))?
-            .into_iter()
-            .map(node_client::wire::Served::held)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|refusal| later(refusal.to_string()))?;
-        let module = joined(&[placement.code], framed).map_err(later)?;
+        let served = &self.served;
+        let module = (served
+            .blob_unless_away(&served.client, placement.code)
+            .await)
+            .map_err(|refusal| later(refusal.sentence))?
+            .ok_or_else(|| later("the halo's node does not hold its code".to_owned()))?
+            .body;
         let heads = heads::declared(&module);
         let runtime = tenancy.runtime.clone();
         let (home, id) = (self.home.clone(), placement.code);

@@ -310,11 +310,11 @@ async fn joined_chunks(chunks: &[BlobId], talk: &Talk) -> Result<Vec<u8>, String
 }
 
 async fn blob_body(id: BlobId, talk: &Talk) -> Result<Vec<u8>, String> {
-    let framed = (talk.client.blob(id).await.sentence()?)
-        .ok_or_else(|| format!("the node holds no blob {}", super::blob_text(&id)))?;
-    let (_, body) = blob::parse(&framed)
-        .ok_or_else(|| format!("blob {} is not framed", super::blob_text(&id)))?;
-    Ok(body.to_vec())
+    let ask = |ids: Vec<BlobId>| async move { talk.client.blobs(&ids).await };
+    let read = talk.blobs.read(&[id], ask).await;
+    let held = read.map_err(|refusal| refusal.sentence)?.pop().flatten();
+    let held = held.ok_or_else(|| format!("the node holds no blob {}", super::blob_text(&id)))?;
+    Ok(held.body)
 }
 
 pub async fn blocking<T: Send + 'static>(

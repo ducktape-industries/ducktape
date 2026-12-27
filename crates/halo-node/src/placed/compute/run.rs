@@ -831,6 +831,7 @@ mod tests {
     use abi::role::halo::{Line, LineUse, Step};
 
     use super::*;
+    use crate::placed::blobs::{Blobs, no_room};
 
     #[tokio::test]
     async fn a_keep_its_node_did_not_reach_is_written_again_at_the_nodes_next_head_and_a_refusal_is_said_at_once()
@@ -905,6 +906,7 @@ mod tests {
                     &PrivateKey::from_seed(0),
                     || None,
                 ),
+                blobs: Blobs::kept_in(root, no_room),
                 key: PrivateKey::from_seed(0),
                 placing: None,
                 heads: watch::channel(None).1,

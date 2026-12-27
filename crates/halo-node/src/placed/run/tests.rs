@@ -137,41 +137,7 @@ fn a_put_answered_with_its_bundle_is_asked_under_the_submit_grant() {
     );
 }
 
-fn framed(body: &[u8]) -> (BlobId, Vec<u8>) {
-    let framed = blob::frame("part", body).unwrap();
-    let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
-    (id, framed)
-}
-
-#[test]
-fn blobs_read_in_order_each_as_its_kind_and_bytes_and_one_its_node_holds_not_as_none() {
-    let (held, bytes) = framed(b"held");
-    let (unheld, _) = framed(b"unheld");
-    let read = read_framed(&[held, unheld], vec![Served::Held(bytes), Served::Absent]).unwrap();
-    let kept = Blob {
-        kind: "part".to_owned(),
-        body: b"held".to_vec(),
-    };
-    assert_eq!(read, vec![Some(kept), None]);
-}
-
-#[test]
-fn a_blob_read_whose_bytes_hash_to_another_id_or_whose_answer_is_short_is_refused() {
-    let (one, _) = framed(b"one");
-    let (_, other) = framed(b"other");
-    assert!(read_framed(&[one], vec![Served::Held(other)]).is_err());
-    assert!(read_framed(&[one, one], vec![Served::Absent]).is_err());
-}
-
-#[test]
-fn a_blob_its_node_could_not_serve_is_refused_with_the_nodes_own_reason() {
-    let (one, _) = framed(b"one");
-    let unheld = Refusal::new(reason::NOT_FOUND, "this node does not hold it yet");
-    let read = read_framed(&[one], vec![Served::Failed(unheld.clone())]);
-    assert_eq!(read, Err(unheld));
-}
-
-use node_client::wire::{Covers, Served};
+use node_client::wire::Covers;
 
 #[test]
 fn every_placement_reads_its_placement_and_proves() {
