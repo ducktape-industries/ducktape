@@ -2751,7 +2751,9 @@ pushed none: apps reach live over `/v1`.
 A member whose `address` is `ws://` or `wss://` also carries halo on its
 `--http` socket: a member that does not reach it over UDP opens a WebSocket
 at `/v1/halo` there and runs the same QUIC inside it, with the same node-key
-admission and lanes. Over that link each side tells the other where it is
+admission and lanes. The link ends with its WebSocket: each end logs at `info` that
+halo lost a link to a member, with how the WebSocket ended, and one that keeps a
+link to the other dials again. Over that link each side tells the other where it is
 reached directly: the IP `GET /v1/seen` answered, asked of every member's HTTPS address at
 once, the first answer taken and the rest let go, as they all are once a direct link says the address (Cloudflare's
 `CF-Connecting-IP` when the request carries it, else the TCP peer) with the

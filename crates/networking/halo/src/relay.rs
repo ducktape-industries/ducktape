@@ -1,6 +1,6 @@
-//! The relayed path: halo's own QUIC carried as packets in a pipe of messages (a WebSocket on a
-//! member's HTTPS address), one quinn endpoint per pipe, so a member that takes no UDP from another
-//! is reached with the same handshake, admission and lanes.
+//! The relayed path, for a member that takes no UDP from another: halo's own QUIC, one quinn endpoint a
+//! pipe, as packets in a pipe of messages (a WebSocket on the member's HTTPS address). quinn finds a pipe
+//! that ended silent, as UDP is, so what waits over one waits in `Session::while_it_lasts`.
 
 use std::fmt;
 use std::future::Future;
@@ -17,7 +17,7 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::{mpsc, watch};
 
-use crate::quic::Home;
+use crate::quic::{self, Home};
 
 pub type Outbound = Pin<Box<dyn Sink<Bytes, Error = io::Error> + Send>>;
 pub type Inbound = Pin<Box<dyn Stream<Item = Result<Bytes, Ended>> + Send>>;
@@ -115,12 +115,17 @@ impl Session {
     fn inbound(&self) -> MutexGuard<'_, Arriving> {
         self.inbound.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
 
-fn broken(ended: &watch::Receiver<Option<Ended>>, kind: io::ErrorKind) -> io::Error {
-    match ended.borrow().clone() {
-        Some(ended) => io::Error::new(kind, ended),
-        None => kind.into(),
+    pub(crate) async fn while_it_lasts<T>(
+        &self,
+        coming: impl Future<Output = Result<T, quic::Error>>,
+    ) -> Result<T, quic::Error> {
+        let ended = self.ended();
+        futures::pin_mut!(coming, ended);
+        match futures::future::select(coming, ended).await {
+            Either::Left((came, _)) => came,
+            Either::Right((ended, _)) => Err(quic::Error::Relay(ended)),
+        }
     }
 }
 
@@ -185,7 +190,6 @@ type Reserving = Pin<
 
 struct Writable {
     out: mpsc::Sender<Bytes>,
-    ended: watch::Receiver<Option<Ended>>,
     waiting: Mutex<Option<Reserving>>,
 }
 
@@ -204,14 +208,11 @@ impl UdpPoller for Writable {
             .unwrap_or_else(PoisonError::into_inner);
         let out = this.out.clone();
         let reserving = waiting.get_or_insert_with(|| Box::pin(out.reserve_owned()));
-        let Poll::Ready(reserved) = reserving.as_mut().poll(cx) else {
+        if reserving.as_mut().poll(cx).is_pending() {
             return Poll::Pending;
-        };
-        *waiting = None;
-        match reserved {
-            Ok(_room) => Poll::Ready(Ok(())),
-            Err(_) => Poll::Ready(Err(broken(&this.ended, io::ErrorKind::BrokenPipe))),
         }
+        *waiting = None;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -219,18 +220,14 @@ impl AsyncUdpSocket for Session {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(Writable {
             out: self.out.clone(),
-            ended: self.ended.clone(),
             waiting: Mutex::new(None),
         })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         match self.out.try_send(Bytes::copy_from_slice(transmit.contents)) {
-            Ok(()) => Ok(()),
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => Err(io::ErrorKind::WouldBlock.into()),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(broken(&self.ended, io::ErrorKind::BrokenPipe))
-            }
         }
     }
 
@@ -244,11 +241,8 @@ impl AsyncUdpSocket for Session {
         let Some(arriving) = inbound.as_mut() else {
             return Poll::Pending;
         };
-        let Poll::Ready(packet) = arriving.poll_recv(cx) else {
+        let Poll::Ready(Some(packet)) = arriving.poll_recv(cx) else {
             return Poll::Pending;
-        };
-        let Some(packet) = packet else {
-            return Poll::Ready(Err(broken(&self.ended, io::ErrorKind::ConnectionAborted)));
         };
         let (Some(buf), Some(slot)) = (bufs.first_mut(), meta.first_mut()) else {
             return Poll::Ready(Ok(0));
@@ -276,7 +270,32 @@ impl AsyncUdpSocket for Session {
 
 #[cfg(test)]
 mod tests {
+    use commonware_cryptography::Signer as _;
+    use commonware_cryptography::ed25519::PrivateKey;
+    use futures::FutureExt as _;
+
     use super::*;
+    use crate::members::{Members, Seat};
+    use crate::quic::Quic;
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        fn said(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl io::Write for Log {
+        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(line)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn quiet() -> Outbound {
         Box::pin(
@@ -326,25 +345,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quinn_reads_the_end_of_the_pipe_in_the_error_the_socket_answers() {
-        let closed = Ended::Closed {
-            code: None,
-            reason: String::new(),
-        };
-        let session = over(vec![Err(closed.clone())]);
+    async fn a_pipe_that_ended_is_silent_to_quinn_and_takes_what_it_sends() {
+        let session = over(vec![Ok(Bytes::from_static(b"last")), Err(Ended::Finished)]);
+        assert_eq!(received(&session).await.unwrap(), 1);
         session.ended().await;
-        let error = received(&session).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-        let inner = error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<Ended>());
-        assert_eq!(inner, Some(&closed));
-        let error = sent(&session, b"late").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-        let inner = error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<Ended>());
-        assert_eq!(inner, Some(&closed));
+        assert!(received(&session).now_or_never().is_none());
+        sent(&session, b"late").unwrap();
+        let mut poller = session.create_io_poller();
+        let writable = std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx));
+        writable.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pipe_cut_under_a_connection_ends_its_waits_and_quinn_logs_no_error() {
+        let log = Log::default();
+        let writer = log.clone();
+        let errors = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logged = tracing::subscriber::set_default(errors);
+
+        let (cut, gone) = tokio::sync::oneshot::channel::<()>();
+        let (near, far) = Pipe::pair();
+        let near = Pipe {
+            send: near.send,
+            recv: Box::pin(near.recv.take_until(gone)),
+        };
+        let there = PrivateKey::from_seed(2).public_key();
+        let members = Arc::new(Members::default());
+        members.seat([Seat {
+            key: there.clone(),
+            halo: None,
+            https: None,
+            validator: true,
+        }]);
+        let quic = |seed| {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            Quic::bind(udp, &PrivateKey::from_seed(seed), members.clone()).unwrap()
+        };
+        let (near, far) = (piped(near), piped(far));
+        let dialing = quic(1).beside(near.clone()).unwrap();
+        let answering = quic(2).beside(far.clone()).unwrap();
+        let accepted = async { answering.endpoint().accept().await.unwrap().await };
+        let (dialed, accepted) = futures::join!(dialing.dial(&there, THERE), accepted);
+        let ends = [
+            (near, dialed.unwrap(), dialing),
+            (far, accepted.unwrap(), answering),
+        ];
+
+        cut.send(()).unwrap();
+        for (session, connection, _) in &ends {
+            let word = async { Ok(connection.accept_uni().await?) };
+            let waited = session.while_it_lasts(word).await;
+            assert!(matches!(waited, Err(quic::Error::Relay(_))));
+        }
+        assert_eq!(log.said(), "", "as the pipe ended");
+        for (_, connection, _) in &ends {
+            connection.close(0u32.into(), b"relay ended");
+        }
+        for (_, _, quic) in &ends {
+            quic.endpoint().wait_idle().await;
+        }
+        assert_eq!(log.said(), "", "as the connection closed over it");
     }
 
     #[tokio::test]

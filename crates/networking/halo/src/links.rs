@@ -214,10 +214,7 @@ struct Piped {
 
 impl Piped {
     async fn released_once_its_link_is_drained(self) {
-        let drained = self.endpoint.wait_idle();
-        let ended = self.session.ended();
-        futures::pin_mut!(drained, ended);
-        futures::future::select(drained, ended).await;
+        self.endpoint.wait_idle().await;
         self.session.release();
     }
 }
@@ -1057,8 +1054,8 @@ impl Links {
             let pipe = self.reach.relay(peer).await.map_err(quic::Error::Io)?;
             let session = Session::over(pipe, self.quic.home());
             let quic = self.quic.beside(session.clone())?;
-            let introduced = quic.introduce(relay::THERE).await;
-            return Ok(introduced.map_err(|error| over_relay(&session, error))?);
+            let introduced = session.while_it_lasts(quic.introduce(relay::THERE));
+            return Ok(introduced.await?);
         }
         let Some(at) = resolved(&self.quic, peer).await else {
             return Err(Unintroduced::Unresolved);
@@ -1360,20 +1357,18 @@ impl Links {
             session: session.clone(),
             from,
         };
-        let accepted = quic.endpoint().accept();
-        let ended = session.ended();
-        futures::pin_mut!(accepted, ended);
-        let incoming = match futures::future::select(accepted, ended).await {
-            Either::Left((Some(incoming), _)) => incoming,
-            Either::Left((None, ended)) => return Err(quic::Error::Relay(ended.await)),
-            Either::Right((ended, _)) => return Err(quic::Error::Relay(ended)),
+        let coming = async {
+            let accepted = quic.endpoint().accept().await;
+            let incoming = accepted.ok_or(quinn::ConnectionError::LocallyClosed)?;
+            let connection = quic::coming_up(&held, incoming.into_future()).await?;
+            let Some(peer) = quic::peer_of(&connection) else {
+                connection.close(0u32.into(), b"no node key");
+                return Err(quic::Error::Io(io::ErrorKind::InvalidData.into()));
+            };
+            let words = exchanged(&held, &connection).await?;
+            Ok((peer, connection, words))
         };
-        let connection = quic::coming_up(&held, incoming.into_future()).await?;
-        let Some(peer) = quic::peer_of(&connection) else {
-            connection.close(0u32.into(), b"no node key");
-            return Err(quic::Error::Io(io::ErrorKind::InvalidData.into()));
-        };
-        let words = exchanged(&held, &connection).await?;
+        let (peer, connection, words) = session.while_it_lasts(coming).await?;
         self.carry_accepted(&peer, connection, words, Way::Piped(piped), held);
         Ok(peer)
     }
@@ -1622,8 +1617,8 @@ impl Links {
         let pipe = quic::coming_up(&held, self.reach.relay(https)).await?;
         let session = Session::over(pipe, self.quic.home());
         let quic = self.quic.beside(session.clone())?;
-        let dialed = quic::coming_up(&held, spoken_to(&quic, key, relay::THERE)).await;
-        let (connection, word) = dialed.map_err(|error| over_relay(&session, error))?;
+        let dialed = quic::coming_up(&held, spoken_to(&quic, key, relay::THERE));
+        let (connection, word) = session.while_it_lasts(dialed).await?;
         let piped = Piped {
             endpoint: quic.endpoint().clone(),
             session,
@@ -2304,10 +2299,6 @@ fn let_go(ended: &quinn::Connection) -> bool {
         return false;
     };
     close.reason.is_empty() || close.reason == REPLACED
-}
-
-fn over_relay(session: &Session, error: quic::Error) -> quic::Error {
-    session.end().map_or(error, quic::Error::Relay)
 }
 
 async fn resolved(quic: &Quic, halo: &str) -> Option<SocketAddr> {
@@ -5639,30 +5630,83 @@ mod tests {
         });
     }
 
-    fn piped(recv: crate::relay::Inbound) -> Arc<Session> {
+    fn taking_all(recv: relay::Inbound) -> Pipe {
         use futures::SinkExt as _;
 
-        let drained = futures::sink::drain::<bytes::Bytes>();
+        let drained = futures::sink::drain::<Bytes>();
         let send = drained.sink_map_err(|never| -> io::Error { match never {} });
-        let pipe = Pipe {
+        Pipe {
             send: Box::pin(send),
             recv,
-        };
-        Session::over(pipe, &Home::here().unwrap())
+        }
     }
 
-    #[tokio::test]
-    async fn a_relayed_dial_that_fails_once_its_pipe_ended_says_how_the_pipe_ended() {
-        let closed = relay::Ended::Closed {
-            code: Some(1006),
-            reason: String::new(),
-        };
-        let ended = piped(Box::pin(futures::stream::iter([Err(closed.clone())])));
-        ended.ended().await;
-        let failed = over_relay(&ended, quic::Error::Unkeyed);
-        assert!(matches!(failed, quic::Error::Relay(end) if end == closed));
-        let live = piped(Box::pin(futures::stream::pending()));
-        let failed = over_relay(&live, quic::Error::Unkeyed);
-        assert!(matches!(failed, quic::Error::Unkeyed));
+    fn piped(recv: relay::Inbound) -> Arc<Session> {
+        Session::over(taking_all(recv), &Home::here().unwrap())
+    }
+
+    /// Every pipe it gives says nothing and ends so.
+    struct Ending(relay::Ended);
+
+    impl Ending {
+        fn pipe(&self) -> Pipe {
+            taking_all(Box::pin(stream::iter([Err(self.0.clone())])))
+        }
+    }
+
+    impl Reach for Ending {
+        fn relay(&self, _: &str) -> crate::reach::Reached<Pipe> {
+            let pipe = self.pipe();
+            Box::pin(async move { Ok(pipe) })
+        }
+
+        fn seen(&self, _: &str, _: SocketAddr) -> crate::reach::Reached<IpAddr> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn whatever_waits_over_a_pipe_fails_as_the_pipe_ends_and_says_how_it_ended() {
+        runtime::Runner::default().start(|context| async move {
+            let closed = relay::Ended::Closed {
+                code: Some(1006),
+                reason: String::new(),
+            };
+            let ending = Arc::new(Ending(closed.clone()));
+            let me = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = reaching(&context.child("here"), 1, vec![], ending.clone());
+
+            let asked = here.key_at("wss://far.example").await.unwrap_err();
+            assert_eq!(asked.to_string(), format!("undialed: relay: {closed}"));
+            let dialed = here.relay(&far, "https://far.example").await.unwrap_err();
+            assert_eq!(dialed.to_string(), format!("relay: {closed}"));
+            let held = here.connections.open(1);
+            let unasked = here.relayed(ending.pipe(), held, None).await.unwrap_err();
+            assert_eq!(unasked.to_string(), format!("relay: {closed}"));
+
+            let there = started(&context.child("there"), 2, vec![seat(me.clone(), 1)]);
+            let (near, pipe) = Pipe::pair();
+            let (cut, gone) = tokio::sync::oneshot::channel::<()>();
+            let near = Pipe {
+                send: near.send,
+                recv: Box::pin(near.recv.take_until(gone)),
+            };
+            let session = Session::over(pipe, there.quic.home());
+            let quic = there.quic.beside(session).unwrap();
+            let dialed_and_cut = async {
+                let wordless = quic.dial(&me, relay::THERE).await.unwrap();
+                cut.send(()).unwrap();
+                wordless
+            };
+            let coming = here.relayed(near, here.connections.open(1), None);
+            let (came, _wordless) = futures::join!(coming, dialed_and_cut);
+            let ended = relay::Ended::Finished;
+            assert_eq!(
+                came.unwrap_err().to_string(),
+                format!("relay: {ended}"),
+                "a far end that shook hands and was cut off before its first word"
+            );
+        });
     }
 }
