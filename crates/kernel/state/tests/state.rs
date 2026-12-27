@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use abi::{Entry, Scan};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
@@ -386,4 +387,29 @@ fn an_overlay_says_whose_rows_moved_since_and_an_undone_write_moves_them_too() {
     assert_eq!(overlay.get("other", b"k"), None);
     assert!(overlay.written_or_undone_since("other", written));
     assert!(overlay.written_or_undone_since(APP, written));
+}
+
+#[test]
+fn an_overlay_says_which_rows_moved_since_and_whether_any_did_in_a_range() {
+    let mut overlay = Overlay::default();
+    overlay.set(APP, b"a/1".to_vec(), b"v".to_vec());
+    let before = overlay.writes_and_undos();
+    let checkpoint = overlay.checkpoint();
+    overlay.set(APP, b"a/3".to_vec(), b"v".to_vec());
+    let within = |overlay: &Overlay, lo: &[u8], hi: &[u8], since| {
+        let range = (Bound::Included(lo), Bound::Excluded(hi));
+        overlay.range_written_or_undone_since(APP, range, since)
+    };
+    assert!(!overlay.row_written_or_undone_since(APP, b"a/1", before));
+    assert!(overlay.row_written_or_undone_since(APP, b"a/3", before));
+    assert!(!overlay.row_written_or_undone_since("other", b"a/3", before));
+    assert!(within(&overlay, b"a/", b"a0", before));
+    assert!(!within(&overlay, b"a/", b"a/3", before));
+
+    let written = overlay.writes_and_undos();
+    overlay.restore(checkpoint);
+    assert_eq!(overlay.get(APP, b"a/3"), None);
+    assert!(overlay.row_written_or_undone_since(APP, b"a/3", written));
+    assert!(within(&overlay, b"a/3", b"a/4", written));
+    assert!(!within(&overlay, b"a/", b"a/3", written));
 }

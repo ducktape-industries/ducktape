@@ -1,13 +1,14 @@
-// What a standing query read, recorded by the host as it runs: each key it got, the range each scan
-// covered and each program it read whole, so a block's writes tell whether its answer moved. What it
-// read as of the last block or whole (a root, a query not run) moves even where a row lands as told.
+// What a query read, recorded by the host as it runs: each key it got, the range each scan covered
+// and each program it read whole, so writes tell whether its answer moved: a block's for a standing
+// query, those a block has made so far for a question asked in it again. What it read as of the last
+// block or whole (a root, a query not run) moves even where a row lands as told.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::{Mutex, PoisonError};
 
 use abi::{Entry, ProgramId, Scan};
-use state::Writes;
+use state::{Overlay, Writes};
 
 use crate::query::Rows;
 
@@ -39,6 +40,8 @@ struct Span {
     lo: Vec<u8>,
     hi: Option<Vec<u8>>,
 }
+
+type Bounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);
 
 impl ReadSet {
     pub fn point(&mut self, program: &str, key: &[u8]) {
@@ -84,6 +87,19 @@ impl ReadSet {
             let whole = self.wholes.contains(program);
             whole || self.keys.touched(program, keys) || self.committed.touched(program, keys)
         })
+    }
+
+    /// Whether no row it read was written, and no write of one undone, since `overlay` had seen so
+    /// many of both.
+    pub fn stands(&self, overlay: &Overlay, writes_and_undos: u64) -> bool {
+        let mut wholes = self.wholes.iter();
+        let whole_moved =
+            wholes.any(|program| overlay.written_or_undone_since(program, writes_and_undos));
+        let keys = [&self.keys, &self.committed];
+        let row_moved = keys
+            .iter()
+            .any(|keys| keys.moved(overlay, writes_and_undos));
+        !whole_moved && !row_moved
     }
 
     pub fn moved_by_landing(&self, landed_as_predicted: &Written) -> bool {
@@ -147,6 +163,23 @@ impl Keys {
             .is_some_and(|spans| spans.iter().any(|span| span.holds_any(keys)));
         pointed || spanned
     }
+
+    fn moved(&self, overlay: &Overlay, writes_and_undos: u64) -> bool {
+        let written = |program: &str| overlay.written_or_undone_since(program, writes_and_undos);
+        let mut points = self.points.iter().filter(|(program, _)| written(program));
+        let mut spans = self.spans.iter().filter(|(program, _)| written(program));
+        let pointed = points.any(|(program, keys)| {
+            let mut keys = keys.iter();
+            keys.any(|key| overlay.row_written_or_undone_since(program, key, writes_and_undos))
+        });
+        let spanned = spans.any(|(program, spans)| {
+            let mut ranges = spans.iter().filter_map(Span::range);
+            ranges.any(|range| {
+                overlay.range_written_or_undone_since(program, range, writes_and_undos)
+            })
+        });
+        pointed || spanned
+    }
 }
 
 fn meet(points: &BTreeSet<Vec<u8>>, keys: &BTreeSet<Vec<u8>>) -> bool {
@@ -158,17 +191,19 @@ fn meet(points: &BTreeSet<Vec<u8>>, keys: &BTreeSet<Vec<u8>>) -> bool {
 }
 
 impl Span {
-    fn holds_any(&self, keys: &BTreeSet<Vec<u8>>) -> bool {
+    /// Its bounds, or none where it holds no key.
+    fn range(&self) -> Option<Bounds<'_>> {
         let empty = self.hi.as_ref().is_some_and(|hi| *hi <= self.lo);
-        if empty {
-            return false;
-        }
         let hi = match &self.hi {
             Some(hi) => Bound::Excluded(hi.as_slice()),
             None => Bound::Unbounded,
         };
-        let range = (Bound::Included(self.lo.as_slice()), hi);
-        keys.range::<[u8], _>(range).next().is_some()
+        (!empty).then_some((Bound::Included(self.lo.as_slice()), hi))
+    }
+
+    fn holds_any(&self, keys: &BTreeSet<Vec<u8>>) -> bool {
+        let range = self.range();
+        range.is_some_and(|range| keys.range::<[u8], _>(range).next().is_some())
     }
 }
 

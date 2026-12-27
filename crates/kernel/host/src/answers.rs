@@ -1,13 +1,13 @@
 //! What programs answered while one block runs, so the same question is worked out once. An answer
-//! stands until a program whose rows it read is written or has a write undone, and whoever is given it
-//! again pays the fuel it took, so a block's outcome is the same as if every question were run.
+//! stands until a row it read is written or has a write undone, and whoever is given it again pays the
+//! fuel it took and is marked as reading the bodies it read, so a block's outcome is the same as if
+//! every question were run.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use abi::{Env, ProgramCall, ProgramId, Refusal};
 use state::Overlay;
 
-use crate::namespace;
 use crate::reads::ReadSet;
 
 #[derive(Default)]
@@ -20,6 +20,8 @@ pub(crate) struct Question(Vec<u8>);
 pub(crate) struct Answer {
     pub(crate) reply: Result<Vec<u8>, Refusal>,
     pub(crate) reads: ReadSet,
+    /// Whether its run read a body every holder of which says no block does.
+    pub(crate) read_unread: bool,
     pub(crate) price: Price,
     pub(crate) writes_and_undos: u64,
 }
@@ -72,20 +74,6 @@ impl Price {
     }
 }
 
-impl Answer {
-    fn stands(&self, overlay: &Overlay) -> bool {
-        self.reads
-            .programs()
-            .all(|program| !overlay.written_or_undone_since(program, self.writes_and_undos))
-    }
-
-    fn read_no_blob(&self) -> bool {
-        self.reads
-            .programs()
-            .all(|program| program != namespace::BLOBS)
-    }
-}
-
 impl Answers {
     pub(crate) fn again(
         &self,
@@ -95,7 +83,7 @@ impl Answers {
     ) -> Option<Arc<Answer>> {
         let answer = self.kept().get(question).cloned()?;
         let left = answer.price.leaves(*fuel)?;
-        if !answer.stands(overlay) {
+        if !answer.reads.stands(overlay, answer.writes_and_undos) {
             return None;
         }
         *fuel = left;
@@ -107,9 +95,7 @@ impl Answers {
     }
 
     pub(crate) fn keep(&self, question: Question, answer: Answer) {
-        if answer.read_no_blob() {
-            self.kept().insert(question, Arc::new(answer));
-        }
+        self.kept().insert(question, Arc::new(answer));
     }
 
     fn kept(&self) -> MutexGuard<'_, BTreeMap<Question, Arc<Answer>>> {
@@ -119,11 +105,10 @@ impl Answers {
 
 #[cfg(test)]
 mod tests {
-    use abi::{Cause, Env, Origin, ProgramCall, Roles};
+    use abi::{Cause, Entry, Env, Origin, ProgramCall, Roles, Scan};
     use state::Overlay;
 
     use super::{Answer, Answers, Price, Question};
-    use crate::namespace;
     use crate::reads::ReadSet;
 
     fn question(origin: Origin, stack: &[&str]) -> Question {
@@ -147,6 +132,7 @@ mod tests {
         Answer {
             reply: Ok(b"5".to_vec()),
             reads,
+            read_unread: false,
             price: Price::Fuel(10),
             writes_and_undos: overlay.writes_and_undos(),
         }
@@ -159,10 +145,11 @@ mod tests {
         let mut overlay = Overlay::default();
         answers.keep(asked.clone(), answer("identity", &overlay));
         overlay.set("chat", b"k".to_vec(), b"v".to_vec());
+        overlay.set("identity", b"another".to_vec(), b"v".to_vec());
         let mut fuel = Some(100);
         assert!(answers.again(&asked, &overlay, &mut fuel).is_some());
         assert_eq!(fuel, Some(90));
-        overlay.set("identity", b"another".to_vec(), b"v".to_vec());
+        overlay.set("identity", b"k".to_vec(), b"v".to_vec());
         assert!(answers.again(&asked, &overlay, &mut fuel).is_none());
         assert_eq!(fuel, Some(90));
         assert!(answers.keeps(&asked), "it was asked before all the same");
@@ -210,13 +197,45 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_out_of_a_blob_is_not_kept() {
+    fn an_answer_that_walked_rows_stands_until_one_moves_where_it_walked() {
+        let row = |key: &[u8]| Entry {
+            key: key.to_vec(),
+            value: Vec::new(),
+        };
+        let to_the_end = Scan::prefix(b"a/");
+        let first_two = Scan::prefix(b"a/").limit(2);
+        let found = [row(b"a/1"), row(b"a/3")];
+        let walked = [
+            (&to_the_end, &b"a/4"[..], true),
+            (&to_the_end, b"b", false),
+            (&first_two, b"a/2", true),
+            (&first_two, b"a/3", true),
+            (&first_two, b"a/4", false),
+        ];
+        for (scan, written, moves) in walked {
+            let answers = Answers::default();
+            let asked = question(Origin::System, &["identity"]);
+            let mut overlay = Overlay::default();
+            let mut walk = answer("identity", &overlay);
+            walk.reads.scanned("identity", scan, &found);
+            answers.keep(asked.clone(), walk);
+            overlay.set("identity", written.to_vec(), Vec::new());
+            let again = answers.again(&asked, &overlay, &mut Some(100));
+            assert_eq!(again.is_none(), moves, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_read_a_program_whole_ends_with_any_write_to_it() {
         let answers = Answers::default();
         let asked = question(Origin::System, &["identity"]);
-        let overlay = Overlay::default();
-        answers.keep(asked.clone(), answer(namespace::BLOBS, &overlay));
+        let mut overlay = Overlay::default();
+        let mut whole = answer("identity", &overlay);
+        whole.reads.whole("chat");
+        answers.keep(asked.clone(), whole);
+        assert!(answers.again(&asked, &overlay, &mut Some(100)).is_some());
+        overlay.set("chat", b"any".to_vec(), Vec::new());
         assert!(answers.again(&asked, &overlay, &mut Some(100)).is_none());
-        assert!(!answers.keeps(&asked));
     }
 
     #[test]

@@ -285,6 +285,60 @@ fn a_program_whose_blocks_read_what_a_storage_would_refuse_them_is_named_until_i
 }
 
 #[test]
+fn an_answer_out_of_a_body_asked_again_names_the_asker_and_ends_with_the_blob() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut founded = standard();
+        for asker in ["other", "third"] {
+            let asker = founding(asker, PROBE, script(Vec::new()));
+            founded.programs.push(asker);
+        }
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let a = blob_id("chunk", b"a");
+        let asks = || {
+            op(HostOp::Query {
+                program: "probe".into(),
+                request: script(read_blob(a)),
+            })
+        };
+        let sent = |salt, program: &str, steps| Submission {
+            salt: Some(salt),
+            ..submit(program, script(steps))
+        };
+        let told = |receipt: &Receipt| match replies(receipt).as_slice() {
+            [Reply::Host(HostReply::Query(Ok(answer)))] => answers(answer),
+            told => panic!("an answer was due: {told:?}"),
+        };
+        act(&mut host, 1, "probe", vec![put_blob("chunk", b"a")]).await;
+
+        let said_between = vec![
+            sent(20, "other", vec![asks()]),
+            sent(21, "probe", vec![unread("chunk")]),
+            sent(22, "other", vec![asks()]),
+        ];
+        host.apply(block(2, said_between)).await.unwrap();
+        assert_eq!(readers(&host).await, ["other"]);
+
+        let rolled_back = vec![asks(), Step::Fail("rolled back".into())];
+        let undone_and_again = vec![
+            sent(30, "third", rolled_back),
+            sent(31, "third", vec![asks()]),
+        ];
+        host.apply(block(3, undone_and_again)).await.unwrap();
+        assert_eq!(readers(&host).await, ["other", "third"]);
+
+        let released_between = vec![
+            sent(40, "other", vec![asks()]),
+            sent(41, "probe", vec![op(HostOp::BlobRelease(a))]),
+            sent(42, "other", vec![asks()]),
+        ];
+        let applied = host.apply(block(4, released_between)).await.unwrap();
+        assert_eq!(told(&applied.submissions[0]), blob_reply("chunk", b"a"));
+        assert_eq!(told(&applied.submissions[2]), no_blob_reply());
+    });
+}
+
+#[test]
 fn a_node_lets_go_of_a_body_a_storage_has_and_a_query_reads_the_one_it_is_lent() {
     deterministic::Runner::default().start(|context| async move {
         let dir = fixture_wasm::home();

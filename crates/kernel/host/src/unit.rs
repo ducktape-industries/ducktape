@@ -799,6 +799,18 @@ where
         }
     }
 
+    /// `seen`, where a block of this version keeps who read a body no block is to read.
+    fn seeing<'s>(&self, seen: &'s AtomicBool) -> Option<&'s AtomicBool> {
+        let keeps = self.version >= Version::Stowed as u64;
+        keeps.then_some(seen)
+    }
+
+    fn saw(&self, read_unread: bool) {
+        if let Some(seen) = self.seen {
+            seen.fetch_or(read_unread, Ordering::Relaxed);
+        }
+    }
+
     /// Where the blobs program keeps its rows.
     fn blobs_at(&self) -> Option<&'a str> {
         let program = self.roles.get(role::BLOBS)?;
@@ -946,9 +958,12 @@ where
     }
 
     fn roster(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
-        let key = namespace::blob(id);
-        self.world.note(|reads| reads.point(namespace::BLOBS, &key));
-        Ok(self.view().get(namespace::BLOBS, &key)?)
+        self.of_blobs(&namespace::blob(id))
+    }
+
+    fn of_blobs(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.world.note(|reads| reads.point(namespace::BLOBS, key));
+        Ok(self.view().get(namespace::BLOBS, key)?)
     }
 
     /// What an upload the network holds says of the blob, or none where no such upload names it.
@@ -1000,9 +1015,10 @@ where
             return Ok(Err(refusal));
         }
         let header = self.header(id, roster.as_deref(), fuel).await?;
-        if let (Some(seen), Some(roster), Some(header)) = (self.world.seen, roster, &header) {
-            let to_be_refused = stowed::no_block_reads(&self.view(), &roster, &header.kind)?;
-            seen.fetch_or(to_be_refused, Ordering::Relaxed);
+        if let (Some(_), Some(roster), Some(header)) = (self.world.seen, roster, &header) {
+            let says = |key: &[u8]| self.of_blobs(key).map(|row| row.is_some());
+            let to_be_refused = stowed::no_block_reads(&roster, &header.kind, says)?;
+            self.world.saw(to_be_refused);
         }
         Ok(Ok(header))
     }
@@ -1526,6 +1542,7 @@ where
     let question = Question::new(&stack, &env, &call);
     if let Some(answer) = answers.again(&question, overlay, fuel) {
         world.note(|reads| reads.union(answer.reads.clone()));
+        world.saw(answer.read_unread);
         clock::answered(asking, Given::Again);
         return Ok(answer.reply.clone());
     }
@@ -1534,18 +1551,21 @@ where
         false => Given::First,
     };
     let (before, writes_and_undos) = (*fuel, overlay.writes_and_undos());
-    let recorder = Recorder::default();
+    let (recorder, seen) = (Recorder::default(), AtomicBool::new(false));
     let recorded = World {
         recorder: Some(&recorder),
+        seen: world.seeing(&seen),
         ..world
     };
     let reply = read_anew(recorded, layers, stage, stack, env, call, fuel).await?;
-    let reads = recorder.into_reads();
+    let (reads, read_unread) = (recorder.into_reads(), seen.into_inner());
     world.note(|noted| noted.union(reads.clone()));
+    world.saw(read_unread);
     if let Some(price) = answers::Price::of(before, *fuel) {
         let answer = answers::Answer {
             reply: reply.clone(),
             reads,
+            read_unread,
             price,
             writes_and_undos,
         };
@@ -1754,14 +1774,15 @@ where
     effects: Effects,
     output: Vec<u8>,
     fault: Option<Error>,
-    guardian: Option<ProgramId>,
+    guarded: bool,
     touched: BTreeMap<Vec<u8>, Touch>,
     kept: Pieces,
 }
 
+/// What a run did to a key: whether the key held a value before, where the block had written it by
+/// then, or else none, as the store says it still; and the kind it was claimed as.
 struct Touch {
-    existed: bool,
-    recorded: bool,
+    existed: Option<bool>,
     claimed: Option<String>,
 }
 
@@ -1769,42 +1790,20 @@ impl<E> Execute<'_, '_, E>
 where
     E: Context + Spawner,
 {
-    fn note(&mut self, key: &[u8], claim: Option<String>) -> Result<()> {
-        let Some(guardian) = &self.guardian else {
-            return Ok(());
-        };
+    fn note(&mut self, key: &[u8], claim: Option<String>) {
+        if !self.guarded {
+            return;
+        }
         if let Some(touch) = self.touched.get_mut(key) {
             touch.claimed = claim.or(touch.claimed.take());
-            return Ok(());
+            return;
         }
-        let view = View::new(self.world.store.reads(), vec![&*self.overlay]);
-        let existed = view
-            .get(self.world.loaded.place(&self.env.me), key)?
-            .is_some();
-        let records = self.world.loaded.place(guardian);
-        let mut program = self.env.me.clone();
-        let mut seen = BTreeSet::new();
-        let recorded = loop {
-            if !seen.insert(program.clone()) {
-                break false;
-            }
-            let record = ownership::record_key(&program, key);
-            if view.get(records, &record)?.is_some() {
-                break true;
-            }
-            let follows = view.get(records, &ownership::follows_key(&program))?;
-            match follows.and_then(|from| abi::decode::<ProgramId>(&from).ok()) {
-                Some(from) => program = from,
-                None => break false,
-            }
-        };
+        let place = self.world.loaded.place(&self.env.me);
         let touch = Touch {
-            existed,
-            recorded,
+            existed: self.overlay.get(place, key).map(|slot| slot.is_some()),
             claimed: claim,
         };
         self.touched.insert(key.to_vec(), touch);
-        Ok(())
     }
 
     fn place(&self) -> String {
@@ -2171,18 +2170,21 @@ where
         let _waiting = self.world.waiting(&op);
         let place = self.place();
         let result = match op {
-            HostOp::Set { key, value } => self.note(&key, None).map(|()| {
+            HostOp::Set { key, value } => {
+                self.note(&key, None);
                 self.overlay.set(&place, key, value);
-                HostReply::Done
-            }),
-            HostOp::SetOwned { key, value, kind } => self.note(&key, Some(kind)).map(|()| {
+                Ok(HostReply::Done)
+            }
+            HostOp::SetOwned { key, value, kind } => {
+                self.note(&key, Some(kind));
                 self.overlay.set(&place, key, value);
-                HostReply::Done
-            }),
-            HostOp::Delete(key) => self.note(&key, None).map(|()| {
+                Ok(HostReply::Done)
+            }
+            HostOp::Delete(key) => {
+                self.note(&key, None);
                 self.overlay.delete(&place, key);
-                HostReply::Done
-            }),
+                Ok(HostReply::Done)
+            }
             HostOp::BlobPutAlone { hash, kind, body } => self.put(hash, &kind, &body),
             HostOp::BlobRelease(id) => self.release(&id, fuel),
             HostOp::BlobPut {
@@ -2287,9 +2289,8 @@ where
 {
     let height = invocation.env.height;
     let read_unread = AtomicBool::new(false);
-    let notes = world.version >= Version::Stowed as u64;
     let world = World {
-        seen: Some(&read_unread).filter(|_| notes),
+        seen: world.seeing(&read_unread),
         ..world
     };
     let loading = world.entered(Owner::Wait(Wait::Loading));
@@ -2336,7 +2337,7 @@ where
             effects: Effects::default(),
             output: Vec::new(),
             fault: None,
-            guardian,
+            guarded,
             touched: BTreeMap::new(),
             kept: Pieces::default(),
         };
@@ -2387,12 +2388,10 @@ where
     }
     let effects = match &outcome {
         Outcome::Applied { .. } => Effects {
-            writes: written(
-                world.store.reads(),
-                overlay,
-                world.loaded.place(program),
-                touched,
-            )?,
+            writes: match &guardian {
+                Some(guardian) => written(world, overlay, program, guardian, touched)?,
+                None => Vec::new(),
+            },
             ..effects
         },
         Outcome::Rejected(_) => {
@@ -2409,31 +2408,74 @@ where
     Ok((receipt, effects))
 }
 
-fn written(
-    storage: &Reads,
+/// What `guardian` is asked of the keys a run wrote: those it claimed as it made them, and those it
+/// changed that `guardian` holds a record of. No guarded run writes the guardian's rows, so they are
+/// still what they were at each write.
+fn written<E>(
+    world: World<'_, E>,
     overlay: &Overlay,
     program: &str,
+    guardian: &str,
     touched: BTreeMap<Vec<u8>, Touch>,
-) -> Result<Vec<Write>> {
-    let view = View::new(storage, vec![overlay]);
+) -> Result<Vec<Write>>
+where
+    E: Context + Spawner,
+{
+    if touched.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (rows, records) = (world.loaded.place(program), world.loaded.place(guardian));
+    let view = View::new(world.store.reads(), vec![overlay]);
+    let ids = recorded_under(&view, records, program)?;
     let mut writes = Vec::new();
-    for (key, touch) in touched {
-        let kept = view.get(program, &key)?.is_some();
-        let changed = touch.existed || kept;
-        let created = !touch.existed && kept;
-        let claims = created && touch.claimed.is_some();
-        let asks = claims || (changed && touch.recorded);
+    for (key, Touch { existed, claimed }) in touched {
+        let recorded = is_recorded(&view, records, &ids, &key)?;
+        let of_no_owner = !recorded && claimed.is_none();
+        if of_no_owner {
+            continue;
+        }
+        let existed = match existed {
+            Some(existed) => existed,
+            None => world.store.reads().get(rows, &key)?.is_some(),
+        };
+        let kept = overlay.get(rows, &key).flatten().is_some();
+        let changed = existed || kept;
+        let created = !existed && kept;
+        let claims = created && claimed.is_some();
+        let asks = claims || (changed && recorded);
         if !asks {
             continue;
         }
         writes.push(Write {
             key,
-            claimed: touch.claimed,
-            existed: touch.existed,
+            claimed,
+            existed,
             kept,
         });
     }
     Ok(writes)
+}
+
+/// The ids a record of a program's key may stand under: its own, and each one it follows from.
+fn recorded_under(view: &View<'_>, records: &str, program: &str) -> Result<Vec<ProgramId>> {
+    let mut ids = Vec::new();
+    let mut next = Some(program.to_owned());
+    while let Some(id) = next.filter(|id| !ids.contains(id)) {
+        let follows = view.get(records, &ownership::follows_key(&id))?;
+        next = follows.and_then(|from| abi::decode(&from).ok());
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn is_recorded(view: &View<'_>, records: &str, ids: &[ProgramId], key: &[u8]) -> Result<bool> {
+    for id in ids {
+        let record = ownership::record_key(id, key);
+        if view.get(records, &record)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn discard_unrostered(

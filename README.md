@@ -376,15 +376,14 @@ Every key a program writes is shared unless the program claims it as it
 creates it: `HostOp::SetOwned { key, value, kind }` writes as `Set` does and
 claims the key as an item of `kind`, while `Set` and `Delete` claim nothing.
 While an op runs, or a parked op resumes, on a network that binds a program
-to the ownership role, the host notes the first time the run touches each key:
-whether it held a value before the run, and whether the ownership program
-holds a record for it, read in that program's state at
-`role::ownership::record_key(program, key)`, or at the same key under each
-id the program was renamed from, followed through the rows at
-`role::ownership::follows_key(id)` (each a borsh `ProgramId`, the id `id` was
-renamed from) that the ownership program keeps for records it has not moved
-yet. Once the run returns, and before
-anything it emitted is delivered, the host makes one call to the ownership
+to the ownership role, the host notes each key the run touches. Once the run
+returns, it looks whether the ownership program holds a record for each, in
+that program's state at `role::ownership::record_key(program, key)`, or at the
+same key under each id the program was renamed from, followed once a run
+through the rows at `role::ownership::follows_key(id)` (each a borsh
+`ProgramId`, the id `id` was renamed from) that the ownership program keeps for
+records it has not moved yet. Before
+anything the run emitted is delivered, the host makes one call to the ownership
 program, `role::ownership::Op::Guard`, from the `System` origin: the program
 written, the frame's origin and sender, and each key the run created with a
 claim or changed while it had a record, with the kind it was claimed as,
@@ -415,11 +414,11 @@ abi keeps only what the kernel and the carrier send it (`abi::kernel`, `abi::car
 through them is programs `docs/roles.md`.
 
 While one block runs, the host works out a question once (`answers.rs` in the host crate). What the
-kernel or a program asks of a program is kept with the programs whose rows the answer read, and is
-given again until a row of one of them is written or a write of one is undone. Whoever is given it
-pays the fuel it burned the first time, or nothing where the network sets no limits and counts no
-fuel, so a frame's receipt, its fuel and the block's root are the ones that asking anew would give.
-An answer out of a blob is not kept.
+kernel or a program asks of a program is kept with the rows the answer read, the rosters of the blobs
+it read among them, and is given again until one of those rows is written or a write of one is undone.
+Whoever is given it pays the fuel it burned the first time, or nothing where the network sets no
+limits and counts no fuel, and is kept as a reader of the bodies it read, so a frame's receipt, its
+fuel and the block's root are the ones that asking anew would give.
 
 Egress delivery can answer whole, deliver events individually, or deliver batches of
 ready events. Both streaming modes use the same node-side SSE transport; the egress
@@ -4543,8 +4542,7 @@ never reads as a program that did nothing, whose lists are empty. A node from be
 - `questions`: each query a program was asked while a block ran, by the program that asked (none where the
   kernel asked between runs): how often, how many of those were answered with what the block had kept
   (`again`), how many it had asked before and ran again, since rows the answer stood on had been
-  written (`anew`), and their whole time. An answer read out of a blob is never kept, so each asking of it
-  counts as a first.
+  written (`anew`), and their whole time.
 - `tables`: by program and key prefix, the keys and scans the program asked for, the rows its scans gave,
   and the rows its blocks left written and deleted, with the bytes of their keys and values. What the kernel reads for
   itself is in no row.

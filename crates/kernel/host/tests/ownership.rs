@@ -301,6 +301,34 @@ fn a_claimed_create_asks_once_and_its_record_guards_every_later_write() {
 }
 
 #[test]
+fn a_key_the_block_wrote_before_stands_as_the_block_left_it_not_as_the_store_has_it() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut host = found(context, dir.path(), Vec::new()).await;
+        applied(&apply(&mut host, 1, vec![probe(1, vec![claim(b"o/a")])]).await[0]);
+        assert_eq!(calls(&host), Some(1));
+
+        let made_anew = vec![
+            probe(2, vec![delete(b"o/a")]),
+            probe(3, vec![claim(b"o/a")]),
+        ];
+        for receipt in apply(&mut host, 2, made_anew).await {
+            applied(&receipt);
+        }
+        assert_eq!(calls(&host), Some(3));
+        let claimed = write(b"o/a", Some(ITEM), false, true);
+        assert_eq!(last(&host).writes, vec![claimed]);
+
+        let made_and_changed = vec![probe(4, vec![claim(b"o/b")]), probe(5, vec![set(b"o/b")])];
+        for receipt in apply(&mut host, 3, made_and_changed).await {
+            applied(&receipt);
+        }
+        assert_eq!(calls(&host), Some(5));
+        assert_eq!(last(&host).writes, vec![write(b"o/b", None, true, true)]);
+    });
+}
+
+#[test]
 fn a_record_kept_under_an_id_the_program_follows_from_guards_its_writes() {
     deterministic::Runner::default().start(|context| async move {
         let dir = fixture_wasm::home();

@@ -78,11 +78,16 @@ pub fn of(view: &View<'_>, id: &BlobId) -> Result<Option<Stowed>> {
     told(view.get(BLOBS, &namespace::blob(id))?.as_deref())
 }
 
-/// Whether every holder this roster names says none of its blocks read a body of this kind.
-pub fn no_block_reads(view: &View<'_>, roster: &[u8], blob_kind: &str) -> Result<bool> {
+/// Whether every holder this roster names says none of its blocks read a body of this kind: `says`
+/// answers whether such a row of `$blobs` stands.
+pub fn no_block_reads(
+    roster: &[u8],
+    blob_kind: &str,
+    says: impl Fn(&[u8]) -> Result<bool>,
+) -> Result<bool> {
     let holders = namespace::holders(roster)?.unwrap_or_default();
     for holder in holders.keys() {
-        if view.get(BLOBS, &kind(holder, blob_kind))?.is_none() {
+        if !says(&kind(holder, blob_kind))? {
             return Ok(false);
         }
     }

@@ -234,6 +234,7 @@ struct Data {
     limiter: Held,
     parked: bool,
     served: bool,
+    metered: bool,
     rules: Rules,
     version: u64,
 }
@@ -678,6 +679,7 @@ impl Runtime {
                 },
                 parked: false,
                 served: false,
+                metered: self.limits.fuel.is_some(),
                 rules: self.rules,
                 version: abi::began::FIRST,
             },
@@ -945,8 +947,12 @@ fn host_call<'a>(
             .map_err(|r| wasmtime::Error::msg(r.sentence))?;
         spend(&mut caller, price::of(&op))?;
         let (reply_to, reply) = oneshot::channel();
-        // an unmetered store has no fuel to read: the host sees `None`
-        let fuel = caller.get_fuel().ok();
+        // asked of an unmetered store, it answers with an error, which where `RUST_BACKTRACE` is
+        // set records a stack
+        let fuel = match caller.data().metered {
+            true => Some(caller.get_fuel()?),
+            false => None,
+        };
         caller
             .data()
             .requests
