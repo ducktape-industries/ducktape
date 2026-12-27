@@ -9,6 +9,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 
 use super::*;
+use crate::attached::way::told;
 use crate::placed::blobs::{Blobs, no_room};
 
 fn folder() -> tempfile::TempDir {
@@ -93,8 +94,7 @@ fn an_unconfined_env_naming_no_folder_runs_in_the_placements_own_and_is_kept_as_
     assert_eq!(located.kept_as(), None);
     let made = Made {
         located,
-        how: How::Unconfined,
-        node: None,
+        how: How::Unconfined(told::NONE),
     };
     let command = made.command(&argv(&["true"])).unwrap().unwrap();
     let at = real(dir.path());
@@ -226,41 +226,40 @@ fn a_full_env_writes_its_folder_and_reaches_the_ports_it_was_given_alone() {
 }
 
 #[test]
-fn a_full_env_is_handed_its_node_whatever_its_ports_and_connects_to_it_beside_them() {
-    let named = ["wss://pond.example:443".to_owned()];
+fn a_full_env_is_told_its_node_whatever_its_ports_and_connects_to_it_beside_them() {
     let key = PrivateKey::from_seed(1);
-    let handed = |bound: &str, path, members: &[String], ports: &[u16], closed| {
+    let told = |bound: &str, path, members: &[&str], ports: &[u16], closed| {
         let own = OwnApi::new(bound.parse().unwrap(), &key, move || Some(path));
-        let network = Network {
-            members: members.to_vec(),
-            link: None,
-            closed,
-        };
+        let network = told::network(members, closed);
         let mut connect = ports.to_vec();
-        let node = node_reached(&own, &network, &mut connect);
-        (node, connect)
+        let way = way_opened(&own, &network, &mut connect);
+        (way.url(), connect)
     };
-    let asked = |bound: &str, path, members: &[String], ports: &[u16]| {
-        handed(bound, path, members, ports, false)
-    };
+    let named = ["wss://pond.example:443"];
     let here = "127.0.0.1:9180";
     let (direct, relayed) = (halo::Path::Direct, halo::Path::Relayed);
-    let own = (Some(Node::Own(here.parse().unwrap())), vec![22, 9180]);
-    let public = Some(Node::Public("https://pond.example:443".to_owned()));
-    assert_eq!(asked(here, direct, &named, &[22]), own);
-    assert_eq!(asked(here, direct, &[], &[22]), own);
-    assert_eq!(asked(here, relayed, &[], &[22]), own);
+    let own = (Some("http://127.0.0.1:9180".to_owned()), vec![22, 9180]);
+    let public = Some("https://pond.example:443".to_owned());
+    for (path, members) in [(direct, &[][..]), (relayed, &[]), (direct, &named)] {
+        assert_eq!(
+            told(here, path, members, &[22], false),
+            own,
+            "{path:?} {members:?}"
+        );
+    }
+    let beside = (public.clone(), vec![22, 443]);
+    assert_eq!(told(here, relayed, &named, &[22], false), beside);
     assert_eq!(
-        asked(here, relayed, &named, &[22]),
-        (public.clone(), vec![22, 443])
+        told(here, relayed, &named, &[443], false),
+        (public, vec![443])
     );
-    assert_eq!(asked(here, relayed, &named, &[443]), (public, vec![443]));
     let elsewhere = "192.168.75.48:9180";
-    assert_eq!(asked(elsewhere, direct, &[], &[22]), (None, vec![22]));
-    let lent = OwnApi::new(here.parse().unwrap(), &key, || None).lent();
+    assert_eq!(told(elsewhere, direct, &[], &[22], false), (None, vec![22]));
     for path in [direct, relayed] {
-        let handed = handed(here, path, &named, &[22], true);
-        assert_eq!(handed, (lent.clone(), vec![22, 9180]));
+        let (url, connect) = told(here, path, &named, &[22], true);
+        let url = url.unwrap();
+        assert!(url.starts_with("http://127.0.0.1:9180/"), "{url}");
+        assert_eq!(connect, [22, 9180]);
     }
 }
 
@@ -285,7 +284,6 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
     let made = Made {
         located,
         how: How::Full(full),
-        node: None,
     };
     let image = Path::new("/opt/halo/bin/halo");
     let asked = argv(&["sh", "-c", "true"]);
@@ -307,24 +305,28 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
 }
 
 #[tokio::test]
-async fn a_command_is_lent_its_computers_reads_only_where_the_network_is_closed() {
+async fn a_command_is_lent_its_computers_reads_unless_the_network_says_it_answers_others_too() {
     let key = PrivateKey::from_seed(1);
     let own_api = OwnApi::new("127.0.0.1:9180".parse().unwrap(), &key, || None);
-    let (own, lent) = (own_api.node(None, false), own_api.lent());
+    let own = told::own("127.0.0.1:9180");
+    let lent = own_api.way(&told::network(&[], true), &[]);
     assert_ne!(own, lent);
     let says = |policy| {
         let answer = carrier::Answer::Valset(valset::Answer::QueryPolicy(policy));
         abi::encode(&abi::encode(&answer))
     };
-    let says_nothing = abi::encode(&Refusal::new(reason::WRONG_STATE, "it traps"));
+    let refuses = |reason, why| abi::encode(&Refusal::new(reason, why));
+    let traps = refuses(reason::WRONG_STATE, "it traps");
+    let is_older = refuses(reason::UNSUPPORTED, "it reads no QueryPolicy");
     let answers = [
         (StatusCode::OK, says(QueryPolicy::Open), &own),
         (StatusCode::OK, says(QueryPolicy::Signed), &own),
         (StatusCode::OK, says(QueryPolicy::Closed), &lent),
-        (StatusCode::BAD_REQUEST, says_nothing, &own),
+        (StatusCode::BAD_REQUEST, is_older, &own),
+        (StatusCode::BAD_REQUEST, traps, &lent),
     ];
     let ready = Readiness::Refused("no cgroup".into());
-    for (status, answer, handed) in answers {
+    for (status, answer, way) in answers {
         let (client, _) = super::super::query::tests::node(status, answer).await;
         let talk = Talk {
             client,
@@ -338,7 +340,10 @@ async fn a_command_is_lent_its_computers_reads_only_where_the_network_is_closed(
             let (dir, logs) = (folder(), folder());
             let located = located_folder(dir.path(), logs.path(), Vec::new());
             let made = made(located, isolation, &ready, &talk).await.unwrap();
-            assert_eq!(&made.node, handed);
+            let (How::Unconfined(told) | How::Folder(told)) = &made.how else {
+                panic!("a command confined to a folder at most")
+            };
+            assert_eq!(told, way);
         }
     }
 }
@@ -350,8 +355,7 @@ fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
     let write = located.rules.write.clone();
     let made = Made {
         located,
-        how: How::Folder,
-        node: Some(Node::Lent(([127, 0, 0, 1], 9180).into(), "/lent".into())),
+        how: How::Folder(told::lent("127.0.0.1:9180", "/lent")),
     };
     let image = Path::new("/opt/halo/bin/halo");
     let keeper = made

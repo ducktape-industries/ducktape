@@ -10,7 +10,7 @@ use abi::BlobId;
 use abi::role::halo::{Content, Place, Step, Steps};
 use tokio::sync::watch;
 
-use crate::attached::Node;
+use crate::attached::way::Way;
 
 use super::decide::{self, Ending, STOPPED};
 use super::wrap::{self, Seen};
@@ -367,14 +367,14 @@ pub fn log_end(log: &Path) -> std::io::Result<(u64, Vec<u8>)> {
 }
 
 /// One run as its steps are launched: its folder, its tree, its lines' folders on the host in the
-/// order the run names them, the node its steps reach and the network it serves, where known.
+/// order the run names them, the way to its steps' node and the network it serves, where known.
 pub struct Run<'a> {
     pub machine: &'a Machine,
     pub dir: &'a Path,
     pub tree: &'a Path,
     pub steps: &'a Steps,
     pub lines: &'a [PathBuf],
-    pub node: Option<&'a Node>,
+    pub way: &'a Way,
     pub network: Option<&'a str>,
 }
 
@@ -460,7 +460,7 @@ fn launch(
                     let owner = std::fs::metadata(run.dir).sentence()?;
                     Some(wrap::Net {
                         pasta,
-                        loopback: run.node.and_then(Node::loopback_port),
+                        loopback: run.way.loopback_port(),
                         resolv: &resolv,
                         uid: std::os::unix::fs::MetadataExt::uid(&owner),
                         gid: std::os::unix::fs::MetadataExt::gid(&owner),
@@ -522,8 +522,8 @@ fn prepared(
         env.push(("DEVELOPER_DIR".into(), xcode.developer.clone().into()));
         env.push(("SDKROOT".into(), xcode.sdk.clone().into()));
     }
-    if let Some(node) = run.node {
-        env.push((NODE.into(), node.url().into()));
+    if let Some(url) = run.way.url() {
+        env.push((NODE.into(), url.into()));
     }
     if let Some(network) = run.network {
         env.push((NETWORK.into(), network.into()));
@@ -568,7 +568,7 @@ fn rules(
     let devices = WRITE_DEVICES.iter().map(PathBuf::from);
     write.extend(devices.filter(|device| device.exists()));
     let mut connect = machine.connect.clone().unwrap_or_default();
-    connect.extend(run.node.and_then(Node::loopback_port));
+    connect.extend(run.way.loopback_port());
     sandbox::Rules {
         read,
         write,

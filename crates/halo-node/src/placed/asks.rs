@@ -23,6 +23,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::unix::pipe;
 
+use crate::verb::NoVerb;
+
 use super::compute::Talk;
 use super::compute::keep::{self, Within};
 pub(crate) use left::OfHalo;
@@ -396,7 +398,7 @@ fn taken(
     Ok((entry, kept.len(), into.to_owned()))
 }
 
-pub(crate) fn ducktape() -> Option<ExitCode> {
+pub(crate) fn ducktape(_: NoVerb) -> Option<ExitCode> {
     let at = std::env::var_os(ENV)?;
     let called = std::env::args_os().next()?;
     let name = Path::new(&called).file_name()?.to_str()?;

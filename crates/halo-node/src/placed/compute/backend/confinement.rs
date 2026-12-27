@@ -4,6 +4,7 @@ use std::process::Command;
 
 use super::tests::{shell_machine, step, steps};
 use super::*;
+use crate::attached::way::told;
 
 fn confining(rules: &sandbox::Rules, program: &Path, args: &[String]) -> Result<Command, String> {
     let mut confined = Command::new("confiner");
@@ -29,7 +30,7 @@ fn bare_launch_keeps_the_confined_command_and_grants_only_the_runs_own_writes() 
         tree: &tree,
         steps: &run,
         lines: &[],
-        node: None,
+        way: &told::NONE,
         network: None,
     };
     let launched = launched(&runs, &Wrapping::Bare, |rules, program, args| {
@@ -73,7 +74,7 @@ fn bare_launch_grants_the_folders_the_computers_operator_opens_to_read_and_write
         tree: &tree,
         steps: &run,
         lines: &[],
-        node: None,
+        way: &told::NONE,
         network: None,
     };
     launched(&runs, &Wrapping::Bare, |rules, program, args| {

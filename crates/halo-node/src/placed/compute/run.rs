@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use abi::role::halo::{KeptFile, KeptFiles, Output, Phase, RunOutcome, Steps};
-use seating::endpoint::{Endpoint, Scheme};
 use tokio::sync::watch;
 
-use crate::attached::{Node, OwnApi};
+use crate::attached::way::{Network, Way};
 
 use super::ask::KeptAsk;
 use super::backend::{self, Wrapping};
@@ -257,76 +256,17 @@ fn let_be(ending: Ending) -> Result<KeptFiles, LetGo> {
 
 async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
     let _ = log.line(ASKING);
-    let asked = asked(talk).await?;
-    let node = node_of(&talk.own_api, &asked, connect);
-    if node.is_none() {
+    let network = Network::asked(&talk.client, &talk.key).await?;
+    let way = talk.own_api.way(&network, connect);
+    if way.url().is_none() {
         let _ = log.line(NO_NODE);
     }
-    let network = asked.link;
-    Ok(Reached { node, network })
-}
-
-fn node_of(own: &OwnApi, network: &Network, connect: &[u16]) -> Option<Node> {
-    own.node(reached(&network.members, connect), network.closed)
-}
-
-pub(crate) async fn asked(talk: &Talk) -> Result<Network, String> {
-    let status = talk
-        .client
-        .status()
-        .await
-        .map_err(|error| error.to_string())?;
-    let seats = seating::seated(&talk.client, &talk.key, &status)
-        .await
-        .map_err(|error| error.to_string())?;
-    let members = (seats.into_iter()).filter_map(|seat| seat.https).collect();
-    let closed = node_client::carrier::closed(&talk.client, &talk.key, &status)
-        .await
-        .map_err(|error| error.to_string())?;
-    let chain = ducklink::ChainId::of(&status.network, &status.genesis);
-    Ok(Network {
-        members,
-        link: chain.map(|chain| chain.authority()),
-        closed,
-    })
-}
-
-pub(crate) async fn closed(talk: &Talk) -> node_client::Result<bool> {
-    let status = talk.client.status().await?;
-    node_client::carrier::closed(&talk.client, &talk.key, &status).await
-}
-
-/// What a command's halo asks its node before handing the command one: where the members answer, the
-/// network's link id, and whether it answers its own accounts and computers alone.
-#[derive(Default)]
-pub(crate) struct Network {
-    pub(crate) members: Vec<String>,
-    pub(crate) link: Option<String>,
-    pub(crate) closed: bool,
+    Ok(Reached { way, network })
 }
 
 struct Reached {
-    node: Option<Node>,
-    network: Option<String>,
-}
-
-pub(crate) fn reached(members: &[String], connect: &[u16]) -> Option<String> {
-    let web = |scheme| match scheme {
-        Scheme::Wss => Some("https"),
-        Scheme::Ws => Some("http"),
-        Scheme::Tcp | Scheme::Tls => None,
-    };
-    members
-        .iter()
-        .filter_map(|address| address.parse::<Endpoint>().ok())
-        .filter(|endpoint| connect.contains(&endpoint.port))
-        .find_map(|endpoint| {
-            Some(format!(
-                "{}://{}",
-                web(endpoint.scheme)?,
-                endpoint.authority()
-            ))
-        })
+    way: Way,
+    network: Network,
 }
 
 fn machine_of(asked: &Asked) -> Machine {
@@ -506,7 +446,7 @@ struct Launching<'a> {
     dir: &'a Path,
     tree: &'a Path,
     leases: &'a [Lease],
-    node: Option<&'a Node>,
+    way: &'a Way,
     network: Option<&'a str>,
 }
 
@@ -521,7 +461,7 @@ async fn started(
         dir,
         tree,
         leases,
-        node,
+        way,
         network,
     } = launching;
     let wrapping = wrapping?;
@@ -543,7 +483,7 @@ async fn started(
         tree,
         steps: &asked.steps,
         lines: &lines,
-        node,
+        way,
         network,
     };
     backend::launched(&run, &wrapping, wrap::inner)
@@ -631,8 +571,8 @@ async fn finished(
                 dir: &dir,
                 tree: &tree,
                 leases,
-                node: reached.node.as_ref(),
-                network: reached.network.as_deref(),
+                way: &reached.way,
+                network: reached.network.link(),
             };
             let wrapping = wrapping(bwrap.as_deref(), net, &asked.runs);
             started(asked, launching, wrapping, stop).await
@@ -831,6 +771,7 @@ mod tests {
     use abi::role::halo::{Line, LineUse, Step};
 
     use super::*;
+    use crate::attached::OwnApi;
     use crate::placed::blobs::{Blobs, no_room};
 
     #[tokio::test]
@@ -860,41 +801,6 @@ mod tests {
         let gone: Result<u32, Unsaid> =
             kept_through(&heads, || async { Err(Unsaid::Unreached("away".into())) }).await;
         assert_eq!(gone, Err(Unsaid::Unreached("away".into())));
-    }
-
-    #[test]
-    fn a_run_is_handed_its_node_whatever_ports_it_may_connect_to_and_whoever_names_an_address() {
-        let answering = |members: &[&str], closed| Network {
-            members: members.iter().map(|&member| member.to_owned()).collect(),
-            link: None,
-            closed,
-        };
-        let named = answering(&["wss://pond.example:443"], false);
-        let unnamed = answering(&[], false);
-        let key = PrivateKey::from_seed(0);
-        let api = |bound: &str, path| OwnApi::new(bound.parse().unwrap(), &key, move || Some(path));
-        let direct = api("127.0.0.1:9180", halo::Path::Direct);
-        let relayed = api("127.0.0.1:9180", halo::Path::Relayed);
-        let elsewhere = api("192.168.75.48:9180", halo::Path::Direct);
-        let own = Some(Node::Own("127.0.0.1:9180".parse().unwrap()));
-        let public = Some(Node::Public("https://pond.example:443".to_owned()));
-        for connect in [&[][..], &[4873], &[443, 53]] {
-            for network in [&named, &unnamed] {
-                assert_eq!(node_of(&direct, network, connect), own, "{connect:?}");
-            }
-            assert_eq!(node_of(&relayed, &unnamed, connect), own, "{connect:?}");
-            assert_eq!(node_of(&elsewhere, &unnamed, connect), None, "{connect:?}");
-        }
-        for unreached in [&[][..], &[4873]] {
-            assert_eq!(node_of(&relayed, &named, unreached), own, "{unreached:?}");
-            assert_eq!(node_of(&elsewhere, &named, unreached), None);
-        }
-        assert_eq!(node_of(&relayed, &named, &[443]), public);
-        assert_eq!(node_of(&elsewhere, &named, &[443]), public);
-        let closed = answering(&["wss://pond.example:443"], true);
-        for api in [&direct, &relayed] {
-            assert_eq!(node_of(api, &closed, &[443]), api.lent());
-        }
     }
 
     fn asked(root: &Path, name: &str) -> Asked {

@@ -67,14 +67,23 @@ pub const CHILD_VERBS: [&str; 6] = [
     crate::FILE_CHILD,
 ];
 
+/// That the word this process was started with is none of [`CHILD_VERBS`], which only reading it tells.
+pub(crate) struct NoVerb(());
+
+fn verb_of(first: Option<&OsStr>) -> Result<&'static str, NoVerb> {
+    let word = first.and_then(OsStr::to_str);
+    let own = CHILD_VERBS.into_iter().find(|verb| Some(*verb) == word);
+    own.ok_or(NoVerb(()))
+}
+
 pub fn child_verb() -> Option<ExitCode> {
     if let Some(code) = git_remote_duck::helped() {
         return Some(code);
     }
     let first = std::env::args_os().nth(1);
-    let own = (first.as_deref().and_then(OsStr::to_str)).filter(|word| CHILD_VERBS.contains(word));
-    let Some(verb) = own else {
-        return crate::placed::ducktape();
+    let verb = match verb_of(first.as_deref()) {
+        Ok(verb) => verb,
+        Err(no_verb) => return crate::placed::ducktape(no_verb),
     };
     let done = match verb {
         crate::KEEP => return Some(crate::keep()),

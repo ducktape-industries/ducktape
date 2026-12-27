@@ -15,14 +15,13 @@ use std::process::{Command, Stdio};
 use abi::role::halo::{Env, Isolation, Opened, Scope};
 use abi::{Refusal, reason};
 use sandbox::{Net, Rules};
-use seating::endpoint::{Endpoint, Scheme};
 
-use crate::attached::{Node, OwnApi};
+use crate::attached::OwnApi;
+use crate::attached::way::{Network, Way};
 
 use super::asks::Asking;
 use super::compute::keep::{self, Within};
 use super::compute::ready::Readiness;
-use super::compute::run::{self as confined_run, Network};
 use super::compute::{Sentence, System, Talk, backend, wrap};
 use super::secrets::SECRETS;
 
@@ -45,12 +44,11 @@ pub(crate) struct Located {
 pub(crate) struct Made {
     located: Located,
     how: How,
-    node: Option<Node>,
 }
 
 enum How {
-    Unconfined,
-    Folder,
+    Unconfined(Way),
+    Folder(Way),
     Full(Full),
 }
 
@@ -208,18 +206,15 @@ pub(crate) async fn made(
     talk: &Talk,
 ) -> Result<Made, Refusal> {
     let how = match isolation {
-        Isolation::Unconfined => How::Unconfined,
-        Isolation::Folder => How::Folder,
+        Isolation::Unconfined => How::Unconfined(own_way(talk).await),
+        Isolation::Folder => How::Folder(own_way(talk).await),
         Isolation::Full { connect } => How::Full(full(&located, connect, ready, talk).await?),
     };
-    let node = match &how {
-        How::Full(_) => None,
-        How::Unconfined | How::Folder => {
-            let closed = confined_run::closed(talk).await;
-            talk.own_api.node(None, closed.unwrap_or(false))
-        }
-    };
-    Ok(Made { located, how, node })
+    Ok(Made { located, how })
+}
+
+async fn own_way(talk: &Talk) -> Way {
+    (talk.own_api.way_through_this_door(&talk.client, &talk.key)).await
 }
 
 async fn full(
@@ -229,21 +224,24 @@ async fn full(
     talk: &Talk,
 ) -> Result<Full, Refusal> {
     let wrapper = wrapper(ready, backend::on_path("bwrap"), backend::on_path("pasta"))?;
-    let network = confined_run::asked(talk).await.map_err(|why| {
-        failed(format!(
-            "a fully confined env reaches its node, which did not answer: {why}"
-        ))
-    })?;
-    let node = node_reached(&talk.own_api, &network, &mut connect);
+    let network = Network::asked(&talk.client, &talk.key)
+        .await
+        .map_err(|why| {
+            failed(format!(
+                "a fully confined env reaches its node, which did not answer: {why}"
+            ))
+        })?;
+    let way = way_opened(&talk.own_api, &network, &mut connect);
     let mut env = kept_env(&located.folder);
-    let url = node.as_ref().map(Node::url);
-    env.extend(url.map(|url| (backend::NODE.to_owned(), OsString::from(url))));
-    let link = network.link;
-    env.extend(link.map(|link| (backend::NETWORK.to_owned(), OsString::from(link))));
+    env.extend(
+        way.url()
+            .map(|url| (backend::NODE.to_owned(), OsString::from(url))),
+    );
+    env.extend((network.link()).map(|link| (backend::NETWORK.to_owned(), OsString::from(link))));
     Ok(Full {
         rules: full_rules(&located.rules, connect),
         env,
-        loopback: node.as_ref().and_then(Node::loopback_port),
+        loopback: way.loopback_port(),
         wrapper,
     })
 }
@@ -269,18 +267,12 @@ fn wrapper(
     }
 }
 
-fn node_reached(own: &OwnApi, network: &Network, connect: &mut Vec<u16>) -> Option<Node> {
-    let members = &network.members;
-    let web = (members.iter())
-        .filter_map(|address| address.parse::<Endpoint>().ok())
-        .find(|endpoint| matches!(endpoint.scheme, Scheme::Wss | Scheme::Ws))
-        .map(|endpoint| endpoint.port);
-    let listed = confined_run::reached(members, connect);
-    let unlisted = web.filter(|_| listed.is_none());
-    let public = listed.or_else(|| confined_run::reached(members, unlisted.as_slice()));
-    let node = own.node(public, network.closed)?;
-    connect.extend(node.loopback_port().or(unlisted));
-    Some(node)
+fn way_opened(own: &OwnApi, network: &Network, connect: &mut Vec<u16>) -> Way {
+    let beside = network.web_port_where_none_is_listed(connect);
+    let reaching: Vec<u16> = connect.iter().copied().chain(beside).collect();
+    let way = own.way(network, &reaching);
+    connect.extend(way.loopback_port().or(beside));
+    way
 }
 
 fn kept_env(folder: &Path) -> Vec<(String, OsString)> {
@@ -507,6 +499,13 @@ impl Full {
     }
 }
 
+fn told(way: &Way, mut command: Command) -> Command {
+    if let Some(url) = way.url() {
+        command.env(backend::NODE, url);
+    }
+    command
+}
+
 impl Made {
     pub(crate) fn logs(&self) -> &Path {
         &self.located.logs
@@ -521,19 +520,12 @@ impl Made {
             return Err(invalid("a command names its program first".into()));
         };
         let (folder, program) = (&self.located.folder, Path::new(program));
-        let mut command = match &self.how {
-            How::Unconfined => unconfined(folder, program, args),
-            How::Folder => confined(&self.located.rules, folder, program, args)?,
+        let command = match &self.how {
+            How::Unconfined(way) => told(way, unconfined(folder, program, args)),
+            How::Folder(way) => told(way, confined(&self.located.rules, folder, program, args)?),
             How::Full(_) => return Ok(None),
         };
-        self.told_its_node(&mut command);
         Ok(Some(command))
-    }
-
-    fn told_its_node(&self, command: &mut Command) {
-        if let Some(node) = &self.node {
-            command.env(backend::NODE, node.url());
-        }
     }
 
     pub(crate) fn keeper(
@@ -546,10 +538,9 @@ impl Made {
         let folder = &self.located.folder;
         let asked: Vec<OsString> = argv.iter().map(OsString::from).collect();
         match &self.how {
-            How::Unconfined => {
-                let mut keeper = std::process::Command::new(image);
+            How::Unconfined(way) => {
+                let mut keeper = told(way, std::process::Command::new(image));
                 keeper.current_dir(folder);
-                self.told_its_node(&mut keeper);
                 if let Some(asking) = asking {
                     asking.told(&mut keeper);
                 }
@@ -559,10 +550,9 @@ impl Made {
                     argv: asked,
                 })
             }
-            How::Folder => {
+            How::Folder(way) => {
                 let image_command = std::process::Command::new(image);
-                let mut keeper = commanded::<&str>(Ok(image_command), folder, &[])?;
-                self.told_its_node(&mut keeper);
+                let mut keeper = told(way, commanded::<&str>(Ok(image_command), folder, &[])?);
                 let within = Within {
                     read: self.located.rules.read.clone(),
                     write: self.located.rules.write.clone(),

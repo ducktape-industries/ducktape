@@ -342,6 +342,19 @@ under `ops/`.
   author can name the risk in one sentence. "Waiting for CI", "waiting for
   review", or "someone else should look" are not risks.
 
+## A fact is its owner's answer
+
+A value nearby that agrees on the network at hand (its members name a web address, its computers run
+Linux) breaks the network where it doesn't, and nothing here turns red.
+
+- A fact another part owns gets a type only the reading of its owner's answer makes, with a private
+  field and no other constructor (`Way` in `crates/halo-node/src/attached/way.rs`, `NoVerb` in
+  `crates/halo-node/src/verb.rs`), and what needs the fact asks for that type.
+- "There is none" and "it did not say" are the owner's to answer as well, so they are inside the type:
+  never a `?` on another fact's `Option`, nor an `unwrap_or`.
+- A test's network is unlike the one at hand until the test asks for more by name: no member names a
+  web address, no link is direct, a program does not answer.
+
 ## Tests Run Beside Each Other
 
 A crate's tests run at once in one process, on a machine other builds keep busy. One that asserts

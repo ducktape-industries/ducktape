@@ -3,6 +3,7 @@
 //! path only the commands the halo runs are told, what a program or a blob holds is asked as this computer.
 #[cfg(test)]
 mod tests;
+pub(crate) mod way;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -44,34 +45,6 @@ struct Attached {
     source: Client,
 }
 
-/// The node a confined command asks: a member at its public address, or this API on the computer's
-/// loopback, which reaches the member over the halo's link.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Node {
-    Public(String),
-    Own(SocketAddr),
-    /// This API under the path that asks as this computer, so a command with no account of its own reads
-    /// what the network answers its own computers.
-    Lent(SocketAddr, String),
-}
-
-impl Node {
-    pub(crate) fn url(&self) -> String {
-        match self {
-            Node::Public(url) => url.clone(),
-            Node::Own(at) => crate::reachable_base(*at),
-            Node::Lent(at, path) => format!("{}{path}", crate::reachable_base(*at)),
-        }
-    }
-
-    pub(crate) fn loopback_port(&self) -> Option<u16> {
-        match self {
-            Node::Public(_) => None,
-            Node::Own(at) | Node::Lent(at, _) => Some(at.port()),
-        }
-    }
-}
-
 /// This API as the commands the halo confines on this computer ask it.
 #[derive(Clone)]
 pub(crate) struct OwnApi {
@@ -92,22 +65,6 @@ impl OwnApi {
             at: on_loopback.then_some(at),
             lent: lent(key),
             path_in: Arc::new(path_in),
-        }
-    }
-
-    pub(crate) fn lent(&self) -> Option<Node> {
-        self.at.map(|at| Node::Lent(at, self.lent.clone()))
-    }
-
-    pub(crate) fn node(&self, public: Option<String>, closed: bool) -> Option<Node> {
-        let own = self.at.map(Node::Own);
-        let public = public.map(Node::Public);
-        if closed {
-            return self.lent().or(public);
-        }
-        match (self.path_in)() {
-            Some(Path::Direct) => own.or(public),
-            Some(Path::Relayed) | None => public.or(own),
         }
     }
 }

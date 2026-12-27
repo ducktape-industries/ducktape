@@ -2087,8 +2087,8 @@ halo's own user; `Folder` has the sandbox keep them to writing the scope's folde
 and each path it opens writable, reading the computer's system folders and the
 paths it opens read-only, on the computer's own network (Seatbelt included).
 Commands under either are told their node in `DUCKTAPE_NODE`: the halo's own door
-on this computer, and that door's lent path (below) where the node says, as the command
-starts, that the network answers its own accounts and computers alone.
+on this computer, and that door's lent path (below) unless the node says, as the command
+starts, that the network answers others than its own accounts and computers too.
 `Full` confines them as a compute run does, in that same folder: on Linux in
 bubblewrap with namespaces, `/proc` and a cgroup of their own, a
 network of their own through pasta reaching their node (`DUCKTAPE_NODE`) and the

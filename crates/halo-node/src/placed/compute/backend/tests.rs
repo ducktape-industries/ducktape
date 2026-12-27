@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use abi::role::halo::{Keep, KeptAs, Line, LineUse};
 
 use super::*;
+use crate::attached::way::told;
 
 thread_local! {
     pub(super) static RULED: std::cell::RefCell<Vec<(Vec<PathBuf>, Vec<PathBuf>)>> =
@@ -174,7 +175,7 @@ fn a_step_sees_its_tree_and_only_the_lines_it_names_each_its_own_copy_written_wh
             tree: &tree,
             steps: &run,
             lines: &lines,
-            node: Some(&Node::Public("https://node.example".to_owned())),
+            way: &told::public("https://node.example"),
             network: Some("pond-0a1b2c3d"),
         },
         &wrapping,
@@ -249,8 +250,8 @@ fn a_step_handed_the_halos_own_api_reaches_that_port_of_this_computer_beside_its
     let tree = dir.join(TREE);
     let run = steps(vec![step(&["git", "fetch"])]);
     made(&tree, &run, &[], true).unwrap();
-    let own = Node::Own("127.0.0.1:9180".parse().unwrap());
-    let public = Node::Public("https://node.example".to_owned());
+    let own = told::own("127.0.0.1:9180");
+    let public = told::public("https://node.example");
     let wrapping = Wrapping::Bubblewrap {
         bwrap: Path::new("/opt/bwrap"),
         net: Some((Path::new("/usr/bin/pasta"), "")),
@@ -259,14 +260,14 @@ fn a_step_handed_the_halos_own_api_reaches_that_port_of_this_computer_beside_its
         (&own, "http://127.0.0.1:9180", "9180", vec!["443", "9180"]),
         (&public, "https://node.example", "none", vec!["443"]),
     ];
-    for (node, url, forwarded, connects) in asked {
+    for (way, url, forwarded, connects) in asked {
         let runs = Run {
             machine: &machine,
             dir: &dir,
             tree: &tree,
             steps: &run,
             lines: &[],
-            node: Some(node),
+            way,
             network: None,
         };
         let launched = launched(&runs, &wrapping, wrap::inner).unwrap();
@@ -310,7 +311,7 @@ fn a_steps_env_names_its_tree_where_it_asks_and_a_toolchain_keeps_its_marks() {
         tree: &tree,
         steps: &run,
         lines: &[],
-        node: None,
+        way: &told::NONE,
         network: None,
     };
     let launched = launched(&runs, &Wrapping::Bare, |_, program, args| {
@@ -441,7 +442,7 @@ fn a_bare_run_sees_each_line_through_its_tree_and_reaches_only_the_lines_a_step_
         tree: &tree,
         steps: &run,
         lines: &lines,
-        node: None,
+        way: &told::NONE,
         network: None,
     };
     launched(&runs, &Wrapping::Bare, ruled).unwrap();
