@@ -198,8 +198,10 @@ fn doors(home: &Path) -> Vec<Door> {
     let workspaces = ducktape_home::workspaces(home).unwrap_or_else(|_| vec![home.to_owned()]);
     let workspaces = workspaces.into_iter().map(Workspace::at);
     workspaces
-        .flat_map(|workspace| [node_door(&workspace), halo_door(&workspace)])
-        .flatten()
+        .filter_map(|workspace| match workspace.halo_node() {
+            Ok(Some(joined)) => halo_door(&workspace, joined.chain_id),
+            Ok(None) | Err(_) => node_door(&workspace),
+        })
         .collect()
 }
 
@@ -212,12 +214,13 @@ fn node_door(workspace: &Workspace) -> Option<Door> {
     })
 }
 
-fn halo_door(workspace: &Workspace) -> Option<Door> {
-    let joined = workspace.halo_node().ok()??;
-    let at = workspace.settings().ok()?.http?;
+/// A halo from before it wrote where it answers binds the address its settings name, or nothing.
+fn halo_door(workspace: &Workspace, network: String) -> Option<Door> {
+    let bound = |workspace: &Workspace| Some(workspace.settings().ok()?.http?.at());
+    let at = workspace.http().ok().or_else(|| bound(workspace))?;
     Some(Door {
         base: format!("http://{at}"),
-        network: Some(joined.chain_id),
+        network: Some(network),
     })
 }
 
@@ -341,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_halo_the_app_runs_is_asked_for_its_network_at_the_address_it_binds() {
+    fn a_halo_the_app_runs_is_asked_for_its_network_where_it_answers() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let run = |network: &str| {
@@ -357,15 +360,17 @@ mod tests {
             };
             workspace.join_as_halo_node(&joined).unwrap();
             let flags = node_home::Settings {
-                halo: Some(([0, 0, 0, 0], 0).into()),
+                halo: Some(node_home::Place::Only(([0, 0, 0, 0], 0).into())),
                 ..node_home::Settings::default()
             };
             let (http, _) = node_home::settle_sockets(&workspace, &flags).unwrap();
-            format!("http://{http}")
+            (workspace, format!("http://{}", http.at()))
         };
-        let (dognet, catnet) = (run("dognet"), run("catnet"));
+        let ((_, dognet), (moved, catnet)) = (run("dognet"), run("catnet"));
         assert_eq!(nodes_here(home, "dognet"), [dognet]);
         assert_eq!(nodes_here(home, "catnet"), [catnet]);
+        moved.write_http("127.0.0.1:4".parse().unwrap()).unwrap();
+        assert_eq!(nodes_here(home, "catnet"), ["http://127.0.0.1:4"]);
         assert_eq!(nodes_here(home, "birdnet"), Vec::<String>::new());
     }
 

@@ -42,6 +42,7 @@ pub fn execute(workspace: &Workspace, verb: ServiceVerb) -> Result<(), String> {
 
 fn install(workspace: &Workspace, dir: &Path, id: String) -> Result<(), String> {
     let (http, _) = noded::settle_sockets(workspace, &Settings::default()).map_err(said)?;
+    let http = http.at();
     let setup_code = workspace.waiting_setup_code().map_err(said)?;
     let setup_code = setup_code.map(|code| code.to_string());
     let unit = unit_of(workspace, dir, http, id)?;

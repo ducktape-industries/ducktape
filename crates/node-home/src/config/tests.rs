@@ -24,6 +24,7 @@ fn every_key_this_build_takes_is_written_where_no_key_is_taken_out() {
         follow_core: Some(_),
         halo_owner: Some(_),
         live: Some(_),
+        picked,
         log: Some(_),
         block_cpus: Some(_),
         load:
@@ -69,7 +70,7 @@ fn every_key_this_build_takes_is_written_where_no_key_is_taken_out() {
     else {
         panic!("taken.toml lacks a key this build takes");
     };
-    assert!(!pages.is_empty());
+    assert!(!pages.is_empty() && !picked.is_empty());
 }
 
 #[test]

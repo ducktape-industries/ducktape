@@ -10,7 +10,7 @@ use serde::Deserialize;
 use stored::Stored;
 
 use crate::config::{LightSettings, Settings, cpu_list};
-use crate::{CpuList, Error, On as _, Result, whole};
+use crate::{CpuList, Error, On as _, Place, Result, whole};
 
 const IDENTITY: &str = "identity.key";
 const SETUP_CODE: &str = "setup-code";
@@ -369,23 +369,54 @@ impl Workspace {
         whole::create_private(&self.keys.join(name), hex::encode(seed).as_bytes())
     }
 
-    pub fn prepend_settings(&self, lines: &str) -> Result<()> {
-        if lines.is_empty() {
+    /// Keeps under each key the address the node picked for it, and in `picked` that nobody chose it:
+    /// a person who writes another in its place has chosen that one.
+    pub(crate) fn keep_picked(&self, picks: &[(&str, SocketAddr)]) -> Result<()> {
+        if picks.is_empty() {
             return Ok(());
         }
-        let kept = self.settings_text()?;
-        self.write_settings(&format!("{lines}{kept}"))
+        let kept = self.settings()?;
+        let kept = [
+            ("listen", kept.listen),
+            ("http", kept.http),
+            ("halo", kept.halo),
+        ];
+        let picked: toml_edit::Array = kept
+            .into_iter()
+            .filter(|(key, _)| picks.iter().all(|(pick, _)| pick != key))
+            .filter_map(|(_, place)| place?.usual_at())
+            .chain(picks.iter().map(|(_, at)| *at))
+            .map(|at| at.to_string())
+            .collect();
+        self.edit_settings(|settings| {
+            for (key, at) in picks {
+                settings[*key] = toml_edit::value(at.to_string());
+            }
+            settings["picked"] = toml_edit::value(picked);
+        })
     }
 
     /// Has the node serve at `http` from its next start, in place of the address its settings name.
+    /// Whoever chose that one, the node or a person, has chosen this one.
     pub fn keep_http(&self, http: SocketAddr) -> Result<()> {
-        let is_kept = self.settings()?.http == Some(http);
+        let kept = self.settings()?.http;
+        let is_kept = kept.map(Place::at) == Some(http);
         if is_kept {
             return Ok(());
         }
+        let a_person_chose = matches!(kept, Some(Place::Only(named)) if named.port() != 0);
+        match a_person_chose {
+            true => self.edit_settings(|settings| {
+                settings["http"] = toml_edit::value(http.to_string());
+            }),
+            false => self.keep_picked(&[("http", http)]),
+        }
+    }
+
+    fn edit_settings(&self, edit: impl FnOnce(&mut toml_edit::DocumentMut)) -> Result<()> {
         let parsed = self.settings_text()?.parse::<toml_edit::DocumentMut>();
         let mut settings = parsed.map_err(|error| self.refused_settings(error.to_string()))?;
-        settings["http"] = toml_edit::value(http.to_string());
+        edit(&mut settings);
         self.write_settings(&settings.to_string())
     }
 
@@ -602,7 +633,7 @@ mod tests {
     use commonware_runtime::Runner as _;
 
     use super::{Coordinator, Coordinators, Descriptor, HALO_NODE, HaloNode, LISTED, Workspace};
-    use crate::{CpuList, Error, LightSettings, Settings};
+    use crate::{CpuList, Error, LightSettings, Place, Settings};
 
     fn light(network: &str) -> LightSettings {
         LightSettings {
@@ -629,14 +660,20 @@ mod tests {
         assert_eq!(workspace.settings().unwrap(), Settings::default());
         let http = "127.0.0.1:62409".parse().unwrap();
         let given = "http = \"127.0.0.1:62409\"\n";
-        let others = "# mine\nlog = \"debug\"\n\n[load]\nquery_fuel = 7\n";
+        let picked = "picked = [\"127.0.0.1:62409\"]\n";
+        let log = "# mine\nlog = \"debug\"\n";
+        let load = "\n[load]\nquery_fuel = 7\n";
         let written = [
-            (String::new(), given.to_owned()),
+            (String::new(), format!("{given}{picked}")),
             (
-                format!("http = \"127.0.0.1:0\"\n{others}"),
-                format!("{given}{others}"),
+                format!("http = \"127.0.0.1:0\"\n{log}{load}"),
+                format!("{given}{log}{picked}{load}"),
             ),
-            (format!("{given}{others}"), format!("{given}{others}")),
+            (
+                format!("http = \"127.0.0.1:8844\"\n{log}{load}"),
+                format!("{given}{log}{load}"),
+            ),
+            (format!("{given}{log}{load}"), format!("{given}{log}{load}")),
         ];
         for (named, kept) in written {
             std::fs::write(workspace.settings_file(), named).unwrap();
@@ -644,10 +681,10 @@ mod tests {
             let read = std::fs::read_to_string(workspace.settings_file()).unwrap();
             assert_eq!(read, kept);
         }
-        std::fs::write(workspace.settings_file(), others).unwrap();
+        std::fs::write(workspace.settings_file(), format!("{log}{load}")).unwrap();
         workspace.keep_http(http).unwrap();
         let settings = workspace.settings().unwrap();
-        assert_eq!(settings.http, Some(http));
+        assert_eq!(settings.http, Some(Place::Usual(http)));
         assert_eq!(settings.log.as_deref(), Some("debug"));
         assert_eq!(settings.load.query_fuel.map(u64::from), Some(7));
     }

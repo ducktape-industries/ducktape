@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use halo_node::process::{Bootstrap, Ended, RunBy};
 use node_home::adopted::{self, Role};
 use node_home::service::{self, LOG, Unit};
-use node_home::{Holder, Settings, Workspace};
+use node_home::{Holder, Place, Settings, Workspace};
 
 #[derive(Parser)]
 #[command(
@@ -154,9 +154,13 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         adopted::become_at_start(&workspace, Role::Halo, halo_node::EXECUTES)?;
         halo_node::delegated()?;
     }
+    let http = match serves {
+        true => cli.http.or_else(|| service::kept_http(&workspace)),
+        false => cli.http,
+    };
     let flags = Settings {
-        http: cli.http,
-        halo: cli.halo,
+        http: http.map(Place::Only),
+        halo: cli.halo.map(Place::Only),
         log: cli.log,
         ..Settings::default()
     };
@@ -233,6 +237,7 @@ fn install(
 ) -> Result<(), String> {
     bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let (http, _) = node_home::settle_sockets(workspace, flags).map_err(said)?;
+    let http = http.at();
     let binary = std::env::current_exe().map_err(said)?;
     let mut arguments = vec![
         binary.display().to_string(),
@@ -249,7 +254,7 @@ fn install(
         arguments.extend(["--owner".to_owned(), owner.to_string()]);
     }
     if let Some(halo) = flags.halo {
-        arguments.extend(["--halo".to_owned(), halo.to_string()]);
+        arguments.extend(["--halo".to_owned(), halo.at().to_string()]);
     }
     if let Some(relay) = relay {
         arguments.extend(["--relay".to_owned(), relay.to_string()]);

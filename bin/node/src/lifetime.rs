@@ -108,8 +108,10 @@ fn launched(workspace: &Workspace, dir: &Path, hold: &Hold) -> Result<(Answer, u
 }
 
 fn settled(workspace: &Workspace) -> Result<(Answer, TcpListener), String> {
-    let (address, _) = noded::settle_sockets(workspace, &Settings::default()).map_err(said)?;
-    let http = TcpListener::bind(address).map_err(on(address))?;
+    let (http, _) = noded::settle_sockets(workspace, &Settings::default()).map_err(said)?;
+    let named = http.at();
+    let http = http.tcp().map_err(on(named))?;
+    let address = http.local_addr().map_err(on(named))?;
     workspace
         .write_http(address)
         .map_err(on(workspace.dir().display()))?;
@@ -226,6 +228,17 @@ mod tests {
         assert_eq!(http.local_addr().unwrap(), answer.address);
         assert!(answer.setup_code.is_some());
         assert_eq!(workspace.http().unwrap(), answer.address);
+        assert_eq!(super::adopted(&workspace).unwrap(), answer);
+    }
+
+    #[test]
+    fn a_start_whose_usual_port_another_program_has_answers_where_the_node_is() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(home.path());
+        let (usual, _another_programs) = super::settled(&workspace).unwrap();
+        let (answer, http) = super::settled(&workspace).unwrap();
+        assert_ne!(answer.address, usual.address);
+        assert_eq!(http.local_addr().unwrap(), answer.address);
         assert_eq!(super::adopted(&workspace).unwrap(), answer);
     }
 

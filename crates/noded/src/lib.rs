@@ -83,7 +83,7 @@ use tokio::sync::watch;
 pub use ::halo_lane::LANE as HALO_LANE;
 pub use config::{
     ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings,
-    LoadSettings, NodeConfig, Resolve, Settings, permits,
+    LoadSettings, NodeConfig, Place, Resolve, Settings, permits,
 };
 pub use cores::pin_block_threads;
 pub use fork::{Forked, fork};
@@ -103,8 +103,8 @@ pub use node_home::{Pairing, Placement, Web};
 pub use node_seal::SetupCode;
 pub use node_seal::reach::Pass;
 pub use run::{
-    HaloConfig, Joining, Listen, Listeners, LoadConfig, Running, enroll, init, invite, join, run,
-    run_on,
+    HaloConfig, Joining, Listen, Listeners, LoadConfig, Missed, Running, enroll, init, invite,
+    join, run, run_on,
 };
 pub use seating::endpoint::{Endpoint, Scheme};
 pub use server::HttpTraffic;

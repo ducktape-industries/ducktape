@@ -772,8 +772,11 @@ it did not make; it has such a node serve on where it last answered
 (`Workspace::keep_http` puts that address in `node.toml`), whatever a flag or the
 file named. The service manager holds the node's `http` socket (the
 one `node.toml` keeps, settled first as setup does) and hands it to the node,
-so the node answers from the moment install returns. Install prints one line of
-JSON: `address`, the URL the node answers at, and `setup_code`, the code a
+so the node answers from the moment install returns. Where another program has that port at a
+login there is no socket to hand: the node asks for the port itself, ends without it, and is
+started again until it has it. Where one has it as install runs, systemd refuses and install
+fails, while launchd starts the node all the same, which comes to have it as at a login.
+Install prints one line of JSON: `address`, the URL the node answers at, and `setup_code`, the code a
 workspace that founded and joined no network waits under (`null` once it has).
 `ducktape service status` says whether the service manager runs the node,
 `ducktape service stop` stops it until the next login or install, and
@@ -790,7 +793,7 @@ to outlive the app and come back by itself is one for `service install`. Start
 first takes the workspace from the service manager if `service install`
 registered it there, as `service uninstall`
 does, then takes the workspace's hold, binds the `http` socket `node.toml` keeps
-and hands both to the node the way systemd hands a socket: `LISTEN_PID` names
+(a free one while another program has a picked one, "Configure a node") and hands both to the node the way systemd hands a socket: `LISTEN_PID` names
 the node, `LISTEN_FDS` counts the descriptors from 3 on and `LISTEN_FDNAMES`
 names them `http:hold`. A node takes descriptor 3 as its HTTP socket whatever
 its name, and the one named `hold` as its hold; handed none, it takes the hold
@@ -1691,9 +1694,9 @@ kept elsewhere and had the app take over (the home itself, say, or one
 `git/`, the keys git pushes with, one a network. git-remote-duck asks each node of a
 link's network whose workspace stands there, and each halo, which answers the node API
 for the member it goes through. So a repository of a network the app founded or joined
-is cloned on that computer with no node named, while the app is open. It finds a
-node by the address its run wrote (`http`), and a halo by the `http` its `node.toml`
-keeps, so a host that runs a halo in `halos/` gives it no other. Any other network's
+is cloned on that computer with no node named, while the app is open. It finds
+either by the address its run wrote (`http`), and a halo from before halos wrote theirs by
+the `http` its `node.toml` keeps. Any other network's
 node is named once in git's config, `duck.<label>-<salt>.node`, which goes before both.
 
 A `git push` signs with the computer's own git key for the network. A clone or a fetch
@@ -2328,9 +2331,33 @@ through it fails instead of waiting.
 `ducktape run` reads `node.toml` from the workspace. The file is optional,
 and every key in it is too. Every `ducktape run` flag has a key, named like
 the flag with `_` for `-`. A flag overrides the file, and the file overrides
-the built-in default. `listen` and `halo` have no default: setup, a join, `start` and
-`service install` keep one of each in the file where neither it nor a flag names one,
-and a plain `run` on a workspace that founded or joined refuses to start without them. A key this
+the built-in default. `listen` and `halo` have no default: a plain `run` on a workspace that
+founded or joined refuses to start without them.
+
+An address you name, by a flag or in the file, is the only one its socket may have, since
+something of yours may point there, such as a proxy or a firewall's rule. Where another program
+has that port the node does not start, and the service that keeps it starts it again every ten
+seconds until it has it.
+
+Where neither a flag nor the file names `listen`, `http` or `halo`, then setup, a join, `start`
+and `service install` pick a free one, keep it in the file and list it in `picked`. Which ports
+are free is the system's to say at each start, so where another program has a picked port the
+node serves that run on a free one of the same host, logs `socket_missed` with both addresses
+and leaves the file: its next start asks for the usual one again. Write another address over a
+picked one, or take it out of `picked`, and it is one you named. A file from before nodes kept
+`picked` lists none, so each address in it holds as one you named: take out the line of one you
+never chose, and the next `start` or `service install` picks it anew.
+
+A node waits for a picked port too where somebody was told of it. One is a port the network sends
+other nodes to, because the node's member row names an address or a halo address: they would meet
+the other program there, so the node ends naming both. The other is the `http` of a node its
+service manager keeps, which `service install` printed.
+
+The halo the node runs has a file of its own, `<workspace>/halo/node.toml`. It takes a free port
+for one another program has, whoever named it, because nothing starts that halo again while the
+node runs.
+
+A key this
 build does not have is left unread, and the log names it as the node starts
 (`setting_unread`): the file a workspace is started as may be older than the core
 it becomes, or newer than its `node.toml`. A misspelled key shows only there, so

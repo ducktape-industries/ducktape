@@ -7,7 +7,7 @@ use std::path::Path;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use node_client::Client;
-use node_home::{HaloNode, Hold, LightSettings, Workspace};
+use node_home::{HaloNode, Hold, LightSettings, Place, Workspace};
 use node_seal::reach::Pass;
 
 use crate::reach::{self, Meeting, Source, Vouch};
@@ -110,11 +110,7 @@ impl LocalMember<'_> {
         .await
     }
 
-    pub fn alongside(
-        &self,
-        joined: HaloNode,
-        mut udp: SocketAddr,
-    ) -> Result<(Service, SocketAddr)> {
+    pub fn alongside(&self, joined: HaloNode, udp: Place) -> Result<(Service, Place)> {
         let mut service = Service::try_from(joined)?;
         if service.joined.chain_id != self.network {
             return Ok((service, udp));
@@ -123,12 +119,11 @@ impl LocalMember<'_> {
             key: self.key.clone(),
             address: crate::local_socket(self.bound).to_string(),
         };
-        if udp.ip().is_unspecified() {
-            udp.set_ip(match self.bound {
-                SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-                SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-            });
-        }
+        let udp = match (udp.at().ip().is_unspecified(), self.bound) {
+            (true, SocketAddr::V4(_)) => udp.on(Ipv4Addr::UNSPECIFIED.into()),
+            (true, SocketAddr::V6(_)) => udp.on(Ipv6Addr::UNSPECIFIED.into()),
+            (false, _) => udp,
+        };
         service.local = Some(local);
         Ok((service, udp))
     }

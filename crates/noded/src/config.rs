@@ -10,7 +10,7 @@ use crate::{Error, Result, Workspace};
 
 pub use node_home::{
     ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings,
-    LoadSettings, Settings, permits,
+    LoadSettings, Place, Settings, permits,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +37,7 @@ impl Resolve for Settings {
         Ok(NodeConfig {
             listen: Listen {
                 p2p,
-                http: self.http.unwrap_or(DEFAULT_HTTP),
+                http: self.http.unwrap_or(Place::Usual(DEFAULT_HTTP)),
                 tls: self.tls,
                 halo,
                 live: self.live,

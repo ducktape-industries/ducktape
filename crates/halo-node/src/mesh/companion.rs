@@ -1,6 +1,7 @@
 use super::*;
 use crate::{HaloNode, LocalMember};
 use commonware_cryptography::Signer as _;
+use node_home::Place;
 
 fn saved() -> HaloNode {
     HaloNode {
@@ -30,7 +31,7 @@ fn the_current_listener_wins_over_book_hints_and_survives_chain_refresh() {
         network: "local",
         bound: "192.0.2.1:50104".parse().unwrap(),
     };
-    let udp = "0.0.0.0:9100".parse().unwrap();
+    let udp = Place::Usual("0.0.0.0:9100".parse().unwrap());
     let (service, _) = member.alongside(saved(), udp).unwrap();
     let local = service.local.as_ref();
     let now = "192.0.2.1:50104";
@@ -66,7 +67,7 @@ fn a_companion_dials_the_bound_family_and_only_its_own_network() {
         network: "local",
         bound,
     };
-    let udp = "0.0.0.0:9100".parse().unwrap();
+    let udp = Place::Usual("0.0.0.0:9100".parse().unwrap());
     for (bound, peer, bind) in [
         ("0.0.0.0:50101", "127.0.0.1:50101", "0.0.0.0:9100"),
         ("127.0.0.1:50102", "127.0.0.1:50102", "0.0.0.0:9100"),
@@ -75,7 +76,7 @@ fn a_companion_dials_the_bound_family_and_only_its_own_network() {
     ] {
         let member = member(bound.parse().unwrap());
         let (running, address) = member.alongside(saved(), udp).unwrap();
-        assert_eq!(address.to_string(), bind);
+        assert_eq!(address, Place::Usual(bind.parse().unwrap()));
         let route = running.local.unwrap();
         assert_eq!(route.key, key);
         assert_eq!(route.address, peer);

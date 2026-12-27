@@ -7,6 +7,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use serde::{Deserialize, Deserializer};
 
 use crate::cpus::CpuList;
+use crate::sockets::Place;
 use crate::{Error, Result};
 
 pub const DEFAULT_HTTP: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
@@ -14,15 +15,18 @@ pub const DEFAULT_LOG: &str = "info";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Settings {
-    pub listen: Option<SocketAddr>,
-    pub http: Option<SocketAddr>,
+    pub listen: Option<Place>,
+    pub http: Option<Place>,
     pub tls: Option<SocketAddr>,
-    pub halo: Option<SocketAddr>,
+    pub halo: Option<Place>,
     pub own_halo: Option<bool>,
     pub router_port: Option<bool>,
     pub follow_core: Option<bool>,
     pub halo_owner: Option<u64>,
     pub live: Option<SocketAddr>,
+    /// The addresses of `listen`, `http` and `halo` that the node picked itself.
+    #[serde(default)]
+    pub picked: Vec<SocketAddr>,
     pub log: Option<String>,
     #[serde(default, deserialize_with = "cpu_list")]
     pub block_cpus: Option<CpuList>,
@@ -144,7 +148,14 @@ impl Settings {
             unread.push(path.to_string().replace("?.", ""));
         });
         let settings: Settings = read.map_err(|error| refusal(text, &error))?;
-        Ok(Settings { unread, ..settings })
+        let known = |place: Option<Place>| Some(place?.among(&settings.picked));
+        Ok(Settings {
+            listen: known(settings.listen),
+            http: known(settings.http),
+            halo: known(settings.halo),
+            unread,
+            ..settings
+        })
     }
 
     /// Whether what runs here becomes the core its network's vote names, or stays the file it was started as.
@@ -163,6 +174,7 @@ impl Settings {
             follow_core: self.follow_core.or(under.follow_core),
             halo_owner: self.halo_owner.or(under.halo_owner),
             live: self.live.or(under.live),
+            picked: [self.picked, under.picked].concat(),
             log: self.log.or(under.log),
             block_cpus: self.block_cpus.or(under.block_cpus),
             load: self.load.over(under.load),

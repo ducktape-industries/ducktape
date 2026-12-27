@@ -13,7 +13,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use halo_node::{LocalMember, Registration, Service};
 use node_client::Client;
-use node_home::{HaloNode, HaloOwner, Hold, Holder, On as _, Settings, Workspace};
+use node_home::{HaloNode, HaloOwner, Hold, Holder, On as _, Place, Settings, Workspace};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
@@ -321,15 +321,23 @@ fn ready(
     hold: Hold,
     member: &LocalMember<'_>,
 ) -> Result<Ready> {
-    let (http, udp) = node_home::settle_sockets(&home, &Settings::default())?;
-    let (service, udp) = member.alongside(halo_node, udp).map_err(halo_failed)?;
+    let (http_at, udp_at) = node_home::settle_sockets(&home, &Settings::default())?;
+    // whoever named them: nothing starts this halo again while its node runs
+    let (http_at, udp_at) = (Place::Usual(http_at.at()), Place::Usual(udp_at.at()));
+    let (service, udp_at) = member.alongside(halo_node, udp_at).map_err(halo_failed)?;
+    let http = http_at
+        .tcp()
+        .on(format!("the halo's http {}", http_at.at()))?;
+    let udp = udp_at.udp().on(format!("the halo's udp {}", udp_at.at()))?;
+    http_at.missed("http", http.local_addr()?);
+    udp_at.missed("halo", udp.local_addr()?);
     Ok(Ready {
         halo: home.identity()?.public_key().as_ref().to_vec(),
         home,
         service,
         hold,
-        http: TcpListener::bind(http).on(format!("the halo's http {http}"))?,
-        udp: UdpSocket::bind(udp).on(format!("the halo's udp {udp}"))?,
+        http,
+        udp,
     })
 }
 
@@ -670,6 +678,32 @@ mod tests {
             said.is_some_and(|said| said.contains("accepts shel, which names no grant")),
             "the halo was readied to serve with a grant that does not exist"
         );
+    }
+
+    #[test]
+    fn a_halo_whose_ports_another_program_holds_is_readied_on_free_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Workspace::at(dir.path());
+        let mut rng = commonware_utils::test_rng();
+        home.identity_or_create(&mut rng).unwrap();
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let (http_at, udp_at) = (http.local_addr().unwrap(), udp.local_addr().unwrap());
+        let usual = format!("http = \"{http_at}\"\nhalo = \"{udp_at}\"\n");
+        std::fs::write(home.settings_file(), &usual).unwrap();
+        let hold = home.hold(Holder::Run).unwrap();
+        let key = PrivateKey::from_seed(3).public_key();
+        let member = LocalMember {
+            key: &key,
+            network: "founded",
+            bound: "127.0.0.1:9100".parse().unwrap(),
+        };
+        let settings = home.settings_file();
+        let readied = ready(home, halo_node(), hold, &member).unwrap();
+        assert_ne!(readied.http.local_addr().unwrap(), http_at);
+        assert_ne!(readied.udp.local_addr().unwrap(), udp_at);
+        let kept = std::fs::read_to_string(settings).unwrap();
+        assert!(kept.starts_with(&usual), "{kept}");
     }
 
     #[tokio::test]

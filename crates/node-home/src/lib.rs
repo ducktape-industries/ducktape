@@ -31,7 +31,7 @@ pub use logout::stops_at_logout;
 pub use logs::{Logs, RING};
 pub use open_files::raise_open_file_limit;
 pub use signal::{signalled, stop_asked, was_asked};
-pub use sockets::settle_sockets;
+pub use sockets::{Place, settle_sockets};
 pub use web::{Pairing, Placement, Web};
 pub use workspace::{Descriptor, HaloNode, HaloOwner, RUNTIME, Workspace, coordinators_in};
 

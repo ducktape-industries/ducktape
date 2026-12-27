@@ -37,6 +37,10 @@ http = "127.0.0.1:8844"
 halo = "0.0.0.0:9100"
 ```
 
+These ports are yours, so the node serves on them or not at all: where another
+program has one as the node starts, the node ends, and its service starts it
+again every ten seconds until the port is free.
+
 `http` stays on the server itself: the proxy or tunnel you run there forwards
 `https://mynet.example.org` to it, WebSockets included. Until the network is
 founded, that port answers only setup requests sealed under the node's setup

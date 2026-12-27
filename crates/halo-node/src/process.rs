@@ -297,12 +297,17 @@ fn served(
     let (at, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let http = match http {
         Some(http) => http,
-        None => named("--http", at, TcpListener::bind(at))?,
+        None => named("--http", at.at(), at.tcp())?,
     };
-    let udp = named("--halo", halo, UdpSocket::bind(halo))?;
+    let udp = named("--halo", halo.at(), halo.udp())?;
     let relay = relay.map(|at| named("--relay", at, TcpListener::bind(at)));
     let relay = relay.transpose()?;
-    let address = format!("http://{}", http.local_addr().map_err(said)?);
+    let bound = (
+        http.local_addr().map_err(said)?,
+        udp.local_addr().map_err(said)?,
+    );
+    workspace.write_http(bound.0).map_err(said)?;
+    let address = format!("http://{}", bound.0);
     let settings = workspace.settings().map_err(said)?;
     let log = flags.log.clone().or(settings.log.clone());
     let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
@@ -316,6 +321,8 @@ fn served(
         let home = workspace.clone();
         let reach = runner.reach();
         let stopped = runner.started(&log, abi::hex(key.public_key().as_ref()), address)?;
+        at.missed("http", bound.0);
+        halo.missed("halo", bound.1);
         for setting in &settings.unread {
             tracing::warn!(target: "ducktape::halo", event = "setting_unread", setting, "node.toml names a setting this build does not have");
         }
@@ -367,6 +374,7 @@ pub fn coordinate(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Resul
 
 fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
     let (_, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
+    let halo = halo.at();
     let udp = named("--halo", halo, UdpSocket::bind(halo))?;
     let log = flags
         .log

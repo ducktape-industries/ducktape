@@ -8,14 +8,18 @@ fn socket(port: u16) -> SocketAddr {
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
 }
 
+fn named(port: u16) -> Place {
+    Place::Only(socket(port))
+}
+
 fn count(count: usize) -> NonZeroUsize {
     NonZeroUsize::new(count).unwrap()
 }
 
 fn required() -> Settings {
     Settings {
-        listen: Some(socket(9000)),
-        halo: Some(socket(9200)),
+        listen: Some(named(9000)),
+        halo: Some(named(9200)),
         ..Settings::default()
     }
 }
@@ -57,11 +61,12 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
 
 fn every_key() -> Settings {
     Settings {
-        listen: Some(socket(9000)),
-        http: Some(socket(8844)),
+        listen: Some(named(9000)),
+        http: Some(named(8844)),
         tls: Some(socket(9443)),
-        halo: Some(socket(9200)),
+        halo: Some(named(9200)),
         live: Some(socket(9300)),
+        picked: Vec::new(),
         log: Some("debug".into()),
         block_cpus: Some(CpuList::parse("0-5").unwrap()),
         own_halo: None,
@@ -116,7 +121,7 @@ fn a_setting_this_build_does_not_have_leaves_the_rest_read_and_is_named() {
     let text = "listen = \"127.0.0.1:9000\"\nlisten_on = 1\n[consensus]\nskip_timeout_ms = 9\n\
                 [load]\negress_lane_backlog = 9\n[machine]\nnice = 10\n";
     let read = Settings::parse(text).unwrap();
-    assert_eq!(read.listen, Some(socket(9000)));
+    assert_eq!(read.listen, Some(named(9000)));
     assert_eq!(
         read.unread,
         [
@@ -167,10 +172,10 @@ fn file_only_settings_reach_the_config() {
     assert_eq!(
         config.listen,
         Listen {
-            p2p: socket(9000),
-            http: socket(8844),
+            p2p: named(9000),
+            http: named(8844),
             tls: Some(socket(9443)),
-            halo: socket(9200),
+            halo: named(9200),
             live: Some(socket(9300)),
         }
     );
@@ -225,8 +230,8 @@ fn block_cpus_the_file_cannot_read_is_refused_at_its_line() {
 #[test]
 fn a_flag_beats_the_file_and_the_file_beats_the_default() {
     let file = Settings {
-        listen: Some(socket(9000)),
-        http: Some(socket(8844)),
+        listen: Some(named(9000)),
+        http: Some(named(8844)),
         live: Some(socket(9300)),
         log: Some("debug".into()),
         load: LoadSettings {
@@ -243,8 +248,8 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
         ..Settings::default()
     };
     let flags = Settings {
-        listen: Some(socket(9100)),
-        halo: Some(socket(9200)),
+        listen: Some(named(9100)),
+        halo: Some(named(9200)),
         load: LoadSettings {
             halo_datagrams: Some(count(64)),
             blob_backlog: Some(count(8)),
@@ -260,10 +265,10 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
     assert_eq!(
         config.listen,
         Listen {
-            p2p: socket(9100),
-            http: socket(8844),
+            p2p: named(9100),
+            http: named(8844),
             tls: None,
-            halo: socket(9200),
+            halo: named(9200),
             live: Some(socket(9300)),
         }
     );
@@ -294,7 +299,7 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
 #[test]
 fn no_flag_and_no_file_is_the_default() {
     let config = required().over(Settings::default()).resolve().unwrap();
-    assert_eq!(config.listen.http, DEFAULT_HTTP);
+    assert_eq!(config.listen.http, Place::Usual(DEFAULT_HTTP));
     assert_eq!(config.listen.tls, None);
     assert_eq!(config.log, None);
     assert_eq!(config.halo, HaloConfig::default());
@@ -328,8 +333,8 @@ fn a_required_socket_named_nowhere_is_refused_naming_the_flag_and_the_key() {
 #[test]
 fn a_required_socket_from_the_file_alone_is_enough() {
     let config = Settings::default().over(required()).resolve().unwrap();
-    assert_eq!(config.listen.p2p, socket(9000));
-    assert_eq!(config.listen.halo, socket(9200));
+    assert_eq!(config.listen.p2p, named(9000));
+    assert_eq!(config.listen.halo, named(9200));
 }
 
 #[test]
@@ -375,7 +380,7 @@ fn load_reads_the_file_under_the_flags() {
     let workspace = Workspace::at(dir.path());
     std::fs::write(workspace.settings_file(), EVERY_KEY).unwrap();
     let flags = Settings {
-        http: Some(socket(8855)),
+        http: Some(named(8855)),
         load: LoadSettings {
             blob_gatherers: Some(count(9)),
             ..LoadSettings::default()
@@ -383,9 +388,9 @@ fn load_reads_the_file_under_the_flags() {
         ..Settings::default()
     };
     let config = NodeConfig::load(&workspace, flags).unwrap();
-    assert_eq!(config.listen.p2p, socket(9000));
-    assert_eq!(config.listen.http, socket(8855));
-    assert_eq!(config.listen.halo, socket(9200));
+    assert_eq!(config.listen.p2p, named(9000));
+    assert_eq!(config.listen.http, named(8855));
+    assert_eq!(config.listen.halo, named(9200));
     assert_eq!(config.load.blob_gatherers, count(9));
     assert_eq!(config.load.blob_backlog, count(40));
     assert_eq!(config.timeouts.leader, Some(Duration::from_millis(4000)));

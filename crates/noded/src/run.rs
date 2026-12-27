@@ -57,7 +57,7 @@ use crate::transport;
 use crate::turns::{Keys, Turns};
 use crate::view::{Current, Facts, View, Views};
 use crate::writer::{self, Command, Inbox, Writer};
-use crate::{Client, Context, Daemon, Endpoint, Error, Logs, Result};
+use crate::{Client, Context, Daemon, Endpoint, Error, Logs, Place, Result, Scheme};
 use crate::{Descriptor, DescriptorChain as _, Founding, Workspace};
 use bringing::{Bringing, Hearing, Raced};
 
@@ -71,10 +71,10 @@ type Seating<E> =
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Listen {
-    pub p2p: SocketAddr,
-    pub http: SocketAddr,
+    pub p2p: Place,
+    pub http: Place,
     pub tls: Option<SocketAddr>,
-    pub halo: SocketAddr,
+    pub halo: Place,
     /// The UDP socket desktop clients reach the live relay on over QUIC; without it they take
     /// the websocket alone.
     pub live: Option<SocketAddr>,
@@ -88,27 +88,69 @@ pub struct Listeners {
     pub tls: Option<std::net::TcpListener>,
     pub halo: std::net::UdpSocket,
     pub live: Option<std::net::UdpSocket>,
+    pub missed: Missed,
+}
+
+/// The usual address of each socket other nodes may be sent to, where another program had its port
+/// as this run bound it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Missed {
+    pub p2p: Option<SocketAddr>,
+    pub http: Option<SocketAddr>,
+    pub halo: Option<SocketAddr>,
+}
+
+impl Missed {
+    /// Refuses a run where the network sends other nodes to a port this one does not have: they
+    /// would meet the other program there, so the node waits for its own.
+    fn nobody_is_sent_there(&self, member: &abi::kernel::validators::Member) -> Result<()> {
+        let address = member.address.as_deref().and_then(|told| {
+            let usual = match told.parse::<Endpoint>().ok()?.scheme {
+                Scheme::Tcp => self.p2p?,
+                Scheme::Ws | Scheme::Wss => self.http?,
+                Scheme::Tls => return None,
+            };
+            Some((told, usual))
+        });
+        let halo = self.halo.filter(|_| !member.halo.is_empty());
+        let halo = halo.map(|usual| (member.halo.as_str(), usual));
+        let Some((told, usual)) = address.or(halo) else {
+            return Ok(());
+        };
+        Err(Error::Address(format!(
+            "{usual}: another program has this port, and the network sends other nodes to {told} to reach this one"
+        )))
+    }
 }
 
 impl Listen {
-    /// Binds every socket, so one in use refuses the start before the node does any work.
+    /// Binds every socket, so one that can't be had refuses the start before the node does any work.
     pub fn bind(&self) -> Result<Listeners> {
         self.bind_over(None)
     }
 
     pub fn bind_over(&self, http: Option<std::net::TcpListener>) -> Result<Listeners> {
-        let tcp = |flag, at| named(flag, at, std::net::TcpListener::bind(at));
-        let udp = |flag, at| named(flag, at, std::net::UdpSocket::bind(at));
+        let tcp = |flag, place: Place| named(flag, place.at(), place.tcp());
+        let udp = |flag, place: Place| named(flag, place.at(), place.udp());
         let http = match http {
             Some(http) => http,
             None => tcp("--http", self.http)?,
         };
+        let p2p = tcp("--listen", self.p2p)?;
+        let halo = udp("--halo", self.halo)?;
+        let missed = Missed {
+            p2p: self.p2p.missed("listen", p2p.local_addr()?),
+            http: self.http.missed("http", http.local_addr()?),
+            halo: self.halo.missed("halo", halo.local_addr()?),
+        };
+        let (tls, live) = (self.tls.map(Place::Only), self.live.map(Place::Only));
         Ok(Listeners {
-            p2p: tcp("--listen", self.p2p)?,
+            p2p,
             http,
-            tls: self.tls.map(|at| tcp("--tls", at)).transpose()?,
-            halo: udp("--halo", self.halo)?,
-            live: self.live.map(|at| udp("--live", at)).transpose()?,
+            tls: tls.map(|at| tcp("--tls", at)).transpose()?,
+            halo,
+            live: live.map(|at| udp("--live", at)).transpose()?,
+            missed,
         })
     }
 }
@@ -842,7 +884,7 @@ async fn start<E: Context>(
         seats,
         lanes,
         first_halo,
-    } = halo_standing(&this, udp).await?;
+    } = halo_standing(&this, udp, listeners.missed).await?;
     let views = Arc::new(Views::new(current.clone(), context.child("views")));
     let keys = Arc::new(Keys::new(views.clone()));
     let at_once = asks_at_once(&load, &this.rpc_cpus);
@@ -1523,8 +1565,13 @@ struct Standing {
     first_halo: Option<String>,
 }
 
-async fn halo_standing<E: Context>(this: &ThisNode<E>, udp: SocketAddr) -> Result<Standing> {
+async fn halo_standing<E: Context>(
+    this: &ThisNode<E>,
+    udp: SocketAddr,
+    missed: Missed,
+) -> Result<Standing> {
     let mut first_halo = None;
+    let mut waits_for_its_own = Ok(());
     let seats = match this.solo {
         true => Vec::new(),
         false => {
@@ -1532,12 +1579,17 @@ async fn halo_standing<E: Context>(this: &ThisNode<E>, udp: SocketAddr) -> Resul
             let key: &[u8] = own.as_ref();
             halo_seats(&this.node, &this.network, |member| {
                 if member.key == key {
-                    first_halo = first_registration(member, udp);
+                    waits_for_its_own = missed.nobody_is_sent_there(member);
+                    first_halo = match missed.halo {
+                        Some(_) => None,
+                        None => first_registration(member, udp),
+                    };
                 }
             })
             .await?
         }
     };
+    waits_for_its_own?;
     let lanes = halo_lanes(&this.node).await?;
     Ok(Standing {
         seats,
@@ -3891,8 +3943,10 @@ mod tests {
     use commonware_runtime::{Runner as _, Storage as _, Supervisor as _, tokio as runtime};
     use futures::channel::mpsc;
 
+    use node_home::Place;
+
     fn listen(live: Option<std::net::SocketAddr>) -> super::Listen {
-        let any = "127.0.0.1:0".parse().unwrap();
+        let any = Place::Only("127.0.0.1:0".parse().unwrap());
         super::Listen {
             p2p: any,
             http: any,
@@ -3958,15 +4012,16 @@ mod tests {
     }
 
     #[test]
-    fn a_node_whose_socket_is_taken_names_it_and_does_not_start() {
+    fn a_node_whose_socket_a_flag_names_is_taken_names_it_and_does_not_start() {
         use super::Listen;
 
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let (by_tcp, by_udp) = (tcp.local_addr().unwrap(), udp.local_addr().unwrap());
         let free = listen(None);
-        let (p2p, http, tls) = (by_tcp, by_tcp, Some(by_tcp));
-        let (halo, live) = (by_udp, Some(by_udp));
+        let (p2p, http) = (Place::Only(by_tcp), Place::Only(by_tcp));
+        let halo = Place::Only(by_udp);
+        let (tls, live) = (Some(by_tcp), Some(by_udp));
         let taken = [
             ("--listen", by_tcp, Listen { p2p, ..free }),
             ("--http", by_tcp, Listen { http, ..free }),
@@ -3979,6 +4034,73 @@ mod tests {
                 panic!("a taken {flag} socket refuses the start");
             };
             assert!(said.starts_with(&format!("{flag} {at}: ")), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_node_whose_usual_ports_are_taken_starts_and_knows_which_it_missed() {
+        use super::{Listen, Missed};
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (by_tcp, by_udp) = (tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+        let usual = Listen {
+            p2p: Place::Usual(by_tcp),
+            halo: Place::Usual(by_udp),
+            ..listen(None)
+        };
+        let bound = usual.bind().unwrap();
+        assert_ne!(bound.p2p.local_addr().unwrap(), by_tcp);
+        assert_ne!(bound.halo.local_addr().unwrap(), by_udp);
+        let missed = Missed {
+            p2p: Some(by_tcp),
+            http: None,
+            halo: Some(by_udp),
+        };
+        assert_eq!(bound.missed, missed);
+        assert_eq!(listen(None).bind().unwrap().missed, Missed::default());
+    }
+
+    #[test]
+    fn a_node_waits_for_a_port_the_network_sends_other_nodes_to() {
+        use super::Missed;
+
+        let usual = Some("0.0.0.0:9000".parse().unwrap());
+        let sent = |missed: Missed, address: Option<&str>, halo: &str| {
+            let member = abi::kernel::validators::Member {
+                key: vec![1; 32],
+                address: address.map(str::to_owned),
+                halo: halo.to_owned(),
+            };
+            missed.nobody_is_sent_there(&member).err()
+        };
+        let none = Missed::default();
+        let (p2p, http, halo) = (
+            Missed { p2p: usual, ..none },
+            Missed {
+                http: usual,
+                ..none
+            },
+            Missed {
+                halo: usual,
+                ..none
+            },
+        );
+        let (tcp, wss) = (Some("tcp://a.example:9000"), Some("wss://a.example"));
+        for missed in [p2p, http, halo] {
+            assert!(sent(missed, None, "").is_none(), "{missed:?}");
+        }
+        assert!(sent(http, tcp, "a.example:9100").is_none());
+        assert!(sent(p2p, wss, "a.example:9100").is_none());
+        assert!(sent(halo, tcp, "").is_none());
+        for (missed, address, told) in [
+            (p2p, tcp, "tcp://a.example:9000"),
+            (http, wss, "wss://a.example"),
+            (halo, wss, "a.example:9100"),
+        ] {
+            let said = sent(missed, address, "a.example:9100").unwrap().to_string();
+            assert!(said.starts_with("0.0.0.0:9000: "), "{said}");
+            assert!(said.contains(told), "{said}");
         }
     }
 

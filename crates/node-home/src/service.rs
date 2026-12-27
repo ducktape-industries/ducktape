@@ -46,6 +46,12 @@ impl From<String> for Refused {
 
 pub use manager::{install, name, node_workspaces, standing, stop, uninstall};
 
+/// The address the service manager keeps for the process in `workspace`, which install told whoever
+/// asked: that process serves there or not at all, handed the socket or not.
+pub fn kept_http(workspace: &crate::Workspace) -> Option<SocketAddr> {
+    manager::kept_http(&service_id(&workspace_dir(workspace.dir()).ok()?))
+}
+
 pub fn status(id: &str) -> Result<String, String> {
     let name = manager::name(id);
     let standing = match manager::standing(id)? {
@@ -341,6 +347,16 @@ fn launchd_arguments(plist: &str) -> Option<Vec<String>> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn launchd_address(plist: &str) -> Option<SocketAddr> {
+    let value = |key: &str| {
+        let (_, after) = plist.split_once(&format!("<key>{key}</key><string>"))?;
+        after.split_once("</string>").map(|(value, _)| value)
+    };
+    let (host, port) = (value("SockNodeName")?, value("SockServiceName")?);
+    Some(SocketAddr::new(host.parse().ok()?, port.parse().ok()?))
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn xml_escaped(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -403,6 +419,12 @@ fn systemd_socket(http: SocketAddr) -> String {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
+fn systemd_address(socket: &str) -> Option<SocketAddr> {
+    let named = |line: &str| line.strip_prefix("ListenStream=")?.parse().ok();
+    socket.lines().find_map(named)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
 fn systemd_service(unit: &Unit) -> String {
     let quoted: Vec<String> = unit
         .arguments
@@ -414,7 +436,7 @@ fn systemd_service(unit: &Unit) -> String {
     let log = unit.log.display();
     let socket = systemd_socket_name(&unit.id);
     format!(
-        "[Unit]\nDescription=the ducktape node\nRequires={socket}\nAfter={socket}\nStartLimitIntervalSec=0\n\n\
+        "[Unit]\nDescription=the ducktape node\nWants={socket}\nAfter={socket}\nStartLimitIntervalSec=0\n\n\
          [Service]\nExecStart={command}\nExecStopPost={program} {UNSPLIT}\nRestart=on-failure\nRestartSec=10\nDelegate=yes\nDelegateSubgroup=halo\nKillMode=process\n\
          StandardOutput=append:{log}\nStandardError=append:{log}\n\n\
          [Install]\nWantedBy=default.target\n"
@@ -472,7 +494,7 @@ fn systemd_standing(shown: &str) -> Standing {
 
 #[cfg(target_os = "macos")]
 mod manager {
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
     use std::path::PathBuf;
 
     use super::{
@@ -495,6 +517,11 @@ mod manager {
 
     pub fn node_workspaces() -> Result<Vec<PathBuf>, String> {
         super::node_workspaces_in(&folder()?, LAUNCHD_FILES, launchd_arguments)
+    }
+
+    pub fn kept_http(id: &str) -> Option<SocketAddr> {
+        let defined = std::fs::read_to_string(plist(id).ok()?);
+        super::launchd_address(&defined.ok()?)
     }
 
     fn domain() -> String {
@@ -682,7 +709,7 @@ mod manager {
 
 #[cfg(not(target_os = "macos"))]
 mod manager {
-    use std::net::TcpListener;
+    use std::net::{SocketAddr, TcpListener};
     use std::path::PathBuf;
 
     use super::{
@@ -705,6 +732,11 @@ mod manager {
 
     pub fn node_workspaces() -> Result<Vec<PathBuf>, String> {
         super::node_workspaces_in(&folder()?, SYSTEMD_FILES, systemd_arguments)
+    }
+
+    pub fn kept_http(id: &str) -> Option<SocketAddr> {
+        let defined = std::fs::read_to_string(folder().ok()?.join(socket(id)));
+        super::systemd_address(&defined.ok()?)
     }
 
     fn systemctl(arguments: &[&str]) -> Result<String, String> {
@@ -761,7 +793,8 @@ mod manager {
             written.map_err(|error| format!("{}: {error}", self.folder.display()))?;
             (self.ask)(&["daemon-reload"])?;
             (self.ask)(&["stop", &service, &socket])?;
-            (self.ask)(&["enable", "--now", &socket, &service])?;
+            (self.ask)(&["enable", "--now", &socket])?;
+            (self.ask)(&["enable", "--now", &service])?;
             Ok(())
         }
 
@@ -983,9 +1016,10 @@ mod tests {
                        \"/Users/a b/.ducktape\" \"run\"\n";
         assert!(service.contains(command), "{service}");
         assert!(
-            service.contains("Requires=ducktape-1a2b3c4d.socket"),
+            service.contains("\nWants=ducktape-1a2b3c4d.socket\n"),
             "{service}"
         );
+        assert!(!service.contains("Requires="), "{service}");
         assert!(service.contains("StandardOutput=append:/Users/a b/.ducktape/service.log"));
         assert!(
             service.contains("\nRestart=on-failure\nRestartSec=10\n"),
@@ -997,6 +1031,18 @@ mod tests {
         assert!(service.contains("\nKillMode=process\n"), "{service}");
         let undone = "\nExecStopPost=\"/Users/a b/.local/bin/ducktape\" unsplit\n";
         assert!(service.contains(undone), "{service}");
+    }
+
+    #[test]
+    fn the_address_a_manager_keeps_reads_back_from_its_definition() {
+        for http in ["127.0.0.1:41169", "[::1]:8545"] {
+            let http: SocketAddr = http.parse().unwrap();
+            let unit = Unit { http, ..unit() };
+            assert_eq!(launchd_address(&plist(&unit)), Some(http));
+            assert_eq!(systemd_address(&systemd_socket(http)), Some(http));
+        }
+        assert_eq!(launchd_address(""), None);
+        assert_eq!(systemd_address("ListenStream=/run/other"), None);
     }
 
     #[test]

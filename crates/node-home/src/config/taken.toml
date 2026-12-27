@@ -6,6 +6,7 @@ http = "127.0.0.1:8844"  # --http
 tls = "127.0.0.1:9443"  # --tls
 halo = "0.0.0.0:9100"  # --halo
 live = "0.0.0.0:9200"  # --live
+picked = ["127.0.0.1:9000", "0.0.0.0:9100"]
 log = "info"  # --log
 block_cpus = "0-5"  # --block-cpus
 own_halo = true

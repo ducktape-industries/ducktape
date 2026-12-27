@@ -44,7 +44,7 @@ use noded::signalled;
 use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted};
 use noded::{
     ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, Joining,
-    LoadConfig, LoadSettings, Logs, NodeConfig, Pass, Settings, Source, Upload, Workspace,
+    LoadConfig, LoadSettings, Logs, NodeConfig, Pass, Place, Settings, Source, Upload, Workspace,
     runtime_config,
 };
 use runtime::heap::Heap;
@@ -799,10 +799,11 @@ struct RunArgs {
 impl RunArgs {
     fn settings(self) -> Settings {
         Settings {
-            listen: self.listen,
-            http: self.http,
+            listen: self.listen.map(Place::Only),
+            http: self.http.map(Place::Only),
             tls: self.tls,
-            halo: self.halo,
+            halo: self.halo.map(Place::Only),
+            picked: Vec::new(),
             own_halo: None,
             router_port: None,
             follow_core: None,
@@ -1450,7 +1451,8 @@ fn run(
     let join = std::mem::take(&mut args.join);
     let programs = args.programs.take();
     let page = own_page(args.web.take())?;
-    let flags = args.settings();
+    let mut flags = args.settings();
+    flags.http = flags.http.or(kept_http(workspace).map(Place::Only));
     let joining = join.source.clone().filter(|_| !workspace.joined());
     if let Some(source) = joining {
         let stopped = joined_first(workspace, source, join, &flags)?;
@@ -2475,7 +2477,7 @@ fn joined_first(
     noded::settle_sockets(workspace, flags).sentence()?;
     let settings = workspace.settings().sentence()?;
     let bound = flags.halo.or(settings.halo);
-    let halo = join.halo_address.or_else(|| bound.and_then(halo_bound));
+    let halo = join.halo_address.or_else(|| halo_bound(bound?.at()));
     let log = flags.log.clone().or(settings.log);
     Runner::new(runtime_config(workspace)).start(|context| async move {
         Logs::install(log.as_deref())?;
@@ -2511,6 +2513,16 @@ fn handed_sockets() -> Result<node_home::service::Handed, String> {
     node_home::service::handed()
 }
 
+#[cfg(unix)]
+fn kept_http(workspace: &Workspace) -> Option<SocketAddr> {
+    node_home::service::kept_http(workspace)
+}
+
+#[cfg(not(unix))]
+fn kept_http(_: &Workspace) -> Option<SocketAddr> {
+    None
+}
+
 #[cfg(not(unix))]
 fn handed_sockets() -> Result<node_home::service::Handed, String> {
     Ok(node_home::service::Handed {
@@ -2535,7 +2547,9 @@ fn set_up_first(
     let http = match activated {
         Some(http) => http,
         None => {
-            std::net::TcpListener::bind(http).map_err(|error| format!("--http {http}: {error}"))?
+            let named = http.at();
+            http.tcp()
+                .map_err(|error| format!("--http {named}: {error}"))?
         }
     };
     let kept = http.try_clone().sentence()?;
@@ -2557,7 +2571,7 @@ fn set_up_first(
             Steady::new(context),
             workspace,
             http,
-            halo,
+            halo.at(),
             &programs,
             code,
             web,
@@ -3034,7 +3048,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ArtifactSettings, Cli, ConsensusSettings, CpuList, Ink, LoadSettings, ProgramsVote,
+        ArtifactSettings, Cli, ConsensusSettings, CpuList, Ink, LoadSettings, Place, ProgramsVote,
         Settings, Verb, VoteVerb, WalletVerb, client, halo_bound, op_bytes, set_up_here,
         withdrawal,
     };
@@ -3478,7 +3492,7 @@ mod tests {
         let said = unlisted.unwrap_err();
         assert!(said.contains("no coordinator is listed"), "{said}");
         let started = super::NodeConfig::load(&workspace, Settings::default()).unwrap();
-        assert!(started.listen.p2p.ip().is_unspecified());
+        assert!(started.listen.p2p.at().ip().is_unspecified());
     }
 
     #[test]
@@ -3875,11 +3889,12 @@ mod tests {
         assert_eq!(
             settings,
             Settings {
-                listen: Some("127.0.0.1:9000".parse().unwrap()),
-                http: Some("127.0.0.1:8844".parse().unwrap()),
+                listen: Some(Place::Only("127.0.0.1:9000".parse().unwrap())),
+                http: Some(Place::Only("127.0.0.1:8844".parse().unwrap())),
                 tls: Some("127.0.0.1:9443".parse().unwrap()),
-                halo: Some("0.0.0.0:9100".parse().unwrap()),
+                halo: Some(Place::Only("0.0.0.0:9100".parse().unwrap())),
                 live: Some("0.0.0.0:9200".parse().unwrap()),
+                picked: Vec::new(),
                 log: Some("debug".into()),
                 block_cpus: Some(CpuList::parse("0-5").unwrap()),
                 own_halo: None,
