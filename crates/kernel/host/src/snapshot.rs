@@ -60,9 +60,10 @@ where
     pub(crate) hears: Option<&'a dyn Hears>,
 }
 
-/// What a query over a source cost the node, told once as it ends: one the node could not run is not, nor
-/// one that is run again over the bodies it lacked, and what one that stands cost goes back to its caller,
-/// who alone knows whether it answered as before.
+/// What a query over a source cost the node, told once as it ends, under the name its program runs by now
+/// even where an older one was asked for: one the node could not run is not, nor one that is run again over
+/// the bodies it lacked, and what one that stands cost goes back to its caller, who alone knows whether it
+/// answered as before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cost {
     pub work: Work,
@@ -571,12 +572,13 @@ where
             return Err(Error::BlobUnavailable(code));
         }
         let began = Instant::now();
-        let work = Work::query(program, &request);
+        let height = self.height_of(layer)?;
+        let work = Work::query(self.loaded.current(program, height), &request);
         let recorder = Recorder::default();
         let world = World {
             recorder: Some(&recorder),
             runs: Runs::Query,
-            ..self.world(self.height_of(layer)?, time)
+            ..self.world(height, time)
         };
         let unstaged = Stage::default();
         let budget = self.loaded.standing_budget();
@@ -749,7 +751,7 @@ where
                 (work, answering.await?)
             }
             Ok(Reached::Program(program)) => {
-                let work = Work::query(&program, &request);
+                let work = Work::query(self.loaded.current(&program, height), &request);
                 let layers = self.layers(layer);
                 let answering = unit::query(
                     world,

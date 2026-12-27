@@ -3,6 +3,7 @@
 //! height, and a later admission under a live place gets a place of its own. Whoever reads a
 //! renamed program's rows, the kernel's own blob claims included, finds them where they stayed.
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use abi::kernel::{identity, validators};
 use abi::role;
@@ -16,8 +17,8 @@ use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
 use host::{
-    Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, NETWORK, OUT_OF_FUEL, Places,
-    Submission, Tip,
+    Applied, Block, BlockId, Cost, Founding, Genesis, Hears, Host, Layer, Limits, NETWORK,
+    OUT_OF_FUEL, Places, Submission, Tip,
 };
 
 const SIGNER: &[u8] = b"signer";
@@ -715,5 +716,42 @@ fn a_frame_and_a_query_to_the_old_id_reach_the_renamed_program() {
             value(&ask(&host, "probe", vec![get(b"k2")]).await.unwrap()),
             Some(b"w".to_vec())
         );
+    });
+}
+
+#[derive(Default)]
+struct Told(Mutex<Vec<Cost>>);
+
+impl Hears for Told {
+    fn cost(&self, cost: Cost) {
+        self.0.lock().unwrap().push(cost);
+    }
+}
+
+#[test]
+fn a_query_asked_under_the_old_id_is_counted_under_the_new_one() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut host = found(context.child("found"), dir.path()).await;
+        host.apply(block(1, vec![rename()])).await.unwrap();
+        host.apply(block(2, Vec::new())).await.unwrap();
+
+        let told = Told::default();
+        let source = host.source().heard_by(&told);
+        let request = abi::encode(&vec![get(b"k2")]);
+        let origin = || Origin::External(SIGNER.to_vec());
+        for asked in ["probe", RENAMED] {
+            let once = source.queried(Layer::Confirmed, TIME, origin(), asked, request.clone());
+            once.await.unwrap().answer.unwrap();
+            let standing = source.watch(Layer::Confirmed, TIME, origin(), asked, request.clone());
+            let (_, watched, _) = standing.await.unwrap();
+            assert_eq!(watched.work.program, RENAMED, "standing, asked as {asked}");
+        }
+        let heard = told.0.into_inner().unwrap();
+        let named: Vec<&str> = heard
+            .iter()
+            .map(|cost| cost.work.program.as_str())
+            .collect();
+        assert_eq!(named, [RENAMED, RENAMED]);
     });
 }
