@@ -174,7 +174,7 @@ fn file_only_settings_reach_the_config() {
             live: Some(socket(9300)),
         }
     );
-    assert_eq!(config.log, "debug");
+    assert_eq!(config.log.as_deref(), Some("debug"));
     assert_eq!(
         config.halo,
         HaloConfig {
@@ -267,7 +267,7 @@ fn a_flag_beats_the_file_and_the_file_beats_the_default() {
             live: Some(socket(9300)),
         }
     );
-    assert_eq!(config.log, "debug");
+    assert_eq!(config.log.as_deref(), Some("debug"));
     assert_eq!(
         config.halo,
         HaloConfig {
@@ -296,7 +296,7 @@ fn no_flag_and_no_file_is_the_default() {
     let config = required().over(Settings::default()).resolve().unwrap();
     assert_eq!(config.listen.http, DEFAULT_HTTP);
     assert_eq!(config.listen.tls, None);
-    assert_eq!(config.log, DEFAULT_LOG);
+    assert_eq!(config.log, None);
     assert_eq!(config.halo, HaloConfig::default());
     assert_eq!(config.load, LoadConfig::default());
     assert_eq!(config.timeouts, Timeouts::default());

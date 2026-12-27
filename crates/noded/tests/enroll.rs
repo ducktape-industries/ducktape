@@ -1,5 +1,6 @@
 //! What a computer is told whose enrollment a network refuses: one whose valset takes in no member
-//! without a halo address, and one that takes it but keeps its door closed.
+//! without a halo address, and one that takes it but keeps its door closed; and what a join tells
+//! before it waits for its seat.
 
 use abi::carrier::{self, valset};
 use abi::chain::Tip;
@@ -13,7 +14,7 @@ use axum::routing::{get, post};
 use commonware_runtime::{Runner as _, tokio as runtime};
 use node::{Frame, Steady};
 use noded::wire::{Head, Located, Status, Submit, Submitted, Tx, TxFind, TxFound, route};
-use noded::{Error, Source, Workspace};
+use noded::{Error, Joining, Source, Workspace};
 use tokio::sync::watch;
 
 type Answer = fn(&str) -> Refusal;
@@ -112,6 +113,26 @@ async fn serving(answer: Answer) -> String {
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     base
+}
+
+#[test]
+fn a_join_names_the_network_and_how_long_its_seat_may_take_before_it_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path());
+    let config = runtime::Config::new().with_storage_directory(dir.path().join("runtime"));
+    let told = std::sync::Mutex::new(Vec::new());
+    runtime::Runner::new(config).start(|context| async {
+        let source = Source::read(&serving(a_closed_door).await).unwrap();
+        let context = Steady::new(context);
+        let hear = |stage| told.lock().unwrap().push(stage);
+        let joining = noded::join(context, &workspace, source, None, None, None, hear);
+        joining.await.expect_err("the network refuses it");
+    });
+    let seating = Joining::Seating {
+        network: "enroll-test".to_owned(),
+        within: std::time::Duration::from_millis(1),
+    };
+    assert_eq!(told.into_inner().unwrap(), [seating]);
 }
 
 fn refusal_of_a_computer_without_an_address(answer: Answer) -> Error {

@@ -240,6 +240,22 @@ pub mod identity {
         }
     }
 
+    pub const INVITE_NAMESPACE: &[u8] = b"ducktape:identity:invite";
+
+    /// What an account invite's secret signs for the key that comes in by it.
+    #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+    pub struct InviteUse {
+        pub network: Vec<u8>,
+        pub scheme: Scheme,
+        pub key: Vec<u8>,
+    }
+
+    impl InviteUse {
+        pub fn preimage(&self) -> Vec<u8> {
+            crate::encode(self)
+        }
+    }
+
     #[derive(
         Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
     )]

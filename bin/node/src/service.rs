@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use clap::Subcommand;
-use node_home::service::{self, LOG, Unit};
+use node_home::service::{self, LOG, Refused, Unit};
 use noded::{Settings, Workspace};
 
 #[derive(Subcommand)]
@@ -46,7 +46,7 @@ fn install(workspace: &Workspace, dir: &Path, id: String) -> Result<(), String> 
     let setup_code = setup_code.map(|code| code.to_string());
     let unit = unit_of(workspace, dir, http, id)?;
     service::keep_private(&unit.log)?;
-    service::install(&unit)?;
+    service::install(&unit).map_err(not_installed)?;
     let address = format!("http://{http}");
     let installed = serde_json::json!({
         "address": address,
@@ -56,6 +56,16 @@ fn install(workspace: &Workspace, dir: &Path, id: String) -> Result<(), String> 
     });
     println!("{installed}");
     Ok(())
+}
+
+fn not_installed(refused: Refused) -> String {
+    match refused {
+        Refused::NoManager(why) => format!(
+            "no service was installed. {why}. `ducktape start` keeps this node running without one, until this computer \
+             restarts"
+        ),
+        Refused::Failed(said) => said,
+    }
 }
 
 fn unit_of(

@@ -5,12 +5,15 @@ use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 
-use tracing::Subscriber;
 use tracing::field::{Field, Visit};
+use tracing::{Level, Subscriber};
+use tracing_subscriber::fmt::writer::MakeWriterExt as _;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::{EnvFilter, Registry, reload};
+
+use crate::DEFAULT_LOG;
 
 pub const RING: usize = 4096;
 
@@ -35,13 +38,14 @@ struct Line {
 }
 
 impl Logs {
-    pub fn install(directives: &str) -> Result<Logs, String> {
-        let logs = LOGS.get_or_init(|| Logs::installed(directives)).clone()?;
-        logs.retune(directives)?;
+    pub fn install(named: Option<&str>) -> Result<Logs, String> {
+        let logs = LOGS.get_or_init(|| Logs::installed(named)).clone()?;
+        logs.retune(named.unwrap_or(DEFAULT_LOG))?;
         Ok(logs)
     }
 
-    fn installed(directives: &str) -> Result<Logs, String> {
+    fn installed(named: Option<&str>) -> Result<Logs, String> {
+        let directives = named.unwrap_or(DEFAULT_LOG);
         let filter = EnvFilter::try_new(directives).map_err(|error| error.to_string())?;
         let (filter, handle) = reload::Layer::new(filter);
         let ring = Arc::new(Lines {
@@ -52,8 +56,10 @@ impl Logs {
             ring: ring.clone(),
             filter: handle,
         };
-        let mut told = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
-        if !std::io::stderr().is_terminal() {
+        let is_a_terminal = std::io::stderr().is_terminal();
+        let stderr = std::io::stderr.with_max_level(told_of(named, is_a_terminal));
+        let mut told = tracing_subscriber::fmt::layer().with_writer(stderr);
+        if !is_a_terminal {
             told.set_ansi(false);
         }
         tracing_subscriber::registry()
@@ -87,6 +93,14 @@ impl Logs {
     }
 }
 
+/// A person at a terminal who named no filter reads warnings alone there. The ring keeps every line.
+fn told_of(named: Option<&str>, is_a_terminal: bool) -> Level {
+    match (named, is_a_terminal) {
+        (None, true) => Level::WARN,
+        _ => Level::TRACE,
+    }
+}
+
 struct Ring {
     ring: Arc<Lines>,
 }
@@ -115,5 +129,17 @@ impl Visit for Fields<'_> {
             return;
         }
         let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Level, told_of};
+
+    #[test]
+    fn a_terminal_shows_warnings_alone_until_a_filter_is_named() {
+        assert_eq!(told_of(None, true), Level::WARN);
+        assert_eq!(told_of(Some("info"), true), Level::TRACE);
+        assert_eq!(told_of(None, false), Level::TRACE);
     }
 }

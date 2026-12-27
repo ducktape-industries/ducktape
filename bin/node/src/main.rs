@@ -42,8 +42,9 @@ use node_home::{End, Hold, Holder, out};
 use noded::signalled;
 use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted};
 use noded::{
-    ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, LoadConfig,
-    LoadSettings, Logs, NodeConfig, Pass, Settings, Source, Upload, Workspace, runtime_config,
+    ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, Joining,
+    LoadConfig, LoadSettings, Logs, NodeConfig, Pass, Settings, Source, Upload, Workspace,
+    runtime_config,
 };
 use runtime::heap::Heap;
 
@@ -348,6 +349,16 @@ enum Verb {
                  here, until that account is made or the invite is withdrawn"
     )]
     Access,
+    #[command(
+        about = "make the active wallet key an account of this network and print the account's \
+                 number. A network that answers its own accounts alone takes a new one by \
+                 invite: --access is the text `access` printed there, whose invite this uses up"
+    )]
+    Account {
+        name: String,
+        #[arg(long, value_name = "TEXT", value_parser = access_text)]
+        access: Option<Pass>,
+    },
     #[command(about = "take back an invite this node signed and nobody has enrolled with")]
     WithdrawInvite {
         #[arg(value_name = "HEX", value_parser = decode_invite, help = "the invite as `invite` printed it")]
@@ -1318,8 +1329,7 @@ fn execute(cli: Cli) -> Result<(), String> {
         Verb::Founded => founded(&workspace),
         Verb::Fork(ForkVerb::New { from }) => {
             let log = workspace.settings().sentence()?.log;
-            let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
-            Logs::install(&log)?;
+            Logs::install(log.as_deref())?;
             let source = Workspace::at(from);
             let forked = noded::fork(&source, &workspace).sentence()?;
             println!(
@@ -1468,7 +1478,7 @@ fn run(
     config.load.prepares = Some(own_binary().sentence()?);
     let runtime = runtime_config(workspace).with_read_write_timeout(noded::LINK_TIMEOUT);
     Runner::new(runtime).start(|context| async move {
-        let logs = Logs::install(&config.log)?;
+        let logs = Logs::install(config.log.as_deref())?;
         let mut signalled = Box::pin(signalled().sentence()?);
         let web = noded::Web::start(workspace, page.as_deref(), pairing);
         for setting in &config.unread {
@@ -1891,30 +1901,18 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let pass = Pass::read(&client.access().await.sentence()?).sentence()?;
             let pass = Pass::inviting(pass.signed);
             let invite = pass.invite_key().ok_or("a new invite holds no key")?;
-            let key = signer(workspace)?;
             let status = client.status().await.sentence()?;
-            let program = (status.roles.bound(role::IDENTITY))
-                .map_err(|refusal| refusal.sentence)?
-                .to_owned();
-            let interface = json::of_role(workspace, client, &status, role::IDENTITY).await?;
             let op = serde_json::json!({ "invite": { "key": hex::encode(invite) } });
-            let payload = interface.encode_op(&op).sentence()?;
-            let frame = Frame::sign_as(
-                CLIENT,
-                &key,
-                status.network.as_bytes(),
-                status.anchor(),
-                Some(salt()),
-                &program,
-                payload.clone(),
-            );
-            let sent = json::Sent {
-                interface: &interface,
-                program: &program,
-                payload: &payload,
-            };
-            sent.land(client, &frame).await?;
+            identity_landed(workspace, client, &status, &op).await?;
             println!("{}", pass.linked());
+            Ok(())
+        }
+        Verb::Account { name, access } => {
+            let status = client.status().await.sentence()?;
+            let key = signer(workspace)?;
+            let op = json::account(&key, &status.network, &name, access.as_ref())?;
+            let landed = identity_landed(workspace, client, &status, &op).await?;
+            println!("{}", landed["returned"]);
             Ok(())
         }
         Verb::WithdrawInvite { invite } => {
@@ -2241,6 +2239,32 @@ async fn seated_validator(client: &Client, identity: &dyn Signer) -> Result<(), 
     }
 }
 
+async fn identity_landed(
+    workspace: &Workspace,
+    client: &Client,
+    status: &Status,
+    op: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let program = (status.roles.bound(role::IDENTITY)).map_err(|refusal| refusal.sentence)?;
+    let interface = json::of_role(workspace, client, status, role::IDENTITY).await?;
+    let payload = interface.encode_op(op).sentence()?;
+    let frame = Frame::sign_as(
+        CLIENT,
+        &signer(workspace)?,
+        status.network.as_bytes(),
+        status.anchor(),
+        Some(salt()),
+        program,
+        payload.clone(),
+    );
+    let sent = json::Sent {
+        interface: &interface,
+        program,
+        payload: &payload,
+    };
+    sent.land(client, &frame).await
+}
+
 async fn membership(
     workspace: &Workspace,
     client: &Client,
@@ -2445,10 +2469,11 @@ fn joined_first(
     let bound = flags.halo.or(settings.halo);
     let halo = join.halo_address.or_else(|| bound.and_then(halo_bound));
     let log = flags.log.clone().or(settings.log);
-    let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
     Runner::new(runtime_config(workspace)).start(|context| async move {
-        Logs::install(&log)?;
+        Logs::install(log.as_deref())?;
         let mut signalled = Box::pin(signalled().sentence()?);
+        let ink = Ink::of_stdout();
+        println!("\n  {}\n", ink.bold("ducktape · joining a network"));
         let joining = noded::join(
             Steady::new(context),
             workspace,
@@ -2456,6 +2481,7 @@ fn joined_first(
             join.address,
             halo,
             invite,
+            |stage| print!("{}", joining_here(&ink, &stage, workspace.dir())),
         );
         tokio::select! {
             joined = joining => joined.sentence().map(|()| false),
@@ -2512,9 +2538,8 @@ fn set_up_first(
     );
     let settings = workspace.settings().sentence()?;
     let log = flags.log.clone().or(settings.log);
-    let log = log.unwrap_or_else(|| noded::DEFAULT_LOG.to_string());
     let ended = Runner::new(runtime_config(workspace)).start(|context| async move {
-        Logs::install(&log)?;
+        Logs::install(log.as_deref())?;
         let mut signalled = Box::pin(signalled().sentence()?);
         let web = noded::Web::start(workspace, page, pairing);
         let code_shown = code.to_string();
@@ -2656,6 +2681,40 @@ fn set_up_here(ink: &Ink, set_up: &noded::SetUp, key: &std::path::Path) -> Strin
     )
 }
 
+fn joining_here(ink: &Ink, stage: &Joining, workspace: &Path) -> String {
+    let (network, height) = match stage {
+        Joining::Seating { network, within } => {
+            let within = match within.as_secs() {
+                seconds @ 0..120 => format!("{seconds} seconds"),
+                seconds => format!("{} minutes", seconds.div_ceil(60)),
+            };
+            return format!(
+                "  {network} gives this computer its seat as its next epoch begins, within {within}.\n"
+            );
+        }
+        Joining::Receiving => {
+            return "  This computer has its seat. Receiving the network's state.\n".to_owned();
+        }
+        Joining::Joined { network, height } => (network, height),
+    };
+    let keep = match cfg!(unix) {
+        true => format!(
+            "  {}\n    ducktape --workspace \"{}\" service install\n\n",
+            ink.bold("To keep it running by itself, stop it here with Ctrl-C, then:"),
+            workspace.display()
+        ),
+        false => String::new(),
+    };
+    format!(
+        "\n  {} {}\n    {}\n\n{keep}",
+        ink.done("✓"),
+        ink.bold(&format!(
+            "This computer has joined {network}, at block {height}."
+        )),
+        ink.dim("It follows the network for as long as this runs."),
+    )
+}
+
 fn programs_of(programs: Option<PathBuf>) -> Result<noded::Programs, String> {
     if let Some(folder) = programs {
         return Ok(noded::Programs::Folder(folder));
@@ -2671,6 +2730,10 @@ fn programs_of(programs: Option<PathBuf>) -> Result<noded::Programs, String> {
 
 fn halo_bound(bound: SocketAddr) -> Option<String> {
     registered_halo(&bound.to_string()).ok()
+}
+
+fn access_text(text: &str) -> Result<Pass, String> {
+    Pass::read(text).sentence()
 }
 
 fn decode_invite(text: &str) -> Result<Invite, String> {
@@ -3407,6 +3470,27 @@ mod tests {
         assert!(said.contains("no coordinator is listed"), "{said}");
         let started = super::NodeConfig::load(&workspace, Settings::default()).unwrap();
         assert!(started.listen.p2p.ip().is_unspecified());
+    }
+
+    #[test]
+    fn a_join_says_what_it_waits_for_and_once_joined_what_to_do_next() {
+        use super::{Ink, Joining, joining_here};
+        let plain = Ink { styled: false };
+        let said = |stage| joining_here(&plain, &stage, std::path::Path::new("/w/node"));
+        let seating = |seconds| Joining::Seating {
+            network: "home".to_owned(),
+            within: std::time::Duration::from_secs(seconds),
+        };
+        assert!(said(seating(64)).contains("home gives this computer its seat"));
+        assert!(said(seating(64)).contains("within 64 seconds."));
+        assert!(said(seating(4096)).contains("within 69 minutes."));
+        let joined = said(Joining::Joined {
+            network: "home".to_owned(),
+            height: 268,
+        });
+        assert!(joined.contains("✓ This computer has joined home, at block 268."));
+        let next = "    ducktape --workspace \"/w/node\" service install\n";
+        assert_eq!(joined.contains(next), cfg!(unix), "{joined}");
     }
 
     #[test]

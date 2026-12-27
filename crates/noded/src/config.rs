@@ -16,7 +16,7 @@ pub use node_home::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeConfig {
     pub listen: Listen,
-    pub log: String,
+    pub log: Option<String>,
     pub halo: HaloConfig,
     pub load: LoadConfig,
     pub timeouts: Timeouts,
@@ -42,7 +42,7 @@ impl Resolve for Settings {
                 halo,
                 live: self.live,
             },
-            log: self.log.unwrap_or_else(|| DEFAULT_LOG.to_string()),
+            log: self.log,
             halo: HaloConfig {
                 own: OwnHalo::of(self.own_halo, self.halo_owner),
                 router_port: self.router_port.unwrap_or(default.router_port),

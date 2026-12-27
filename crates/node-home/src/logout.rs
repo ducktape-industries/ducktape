@@ -1,11 +1,15 @@
 //! Whether what this account starts runs on once the account logs out: systemd ends a user's
 //! processes with its last session unless the user lingers, which it may turn on for itself.
 #[cfg(not(target_os = "macos"))]
+pub(crate) fn systemd_runs_here() -> bool {
+    std::path::Path::new("/run/systemd/system").is_dir()
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn stops_at_logout() -> Option<String> {
     use crate::service::ran;
 
-    let systemd_runs_here = std::path::Path::new("/run/systemd/system").is_dir();
-    if !systemd_runs_here {
+    if !systemd_runs_here() {
         return None;
     }
     let user = rustix::process::getuid().as_raw().to_string();

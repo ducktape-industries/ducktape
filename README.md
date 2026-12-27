@@ -1257,7 +1257,10 @@ also takes the door open or a validator's `ducktape invite`, given as
 node begins, the join adopts the network's state and fetches every program's
 code, and the same process runs the node like a founder. A joined workspace
 skips the join, so one command starts the node the first time and every time
-after. A source on another contract is refused before anything is sent, naming
+after. On stdout the join tells whoever ran it, a line each, that the network gives
+the seat as its next epoch begins and within how long, that the seat came and the
+state is being received, and the block it joined at with the `service install` that keeps
+the node running (`Joining`). A source on another contract is refused before anything is sent, naming
 its build (`/v1/health`) beside this binary's (`join_source`). A source that
 does not answer (no connection, a dropped answer, 429 or 5xx) is asked again a
 block time later, the enrollment as the sync (`enroll_unanswered`,
@@ -2251,7 +2254,7 @@ http = "127.0.0.1:8844"       # --http; default 127.0.0.1:0
 tls = "127.0.0.1:9443"        # --tls; default none
 halo = "0.0.0.0:9100"         # --halo; no default
 live = "0.0.0.0:9200"         # --live; default none: desktop clients take the websocket on the http port
-log = "info"                  # --log; default info
+log = "info"                  # --log; default info, and with neither a terminal shows warnings alone (`ducktape logs` prints the rest)
 block_cpus = "0-5"            # --block-cpus; default none: block and rpc threads share every CPU
 own_halo = true               # default true: the node runs its own halo from <workspace>/halo
 router_port = true            # default true: ask the home router for one UDP port to the node's door ("The door" below); false asks it nothing
@@ -3435,6 +3438,7 @@ ducktape decode identity 0a0b...        # an op's bytes, as hex, printed as the 
 ducktape changes ducktape-industries/files  # follow a program's confirmed writes
 ducktape query ducktape-industries/files '"head"'  # a signed read-only call, written and answered as JSON
 ducktape query ping --raw request.bin   # the same with borsh bytes, from a file or stdin
+ducktape account Ada --access 'duck://#…'  # the active key an account of this network, by the invite in the text `ducktape access` printed, which it uses up; prints its number. An open network takes one without --access
 ducktape wallet consent --account 18    # the active key's consent to a key joining account 18, as AddKey's JSON
 ducktape wallet consent --node-key --account 75  # identity.key's consent to joining account 75, as AddKey's JSON
 ducktape mcp                            # the Model Context Protocol on stdio for any MCP client: network_schema, network_query, network_call, files_read, files_write, signed by the active key, which must act as an agent account

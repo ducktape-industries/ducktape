@@ -81,17 +81,37 @@ pub async fn running<K: Signer>(
         let missing = unknown(program);
         format!("{missing}; whether it was renamed takes a signed query: {why}")
     })?;
-    let renames = renames(dir, client, Caller { name, key: &key }).await?;
+    let caller = Caller { name, key: &key };
+    let status = client.status().await?;
+    answered_for(client, caller, &status, program).await?;
+    let renames = renames(dir, client, caller, &status).await?;
     let successor = successor(&programs, &renames, program).copied();
     Ok(successor.ok_or_else(|| unknown(program))?)
+}
+
+/// A node lists to each reader the programs it answers them for, so one missing from the list may
+/// run: asked of it, the node says why it answers this reader nothing.
+async fn answered_for(
+    client: &Client,
+    caller: Caller<'_>,
+    status: &Status,
+    program: &str,
+) -> Result<(), Error> {
+    let layer = Layer::Preconfirmed;
+    match asked(client, caller, status, program, Vec::new(), layer).await {
+        Err(node_client::Error::Refused(refusal)) if refusal.reason == reason::UNAUTHORIZED => {
+            Err(node_client::Error::Refused(refusal).into())
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn renames(
     dir: &Path,
     client: &Client,
     caller: Caller<'_>,
+    status: &Status,
 ) -> Result<Vec<(String, String)>, Error> {
-    let status = client.status().await?;
     let programs = status
         .roles
         .bound(role::PROGRAMS)
@@ -100,15 +120,8 @@ async fn renames(
     let request = interface
         .encode_query(&json!({ "renames": status.height }))
         .map_err(|error| error.to_string())?;
-    let answer = ask(
-        client,
-        caller,
-        &status,
-        programs,
-        request,
-        Layer::Preconfirmed,
-    )
-    .await?;
+    let layer = Layer::Preconfirmed;
+    let answer = ask(client, caller, status, programs, request, layer).await?;
     let told = reply(&interface, programs, &answer)?;
     let renames = serde_json::from_value(told["renames"].clone())
         .map_err(|fault| format!("program {programs}'s renames do not read: {fault}"))?;

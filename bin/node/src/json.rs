@@ -1,6 +1,6 @@
 //! A program spoken to in JSON for the command line and `ducktape mcp`: program-client under this
-//! binary's own name and workspace, what each op's outcome says, and an AddKey consent signed over
-//! identity's own admission.
+//! binary's own name and workspace, what each op's outcome says, an AddKey consent signed over
+//! identity's own admission, and the op that makes a key an account.
 use abi::{BlobId, Outcome, Receipt, Scheme, role};
 use borsh_json::Interface;
 use borsh_json::tools::Described;
@@ -8,7 +8,7 @@ use host::Layer;
 use keyscheme::Signer;
 use node::{Frame, Preconfirm};
 use noded::wire::{Status, Submitted};
-use noded::{Client, Workspace};
+use noded::{Client, Pass, Workspace};
 use program_client::{Caller, Section, carried, keep, kept, schema_of, schemas};
 pub use program_client::{guide, reply, unknown};
 use serde_json::{Map, Value, json};
@@ -363,6 +363,36 @@ pub fn signed(signer: &dyn Signer, admission: &abi::kernel::identity::Admission)
     })
 }
 
+/// The op that makes `signer`'s key an account: by the invite in `pass`, or uninvited without one.
+pub fn account(
+    signer: &dyn Signer,
+    network: &str,
+    name: &str,
+    pass: Option<&Pass>,
+) -> Result<Value, String> {
+    let scheme = signer.scheme();
+    let Some(pass) = pass else {
+        return Ok(json!({ "create": { "name": name, "scheme": scheme } }));
+    };
+    let used = abi::kernel::identity::InviteUse {
+        network: network.as_bytes().to_vec(),
+        scheme: scheme.scheme(),
+        key: signer.public_key(),
+    };
+    let signed = pass.invite_signs(abi::kernel::identity::INVITE_NAMESPACE, &used.preimage());
+    let (Some(invite), Some(proof)) = (pass.invite_key(), signed) else {
+        return Err("this text holds no invite: `ducktape access` prints one that does".to_owned());
+    };
+    Ok(json!({
+        "create_invited": {
+            "name": name,
+            "scheme": scheme,
+            "invite": hex::encode(invite),
+            "proof": hex::encode(proof),
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use abi::{Outcome, Receipt, Scheme};
@@ -462,6 +492,43 @@ mod tests {
             json!({ "rejected": "unauthorized: not yours" })
         );
         assert_eq!(sent.predicted(None).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn an_account_comes_by_the_invite_an_access_text_holds_proven_for_the_key_that_signs() {
+        use super::{Pass, account};
+        let node = ed25519::PrivateKey::from_seed(2);
+        let access = node_seal::reach::Access {
+            node: node.public_key().as_ref().try_into().unwrap(),
+            chain: "home#1".to_owned(),
+            coordinators: Vec::new(),
+            sequence: 1,
+        };
+        let mut pass = Pass::inviting(access.sign(&node));
+        let signer = ed25519::PrivateKey::from_seed(7);
+        let op = account(&signer, "home", "Ada", Some(&pass)).unwrap();
+        let invited = &op["create_invited"];
+        assert_eq!(invited["name"], json!("Ada"));
+        assert_eq!(invited["scheme"], json!("ed25519"));
+        let bytes = |field: &str| hex::decode(invited[field].as_str().unwrap()).unwrap();
+        assert_eq!(bytes("invite"), pass.invite_key().unwrap());
+        let used = abi::kernel::identity::InviteUse {
+            network: b"home".to_vec(),
+            scheme: Scheme::Ed25519,
+            key: signer.public_key().as_ref().to_vec(),
+        };
+        assert!(keyscheme::KeyScheme::Ed25519.verify(
+            &bytes("invite"),
+            abi::kernel::identity::INVITE_NAMESPACE,
+            &used.preimage(),
+            &bytes("proof"),
+        ));
+        pass.invite = None;
+        let said = account(&signer, "home", "Ada", Some(&pass)).unwrap_err();
+        assert!(said.contains("holds no invite"), "{said}");
+        let uninvited = account(&signer, "home", "Ada", None).unwrap();
+        let create = json!({ "create": { "name": "Ada", "scheme": "ed25519" } });
+        assert_eq!(uninvited, create);
     }
 
     #[test]

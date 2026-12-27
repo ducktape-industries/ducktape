@@ -164,7 +164,7 @@ impl RunBy {
     ) -> Result<BoxFuture<'static, ()>, Ended> {
         match self {
             RunBy::Process => {
-                Logs::install(log)?;
+                Logs::install(Some(log))?;
                 let signalled = node_home::signalled().map_err(said)?;
                 println!("key {key}");
                 println!("http {http}");
@@ -376,7 +376,7 @@ fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {
-        Logs::install(&log)?;
+        Logs::install(Some(&log))?;
         let signalled = node_home::signalled().map_err(said)?;
         let key = workspace.identity_or_create(&mut context).map_err(said)?;
         let coordinator =

@@ -352,6 +352,21 @@ pub fn init<'a, E: Context>(
     Box::pin(found(context, workspace, founding, halo))
 }
 
+/// How far a join is, told as it gets there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Joining {
+    /// The node asks for its seat, which the network gives as its next epoch begins.
+    Seating {
+        network: String,
+        within: Duration,
+    },
+    Receiving,
+    Joined {
+        network: String,
+        height: u64,
+    },
+}
+
 pub fn join<'a, E: Context>(
     context: E,
     workspace: &'a Workspace,
@@ -359,8 +374,11 @@ pub fn join<'a, E: Context>(
     address: Option<Endpoint>,
     halo: Option<String>,
     invite: Option<Invite>,
+    told: impl Fn(Joining) + Send + 'a,
 ) -> Boxed<'a, Result<()>> {
-    Box::pin(adopt(context, workspace, source, address, halo, invite))
+    Box::pin(adopt(
+        context, workspace, source, address, halo, invite, told,
+    ))
 }
 
 pub fn enroll<'a, E: Context>(
@@ -372,8 +390,9 @@ pub fn enroll<'a, E: Context>(
 ) -> Boxed<'a, Result<()>> {
     Box::pin(async move {
         workspace.identity_or_create(&mut context)?;
-        let reached = sourced(&context, workspace, &source).await?;
-        enrolled(&mut context, workspace, &reached.client, None, halo, invite).await?;
+        let member = sourced(&context, workspace, &source).await?.client;
+        let pause = block_time(&member.status().await?);
+        enrolled(&mut context, workspace, &member, pause, None, halo, invite).await?;
         Ok(())
     })
 }
@@ -500,11 +519,28 @@ async fn adopt<E: Context>(
     address: Option<Endpoint>,
     halo: Option<String>,
     invite: Option<Invite>,
+    told: impl Fn(Joining) + Send,
 ) -> Result<()> {
     let identity = workspace.identity_or_create(&mut context)?;
     let reached = sourced(&context, workspace, &source).await?;
     let member = reached.client.clone();
-    let status = enrolled(&mut context, workspace, &member, address, halo, invite).await?;
+    let asked = member.status().await?;
+    let pause = block_time(&asked);
+    told(Joining::Seating {
+        network: asked.network,
+        within: Duration::from_millis(asked.block_time_ms.saturating_mul(asked.epoch_length)),
+    });
+    let status = enrolled(
+        &mut context,
+        workspace,
+        &member,
+        pause,
+        address,
+        halo,
+        invite,
+    )
+    .await?;
+    told(Joining::Receiving);
     let descriptor = Descriptor {
         network: status.network,
         time: status.time,
@@ -516,7 +552,7 @@ async fn adopt<E: Context>(
     let kept = source.kept().map_err(crate::node_halo::halo_failed)?;
     let listed = source.listed();
     let network = descriptor.id();
-    crate::retain::joining(exchange, &identity, &network, |exchange| {
+    let height = crate::retain::joining(exchange, &identity, &network, |exchange| {
         adopted(
             context,
             workspace,
@@ -527,7 +563,16 @@ async fn adopt<E: Context>(
             placing,
         )
     })
-    .await
+    .await?;
+    told(Joining::Joined {
+        network: descriptor.network,
+        height,
+    });
+    Ok(())
+}
+
+fn block_time(status: &crate::Status) -> Duration {
+    Duration::from_millis(status.block_time_ms)
 }
 
 pub(crate) async fn adopted<E: Context>(
@@ -538,7 +583,7 @@ pub(crate) async fn adopted<E: Context>(
     listed: &abi::role::halo::Coordinators,
     exchange: impl statesync::Exchange,
     placing: impl statesync::Place,
-) -> Result<()> {
+) -> Result<u64> {
     crate::home::clear_unfounded(workspace, &[node_home::RUNTIME, host::BLOBS_DIR])?;
     let joined = statesync::join_with(
         context.child("join"),
@@ -553,13 +598,15 @@ pub(crate) async fn adopted<E: Context>(
     workspace.forget_founding()?;
     workspace.write_listed_coordinators(listed)?;
     workspace.write_source(&kept.to_string())?;
-    Ok(workspace.mark_founded(descriptor, Some(&joined.anchor))?)
+    workspace.mark_founded(descriptor, Some(&joined.anchor))?;
+    Ok(joined.node.tip()?.height)
 }
 
 async fn enrolled<E: Context>(
     context: &mut E,
     workspace: &Workspace,
     source: &Client,
+    pause: Duration,
     address: Option<Endpoint>,
     halo: Option<String>,
     invite: Option<Invite>,
@@ -573,7 +620,6 @@ async fn enrolled<E: Context>(
         halo,
         invite,
     }));
-    let pause = Duration::from_millis(source.status().await?.block_time_ms);
     let mut attempts: u64 = 0;
     loop {
         let error = match enrolling(context, &identity, source, &enroll).await {

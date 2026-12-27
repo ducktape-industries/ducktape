@@ -3,7 +3,9 @@ use super::*;
 use abi::HashKind;
 use axum::Router;
 use axum::body::Bytes;
-use axum::routing::post;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use keyscheme::KeyScheme;
 use node_client::wire::route;
 
 fn module(customs: &[(&str, &[u8])]) -> Vec<u8> {
@@ -149,4 +151,60 @@ async fn an_answer_short_of_a_section_is_refused() {
     let client = node(Router::new().route(route::BLOBS_SECTIONS, sections)).await;
     let read = fetched(&client, "chat", &BlobId::Sha256([1; 32])).await;
     assert!(read.is_err_and(|short| short.to_string().contains("0 sections of the 1 asked")));
+}
+
+struct Stranger;
+
+impl Signer for Stranger {
+    fn scheme(&self) -> KeyScheme {
+        KeyScheme::Ed25519
+    }
+
+    fn public_key(&self) -> Vec<u8> {
+        vec![7; 32]
+    }
+
+    fn sign(&self, _: &[u8], _: &[u8]) -> Vec<u8> {
+        vec![0; 64]
+    }
+}
+
+/// A node that lists no program, and answers every query with `refusal`.
+async fn refusing(refusal: Refusal) -> Client {
+    let programs = [(role::PROGRAMS, "programs")];
+    let status = Status {
+        network: "home".to_owned(),
+        time: 0,
+        block_time_ms: 1000,
+        epoch_length: 64,
+        height: 5,
+        tip: [5; 32],
+        root: abi::Root([0; 32]),
+        epoch: 0,
+        identity: Vec::new(),
+        contract: 0,
+        genesis: [0; 32],
+        roles: abi::Roles::declared(programs).unwrap(),
+    };
+    let none = BTreeMap::<String, BlobId>::new();
+    let routes = Router::new()
+        .route(route::STATUS, get(|| async move { abi::encode(&status) }))
+        .route(route::PROGRAMS, get(|| async move { abi::encode(&none) }))
+        .route(
+            route::QUERY,
+            post(|| async move { (StatusCode::BAD_REQUEST, abi::encode(&refusal)) }),
+        );
+    node(routes).await
+}
+
+#[tokio::test]
+async fn a_reader_the_node_answers_nothing_hears_why_and_not_that_the_program_does_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Refusal::new(reason::UNAUTHORIZED, "this network answers its own alone");
+    let client = refusing(outside).await;
+    let found = running(dir.path(), &client, "test", || Ok(Stranger), "halo").await;
+    assert_eq!(
+        found.unwrap_err().to_string(),
+        "refused: unauthorized: this network answers its own alone"
+    );
 }

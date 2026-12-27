@@ -29,6 +29,21 @@ pub enum Standing {
     Running(u32),
 }
 
+/// Why no service was installed: no service manager answers here, so nothing was written, or what it or the disk said.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refused {
+    #[error("{0}")]
+    NoManager(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for Refused {
+    fn from(said: String) -> Self {
+        Self::Failed(said)
+    }
+}
+
 pub use manager::{install, name, node_workspaces, standing, stop, uninstall};
 
 pub fn status(id: &str) -> Result<String, String> {
@@ -461,7 +476,8 @@ mod manager {
     use std::path::PathBuf;
 
     use super::{
-        LAUNCHD_FILES, SOCKET, Standing, Unit, home, launchd_arguments, launchd_label, ran, remove,
+        LAUNCHD_FILES, Refused, SOCKET, Standing, Unit, home, launchd_arguments, launchd_label,
+        ran, remove,
     };
 
     pub fn name(id: &str) -> String {
@@ -493,7 +509,7 @@ mod manager {
         ran("launchctl", &["print", &service(id)]).is_ok()
     }
 
-    pub fn install(unit: &Unit) -> Result<(), String> {
+    pub fn install(unit: &Unit) -> Result<(), Refused> {
         let path = plist(&unit.id)?;
         let defined = super::plist(unit);
         let held = std::fs::read_to_string(&path).is_ok_and(|held| held == defined);
@@ -510,8 +526,8 @@ mod manager {
         ran(
             "launchctl",
             &["bootstrap", &domain(), &path.display().to_string()],
-        )
-        .map(drop)
+        )?;
+        Ok(())
     }
 
     pub fn stop(id: &str) -> Result<(), String> {
@@ -670,7 +686,7 @@ mod manager {
     use std::path::PathBuf;
 
     use super::{
-        SYSTEMD_FILES, Standing, Unit, home, ran, remove, systemd_arguments,
+        Refused, SYSTEMD_FILES, Standing, Unit, home, ran, remove, systemd_arguments,
         systemd_service_name as service, systemd_socket_name as socket,
     };
 
@@ -698,27 +714,91 @@ mod manager {
         ran("systemctl", &user)
     }
 
-    pub fn install(unit: &Unit) -> Result<(), String> {
-        let (service, socket) = (service(&unit.id), socket(&unit.id));
-        let folder = folder()?;
-        let socket_defined = super::systemd_socket(unit.http);
-        let service_defined = super::systemd_service(unit);
-        let held = |name: &str, defined: &str| {
-            std::fs::read_to_string(folder.join(name)).is_ok_and(|held| held == defined)
-        };
-        let active = systemctl(&["is-active", "--quiet", &socket]).is_ok();
-        let standing_as_defined =
-            held(&socket, &socket_defined) && held(&service, &service_defined) && active;
-        if standing_as_defined {
-            return Ok(());
+    /// The user's systemd: its unit folder, whether systemd runs this computer at all, and how it is asked.
+    pub(super) struct Systemd {
+        pub(super) folder: PathBuf,
+        pub(super) runs_here: bool,
+        pub(super) ask: fn(&[&str]) -> Result<String, String>,
+    }
+
+    impl Systemd {
+        fn here() -> Result<Self, String> {
+            Ok(Self {
+                folder: folder()?,
+                runs_here: crate::logout::systemd_runs_here(),
+                ask: systemctl,
+            })
         }
-        let written = std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(folder.join(&socket), socket_defined))
-            .and_then(|()| std::fs::write(folder.join(&service), service_defined));
-        written.map_err(|error| format!("{}: {error}", folder.display()))?;
-        systemctl(&["daemon-reload"])?;
-        systemctl(&["stop", &service, &socket])?;
-        systemctl(&["enable", "--now", &socket, &service]).map(drop)
+
+        fn answers(&self) -> Result<(), String> {
+            let answered = (self.ask)(&["show", "--property=Version"]);
+            answered.map(drop).map_err(|why| match self.runs_here {
+                true => format!(
+                    "systemd --user answers only a session this account opened itself, over ssh or at the desktop and \
+                     not through su or sudo: {why}"
+                ),
+                false => format!("this computer runs no systemd to keep a service with: {why}"),
+            })
+        }
+
+        pub(super) fn install(&self, unit: &Unit) -> Result<(), Refused> {
+            self.answers().map_err(Refused::NoManager)?;
+            let (service, socket) = (service(&unit.id), socket(&unit.id));
+            let socket_defined = super::systemd_socket(unit.http);
+            let service_defined = super::systemd_service(unit);
+            let held = |name: &str, defined: &str| {
+                std::fs::read_to_string(self.folder.join(name)).is_ok_and(|held| held == defined)
+            };
+            let active = (self.ask)(&["is-active", "--quiet", &socket]).is_ok();
+            let standing_as_defined =
+                held(&socket, &socket_defined) && held(&service, &service_defined) && active;
+            if standing_as_defined {
+                return Ok(());
+            }
+            let written = std::fs::create_dir_all(&self.folder)
+                .and_then(|()| std::fs::write(self.folder.join(&socket), socket_defined))
+                .and_then(|()| std::fs::write(self.folder.join(&service), service_defined));
+            written.map_err(|error| format!("{}: {error}", self.folder.display()))?;
+            (self.ask)(&["daemon-reload"])?;
+            (self.ask)(&["stop", &service, &socket])?;
+            (self.ask)(&["enable", "--now", &socket, &service])?;
+            Ok(())
+        }
+
+        pub(super) fn uninstall(&self, id: &str) -> Result<(), String> {
+            let (service, socket) = (service(id), socket(id));
+            let installed = self.folder.join(&service).exists();
+            if !installed {
+                return Ok(());
+            }
+            let enabled = [
+                self.folder.join("default.target.wants").join(&service),
+                self.folder.join("sockets.target.wants").join(&socket),
+            ];
+            let answers = self.answers();
+            let will_start = self.runs_here && enabled.iter().any(|link| link.is_symlink());
+            match &answers {
+                Ok(()) => _ = (self.ask)(&["disable", "--now", &service, &socket])?,
+                Err(why) if will_start => {
+                    return Err(format!(
+                        "this workspace is kept running as {service}, which was left as it is: {why}"
+                    ));
+                }
+                Err(_) => {}
+            }
+            let defined = [self.folder.join(&service), self.folder.join(&socket)];
+            for file in enabled.iter().chain(&defined) {
+                remove(file)?;
+            }
+            match answers {
+                Ok(()) => (self.ask)(&["daemon-reload"]).map(drop),
+                Err(_) => Ok(()),
+            }
+        }
+    }
+
+    pub fn install(unit: &Unit) -> Result<(), Refused> {
+        Systemd::here()?.install(unit)
     }
 
     pub fn stop(id: &str) -> Result<(), String> {
@@ -731,16 +811,7 @@ mod manager {
     }
 
     pub fn uninstall(id: &str) -> Result<(), String> {
-        let (service, socket) = (service(id), socket(id));
-        let folder = folder()?;
-        let installed = folder.join(&service).exists();
-        if !installed {
-            return Ok(());
-        }
-        systemctl(&["disable", "--now", &service, &socket])?;
-        remove(&folder.join(&service))?;
-        remove(&folder.join(&socket))?;
-        systemctl(&["daemon-reload"]).map(drop)
+        Systemd::here()?.uninstall(id)
     }
 
     pub fn standing(id: &str) -> Result<Standing, String> {
@@ -998,6 +1069,56 @@ mod tests {
         let kept = [PathBuf::from("/a"), PathBuf::from("/b")];
         assert_eq!(nodes(LAUNCHD_FILES, launchd_arguments), kept);
         assert_eq!(nodes(SYSTEMD_FILES, systemd_arguments), kept);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn silent(folder: &Path, runs_here: bool) -> manager::Systemd {
+        manager::Systemd {
+            folder: folder.to_owned(),
+            runs_here,
+            ask: |_| Err("Failed to connect to user scope bus".to_owned()),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_install_no_manager_answers_writes_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        for runs_here in [true, false] {
+            let refused = silent(folder.path(), runs_here).install(&unit());
+            assert!(matches!(refused, Err(Refused::NoManager(_))), "{refused:?}");
+        }
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn with_no_manager_answering_only_a_service_it_will_never_start_is_taken_away() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let unit = unit();
+        let service = systemd_service_name(&unit.id);
+        let enabled = folder.join("default.target.wants");
+        std::fs::create_dir(&enabled).unwrap();
+        let define = || {
+            std::fs::write(folder.join(&service), systemd_service(&unit)).unwrap();
+            std::fs::write(folder.join(systemd_socket_name(&unit.id)), b"").unwrap();
+        };
+        let enable =
+            || std::os::unix::fs::symlink(folder.join(&service), enabled.join(&service)).unwrap();
+        let left = || {
+            let defined = std::fs::read_dir(folder).unwrap().count() - 1;
+            defined + std::fs::read_dir(&enabled).unwrap().count()
+        };
+        define();
+        silent(folder, true).uninstall(&unit.id).unwrap();
+        assert_eq!(left(), 0, "an install that never took effect stayed");
+        define();
+        enable();
+        silent(folder, true).uninstall(&unit.id).unwrap_err();
+        assert_eq!(left(), 3, "a service systemd starts lost its definition");
+        silent(folder, false).uninstall(&unit.id).unwrap();
+        assert_eq!(left(), 0, "a computer with no systemd kept a service");
     }
 
     #[test]
