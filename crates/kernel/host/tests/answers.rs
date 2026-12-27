@@ -2,13 +2,14 @@
 //! written or undone since it was first asked, and it costs the asker as much every time.
 use abi::kernel::validators;
 use abi::role;
-use abi::{HostOp, HostReply, Message, Outcome, Receipt};
+use abi::{HostOp, HostReply, Message, Outcome, Purpose, Receipt};
 use commonware_runtime::{Runner as _, deterministic};
 use fixture_halo as halo;
 use fixture_probe::{Reply, Step};
 use fixture_wasm::{
     ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROBE, PROGRAMS, VALSET,
 };
+use host::clock::{Came, Question, Read, Work};
 use host::{Block, BlockId, Founding, Genesis, Host, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
@@ -178,6 +179,58 @@ fn asked_between_writes(limits: Option<Limits>) {
         assert_eq!(told(&receipts[3]), [Some(b"2".to_vec())]);
         assert!(matches!(receipts[4].outcome, Outcome::Rejected(_)));
         assert_eq!(told(&receipts[5]), [Some(b"2".to_vec())]);
+    });
+}
+
+#[test]
+fn a_block_tells_its_frames_questions_reads_and_instances_by_what_each_was_for() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let (mut host, _): (Host<Ctx>, _) =
+            Host::found(context, "net", dir.path(), block_id(0), genesis(None))
+                .await
+                .unwrap();
+        let sent = vec![
+            ("probe", vec![set(b"1")]),
+            ("asker", vec![ask(KEY), ask(KEY)]),
+            ("probe", vec![set(b"2")]),
+            ("asker", vec![ask(KEY)]),
+        ];
+        host.apply(block(1, sent)).await.unwrap();
+        let inside = host.spent().execute.inside.clone();
+        let work = |program: &str, purpose| Work {
+            program: program.to_owned(),
+            purpose,
+        };
+        let steps = |program: &str, steps: u8| work(program, Purpose::Op(steps));
+        let sent: Vec<_> = inside
+            .frames
+            .iter()
+            .map(|((came, work), framed)| (*came, work.clone(), framed.frames))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (Came::Sent, steps("asker", 1), 1),
+                (Came::Sent, steps("asker", 2), 1),
+                (Came::Sent, steps("probe", 1), 2),
+            ]
+        );
+        let what_the_key_holds = work("probe", Purpose::Query(1));
+        let asked = &inside.questions[&Question {
+            by: Some("asker".to_owned()),
+            of: what_the_key_holds.clone(),
+        }];
+        assert_eq!((asked.asked, asked.again, asked.anew), (3, 1, 1));
+        assert_eq!(inside.runs[&what_the_key_holds].runs, 2);
+        let read = Read::Get(KEY.to_vec());
+        let of_the_key = inside.reads["probe"].iter().filter(|told| **told == read);
+        assert_eq!(of_the_key.count(), 2, "one a run: {:?}", inside.reads);
+        assert!(inside.runs.values().all(|ran| !ran.instances.is_zero()));
+        assert!(inside.outside_programs.instances.is_zero());
+
+        host.apply(block(2, Vec::new())).await.unwrap();
+        assert!(host.spent().execute.inside.frames.is_empty());
     });
 }
 

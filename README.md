@@ -4500,14 +4500,16 @@ executing (`execute_step`: the program roster refresh, hooks, frames, batched
 hooks, scheduled runs, expired reads with the answers still owed, or the epoch record) with the slowest
 scheduled entry that ran (`scheduled`: entry id, target program, time), and where its runs spent
 their time inside them (`inside`: the program with the most time of its own, all programs' own
-time, and the time spent waiting on state, blobs, queries into other programs, loading code and
-freezing or thawing parked runs; what executing spent beyond these was charged to no run), and
+time, and the time spent waiting on state, blobs, queries into other programs, loading code,
+freezing or thawing parked runs and making or dropping the instances runs ran in; what executing
+spent beyond these was charged to no run), and
 the time after the commit spent marking the blobs that block released
 (`releasing_ms`; the store's own thread deletes them, in no block), apart from
 verifying. It sums the time inside runs over the slow blocks it answers, by program (`programs`,
 most time first): each program's own time, and what it waited on state, blobs, queries, code
-loading and parking while it was the program running; a wait while no program ran is in no row. A
-program that answers another's query is charged for its own part of it. A kernel namespace is
+loading, parking and instances while it was the program running; a wait while no program ran is in no row. A
+program that answers another's query is charged for its own part of it. The twenty kinds of frame those
+blocks spent most on stand beside them (`frames`, as `applied.counted` tells them below). A kernel namespace is
 named as people read it (`abi::KERNEL_NAMES`: `$reads` as `kernel/reads`, `$parked` as `kernel/async`, and so on) on the
 way out; its state key keeps the `$` name, the tally counts by it, and the programs role takes no
 id under the kernel's owner `kernel/`. It tallies
@@ -4517,12 +4519,44 @@ those frames as `max_ms` and their sum as `sum_ms`, most time first): the node k
 in memory since its start, as many slow blocks as its log ring holds lines.
 An ordinary block is told there too, in sums since the node started (`build.started_at`), so a program
 that grows slower is seen long before a block does: `applied` counts the blocks and the microseconds the
-writer took for them, whole, executing and committing, and by program its runs and their own time and
+writer took for them, whole, executing and committing, every part of them by what it is within
+(`steps`), and by program its runs and their own time and
 waits (a query it answered another program is a run, and so is each part of one that parked); `queried`
 counts by program the `/v1/query` asks answered, how many ran out, their fuel and the most one burned.
 Two answers taken one from the other tell what the time between them cost, and a node that started anew
 begins at zero.
-It also names the build's commit (`DUCKTAPE_COMMIT` at compile time, which
+
+`/v1/health?counted=<lists>` tells the same blocks by kind of work too, in `applied.counted`. `<lists>` is
+any of `frames`, `runs`, `questions` and `tables` with commas between, and the answer holds those alone, so a
+reader takes no more than the question needs. `&program=<name>` keeps in them only what is one program's,
+which the answer then names: its own frames, runs and tables, and the questions it asked or was asked. No
+list is cut short, since a row missing from one of two answers would spoil what the one less the other
+tells. A name that no program runs under, and none has since the node started, is refused, so a wrong name
+never reads as a program that did nothing, whose lists are empty. A node from before these counts refuses the question. Each list has its most first:
+
+- `frames`: each kind of frame by how it came (`sent` signed, `booked` with the scheduler, `hook` as a
+  hook told what the block's frames did, or `owed`, the answer or reply that an earlier one left), how many,
+  and the time of all they ran. A booked frame stands in no receipt of its block and is told only here. No
+  frame's time is in another's, so the times add up.
+- `runs`: the runs those frames were made of, at any depth, by program and what it was called for, with
+  the time that was theirs alone, split as a program's is.
+- `questions`: each query a program was asked while a block ran, by the program that asked (none where the
+  kernel asked between runs): how often, how many of those were answered with what the block had kept
+  (`again`), how many it had asked before and ran again, since rows the answer stood on had been
+  written (`anew`), and their whole time. An answer read out of a blob is never kept, so each asking of it
+  counts as a first.
+- `tables`: by program and key prefix, the keys and scans the program asked for, the rows its scans gave,
+  and the rows its blocks left written and deleted, with the bytes of their keys and values. What the kernel reads for
+  itself is in no row.
+
+An op, a query and a table have the name the program's own code carries for them (`ducktape.schema`), an op
+or a query it names none for has its tag (`#7`), and what the kernel calls programs for has the kernel's word
+(`call` says which of the three). A frame sent to a name nobody runs under names no program. So a program that
+moves old rows a few at a time shows as the op that moves them and the tables they leave and enter. A
+block counts by tag alone and hands its counts to a task that names and adds them up, so it waits for none
+of that; no count is in a block or a row, and no two nodes' need agree.
+
+The answer also names the build's commit (`DUCKTAPE_COMMIT` at compile time, which
 the node image sets from its `COMMIT` and `ops/release-ducktape.sh` from the
 core commit it builds; `ducktape --version` and `halo --version` name it too),
 when the node started and at which
@@ -4538,8 +4572,8 @@ link where one did, how many are open and the tip this node had as the oldest of
 keeps it began at that height or soon after), and the activity index (`activity`: `opening`, `open` with the heights it holds, or
 `failed` with `why`); a segment is rewritten once its dead bytes reach its live bytes. Agents
 read it through the egress service that fronts the node's own HTTP. Every
-fact in it but the blob store's counters, which are this node's own disk, and the requests
-it is answering is public on other routes already.
+fact in it but the blob store's counters, which are this node's own disk, what its blocks and
+queries cost it and the requests it is answering is public on other routes already.
 
 `/v1/watch/<program>[?keys][&flushed]` is a WebSocket that carries what
 `/v1/changes/<program>[?keys]` carries, plus standing queries. The client

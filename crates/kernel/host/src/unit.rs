@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use abi::AccountNumber;
 use abi::kernel::awaits::{Answer, FrameId, Ticket};
@@ -23,7 +24,7 @@ use runtime::{Code, Fault, Ran, Recipe, Runtime, Side, Suspended, price};
 use state::{Committed, Overlay, Reads, View};
 
 use crate::answers::{self, Answers, Question};
-use crate::clock::{Clock, Entered, Owner, Wait};
+use crate::clock::{self, Clock, Entered, Given, Owner, Wait, Work};
 use crate::limits::{Allowance, Limits};
 use crate::namespace::Body;
 use crate::query::{self, Rows};
@@ -117,6 +118,12 @@ impl Places {
             .map(String::as_str)
             .filter(move |id| self.of(id) == Some(place));
         std::iter::once(place).chain(resolved)
+    }
+
+    pub fn runs_at<'p>(&'p self, place: &'p str) -> &'p str {
+        let mut placed = self.placed.iter();
+        let program = placed.find(|(_, held)| held.as_str() == place);
+        program.map_or(place, |(program, _)| program.as_str())
     }
 
     fn runs_as<'p>(&'p self, program: &'p str) -> &'p str {
@@ -522,9 +529,7 @@ impl Loaded {
     }
 
     pub fn runs_at<'p>(&'p self, place: &'p str) -> &'p str {
-        let mut placed = self.places.placed.iter();
-        let program = placed.find(|(_, held)| held.as_str() == place);
-        program.map_or(place, |(program, _)| program.as_str())
+        self.places.runs_at(place)
     }
 
     pub fn placed(&self, program: &str) -> bool {
@@ -823,6 +828,24 @@ where
 
     fn waiting(&self, op: &HostOp) -> Option<Entered<'a>> {
         Wait::of(op).and_then(|wait| self.entered(Owner::Wait(wait)))
+    }
+
+    fn making_or_dropping_the_instance(&self) {
+        if let Some(clock) = self.clock {
+            clock.enter_at(Owner::Wait(Wait::Instances), Instant::now());
+        }
+    }
+
+    fn made_or_dropped_the_instance(&self) {
+        if let Some(clock) = self.clock {
+            clock.leave_at(Instant::now());
+        }
+    }
+
+    fn counts(&self, read: impl FnOnce() -> clock::Read) {
+        if let Some(clock) = self.clock {
+            clock.read(read());
+        }
     }
 }
 
@@ -1215,10 +1238,19 @@ where
         self.world.waiting(op)
     }
 
+    fn making_or_dropping_the_instance(&self) {
+        self.world.making_or_dropping_the_instance();
+    }
+
+    fn made_or_dropped_the_instance(&self) {
+        self.world.made_or_dropped_the_instance();
+    }
+
     async fn get(&self, rows: Rows, key: &[u8]) -> Read<Option<Vec<u8>>> {
         let me = self.world.loaded.place(&self.env.me);
         let value = self.rows(rows).get(me, key)?;
         self.world.note(|reads| reads.of(rows).point(me, key));
+        self.world.counts(|| clock::Read::Get(key.to_vec()));
         Ok(Ok(value))
     }
 
@@ -1237,6 +1269,10 @@ where
         };
         self.world
             .note(|reads| reads.of(rows).scanned(me, scan, &entries));
+        self.world.counts(|| clock::Read::Scan {
+            from: scan.lo.clone(),
+            rows: entries.len() as u64,
+        });
         Ok(Ok(entries))
     }
 
@@ -1460,15 +1496,27 @@ async fn read<'a, E>(
 where
     E: Context + Spawner,
 {
+    let asking = world
+        .clock
+        .map(|clock| clock.asking(Work::of(&env.me, &call)));
     let (answers, overlay) = match (world.answers, world.runs, layers.as_slice()) {
         (Some(answers), Runs::Chain, [overlay]) => (answers, *overlay),
-        _ => return read_anew(world, layers, stage, stack, env, call, fuel).await,
+        _ => {
+            let reply = read_anew(world, layers, stage, stack, env, call, fuel).await?;
+            clock::answered(asking, Given::First);
+            return Ok(reply);
+        }
     };
     let question = Question::new(&stack, &env, &call);
     if let Some(answer) = answers.again(&question, overlay, fuel) {
         world.note(|reads| reads.union(answer.reads.clone()));
+        clock::answered(asking, Given::Again);
         return Ok(answer.reply.clone());
     }
+    let given = match answers.keeps(&question) {
+        true => Given::Anew,
+        false => Given::First,
+    };
     let (before, writes_and_undos) = (*fuel, overlay.writes_and_undos());
     let recorder = Recorder::default();
     let recorded = World {
@@ -1487,6 +1535,7 @@ where
         };
         answers.keep(question, answer);
     }
+    clock::answered(asking, given);
     Ok(reply)
 }
 
@@ -1509,6 +1558,7 @@ where
         Err(refusal) => return Ok(Err(refusal)),
     };
     drop(loading);
+    let work = Work::of(&env.me, &call);
     let invocation = Invocation {
         env: env.clone(),
         call,
@@ -1521,7 +1571,7 @@ where
         stack: &stack,
         kept: &Pieces::default(),
     };
-    let _running = world.entered(Owner::Program(env.me.clone()));
+    let _running = world.entered(Owner::Run(work));
     query::answered(&reader, runtime, &module, invocation, fuel).await
 }
 
@@ -2093,6 +2143,14 @@ where
         self.world.version
     }
 
+    fn making_or_dropping_the_instance(&self) {
+        self.world.making_or_dropping_the_instance();
+    }
+
+    fn made_or_dropped_the_instance(&self) {
+        self.world.made_or_dropped_the_instance();
+    }
+
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {
         let _waiting = self.world.waiting(&op);
         let place = self.place();
@@ -2267,7 +2325,7 @@ where
             kept: Pieces::default(),
         };
         let runtime = world.loaded.runtime(height);
-        let _running = world.entered(Owner::Program(program.to_owned()));
+        let _running = world.entered(Owner::Run(Work::of(program, &invocation.call)));
         let verdict = match (suspended, may_park) {
             (Some(suspended), _) => {
                 runtime

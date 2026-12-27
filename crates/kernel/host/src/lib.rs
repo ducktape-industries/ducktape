@@ -1,7 +1,7 @@
 mod answering;
 mod answers;
 mod as_one;
-mod clock;
+pub mod clock;
 mod crypto;
 mod limits;
 mod namespace;
@@ -28,7 +28,7 @@ use abi::protocol::Beginning;
 use abi::stowed::Stowed;
 use abi::{
     AccountNumber, BlobId, Cause, Env, HashKind, Invocation, ItemRef, Origin, Outcome, Principal,
-    ProgramCall, ProgramId, Receipt, Refusal, Root, Scan, bulk, carrier, hook,
+    ProgramCall, ProgramId, Purpose, Receipt, Refusal, Root, Scan, bulk, carrier, hook,
     kernel::{access, identity::Founder, ownership, programs, validators},
     reason, rename, role,
 };
@@ -47,7 +47,7 @@ use state::{
 };
 
 use crate::answers::Answers;
-use crate::clock::Clock;
+use crate::clock::{Came, Clock, Work};
 use crate::limits::{Allowance, Meter};
 use crate::parked::Waiter;
 use crate::parking::{Run, Segment, Start, Status};
@@ -310,7 +310,7 @@ pub struct Executing {
     pub scheduled: Option<Scheduled>,
     pub expiring: Duration,
     pub recording: Duration,
-    pub inside: Inside,
+    pub inside: Arc<Inside>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1822,7 +1822,7 @@ where
                 scheduled: ran.slowest,
                 expiring: expired.duration_since(ran_at).unwrap_or_default(),
                 recording: executed.duration_since(expired).unwrap_or_default(),
-                inside: self.clock.take(),
+                inside: Arc::new(self.clock.take()),
             },
             committing: committed.duration_since(executed).unwrap_or_default(),
             commit,
@@ -1859,6 +1859,24 @@ where
         self.loaded.places().of(program).map(str::to_owned)
     }
 
+    fn sent(&self, submission: &Submission, height: u64) -> Work {
+        let Submission {
+            target, payload, ..
+        } = submission;
+        let purpose = match target.as_str() {
+            carrier::PROGRAM => {
+                let act = self.asked::<carrier::Act>(payload, height);
+                Purpose::Kernel(act.map_or("unread", |act| act.role()))
+            }
+            bulk::PROGRAM => Purpose::Kernel("bulk"),
+            _ => Purpose::op(payload),
+        };
+        Work {
+            program: self.loaded.current(target, height).to_owned(),
+            purpose,
+        }
+    }
+
     async fn submit(
         &self,
         submission: Submission,
@@ -1869,9 +1887,11 @@ where
         accounts: &mut Accounts,
     ) -> Result<Submitted> {
         let first_owed = self.next_owed(overlay)?;
+        let (sent, began) = (self.sent(&submission, height), Instant::now());
         let submitted = self
             .submit_alone(submission, height, time, overlay, stage, accounts)
             .await?;
+        self.framed(Came::Sent, sent, began.elapsed());
         match submitted {
             Submitted::Stale(receipt) => Ok(Submitted::Stale(receipt)),
             Submitted::Carried {
@@ -2033,8 +2053,14 @@ where
         stage: &mut Stage,
     ) -> Result<()> {
         for program in &hooks.programs {
+            let began = Instant::now();
             self.tell_one(&mut hooks.tallies, program, record, time, overlay, stage)
                 .await?;
+            let work = Work {
+                program: program.clone(),
+                purpose: Purpose::Kernel("hook"),
+            };
+            self.framed(Came::Hook, work, began.elapsed());
         }
         Ok(())
     }
@@ -2052,26 +2078,28 @@ where
             return Ok(());
         }
         for program in &hooks.batched {
+            let began = Instant::now();
             let call = ProgramCall::Hooks(records.to_vec());
+            let work = Work::of(program, &call);
             let refused = self
                 .call_hook(program, height, call, time, overlay, stage)
                 .await?;
             hooks.tallies.entry(program.clone()).or_default();
-            let Some(refusal) = refused else {
-                continue;
-            };
-            tracing::debug!(
-                target: "ducktape::hook",
-                event = "hook_batch_refused",
-                hook = %program,
-                height,
-                records = records.len(),
-                reason = %refusal.reason,
-            );
-            for record in records {
-                self.tell_one(&mut hooks.tallies, program, record, time, overlay, stage)
-                    .await?;
+            if let Some(refusal) = refused {
+                tracing::debug!(
+                    target: "ducktape::hook",
+                    event = "hook_batch_refused",
+                    hook = %program,
+                    height,
+                    records = records.len(),
+                    reason = %refusal.reason,
+                );
+                for record in records {
+                    self.tell_one(&mut hooks.tallies, program, record, time, overlay, stage)
+                        .await?;
+                }
             }
+            self.framed(Came::Hook, work, began.elapsed());
         }
         Ok(())
     }

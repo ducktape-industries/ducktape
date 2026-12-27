@@ -6,13 +6,14 @@ use abi::kernel::scheduler::{Ask, Read, Reply};
 use abi::kernel::scheduler::{Entry, EntryId};
 use abi::role;
 use abi::version::Version;
-use abi::{Cause, Env, Origin, Outcome, Principal, ProgramCall, Receipt, Refusal, reason};
+use abi::{Cause, Env, Origin, Outcome, Principal, ProgramCall, Purpose, Receipt, Refusal, reason};
 use blob::Stage;
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use state::Overlay;
 
+use crate::clock::{Came, Work};
 use crate::limits::Meter;
 use crate::snapshot::Source;
 use crate::{Host, NETWORK, Result, STREAK_LOG_EVERY, corrupt, namespace, rejected, unit};
@@ -186,6 +187,11 @@ where
         }
         ran.refusals.extend(refused);
         let spent = began.elapsed();
+        let work = Work {
+            program: self.loaded.current(&entry.target, height).to_owned(),
+            purpose: Purpose::op(&entry.payload),
+        };
+        self.framed(Came::Booked, work, spent);
         if ran
             .slowest
             .as_ref()

@@ -7,6 +7,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use abi::kernel::validators;
 use abi::stowed::Stowed;
@@ -17,7 +18,7 @@ use commonware_storage::Context;
 use state::{Committed, Overlay, Pinned, Reads, Totals, View};
 
 use crate::answers::Answers;
-use crate::clock::{Clock, Entered, Owner};
+use crate::clock::{Came, Clock, Entered, Owner, Work};
 use crate::limits::{Limits, Meter};
 use crate::reads::{ReadSet, Recorder};
 use crate::stowed;
@@ -480,6 +481,12 @@ where
 
     pub(crate) fn entered(&self, owner: Owner) -> Option<Entered<'a>> {
         self.clock.map(|clock| clock.enter(owner))
+    }
+
+    pub(crate) fn framed(&self, came: Came, work: Work, spent: Duration) {
+        if let Some(clock) = self.clock {
+            clock.framed(came, work, spent);
+        }
     }
 
     pub(crate) fn world(&self, height: u64, time: u64) -> World<'a, E> {

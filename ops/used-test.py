@@ -46,6 +46,10 @@ assert said == ["disk costs 2 → 6 million fuel a query"], f"a growth is said o
 assert "3000 blocks" in later and "| disk | 1.00 | 5 | 2 → 5 | 800 | 2 → 6 |" in later, f"a day is whole: {later}"
 assert [one.get("used", {}).get("day") for one in releases] == [None, "1970-01-02", None, "1970-01-03"]
 
+older = health(3, 5, 1, {"disk": (1_000, 2_000)}, {})
+del older["applied"]["programs"][0]["instances_us"]
+assert used.sums(older)["runs"] == {"disk": [1_000, 2_000, 2_000]}, "a node that tells no instances apart is read"
+
 anew = {"disk": (1_000, 2_500_000), "git": (1_000, 500_000), "young": (1_000, 500_000)}
 latest, said = release(releases, 2.6, 7, 1_000, anew, {})
 assert said == [] and "4000 blocks" in latest, f"a node that started anew adds to its day: {latest}"

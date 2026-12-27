@@ -17,6 +17,8 @@ pub struct Health {
     pub slow: Vec<Slow>,
     #[serde(default)]
     pub programs: Vec<Spent>,
+    #[serde(default)]
+    pub frames: Vec<Framed>,
     pub remembered: Remembered,
     /// Every block the node applied since it started (`build.started_at`), slow or not.
     #[serde(default)]
@@ -128,9 +130,12 @@ pub struct Inside {
     pub queries_ms: u64,
     pub loading_ms: u64,
     pub parking_ms: u64,
+    #[serde(default)]
+    pub instances_ms: u64,
 }
 
-/// One program's time inside the slow blocks answered: its own, and its waits while it ran.
+/// One program's time inside the slow blocks answered: its own, making and dropping the instances it
+/// ran in, and its waits while it ran.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spent {
     #[serde(serialize_with = "shown")]
@@ -141,6 +146,8 @@ pub struct Spent {
     pub queries_ms: u64,
     pub loading_ms: u64,
     pub parking_ms: u64,
+    #[serde(default)]
+    pub instances_ms: u64,
 }
 
 /// What blocks spent in microseconds, whole and by program, most time first. A reader who wants a
@@ -151,10 +158,24 @@ pub struct Applied {
     pub total_us: u64,
     pub executing_us: u64,
     pub committing_us: u64,
+    #[serde(default)]
+    pub steps: Vec<Stepped>,
     pub programs: Vec<Ran>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted: Option<Counted>,
 }
 
-/// One program's runs in those blocks: their own time, and their waits.
+/// A part of those blocks. The parts within one thing add up to it, save what it did between them;
+/// `block` is the whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stepped {
+    pub within: String,
+    pub step: String,
+    pub us: u64,
+}
+
+/// One program's runs in those blocks: their own time, making and dropping the instances they ran in,
+/// and their waits.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ran {
     #[serde(serialize_with = "shown")]
@@ -166,6 +187,116 @@ pub struct Ran {
     pub queries_us: u64,
     pub loading_us: u64,
     pub parking_us: u64,
+    #[serde(default)]
+    pub instances_us: u64,
+}
+
+/// A program and what it was called for. An op or a query has the name the program's code gives it,
+/// or its tag as `#7` where the code gives none; `kernel` is what the kernel calls programs for. No
+/// program stands where none runs under the name a frame asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Kind {
+    #[serde(serialize_with = "shown_if_named")]
+    pub program: Option<String>,
+    pub call: Call,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Call {
+    #[default]
+    Op,
+    Query,
+    Kernel,
+}
+
+/// How a frame came to a block: signed and sent, booked with the scheduler, as a hook told what the
+/// block's frames did, or owed by one before it, as an answer or a reply is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Came {
+    #[default]
+    Sent,
+    Booked,
+    Hook,
+    Owed,
+}
+
+/// What blocks did by kind of work, in the lists a request asked for, each whole and with its most
+/// first: of every program, or of `program` alone where the request named one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Counted {
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "shown_if_named"
+    )]
+    pub program: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames: Option<Vec<Framed>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Vec<Worked>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<Asked>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tables: Option<Vec<Table>>,
+}
+
+/// Frames of one kind, with the time of all they ran: what one leaves owed is a frame of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Framed {
+    pub came: Came,
+    #[serde(flatten)]
+    pub kind: Kind,
+    pub frames: u64,
+    pub us: u64,
+}
+
+/// Runs of one kind, at any depth of any frame, with the time that was theirs as [`Ran`] splits it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worked {
+    #[serde(flatten)]
+    pub kind: Kind,
+    pub runs: u64,
+    pub own_us: u64,
+    pub state_us: u64,
+    pub blobs_us: u64,
+    pub queries_us: u64,
+    pub loading_us: u64,
+    pub parking_us: u64,
+    pub instances_us: u64,
+}
+
+/// One question and the program it was asked by, none where the kernel asked between runs. Of its
+/// askings `again` were answered with what the block kept, and `anew` had been asked before in the
+/// block but were run again, since what the answer stood on had moved. `us` is their whole time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    #[serde(serialize_with = "shown_if_named")]
+    pub by: Option<String>,
+    #[serde(flatten)]
+    pub kind: Kind,
+    pub asked: u64,
+    pub again: u64,
+    pub anew: u64,
+    pub us: u64,
+}
+
+/// One table by the prefix the program's code declares, none for the rows under no declared one: the
+/// keys and scans the program asked for, whoever had them, and the rows its blocks left written or
+/// deleted, with the bytes of their keys and values.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Table {
+    #[serde(serialize_with = "shown")]
+    pub program: String,
+    pub table: Option<String>,
+    pub gets: u64,
+    pub scans: u64,
+    pub scanned: u64,
+    pub written: u64,
+    pub deleted: u64,
+    pub bytes: u64,
 }
 
 /// One program's queries: how many, how many ran out of fuel, and the fuel they burned.

@@ -715,6 +715,30 @@ pub enum ProgramCall {
     },
 }
 
+/// What a program is called for, as short as naming it takes: an op or a query of its own, by the tag
+/// the bytes begin with, or what the kernel calls it for, by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Purpose {
+    Op(u8),
+    Query(u8),
+    Kernel(&'static str),
+}
+
+impl Purpose {
+    pub fn op(payload: &[u8]) -> Purpose {
+        let a_message_it_sent_ended = Purpose::Kernel("completion");
+        payload
+            .first()
+            .map_or(a_message_it_sent_ended, |tag| Purpose::Op(*tag))
+    }
+
+    fn query(payload: &[u8]) -> Purpose {
+        payload
+            .first()
+            .map_or(Purpose::Kernel("nothing"), |tag| Purpose::Query(*tag))
+    }
+}
+
 pub enum Starts<'a> {
     Op(&'a [u8]),
     Act(&'a carrier::Act),
@@ -730,6 +754,26 @@ impl Starts<'_> {
 }
 
 impl ProgramCall {
+    pub fn purpose(&self) -> Purpose {
+        match self {
+            ProgramCall::Execute(payload) => Purpose::op(payload),
+            ProgramCall::Query(payload) => Purpose::query(payload),
+            ProgramCall::Init(_) => Purpose::Kernel("init"),
+            ProgramCall::Hook(_) => Purpose::Kernel("hook"),
+            ProgramCall::Hooks(_) => Purpose::Kernel("hooks"),
+            ProgramCall::Resume { .. } => Purpose::Kernel("resume"),
+            ProgramCall::Access(_) | ProgramCall::CarrierAccess(_) => Purpose::Kernel("access"),
+            ProgramCall::Resource(_) => Purpose::Kernel("resource"),
+            ProgramCall::Session(_) => Purpose::Kernel("session"),
+            ProgramCall::Renamed { .. } => Purpose::Kernel("renamed"),
+            ProgramCall::Carrier(_) => Purpose::Kernel("carrier_act"),
+            ProgramCall::Read(_) => Purpose::Kernel("carrier_read"),
+            ProgramCall::Kernel(ask) => Purpose::Kernel(ask.name()),
+            ProgramCall::KernelRead(read) => Purpose::Kernel(read.name()),
+            ProgramCall::Upgraded { .. } => Purpose::Kernel("upgraded"),
+        }
+    }
+
     pub fn starts(&self) -> Option<Starts<'_>> {
         match self {
             ProgramCall::Execute(payload) => Some(Starts::Op(payload)),

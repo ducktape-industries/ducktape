@@ -23,7 +23,9 @@ use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
 use commonware_consensus::types::{Epoch, Round, View};
 use commonware_cryptography::{Digestible as _, Signer as _, ed25519, sha256};
 use commonware_parallel::Sequential;
-use commonware_runtime::{Clock as _, Runner as _, Storage as _, Supervisor as _, deterministic};
+use commonware_runtime::{
+    Clock as _, Runner as _, Spawner as _, Storage as _, Supervisor as _, deterministic,
+};
 use commonware_utils::iter::NonEmpty;
 use fixture_halo as halo;
 use fixture_probe::Step;
@@ -493,6 +495,20 @@ async fn cut_off<X: Exchange>(context: &Ctx, name: &'static str, dir: &Path, exc
 }
 
 async fn advance(
+    source: &Arc<Source>,
+    keys: &[ed25519::PrivateKey],
+    members: &[validators::Member],
+    frames: Vec<Vec<u8>>,
+) -> Tip {
+    let (source, keys, members) = (source.clone(), keys.to_vec(), members.to_vec());
+    let a_node_apart_from_the_joiner = source.context.child("source");
+    a_node_apart_from_the_joiner
+        .spawn(|_| async move { apply(&source, &keys, &members, frames).await })
+        .await
+        .unwrap()
+}
+
+async fn apply(
     source: &Source,
     keys: &[ed25519::PrivateKey],
     members: &[validators::Member],

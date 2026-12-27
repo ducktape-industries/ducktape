@@ -6,7 +6,9 @@ use std::path::Path;
 use abi::kernel::scheduler::{self, Entry, EntryId};
 use abi::kernel::{identity, validators};
 use abi::role;
-use abi::{Cause, HostOp, HostReply, Message, Origin, Outcome, Principal, Receipt, Scan, reason};
+use abi::{
+    Cause, HostOp, HostReply, Message, Origin, Outcome, Principal, Purpose, Receipt, Scan, reason,
+};
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{ANSWERS, Plan};
 use fixture_halo as halo;
@@ -16,6 +18,7 @@ use fixture_wasm::{
     ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS,
     SCHEDULER, VALSET,
 };
+use host::clock::{Came, Work};
 use host::{Applied, Block, BlockId, Founding, Genesis, Host, Layer, Limits, Submission, Tip};
 
 const SIGNER: &[u8] = b"signer";
@@ -250,6 +253,12 @@ fn an_entry_runs_at_the_end_of_its_block_as_the_program_that_scheduled_it() {
 
         let applied = apply(&mut host, 3, Vec::new()).await;
         assert!(applied.submissions.is_empty());
+        let two_steps = Work {
+            program: "probe".to_owned(),
+            purpose: Purpose::Op(2),
+        };
+        let booked = &host.spent().execute.inside.frames[&(Came::Booked, two_steps)];
+        assert_eq!(booked.frames, 1, "a run in no receipt is told all the same");
         assert_eq!(stored(&host, "probe", b"ran"), Some(b"yes".to_vec()));
         let receipt = receipt(&host, id).await;
         assert_eq!(receipt.program, "probe");

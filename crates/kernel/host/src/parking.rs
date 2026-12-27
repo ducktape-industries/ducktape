@@ -2,11 +2,13 @@
 //! when no answer is ready, and once the awaits role hands an answer back owes the frame a run of
 //! its own, which `settle` gives it after the submission that answered.
 use std::collections::{BTreeSet, VecDeque};
+use std::time::Instant;
 
 use abi::kernel::awaits::{self, Answer, Call, FrameId, Ticket};
 use abi::version::Version;
 use abi::{
-    Cause, Env, Origin, Outcome, Principal, ProgramCall, ProgramId, Receipt, Refusal, reason, role,
+    Cause, Env, Origin, Outcome, Principal, ProgramCall, ProgramId, Purpose, Receipt, Refusal,
+    reason, role,
 };
 use blob::{Layered, Stage};
 use commonware_runtime::Spawner;
@@ -15,7 +17,7 @@ use runtime::{Image, OUT_OF_FUEL, PAGE_BYTES, Suspended, price};
 use state::{Checkpoint, Overlay};
 
 use crate::Source;
-use crate::clock::{Owner, Wait};
+use crate::clock::{Came, Owner, Wait, Work};
 use crate::parked::{self, Owed, Parked, Waiter};
 use crate::unit::{self, Called, Frame, Resumed, refusal_of};
 use crate::{Error, NETWORK, Result, corrupt, deepest_nesting, namespace, rejected};
@@ -564,8 +566,9 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Option<Receipt>> {
+        let began = Instant::now();
         let mut run = self.open_frame(None, overlay)?;
-        let ran = match owed {
+        let (purpose, ran) = match owed {
             Owed::Answer { frame } => {
                 let kept = parked::take_answer(self.committed.reads(), overlay, frame)?;
                 let Some((ticket, answer)) = kept else {
@@ -576,8 +579,11 @@ where
                     ticket,
                     answer,
                 };
-                Box::pin(self.resume_parked(answered, height, time, overlay, stage, &mut run, 0))
-                    .await?
+                let ran = Box::pin(
+                    self.resume_parked(answered, height, time, overlay, stage, &mut run, 0),
+                )
+                .await?;
+                (Purpose::Kernel("resume"), ran)
             }
             Owed::Reply {
                 emitter,
@@ -589,13 +595,19 @@ where
                 run.client = client;
                 let emitter = self.loaded.current(&emitter, height).to_owned();
                 let by = self.loaded.current(&by, height).to_owned();
-                Box::pin(self.complete(
+                let ran = Box::pin(self.complete(
                     &emitter, &by, item, outcome, height, time, overlay, stage, &mut run, 0,
                 ))
-                .await?
+                .await?;
+                (Purpose::op(&[]), ran)
             }
         };
         self.close_frame(overlay, &run);
+        let work = Work {
+            program: ran.program.clone(),
+            purpose,
+        };
+        self.framed(Came::Owed, work, began.elapsed());
         Ok(Some(ran))
     }
 

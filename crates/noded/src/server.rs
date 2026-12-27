@@ -57,6 +57,7 @@ impl Rpc {
         fanout: Fanout<E>,
         answers: tokio::sync::mpsc::UnboundedReceiver<Answered>,
         queries: tokio::sync::mpsc::UnboundedReceiver<crate::census::Queried>,
+        blocks: tokio::sync::mpsc::UnboundedReceiver<crate::work::Block>,
         rpc_cpus: Option<Vec<usize>>,
     ) -> crate::Result<Rpc> {
         let pinned = rpc_cpus.is_some();
@@ -97,6 +98,7 @@ impl Rpc {
             daemon.tips.subscribe(),
             daemon.asked.clone(),
         ));
+        runtime.spawn(crate::work::summed(daemon.clone(), blocks));
         for _ in 0..threads {
             let door = listener.try_clone()?;
             runtime.spawn(accepting(
@@ -2333,12 +2335,15 @@ async fn storage<E: Context>(
     }
 }
 
-async fn health<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> Response {
-    let since = match crate::health::since(query.as_deref()) {
-        Ok(since) => since,
+async fn health<E: Context>(
+    ctx: Ctx<E>,
+    axum::extract::Query(query): axum::extract::Query<Vec<(String, String)>>,
+) -> Response {
+    let asked = match crate::health::Asked::read(query) {
+        Ok(asked) => asked,
         Err(error) => return crate::health::refused(StatusCode::BAD_REQUEST, error),
     };
-    match ctx.health(since).await {
+    match ctx.health(asked).await {
         Ok(Ok(health)) => crate::health::answered(&health),
         Ok(Err(error)) => crate::health::refused(StatusCode::BAD_REQUEST, error),
         Err(error) => crate::health::unread(&error),

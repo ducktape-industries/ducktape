@@ -444,9 +444,9 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) async fn health(
         &self,
-        since: Option<u64>,
+        asked: crate::health::Asked,
     ) -> Result<std::result::Result<crate::health::Health, String>> {
-        self.reading(|daemon| async move { daemon.health(since).await })
+        self.reading(|daemon| async move { daemon.health(asked).await })
             .await
     }
 

@@ -72,6 +72,8 @@ pub trait Host {
     /// the network meters none); what the host leaves there is what the run
     /// resumes with, so the host charges its work to the run by lowering it.
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply;
+    fn making_or_dropping_the_instance(&self) {}
+    fn made_or_dropped_the_instance(&self) {}
 }
 
 pub use depth::DEPTH_UNITS;
@@ -578,8 +580,10 @@ impl Runtime {
         host: &mut (impl Host + ?Sized),
         fuel: &mut Option<u64>,
     ) -> Result<Ran, Fault> {
-        let suspended = self.instantiate(code, fuel).await?;
-        self.resume(suspended, invocation, host, fuel).await
+        host.making_or_dropping_the_instance();
+        let made = self.instantiate(code, fuel).await;
+        host.made_or_dropped_the_instance();
+        self.resume(made?, invocation, host, fuel).await
     }
 
     pub async fn resume(
@@ -589,16 +593,21 @@ impl Runtime {
         host: &mut (impl Host + ?Sized),
         fuel: &mut Option<u64>,
     ) -> Result<Ran, Fault> {
-        let reply = drive(&mut suspended, invocation, host, fuel).await?;
+        let driven = drive(&mut suspended, invocation, host, fuel).await;
         let parked = suspended.store.data().parked;
-        match (parked, reply) {
-            (false, reply) => Ok(Ran::Done(reply)),
-            (true, Ok(())) => Ok(Ran::Parked(suspended)),
-            (true, Err(refusal)) => Err(Fault::Protocol(format!(
+        let ran = match (parked, driven) {
+            (true, Ok(Ok(()))) => return Ok(Ran::Parked(suspended)),
+            (true, Ok(Err(refusal))) => Err(Fault::Protocol(format!(
                 "the program parked and refused: {}",
                 refusal.sentence
             ))),
-        }
+            (false, Ok(reply)) => Ok(Ran::Done(reply)),
+            (_, Err(fault)) => Err(fault),
+        };
+        host.making_or_dropping_the_instance();
+        drop(suspended);
+        host.made_or_dropped_the_instance();
+        ran
     }
 
     pub async fn freeze(&self, suspended: &Suspended) -> Result<Image, Fault> {

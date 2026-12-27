@@ -732,6 +732,13 @@ fn a_node_from_before_a_health_field_is_still_read() {
     assert_eq!(health.slow[0].inside, health::Inside::default());
     assert_eq!(health.blob_store, health::BlobStore::default());
     assert_eq!(health.applied, health::Applied::default());
+    assert!(health.frames.is_empty());
+    let applied = r#"{"blocks":2,"total_us":9,"executing_us":5,"committing_us":3,"programs":[{
+        "program":"chat","runs":4,"own_us":1,"state_us":2,"blobs_us":0,"queries_us":0,
+        "loading_us":0,"parking_us":0}]}"#;
+    let applied: health::Applied = serde_json::from_str(applied).unwrap();
+    assert_eq!((applied.steps.len(), applied.counted), (0, None));
+    assert_eq!(applied.programs[0].instances_us, 0);
     assert!(health.queried.is_empty());
     assert!(health.requests.is_empty());
     assert_eq!(health.activity, None);

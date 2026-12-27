@@ -1157,6 +1157,7 @@ async fn start<E: Context>(
     let (writer, commands) = Writer::new(tally.queued.clone());
     let (answered, answers) = tokio::sync::mpsc::unbounded_channel();
     let (queried, queries) = tokio::sync::mpsc::unbounded_channel();
+    let (worked, blocks) = tokio::sync::mpsc::unbounded_channel();
     let (reads, reads_heard) = tokio::sync::mpsc::unbounded_channel();
     let (sessions, sessions_heard) = tokio::sync::mpsc::unbounded_channel();
     let halo_self = watch::Sender::new(crate::halo_self::first(&halo));
@@ -1201,7 +1202,7 @@ async fn start<E: Context>(
         history,
         recent: crate::blocks::Recent::new(),
         slowed: crate::health::Slowed::new(),
-        every: crate::health::Every::new(),
+        every: crate::work::Every::new(),
         asked: Default::default(),
         started: crate::health::Started {
             at_ms: context.date_ms(),
@@ -1227,6 +1228,7 @@ async fn start<E: Context>(
         settling,
         answered,
         queried,
+        worked,
         reads,
         sessions,
         key: identity.clone(),
@@ -1345,6 +1347,7 @@ async fn start<E: Context>(
         fanout,
         answers,
         queries,
+        blocks,
         load.rpc_cpus,
     )?;
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
@@ -2197,6 +2200,7 @@ struct Phases {
     seating: Duration,
     snapshotting: Duration,
     slowest: Option<Slowest>,
+    wrote: Option<crate::work::Wrote>,
 }
 
 impl Phases {
@@ -2218,6 +2222,32 @@ impl Phases {
         self.execute = spent.execute.clone();
         self.commit = spent.commit.clone();
         self.slowest = slowest_of(spent.slowest, receipts, carried);
+    }
+
+    fn steps(&self) -> Vec<(crate::work::Step, Duration)> {
+        let executing = self.execute.parts();
+        let of_the_slowest_program_alone = |part: &host::Part| part.program.is_some();
+        let committing = self.commit.parts();
+        let committing = committing.filter(|part| !of_the_slowest_program_alone(part));
+        let every_programs_commitment = self.commit.wrote.commitments;
+        [
+            (("block", "publishing"), self.publishing),
+            (("block", "executing"), self.executing),
+            (("block", "committing"), self.committing),
+            (("block", "releasing"), self.releasing),
+            (("block", "verifying"), self.verifying()),
+            (("block", "recording"), self.recording),
+            (("block", "receipting"), self.receipting),
+            (("block", "seating"), self.seating),
+            (("block", "snapshot"), self.snapshotting),
+            (("recording", "proposer"), self.proposing),
+            (("recording", "history"), self.keeping),
+            (("committing", "commitments"), every_programs_commitment),
+        ]
+        .into_iter()
+        .chain(executing.map(|part| (("executing", part.step), part.spent)))
+        .chain(committing.map(|part| (("committing", part.step), part.spent)))
+        .collect()
     }
 }
 
@@ -2259,13 +2289,14 @@ fn execute_parts(execute: &host::Executing) -> String {
     }
     let inside = execute.inside.total();
     parts.push(format!(
-        "inside_programs_ms={} inside_state_ms={} inside_blobs_ms={} inside_queries_ms={} inside_loading_ms={} inside_parking_ms={}",
+        "inside_programs_ms={} inside_state_ms={} inside_blobs_ms={} inside_queries_ms={} inside_loading_ms={} inside_parking_ms={} inside_instances_ms={}",
         ms(inside.own),
         ms(inside.state),
         ms(inside.blobs),
         ms(inside.queries),
         ms(inside.loading),
-        ms(inside.parking)
+        ms(inside.parking),
+        ms(inside.instances)
     ));
     parts.join(" ")
 }
@@ -2353,6 +2384,7 @@ fn slow_of(
         queries_ms: ms(inside.queries),
         loading_ms: ms(inside.loading),
         parking_ms: ms(inside.parking),
+        instances_ms: ms(inside.instances),
     };
     let scheduled = phases
         .execute
@@ -2612,12 +2644,6 @@ async fn delivered<E: Context>(
             phases.total = whole.lap();
             let block_time_ms = daemon.block_time().as_millis() as u64;
             reported(&phases, &writing.tally, block.height, block_time_ms);
-            daemon.every.add(crate::health::Block {
-                total: phases.total,
-                executing: phases.executing,
-                committing: phases.committing,
-                programs: &phases.execute.inside.programs,
-            });
             let slow = slow_of(
                 &phases,
                 block.height,
@@ -2625,9 +2651,15 @@ async fn delivered<E: Context>(
                 writing.tally.commands,
                 writing.tally.commanding,
             );
-            if let Some(slow) = slow {
-                daemon.slowed.keep(slow, phases.execute.inside.programs);
-            }
+            let _ = daemon.worked.send(crate::work::Block {
+                total: phases.total,
+                executing: phases.executing,
+                committing: phases.committing,
+                steps: phases.steps(),
+                inside: phases.execute.inside.clone(),
+                wrote: phases.wrote,
+                slow,
+            });
             writing.tally.commands = 0;
             writing.tally.commanding = Duration::ZERO;
             writing.housekeeping = Housekeeping::Owed;
@@ -3753,6 +3785,10 @@ async fn applied<E: Context>(
             let ran = crate::blocks::ran(block, &carried)?;
             let receipts = std::mem::take(&mut applied.submissions);
             phases.took(node.host().spent(), &receipts, &carried);
+            phases.wrote = Some(crate::work::Wrote {
+                writes: applied.writes.clone(),
+                places: applied.places.clone(),
+            });
             let records = std::mem::take(&mut applied.records);
             let refused = crate::activity::refused(&records, &receipts);
             let recorded = daemon
@@ -4727,6 +4763,7 @@ mod tests {
             own: Duration::from_millis(900),
             state: Duration::from_millis(4000),
             blobs: Duration::from_millis(300),
+            instances: Duration::from_millis(60),
             ..host::Ran::default()
         };
         let files = host::Ran {
@@ -4734,13 +4771,21 @@ mod tests {
             state: Duration::from_millis(200),
             ..host::Ran::default()
         };
-        phases.execute.inside = host::Inside {
-            programs: BTreeMap::from([("files".into(), files), ("harness".into(), harness)]),
+        let runs_an_op = |program: &str| host::clock::Work {
+            program: program.to_owned(),
+            purpose: abi::Purpose::Op(0),
+        };
+        phases.execute.inside = Arc::new(host::Inside {
+            runs: BTreeMap::from([
+                (runs_an_op("files"), files),
+                (runs_an_op("harness"), harness),
+            ]),
             outside_programs: host::Ran {
                 parking: Duration::from_millis(40),
                 ..host::Ran::default()
             },
-        };
+            ..host::Inside::default()
+        });
         let kept = slow_of(&phases, 1, 1000, 0, Duration::ZERO).unwrap();
         assert_eq!(
             kept.inside,
@@ -4751,6 +4796,7 @@ mod tests {
                 state_ms: 4200,
                 blobs_ms: 300,
                 parking_ms: 40,
+                instances_ms: 60,
                 ..crate::health::Inside::default()
             }
         );
@@ -4763,7 +4809,63 @@ mod tests {
             parts.contains("inside_programs_ms=950 inside_state_ms=4200"),
             "{parts}"
         );
-        assert!(parts.contains("inside_parking_ms=40"), "{parts}");
+        assert!(
+            parts.contains("inside_parking_ms=40 inside_instances_ms=60"),
+            "{parts}"
+        );
+    }
+
+    #[test]
+    fn the_parts_of_every_block_are_told_by_what_they_are_within_and_commitments_are_one() {
+        let ms = Duration::from_millis;
+        let phases = Phases {
+            total: ms(400),
+            applying: ms(380),
+            executing: ms(250),
+            committing: ms(100),
+            recording: ms(12),
+            proposing: ms(7),
+            execute: host::Executing {
+                framing: ms(60),
+                scheduling: ms(190),
+                ..host::Executing::default()
+            },
+            commit: host::Committing {
+                wrote: host::Wrote {
+                    storing: ms(30),
+                    commitments: ms(70),
+                    keys: 12,
+                    slowest: Some((
+                        "chat".into(),
+                        host::Steps {
+                            pruning: ms(65),
+                            ..host::Steps::default()
+                        },
+                    )),
+                },
+                ..host::Committing::default()
+            },
+            ..Phases::default()
+        };
+        let steps = phases.steps();
+        let told: BTreeMap<crate::work::Step, Duration> = steps.iter().copied().collect();
+        assert_eq!(told.len(), steps.len(), "each part once: {steps:?}");
+        let mut spent = steps;
+        spent.retain(|(_, spent)| !spent.is_zero());
+        assert_eq!(
+            spent,
+            [
+                (("block", "executing"), ms(250)),
+                (("block", "committing"), ms(100)),
+                (("block", "verifying"), ms(30)),
+                (("block", "recording"), ms(12)),
+                (("recording", "proposer"), ms(7)),
+                (("committing", "commitments"), ms(70)),
+                (("executing", "frames"), ms(60)),
+                (("executing", "scheduled"), ms(190)),
+                (("committing", "store_write"), ms(30)),
+            ]
+        );
     }
 
     #[test]

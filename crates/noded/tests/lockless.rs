@@ -2,7 +2,7 @@
 // blocks, a handler takes the request context, never the daemon, which keeps no view while it waits,
 // and the writer opens a close before it executes the block that stamps it.
 
-const REQUEST_PATH: [&str; 29] = [
+const REQUEST_PATH: [&str; 30] = [
     "server.rs",
     "query.rs",
     "ctx.rs",
@@ -30,6 +30,7 @@ const REQUEST_PATH: [&str; 29] = [
     "standing.rs",
     "census.rs",
     "health.rs",
+    "work.rs",
     "storage.rs",
     "fork.rs",
 ];

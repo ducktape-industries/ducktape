@@ -13,7 +13,7 @@ from pathlib import Path
 TWICE = 2
 ENOUGH = 200
 SHOWN = 15
-WAITS = ("state_us", "blobs_us", "queries_us", "loading_us", "parking_us")
+WAITS = ("state_us", "blobs_us", "queries_us", "loading_us", "parking_us", "instances_us")
 RUN, QUERY = "ms a run", "million fuel a query"
 
 
@@ -24,7 +24,7 @@ def told(node):
 
 def sums(health):
     applied = health["applied"]
-    waited = lambda ran: sum(ran[wait] for wait in WAITS)
+    waited = lambda ran: sum(ran.get(wait, 0) for wait in WAITS)
     return {
         "blocks": {"all": [applied[name] for name in ("blocks", "total_us", "executing_us", "committing_us")]},
         "runs": {ran["program"]: [ran["runs"], ran["own_us"], waited(ran)] for ran in applied["programs"]},

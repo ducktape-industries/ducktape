@@ -38,6 +38,21 @@ impl Ask {
         }
     }
 
+    pub fn name(&self) -> &'static str {
+        match self {
+            Ask::Identity(identity::Ask::RegisterProgram { .. }) => "register_program",
+            Ask::Identity(identity::Ask::RenameProgram { .. }) => "rename_program",
+            Ask::Awaits(awaits::Ask::Park { .. }) => "park",
+            Ask::Awaits(awaits::Ask::Resolve { .. }) => "resolve",
+            Ask::Awaits(awaits::Ask::Close { .. }) => "close",
+            Ask::Scheduler(scheduler::Ask::Ran { .. }) => "ran",
+            Ask::Ownership(ownership::Ask::Guard(_)) => "guard",
+            Ask::Access(access::Ask::Check { .. }) => "check",
+            Ask::Programs(programs::Ask::Landed { .. }) => "landed",
+            Ask::Programs(programs::Ask::Refused(_)) => "refused",
+        }
+    }
+
     pub fn inner(&self) -> Vec<u8> {
         match self {
             Ask::Identity(ask) => crate::encode(ask),
@@ -58,6 +73,28 @@ impl Read {
             Read::Awaits(_) => role::AWAITS,
             Read::Scheduler(_) => role::SCHEDULER,
             Read::Validators(_) => role::VALIDATORS,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Read::Programs(programs::Read::At(_)) => "at",
+            Read::Programs(programs::Read::Roles) => "roles",
+            Read::Programs(programs::Read::Hooks(_)) => "hooks",
+            Read::Programs(programs::Read::Renames(_)) => "renames",
+            Read::Programs(programs::Read::Lands(_)) => "lands",
+            Read::Programs(programs::Read::Prepared(_)) => "prepared",
+            Read::Programs(programs::Read::Waiting(_)) => "waiting",
+            Read::Programs(programs::Read::AsOne(_)) => "as_one",
+            Read::Identity(identity::Read::Account(_)) => "account",
+            Read::Identity(identity::Read::OfProgram(_)) => "of_program",
+            Read::Identity(identity::Read::Runs { .. }) => "runs",
+            Read::Awaits(awaits::Read::Ticket { .. }) => "ticket",
+            Read::Scheduler(scheduler::Read::Due { .. }) => "due",
+            Read::Scheduler(scheduler::Read::Entry { .. }) => "entry",
+            Read::Validators(validators::Read::Validators) => "validators",
+            Read::Validators(validators::Read::Members) => "members",
+            Read::Validators(validators::Read::Settings) => "settings",
         }
     }
 

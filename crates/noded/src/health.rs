@@ -1,37 +1,37 @@
-// `/v1/health`: whether the chain is slow and why, in one JSON answer: the tip, the block rate up to
-// now, the slow blocks and each program's time in them, what every block and query since the node
-// started spent by program, the build, members, roles, what the blob store keeps and from which block,
-// the requests under way and whether the activity index opened.
+// `/v1/health`: whether the chain is slow and why, in one JSON answer: the tip and the block rate up to
+// now, the slow blocks, what every block and query since the node started spent, by kind of work where
+// asked, the build, members, roles, the blob store, the requests under way and the activity index.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use host::Ran;
-use tokio::sync::watch;
 
 use crate::activity::Standing;
 use crate::run::ms;
 use crate::wire::activity::Indexed;
 use crate::wire::health::{
-    Activity, Applied, BlobStore, Build, ByProgram, HaloLinked, Member, Rate, Refused, Remembered,
+    Activity, BlobStore, Build, ByProgram, Framed, HaloLinked, Member, Rate, Refused, Remembered,
     Spent, Tipped,
 };
 pub(crate) use crate::wire::health::{Health, Inside, Scheduled, Slow, Slowest, Step};
 use crate::wire::{Head, NODE_CONTRACT};
+use crate::work::{Frames, List, Wanted};
 use crate::{Context, Daemon, Error, Result};
 use node_home::RING;
 
 const RATE_FLOOR_SHARE: f64 = 0.7;
+const MOST_KINDS: usize = 20;
 
 struct Kept {
     slow: Slow,
     programs: BTreeMap<String, Ran>,
+    frames: Frames,
 }
 
 pub(crate) struct Slowed {
@@ -47,10 +47,14 @@ impl Slowed {
         }
     }
 
-    pub(crate) fn keep(&self, slow: Slow, programs: BTreeMap<String, Ran>) {
+    pub(crate) fn keep(&self, slow: Slow, programs: BTreeMap<String, Ran>, frames: Frames) {
         let at = self.next.fetch_add(1, Ordering::AcqRel);
         let slot = &self.slots[(at % RING as u64) as usize];
-        slot.store(Some(Arc::new(Kept { slow, programs })));
+        slot.store(Some(Arc::new(Kept {
+            slow,
+            programs,
+            frames,
+        })));
     }
 
     fn remembered(&self) -> Vec<Arc<Kept>> {
@@ -62,79 +66,6 @@ impl Slowed {
         kept.sort_unstable_by_key(|kept| kept.slow.height);
         kept
     }
-}
-
-/// What every block applied since the node started spent, whole and by program: the writer adds each
-/// one as it is done with it.
-pub(crate) struct Every(watch::Sender<Sums>);
-
-#[derive(Default)]
-struct Sums {
-    blocks: u64,
-    total: Duration,
-    executing: Duration,
-    committing: Duration,
-    programs: BTreeMap<String, Ran>,
-}
-
-/// What one block spent.
-pub(crate) struct Block<'a> {
-    pub(crate) total: Duration,
-    pub(crate) executing: Duration,
-    pub(crate) committing: Duration,
-    pub(crate) programs: &'a BTreeMap<String, Ran>,
-}
-
-impl Every {
-    pub(crate) fn new() -> Every {
-        Every(watch::Sender::new(Sums::default()))
-    }
-
-    pub(crate) fn add(&self, block: Block) {
-        self.0.send_modify(|sums| {
-            sums.blocks += 1;
-            sums.total += block.total;
-            sums.executing += block.executing;
-            sums.committing += block.committing;
-            for (program, ran) in block.programs {
-                sums.programs.entry(program.clone()).or_default().add(ran);
-            }
-        });
-    }
-
-    fn told(&self) -> Applied {
-        let sums = self.0.borrow();
-        let mut programs: Vec<crate::wire::health::Ran> = sums
-            .programs
-            .iter()
-            .map(|(program, ran)| crate::wire::health::Ran {
-                program: program.clone(),
-                runs: ran.runs,
-                own_us: us(ran.own),
-                state_us: us(ran.state),
-                blobs_us: us(ran.blobs),
-                queries_us: us(ran.queries),
-                loading_us: us(ran.loading),
-                parking_us: us(ran.parking),
-            })
-            .collect();
-        programs.sort_by_key(|row| {
-            let waited =
-                row.state_us + row.blobs_us + row.queries_us + row.loading_us + row.parking_us;
-            Reverse(row.own_us + waited)
-        });
-        Applied {
-            blocks: sums.blocks,
-            total_us: us(sums.total),
-            executing_us: us(sums.executing),
-            committing_us: us(sums.committing),
-            programs,
-        }
-    }
-}
-
-fn us(spent: Duration) -> u64 {
-    spent.as_micros() as u64
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -179,10 +110,7 @@ fn halo_linked(linked: ::halo::Linked) -> HaloLinked {
 }
 
 impl<E: Context> Daemon<E> {
-    pub(crate) async fn health(
-        &self,
-        since: Option<u64>,
-    ) -> Result<std::result::Result<Health, String>> {
+    pub(crate) async fn health(&self, asked: Asked) -> Result<std::result::Result<Health, String>> {
         let view = self.view()?;
         let tip = read_tip(view.tip().height, self.history.span())?;
         let roles: BTreeMap<String, String> = view
@@ -191,7 +119,22 @@ impl<E: Context> Daemon<E> {
             .iter()
             .map(|(role, program)| (role.to_owned(), program.clone()))
             .collect();
-        let since = since.unwrap_or(tip.saturating_sub(self.network.epoch_length));
+        let wanted = asked.counted.as_ref();
+        if let Some(program) = wanted.and_then(|wanted| wanted.program.as_deref()) {
+            let runs = view.source().code(program).is_some();
+            let is_the_kernels = abi::KERNEL_NAMES
+                .iter()
+                .any(|(kernel, shown)| [*kernel, *shown].contains(&program));
+            let is_known = runs || is_the_kernels || self.every.names(program);
+            if !is_known {
+                return Ok(Err(format!(
+                    "program={program}: no program runs under that name, and none has since the node started"
+                )));
+            }
+        }
+        let since = asked
+            .since
+            .unwrap_or(tip.saturating_sub(self.network.epoch_length));
         if since > tip {
             return Ok(Err(format!("since {since} is past the tip {}", tip)));
         }
@@ -201,12 +144,12 @@ impl<E: Context> Daemon<E> {
                 tip
             )));
         };
-        let Some(asked) = self.head(since).await? else {
+        let Some(from) = self.head(since).await? else {
             return Ok(Err(format!("the node keeps no block at {since}")));
         };
         let oldest = match judged_from(since, tip, view.paced_since) {
-            from if from == since => asked,
-            from => self.head(from).await?.unwrap_or(asked),
+            judged if judged == since => from,
+            judged => self.head(judged).await?.unwrap_or(from),
         };
         let members = self
             .network()
@@ -225,6 +168,7 @@ impl<E: Context> Daemon<E> {
         let answered = &remembered[before..];
         let slow = answered.iter().map(|kept| kept.slow.clone()).collect();
         let programs = spent(answered);
+        let frames = most(answered);
         let store = self.blobs.store().clone();
         let kept = move || Ok::<_, blob::Error>((store.usage()?, store.retention().lingering()));
         let (usage, lingering) = crate::offload(kept).await??;
@@ -248,8 +192,9 @@ impl<E: Context> Daemon<E> {
             rate: rate(oldest, newest.height, now_ms, block_time_ms),
             slow,
             programs,
+            frames,
             remembered: tally(&remembered),
-            applied: self.every.told(),
+            applied: self.every.told(asked.counted.as_ref()),
             queried: self.asked.told(),
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
@@ -306,13 +251,24 @@ fn spent(answered: &[Arc<Kept>]) -> Vec<Spent> {
             queries_ms: ms(ran.queries),
             loading_ms: ms(ran.loading),
             parking_ms: ms(ran.parking),
+            instances_ms: ms(ran.instances),
         })
         .collect();
     spent.sort_by_key(|row| {
         let waited = row.state_ms + row.blobs_ms + row.queries_ms + row.loading_ms + row.parking_ms;
-        Reverse(row.own_ms + waited)
+        Reverse(row.own_ms + row.instances_ms + waited)
     });
     spent
+}
+
+fn most(answered: &[Arc<Kept>]) -> Vec<Framed> {
+    let mut frames = Frames::new();
+    for (kind, framed) in answered.iter().flat_map(|kept| &kept.frames) {
+        frames.entry(kind.clone()).or_default().add(framed);
+    }
+    let mut most = crate::work::framed(frames.iter());
+    most.truncate(MOST_KINDS);
+    most
 }
 
 fn tally(remembered: &[Arc<Kept>]) -> Remembered {
@@ -343,16 +299,58 @@ fn tally(remembered: &[Arc<Kept>]) -> Remembered {
     }
 }
 
-pub(crate) fn since(query: Option<&str>) -> std::result::Result<Option<u64>, String> {
-    let Some(query) = query.filter(|query| !query.is_empty()) else {
-        return Ok(None);
+/// What a request asks of the answer: the slow blocks from a height on, and what of every block's
+/// work is told by kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub(crate) since: Option<u64>,
+    pub(crate) counted: Option<Wanted>,
+}
+
+impl Asked {
+    pub(crate) fn read(query: Vec<(String, String)>) -> std::result::Result<Asked, String> {
+        let (mut since, mut lists, mut program) = (None, None, None);
+        for (name, value) in query {
+            match name.as_str() {
+                "since" => since = Some(height_in(&value)?),
+                "counted" => lists = Some(lists_in(&value)?),
+                "program" => program = Some(value),
+                _ => {
+                    return Err(format!(
+                        "{name}={value}: /v1/health takes since=<height>, counted=<lists> and program=<name>"
+                    ));
+                }
+            }
+        }
+        let counted = match (lists, program) {
+            (Some(lists), program) => Some(Wanted { lists, program }),
+            (None, None) => None,
+            (None, Some(program)) => {
+                return Err(format!(
+                    "program={program} narrows the lists counted=<lists> asks for, and none is asked for"
+                ));
+            }
+        };
+        Ok(Asked { since, counted })
+    }
+}
+
+fn lists_in(names: &str) -> std::result::Result<BTreeSet<List>, String> {
+    let list = |name: &str| match name {
+        "frames" => Ok(List::Frames),
+        "runs" => Ok(List::Runs),
+        "questions" => Ok(List::Questions),
+        "tables" => Ok(List::Tables),
+        _ => Err(format!(
+            "counted={names}: the lists are frames, runs, questions and tables, with commas between"
+        )),
     };
-    let Some(height) = query.strip_prefix("since=") else {
-        return Err(format!("{query}: /v1/health takes since=<height> alone"));
-    };
+    names.split(',').map(list).collect()
+}
+
+fn height_in(height: &str) -> std::result::Result<u64, String> {
     height
         .parse()
-        .map(Some)
         .map_err(|_| format!("since={height} is no height"))
 }
 
@@ -384,7 +382,10 @@ fn json(status: StatusCode, body: Vec<u8>) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use host::clock::Came;
+
     use super::*;
+    use crate::wire::health::{Call, Kind};
 
     #[test]
     fn the_blob_store_answers_what_it_takes_what_was_released_and_from_when_it_is_held() {
@@ -452,6 +453,7 @@ mod tests {
         Arc::new(Kept {
             slow,
             programs: BTreeMap::new(),
+            frames: Frames::new(),
         })
     }
 
@@ -478,6 +480,7 @@ mod tests {
                 Arc::new(Kept {
                     slow: slow(3, None),
                     programs,
+                    frames: Frames::new(),
                 })
             })
             .collect();
@@ -493,6 +496,7 @@ mod tests {
                     "queries_ms": 0,
                     "loading_ms": 0,
                     "parking_ms": 0,
+                    "instances_ms": 0,
                 },
                 {
                     "program": "harness",
@@ -502,59 +506,40 @@ mod tests {
                     "queries_ms": 0,
                     "loading_ms": 0,
                     "parking_ms": 0,
+                    "instances_ms": 0,
                 },
             ])
         );
     }
 
     #[test]
-    fn every_block_adds_to_what_its_programs_spent_and_the_answer_names_most_time_first() {
-        let us = Duration::from_micros;
-        let files = Ran {
-            runs: 2,
-            own: us(400),
-            blobs: us(150),
-            ..Ran::default()
-        };
-        let reads = Ran {
-            runs: 1,
-            own: us(700),
-            ..Ran::default()
-        };
-        let every = Every::new();
-        for programs in [
-            BTreeMap::from([("files".to_owned(), files.clone())]),
-            BTreeMap::from([("files".to_owned(), files), ("$reads".to_owned(), reads)]),
-        ] {
-            every.add(Block {
-                total: us(2_000),
-                executing: us(900),
-                committing: us(800),
-                programs: &programs,
-            });
-        }
-        let row = |program: &str, runs: u64, own: u64, blobs: u64| {
-            serde_json::json!({
-                "program": program,
-                "runs": runs,
-                "own_us": own,
-                "state_us": 0,
-                "blobs_us": blobs,
-                "queries_us": 0,
-                "loading_us": 0,
-                "parking_us": 0,
+    fn the_slow_blocks_answered_name_the_twenty_kinds_of_frame_that_took_most() {
+        let kind = |tag: u64| {
+            Arc::new(Kind {
+                program: Some("chat".to_owned()),
+                call: Call::Op,
+                name: format!("op_{tag}"),
             })
         };
-        assert_eq!(
-            serde_json::to_value(every.told()).unwrap(),
-            serde_json::json!({
-                "blocks": 2,
-                "total_us": 4_000,
-                "executing_us": 1_800,
-                "committing_us": 1_600,
-                "programs": [row("files", 4, 800, 300), row("kernel/reads", 1, 700, 0)],
+        let framed = |tag: u64| host::clock::Framed {
+            frames: 1,
+            spent: std::time::Duration::from_micros(tag),
+        };
+        let block = || {
+            let kinds = (1..=30).map(|tag| ((Came::Booked, kind(tag)), framed(tag)));
+            Arc::new(Kept {
+                slow: slow(3, None),
+                programs: BTreeMap::new(),
+                frames: kinds.collect(),
             })
-        );
+        };
+        let told: Vec<(String, u64, u64)> = most(&[block(), block()])
+            .into_iter()
+            .map(|row| (row.kind.name, row.frames, row.us))
+            .collect();
+        assert_eq!(told.len(), MOST_KINDS);
+        assert_eq!(told[0], ("op_30".to_owned(), 2, 60));
+        assert_eq!(told[19], ("op_11".to_owned(), 2, 22));
     }
 
     #[test]
@@ -562,7 +547,7 @@ mod tests {
         let slowed = Slowed::new();
         let kept = RING as u64 + 3;
         for height in (0..kept).rev() {
-            slowed.keep(slow(height, None), BTreeMap::new());
+            slowed.keep(slow(height, None), BTreeMap::new(), Frames::new());
         }
         let remembered = slowed.remembered();
         assert_eq!(remembered.len(), RING);
@@ -724,12 +709,35 @@ mod tests {
     }
 
     #[test]
-    fn since_reads_one_height_and_refuses_anything_else() {
-        assert_eq!(since(None), Ok(None));
-        assert_eq!(since(Some("")), Ok(None));
-        assert_eq!(since(Some("since=42")), Ok(Some(42)));
-        assert!(since(Some("since=x")).unwrap_err().contains("is no height"));
-        assert!(since(Some("from=1")).unwrap_err().contains("takes since="));
-        assert!(since(Some("since=1&x=2")).is_err());
+    fn a_request_asks_for_a_height_and_the_counts_and_anything_else_is_refused() {
+        let read = |query: &str| {
+            let uri = format!("/v1/health?{query}").parse().unwrap();
+            Asked::read(axum::extract::Query::try_from_uri(&uri).unwrap().0)
+        };
+        let asked = |since, counted| Ok(Asked { since, counted });
+        let wanted = |lists: &[List], program: Option<&str>| {
+            Some(Wanted {
+                lists: lists.iter().copied().collect(),
+                program: program.map(str::to_owned),
+            })
+        };
+        assert_eq!(read(""), asked(None, None));
+        assert_eq!(read("since=42"), asked(Some(42), None));
+        let tables = wanted(&[List::Tables], None);
+        assert_eq!(read("counted=tables"), asked(None, tables));
+        for all in [
+            "since=42&program=pond/chat&counted=runs,frames",
+            "since=42&program=pond%2Fchat&counted=runs%2Cframes",
+        ] {
+            let two_of_chat = wanted(&[List::Frames, List::Runs], Some("pond/chat"));
+            assert_eq!(read(all), asked(Some(42), two_of_chat), "{all}");
+        }
+        let refused = |query| read(query).unwrap_err();
+        assert!(refused("since=x").contains("is no height"));
+        assert!(refused("from=1").contains("takes since="));
+        assert!(refused("since=1&x=2").contains("x=2"));
+        assert!(refused("counted=true").contains("the lists are frames"));
+        assert!(refused("counted=").contains("the lists are frames"));
+        assert!(refused("program=chat").contains("none is asked for"));
     }
 }

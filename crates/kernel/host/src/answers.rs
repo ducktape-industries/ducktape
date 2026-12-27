@@ -102,6 +102,10 @@ impl Answers {
         Some(answer)
     }
 
+    pub(crate) fn keeps(&self, question: &Question) -> bool {
+        self.kept().contains_key(question)
+    }
+
     pub(crate) fn keep(&self, question: Question, answer: Answer) {
         if answer.read_no_blob() {
             self.kept().insert(question, Arc::new(answer));
@@ -161,6 +165,7 @@ mod tests {
         overlay.set("identity", b"another".to_vec(), b"v".to_vec());
         assert!(answers.again(&asked, &overlay, &mut fuel).is_none());
         assert_eq!(fuel, Some(90));
+        assert!(answers.keeps(&asked), "it was asked before all the same");
     }
 
     #[test]
@@ -211,6 +216,7 @@ mod tests {
         let overlay = Overlay::default();
         answers.keep(asked.clone(), answer(namespace::BLOBS, &overlay));
         assert!(answers.again(&asked, &overlay, &mut Some(100)).is_none());
+        assert!(!answers.keeps(&asked));
     }
 
     #[test]

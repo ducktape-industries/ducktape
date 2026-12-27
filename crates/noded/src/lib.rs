@@ -61,6 +61,7 @@ mod traffic;
 mod transport;
 mod turns;
 mod view;
+mod work;
 pub use node_client::wire;
 mod page;
 mod writer;
@@ -322,7 +323,7 @@ pub struct Daemon<E: Context> {
     history: history::History,
     recent: blocks::Recent,
     slowed: health::Slowed,
-    every: health::Every,
+    every: work::Every,
     asked: Arc<census::Asked>,
     started: health::Started,
     dir: std::path::PathBuf,
@@ -343,6 +344,7 @@ pub struct Daemon<E: Context> {
     http: server::HttpLog,
     answered: tokio::sync::mpsc::UnboundedSender<server::Answered>,
     queried: tokio::sync::mpsc::UnboundedSender<census::Queried>,
+    worked: tokio::sync::mpsc::UnboundedSender<work::Block>,
     reads: tokio::sync::mpsc::UnboundedSender<reads::Heard>,
     sessions: tokio::sync::mpsc::UnboundedSender<sessions::Heard>,
     key: commonware_cryptography::ed25519::PrivateKey,

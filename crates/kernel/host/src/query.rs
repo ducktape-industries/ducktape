@@ -34,6 +34,10 @@ pub trait Reads: Send + Sync {
 
     fn waiting(&self, op: &HostOp) -> Self::Waiting;
 
+    fn making_or_dropping_the_instance(&self) {}
+
+    fn made_or_dropped_the_instance(&self) {}
+
     fn get(
         &self,
         rows: Rows,
@@ -161,6 +165,14 @@ struct Answering<'a, R: Reads> {
 impl<R: Reads> runtime::Host for Answering<'_, R> {
     fn version(&self) -> u64 {
         self.reads.version()
+    }
+
+    fn making_or_dropping_the_instance(&self) {
+        self.reads.making_or_dropping_the_instance();
+    }
+
+    fn made_or_dropped_the_instance(&self) {
+        self.reads.made_or_dropped_the_instance();
     }
 
     async fn call(&mut self, op: HostOp, fuel: &mut Option<u64>) -> HostReply {

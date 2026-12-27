@@ -9,7 +9,8 @@ use abi::kernel::awaits::{self, Answer, Ticket, TicketRow};
 use abi::kernel::{programs, validators};
 use abi::role;
 use abi::{
-    BlobId, HostOp, HostReply, ItemRef, Message, Origin, Outcome, Principal, Refusal, Scan, reason,
+    BlobId, HostOp, HostReply, ItemRef, Message, Origin, Outcome, Principal, Purpose, Refusal,
+    Scan, reason,
 };
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_awaiter::{ANSWERS, Finished, Plan};
@@ -22,6 +23,7 @@ use fixture_wasm::{
     ACCESS, AWAITER, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, ORACLE, PROBE, PROGRAMS,
     RELAY, VALSET,
 };
+use host::clock::{Came, Work};
 use host::{
     Applied, BLOBS, Block, BlockId, Founding, Genesis, Host, Layer, Limits, MAX_DEPTH, PARKED,
     Submission, Tip,
@@ -423,6 +425,12 @@ fn a_deferred_call_parks_the_frame_until_the_called_program_answers() {
         let finished = finished_in(&applied.submissions[0], "awaiter");
         assert_eq!(finished.answers, vec![Ok(b"A".to_vec()), Ok(b"B".to_vec())]);
         assert_eq!(finished.height, 3);
+        let resumed = Work {
+            program: "awaiter".to_owned(),
+            purpose: Purpose::Kernel("resume"),
+        };
+        let owed = &host.spent().execute.inside.frames[&(Came::Owed, resumed)];
+        assert_eq!(owed.frames, 1, "what an answer owes is a frame of its own");
         assert_eq!(frames(&host), 0);
         assert_eq!(ticket(&host, 1).await, None);
         assert_eq!(host.blob(&image, TIME).await.unwrap(), None);
