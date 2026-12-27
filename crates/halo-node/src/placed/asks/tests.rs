@@ -30,6 +30,18 @@ fn a_commands_asks_folder_is_in_its_kept_folder_and_opened_to_it_for_writing_the
     }
 }
 
+#[test]
+fn no_verb_lent_to_a_command_is_a_word_a_halo_starts_its_own_program_with() {
+    let lent: BTreeSet<&str> = (USAGE.split(" | "))
+        .map(|line| line.split(' ').nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        lent,
+        BTreeSet::from(["blob", "call", "end", "left", "query"])
+    );
+    assert!(lent.is_disjoint(&BTreeSet::from(crate::CHILD_VERBS)));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_keeps_the_ducktape_it_was_lent_when_a_later_start_clears_its_halos_images() {

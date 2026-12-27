@@ -1,8 +1,10 @@
 //! The verbs a halo runs its own program image with, answered before the program that hosts the
 //! halo reads its own command line: git's duck remote for a placed run, a run's keeper, a confined
 //! command, a cgroup's entry, a delegated scope's lead, the undoing of a service's cgroup split, a
-//! confined file call and a run's asks.
-use std::ffi::OsString;
+//! confined file call and a run's asks. The word a halo starts its program with says what a process
+//! is before its name and env do: a keeper's file may be named `ducktape`, as it is on a Mac, and it
+//! carries the env of the command it keeps, just as the `ducktape` lent to that command does.
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -69,11 +71,12 @@ pub fn child_verb() -> Option<ExitCode> {
     if let Some(code) = git_remote_duck::helped() {
         return Some(code);
     }
-    if let Some(code) = crate::placed::ducktape() {
-        return Some(code);
-    }
-    let verb = std::env::args_os().nth(1)?;
-    let done = match verb.to_str()? {
+    let first = std::env::args_os().nth(1);
+    let own = (first.as_deref().and_then(OsStr::to_str)).filter(|word| CHILD_VERBS.contains(word));
+    let Some(verb) = own else {
+        return crate::placed::ducktape();
+    };
+    let done = match verb {
         crate::KEEP => return Some(crate::keep()),
         CONFINE => confined(Confine::parse_from(std::env::args_os().skip(1))),
         #[cfg(target_os = "linux")]

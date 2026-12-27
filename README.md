@@ -3398,7 +3398,9 @@ A confined run, and every command a program starts in an env (`KeptIn`,
 `StartKept`, `StartAsking`), is kept by a keeper of its own: the halo's running program started
 as `halo keep` in a session of its own, which holds a folder for the command's
 life, writes its output there or into the log it is given, takes a stop through
-the folder's FIFO and leaves the command's end there. An env's command is
+the folder's FIFO and leaves the command's end there. That word is read before anything
+else the process carries, since its file may be named `ducktape`, as it is on a Mac whose app
+runs the node, and its env is the command's. An env's command is
 confined by its keeper: the keeper itself runs unconfined, as the halo's own
 program, and starts the command under its folder's sandbox rules, or, fully
 confined, starts the bubblewrap (or Seatbelt `halo confine`) command line the env
@@ -3446,7 +3448,8 @@ in it, never replace it or anything above it), named to it in `DUCKTAPE_WORKSPAC
 program, which a confined command reads and runs but never writes: on Linux a link
 kept in the command's own folder, so a command that outlives its halo's update goes
 on with the one it was lent. That `ducktape` is not the command line of
-this repository but five verbs. `call <program> <op>`, `query <program> <query>`
+this repository but five verbs, none of them a word the halo starts its own program with;
+its name and that env tell it from the command line. `call <program> <op>`, `query <program> <query>`
 and `blob put <kind> <path>` (which first copies its file in, read as the command itself reads it)
 are answered by the placed program. `left` and `end <pid>` the halo answers itself:
 `left` lists what the env's earlier commands left running, which a command confined to
