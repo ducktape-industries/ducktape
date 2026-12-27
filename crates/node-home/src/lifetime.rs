@@ -1,0 +1,568 @@
+//! A workspace's node from its start to its end, as this computer keeps it: started in a session of its own, apart from
+//! whoever asks, or by the service manager where that keeps it; run again by its keeper for as long as a new start may
+//! mend it; stopped; watched to its end. Starts, stops and installs of one workspace go one at a time.
+//!
+//! Its keeper is the process `start` started, on the same program: it holds the workspace and the HTTP socket for good,
+//! runs the node as its own child and hands it both, so a node that goes away comes back at the address it had.
+use std::cell::Cell;
+use std::fmt::Display;
+use std::fs::OpenOptions;
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
+
+use crate::adopted::{Role, moves};
+use crate::hold::{Turn, is_there};
+use crate::release::{self, Channel, Placed};
+use crate::service::{self, LOG, Standing, Unit};
+use crate::{
+    End, Error, Hold, Holder, Keeping, NodeEnded, Phase, Record, Settings, Workspace,
+    settle_sockets, signal,
+};
+
+/// A workspace's node that runs, as whoever asked for it reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Running {
+    pub workspace: PathBuf,
+    pub address: SocketAddr,
+    /// What its founding asks for; none once it holds a network.
+    pub setup_code: Option<String>,
+    /// The process a stop goes to.
+    pub pid: u32,
+    /// Whether it was started now, or ran before.
+    pub started: bool,
+}
+
+/// How a workspace's node ended, and the log that says more.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub node: NodeEnded,
+    pub log: PathBuf,
+}
+
+/// Has the workspace's node run: by the service manager where that keeps it, else apart from whoever asks. It runs the
+/// workspace's own `ducktape`, or `program` where the workspace has none.
+pub fn start(workspace: &Workspace, program: &Path) -> Result<Running, String> {
+    let turn = workspace.turn().map_err(said)?;
+    started(workspace, program, &turn, Found::Stays)
+}
+
+/// As [`start`], for a workspace that was just given another program: a node that runs there without serving still runs
+/// the one before, so it is ended and started on the new one.
+pub fn start_anew(workspace: &Workspace, program: &Path) -> Result<Running, String> {
+    let turn = workspace.turn().map_err(said)?;
+    started(workspace, program, &turn, Found::MakesWay)
+}
+
+/// What becomes of a node that a start finds running and not serving.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Stays,
+    MakesWay,
+}
+
+fn started(
+    workspace: &Workspace,
+    program: &Path,
+    turn: &Turn,
+    found: Found,
+) -> Result<Running, String> {
+    let dir = service::workspace_dir(workspace.dir())?;
+    let id = service::service_id(&dir);
+    loop {
+        if let Some(record) = kept_by(workspace, turn)? {
+            let stays = found == Found::Stays || record.phase == Phase::Serving;
+            if stays {
+                return Ok(Running {
+                    workspace: dir,
+                    address: workspace.http().map_err(on(workspace.dir().display()))?,
+                    setup_code: setup_code(workspace)?,
+                    pid: record.process(),
+                    started: false,
+                });
+            }
+            workspace.starts_again(record.process()).map_err(said)?;
+        }
+        if let Some(arguments) = service::arguments(&id)? {
+            return served(workspace, dir, id, arguments, turn, found);
+        }
+        if found == Found::MakesWay {
+            makes_way(workspace, turn, None)?;
+        }
+        match workspace.hold(Holder::Start) {
+            Ok(hold) => return apart(workspace, dir, program, hold, turn),
+            Err(Error::Held(_)) => {}
+            Err(error) => return Err(said(error)),
+        }
+    }
+}
+
+/// Stops the workspace's node, where one runs, to stay stopped until somebody starts it.
+pub fn stop(workspace: &Workspace) -> Result<Ended, String> {
+    let turn = workspace.turn().map_err(said)?;
+    let dir = service::workspace_dir(workspace.dir())?;
+    let ran = kept_by(workspace, &turn)?.is_some();
+    service::stop(&service::service_id(&dir))?;
+    if let Some(record) = kept_by(workspace, &turn)? {
+        ends(workspace, &record)?;
+    }
+    let ended = watch(workspace)?;
+    workspace.keep_stopped(true).map_err(said)?;
+    let left_unsaid = ran
+        && workspace
+            .written()
+            .map_err(said)?
+            .is_none_or(|record| record.end.is_none());
+    Ok(match left_unsaid {
+        true => Ended {
+            node: NodeEnded::Asked,
+            ..ended
+        },
+        false => ended,
+    })
+}
+
+/// Waits until no process keeps the workspace, and answers how its node ended.
+pub fn watch(workspace: &Workspace) -> Result<Ended, String> {
+    let record = workspace.let_go().map_err(said)?;
+    let dir = service::workspace_dir(workspace.dir())?;
+    Ok(Ended {
+        node: NodeEnded::of(record.as_ref()),
+        log: dir.join(LOG),
+    })
+}
+
+/// Has the service manager keep the workspace's node, from now on and at each login. A node that runs apart ends only
+/// once its service is defined, and runs apart again where the manager then does not take it.
+pub fn install(workspace: &Workspace, program: &Path) -> Result<Running, service::Refused> {
+    let turn = workspace.turn().map_err(said)?;
+    let ran = kept_by(workspace, &turn)?.is_some();
+    let dir = service::workspace_dir(workspace.dir())?;
+    let program = workspace.own_program().unwrap_or(program.to_owned());
+    let mut arguments = vec![program.display().to_string()];
+    arguments.extend(run_arguments(workspace, &dir)?);
+    let (http, _) = settle_sockets(workspace, &Settings::default()).map_err(said)?;
+    let setup_code = setup_code(workspace)?;
+    let unit = Unit {
+        id: service::service_id(&dir),
+        arguments,
+        http: http.at(),
+        log: dir.join(LOG),
+    };
+    service::keep_private(&unit.log)?;
+    let ran_apart = Cell::new(false);
+    let make_way = || {
+        ran_apart.set(makes_way(workspace, &turn, None)?);
+        Ok(())
+    };
+    if let Err(refused) = service::install(&unit, make_way) {
+        let down = match ran_apart.get() {
+            true => service::uninstall(&unit.id)
+                .and_then(|()| started(workspace, &program, &turn, Found::Stays))
+                .err(),
+            false => None,
+        };
+        return Err(match down {
+            Some(why) => service::Refused::Failed(format!(
+                "{refused}. The node that ran here is down now: {why}"
+            )),
+            None => refused,
+        });
+    }
+    Ok(Running {
+        workspace: dir,
+        address: unit.http,
+        setup_code,
+        pid: service::run(&unit.id)?,
+        started: !ran,
+    })
+}
+
+/// Stops the workspace's node and takes it from the service manager.
+pub fn uninstall(workspace: &Workspace) -> Result<(), String> {
+    let _turn = workspace.turn().map_err(said)?;
+    let dir = service::workspace_dir(workspace.dir())?;
+    service::uninstall(&service::service_id(&dir))
+}
+
+/// Gives the workspace the channel's release for its node's next start ([`release::Release::place`]), which is
+/// [`start_anew`] where it was placed now. None where its node serves: that one takes another program only as its
+/// network votes for it. One that whoever keeps it starts again and again without it ever serving is given it.
+pub async fn renew(
+    workspace: &Workspace,
+    channel: &Channel,
+    told: impl FnMut(u64, Option<u64>),
+) -> Result<Option<Placed>, release::Refused> {
+    let serves = match workspace.keeping()? {
+        Keeping::Kept(Some(record)) => record.phase == Phase::Serving && !record.is_over(),
+        Keeping::Kept(None) | Keeping::Free(_) => false,
+    };
+    if serves {
+        return Ok(None);
+    }
+    let release = channel.newest().await?;
+    release
+        .place(&workspace.programs_dir(), told)
+        .await
+        .map(Some)
+}
+
+/// Whether `start` started this process, as the keeper of the workspace's node. Anything else starts the node itself.
+pub fn is_keeper(workspace: &Workspace) -> Result<bool, String> {
+    if !service::hands_a_hold() {
+        return Ok(false);
+    }
+    let record = workspace.written().map_err(said)?;
+    Ok(record.is_some_and(|record| record.holder == Holder::Start))
+}
+
+/// Keeps the workspace's node running until it has ended for good.
+pub fn keep(workspace: &Workspace) -> Result<(), String> {
+    let handed = service::handed()?;
+    let (Some(http), Some(hold)) = (handed.http, handed.hold) else {
+        return Err("nobody handed this process a node to keep".to_owned());
+    };
+    signal::handed_on().map_err(said)?;
+    let hold = workspace.handed_hold(hold).map_err(said)?;
+    let kept = kept(workspace, &http, &hold);
+    if let Err(why) = &kept {
+        let said_so = hold.ended(End::Failed { said: why.clone() });
+        said_so.map_err(said)?;
+    }
+    drop(http);
+    kept
+}
+
+fn kept(workspace: &Workspace, http: &TcpListener, hold: &Hold) -> Result<(), String> {
+    let program = std::env::current_exe().map_err(on("this program's own path"))?;
+    let cores = || moves::read(workspace.dir(), Role::Node).map_err(said);
+    loop {
+        let began = cores()?;
+        hold.starts().map_err(said)?;
+        let mut command = Command::new(&program);
+        command.args(std::env::args_os().skip(1));
+        service::kept_by_this(&mut command);
+        service::hand_over(&mut command, http, hold.handed().map_err(said)?)?;
+        let mut node = command.spawn().map_err(on(program.display()))?;
+        signal::keeps(Some(node.id()));
+        ended(&node).map_err(on(program.display()))?;
+        signal::keeps(None);
+        node.wait().map_err(on(program.display()))?;
+        let record = workspace.written().map_err(said)?;
+        let is_asked = signal::is_asked();
+        let is_over = record.as_ref().is_some_and(Record::is_over);
+        let goes_on = match NodeEnded::of(record.as_ref()) {
+            _ if is_asked => !is_over,
+            NodeEnded::Crashed | NodeEnded::Outdated(_) => true,
+            NodeEnded::Failed(_) => moves::next_is_another(began, cores()?.as_ref()),
+            NodeEnded::Asked => false,
+        };
+        if !goes_on || !hold.is_kept_on().map_err(said)? {
+            return Ok(());
+        }
+        if is_asked {
+            return hold.ended(End::Asked).map_err(said);
+        }
+    }
+}
+
+/// Waits until the child has ended, and leaves it to be read, so that its pid is no other process's meanwhile.
+fn ended(child: &Child) -> rustix::io::Result<()> {
+    let pid = Pid::from_child(child);
+    let left = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), left)).map(drop)
+}
+
+/// The record of the node that runs in the workspace, none where none does. One that has said its end is waited out,
+/// or until its keeper, which knows what its next start runs, runs it again or goes too; a record of one that is gone,
+/// where the workspace is kept, is about to be written over by whoever keeps it now.
+fn kept_by(workspace: &Workspace, turn: &Turn) -> Result<Option<Record>, String> {
+    let dir = workspace.dir().display();
+    loop {
+        let record = match workspace.keeping().map_err(said)? {
+            Keeping::Free(_) => return Ok(None),
+            Keeping::Kept(record) => record,
+        };
+        let record = record
+            .ok_or_else(|| format!("{dir}: its hold is being taken and names no process yet"))?;
+        let holder = record.holder;
+        let started = match holder {
+            Holder::Run if !record.is_over() => return Ok(Some(record)),
+            Holder::Run => {
+                let is_kept = record.keeper.is_some_and(is_there);
+                match !is_kept && is_there(record.pid) {
+                    true => _ = workspace.let_go().map_err(said)?,
+                    false => std::thread::yield_now(),
+                }
+                continue;
+            }
+            Holder::Start => turn.started().map_err(said)?,
+            Holder::Join | Holder::Unknown => None,
+        };
+        let pid = started.ok_or_else(|| {
+            let holder = holder.name();
+            format!("{dir}: {holder} keeps this workspace, not a node")
+        })?;
+        return Ok(Some(Record { pid, ..record }));
+    }
+}
+
+/// Ends the node that still runs in the workspace, for another start to come right after: whether one did. One that
+/// the service manager runs as `service` is left for that to end.
+fn makes_way(workspace: &Workspace, turn: &Turn, service: Option<&str>) -> Result<bool, String> {
+    let Some(record) = kept_by(workspace, turn)? else {
+        return Ok(false);
+    };
+    let is_the_services = match service {
+        Some(id) => service::standing(id)? == Standing::Running(record.pid),
+        None => false,
+    };
+    if is_the_services {
+        return Ok(false);
+    }
+    workspace.starts_again(record.process()).map_err(said)?;
+    ends(workspace, &record)?;
+    Ok(true)
+}
+
+/// Asks the node that wrote `record` to stop, and waits until nothing keeps the workspace.
+fn ends(workspace: &Workspace, record: &Record) -> Result<(), String> {
+    let pid = record.process();
+    let process = format!("process {pid}");
+    let pid = i32::try_from(pid).map_err(on(&process))?;
+    let pid = Pid::from_raw(pid)
+        .ok_or_else(|| format!("{}: its hold names no process", workspace.dir().display()))?;
+    kill_process(pid, Signal::TERM).map_err(on(&process))?;
+    workspace.let_go().map(drop).map_err(said)
+}
+
+/// Has the service manager run the node anew, on the workspace's own program.
+fn served(
+    workspace: &Workspace,
+    dir: PathBuf,
+    id: String,
+    mut arguments: Vec<String>,
+    turn: &Turn,
+    found: Found,
+) -> Result<Running, String> {
+    let (http, _) = settle_sockets(workspace, &Settings::default()).map_err(said)?;
+    let address = service::kept_http(workspace).unwrap_or(http.at());
+    let setup_code = setup_code(workspace)?;
+    let own = workspace.own_program().map(|own| own.display().to_string());
+    let another = own.filter(|own| arguments.first() != Some(own));
+    let pid = match another {
+        None => {
+            if found == Found::MakesWay {
+                makes_way(workspace, turn, Some(&id))?;
+            }
+            service::start(&id)?
+        }
+        Some(own) => {
+            arguments[0] = own;
+            let unit = Unit {
+                id: id.clone(),
+                arguments,
+                http: address,
+                log: dir.join(LOG),
+            };
+            let make_way = || match found {
+                Found::Stays => Ok(()),
+                Found::MakesWay => makes_way(workspace, turn, None).map(drop),
+            };
+            service::install(&unit, make_way).map_err(said)?;
+            service::run(&id)?
+        }
+    };
+    Ok(Running {
+        workspace: dir,
+        address,
+        setup_code,
+        pid,
+        started: true,
+    })
+}
+
+fn apart(
+    workspace: &Workspace,
+    dir: PathBuf,
+    program: &Path,
+    hold: Hold,
+    turn: &Turn,
+) -> Result<Running, String> {
+    let program = workspace.own_program().unwrap_or(program.to_owned());
+    let launched = setup_code(workspace).and_then(|setup_code| {
+        let (address, node) = launched(workspace, &dir, &program, &hold)?;
+        Ok((address, setup_code, node))
+    });
+    let (address, setup_code, mut node) = match launched {
+        Ok(launched) => launched,
+        Err(why) => {
+            let said_so = hold.ended(End::Failed { said: why.clone() });
+            said_so.map_err(said)?;
+            return Err(why);
+        }
+    };
+    let pid = node.id();
+    hold.left_to_another_process();
+    std::thread::spawn(move || node.wait());
+    turn.starts(pid).map_err(said)?;
+    Ok(Running {
+        workspace: dir,
+        address,
+        setup_code,
+        pid,
+        started: true,
+    })
+}
+
+fn launched(
+    workspace: &Workspace,
+    dir: &Path,
+    program: &Path,
+    hold: &Hold,
+) -> Result<(SocketAddr, Child), String> {
+    let (http, _) = settle_sockets(workspace, &Settings::default()).map_err(said)?;
+    let named = http.at();
+    let http = http.tcp().map_err(on(named))?;
+    let address = http.local_addr().map_err(on(named))?;
+    workspace
+        .write_http(address)
+        .map_err(on(workspace.dir().display()))?;
+    let log = dir.join(LOG);
+    service::keep_private(&log)?;
+    let output = OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .map_err(on(log.display()))?;
+    let errors = output.try_clone().map_err(on(log.display()))?;
+    let mut command = Command::new(program);
+    command
+        .args(run_arguments(workspace, dir)?)
+        .stdin(Stdio::null())
+        .stdout(output)
+        .stderr(errors);
+    service::set_apart(&mut command);
+    service::hand_over(&mut command, &http, hold.handed().map_err(said)?)?;
+    let node = command.spawn().map_err(on(program.display()))?;
+    Ok((address, node))
+}
+
+fn setup_code(workspace: &Workspace) -> Result<Option<String>, String> {
+    let code = workspace.waiting_setup_code().map_err(said)?;
+    Ok(code.map(|code| code.to_string()))
+}
+
+fn run_arguments(workspace: &Workspace, dir: &Path) -> Result<Vec<String>, String> {
+    let keys = service::workspace_dir(workspace.keys_dir())?;
+    let mut arguments = vec!["--workspace".to_owned(), dir.display().to_string()];
+    let keys_elsewhere = keys != dir;
+    if keys_elsewhere {
+        arguments.extend(["--node-keys".to_owned(), keys.display().to_string()]);
+    }
+    arguments.push("run".to_owned());
+    Ok(arguments)
+}
+
+fn on<E: Display>(object: impl Display) -> impl FnOnce(E) -> String {
+    move |error| format!("{object}: {error}")
+}
+
+fn said(error: impl Display) -> String {
+    error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn home(program: &str) -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        std::fs::create_dir(workspace.programs_dir()).unwrap();
+        let own = workspace.programs_dir().join(release::DUCKTAPE);
+        std::fs::write(&own, program).unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, workspace)
+    }
+
+    #[test]
+    fn a_fresh_workspace_is_answered_before_its_node_runs_and_hears_that_it_never_did() {
+        let (_dir, workspace) = home("#!/bin/sh\necho \"$*\"\n");
+        let running = start(&workspace, Path::new("/none")).unwrap();
+        assert!(running.started);
+        assert!(running.setup_code.is_some());
+        assert_eq!(workspace.http().unwrap(), running.address);
+        let ended = watch(&workspace).unwrap();
+        assert!(matches!(ended.node, NodeEnded::Failed(_)), "{ended:?}");
+        let log = std::fs::read_to_string(ended.log).unwrap();
+        let dir = running.workspace.display();
+        assert_eq!(log, format!("--workspace {dir} run\n"));
+    }
+
+    #[test]
+    fn a_start_whose_usual_port_another_program_has_answers_where_the_node_is() {
+        let (_dir, workspace) = home("#!/bin/sh\n");
+        let usual = start(&workspace, Path::new("/none")).unwrap().address;
+        watch(&workspace).unwrap();
+        let _another_programs = TcpListener::bind(usual).unwrap();
+        let running = start(&workspace, Path::new("/none")).unwrap();
+        assert_ne!(running.address, usual);
+        assert_eq!(workspace.http().unwrap(), running.address);
+        watch(&workspace).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_does_not_start_is_said_and_keeps_no_later_start_out() {
+        let (_dir, workspace) = home("");
+        let own = workspace.own_program().unwrap();
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = start(&workspace, Path::new("/none")).unwrap_err();
+        assert!(refused.contains(&own.display().to_string()), "{refused}");
+        assert_eq!(watch(&workspace).unwrap().node, NodeEnded::Failed(refused));
+        std::fs::remove_file(&own).unwrap();
+        assert!(start(&workspace, Path::new("/bin/true")).is_ok());
+        watch(&workspace).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_another_keeps_starts_and_stops_no_node() {
+        let (_dir, workspace) = home("");
+        let _joining = workspace.hold(Holder::Join).unwrap();
+        for refused in [
+            start(&workspace, Path::new("/none")).unwrap_err(),
+            stop(&workspace).unwrap_err(),
+        ] {
+            assert!(refused.contains("join keeps this workspace"), "{refused}");
+        }
+        assert!(!workspace.stays_stopped());
+    }
+
+    #[test]
+    fn a_node_that_never_ran_is_stopped_so_that_none_starts_it() {
+        let (_dir, workspace) = home("");
+        let ended = stop(&workspace).unwrap();
+        assert!(matches!(ended.node, NodeEnded::Failed(_)), "{ended:?}");
+        assert!(workspace.stays_stopped());
+    }
+
+    #[tokio::test]
+    async fn a_node_that_serves_is_given_no_other_program_and_one_that_never_does_is() {
+        let (_dir, workspace) = home("runs");
+        let unasked = Channel::new("http://127.0.0.1:1", "");
+        let renewed = async || renew(&workspace, &unasked, |_, _| {}).await;
+        let hold = workspace.hold(Holder::Run).unwrap();
+        assert!(renewed().await.is_err(), "the channel was not asked");
+        hold.serving().unwrap();
+        assert_eq!(renewed().await.unwrap(), None);
+        hold.ended(End::Asked).unwrap();
+        assert!(renewed().await.is_err(), "the channel was not asked");
+        drop(hold);
+        assert!(renewed().await.is_err(), "the channel was not asked");
+        let own = std::fs::read_to_string(workspace.own_program().unwrap());
+        assert_eq!(own.unwrap(), "runs");
+    }
+}

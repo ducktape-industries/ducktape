@@ -82,6 +82,8 @@ const CLIENT: &str = concat!("ducktape-cli/", env!("CARGO_PKG_VERSION"));
         "                                        and code the app or ducktape-found founds a network with\n",
         "  ducktape run --join <url>             join a running network and run its node\n",
         "  ducktape service install              keep this workspace's node running\n",
+        "  ducktape nodes                        every node on this computer, down ones too\n",
+        "  ducktape start --renew                start one that is down, on the newest release\n",
         "  ducktape status                       see the node's height and identity\n",
         "  ducktape wallet new <name>            make the key that signs your queries and ops\n",
         "  ducktape schema                       every program the network runs and what it is for\n",
@@ -334,17 +336,29 @@ enum Verb {
     Founded,
     #[cfg(unix)]
     #[command(
-        about = "start this workspace's node in a session of its own, apart from whoever asks, \
-                 handed its HTTP socket and the workspace's hold, so it keeps running when the \
-                 asker ends; a workspace the service manager runs is taken from it first. Prints \
-                 JSON: address, setup_code, workspace, pid and started (false when a node \
-                 already runs there)"
+        about = "start this workspace's node, unless one runs there: by the service manager where \
+                 that keeps it, else in a session of its own, so it keeps running when the asker \
+                 ends, and is started again if it goes away. It runs the workspace's own \
+                 bin/ducktape, or this ducktape where there is none. Prints JSON: address, \
+                 setup_code, workspace, pid, started (false when a node already runs there) and \
+                 renewed"
     )]
-    Start,
+    Start {
+        #[arg(
+            long,
+            help = "first put the newest release's ducktape in the workspace's bin, checked against \
+                    the release key's signature. One there that a signed file beside it names, of a \
+                    release as new or newer, stays; any other is exchanged. A node that runs but \
+                    does not serve is ended and started on it. One that serves is left as it is: \
+                    its network's vote gives it another core"
+        )]
+        renew: bool,
+    },
     #[cfg(unix)]
     #[command(
-        about = "stop this workspace's node, if one runs there, and wait for it to end; prints \
-                 how it ended as watch does"
+        about = "stop this workspace's node, if one runs there, wait for it to end and keep it \
+                 stopped until it is started: here, in the app, or at the next login where the \
+                 service manager keeps it. Prints how it ended as watch does"
     )]
     Stop,
     #[cfg(unix)]
@@ -354,6 +368,25 @@ enum Verb {
                  as its stdin it ends when that pipe closes, so it never outlives who asked"
     )]
     Watch,
+    #[cfg(unix)]
+    #[command(
+        about = "print each node on this computer as a line of JSON, whether or not it runs: \
+                 workspace, network and time (when it was founded, in ms), address, stands (runs, \
+                 starts or down, with how it ended as watch says it), stopped (kept so until it is \
+                 started), service, program (what its next start runs), node_keys and log; one that \
+                 did not read says why under unread. They are the ducktape home's own, those the \
+                 app keeps there and those the service manager keeps anywhere"
+    )]
+    Nodes,
+    #[cfg(unix)]
+    #[command(
+        about = "put the newest release's ducktape and ducktape-found in FOLDER, checked against \
+                 the release key's signature, with git-remote-duck and git-duck, the names git runs \
+                 ducktape by. A ducktape there that a signed file beside it names, of a release as \
+                 new or newer, stays; any other is exchanged. Prints JSON: folder, commit, placed \
+                 and newer_there"
+    )]
+    Get { folder: PathBuf },
     #[command(subcommand, about = "the content-addressed blobs the node holds")]
     Blob(BlobVerb),
     #[command(about = "follow a program's confirmed writes, one line per key")]
@@ -1315,6 +1348,14 @@ fn execute(cli: Cli) -> Result<(), String> {
     if let Verb::Prepare { images } = &cli.verb {
         return runtime::prepare::serve(std::io::stdin(), images).sentence();
     }
+    #[cfg(unix)]
+    if let Verb::Nodes = cli.verb {
+        return lifetime::nodes();
+    }
+    #[cfg(unix)]
+    if let Verb::Get { folder } = &cli.verb {
+        return lifetime::get(folder);
+    }
     let workspace = workspace_of(cli.workspace, cli.node_keys)?;
     match cli.verb {
         Verb::Identity { create } => {
@@ -1353,6 +1394,11 @@ fn execute(cli: Cli) -> Result<(), String> {
             })
         }
         Verb::Run(args) => {
+            #[cfg(unix)]
+            if node_home::lifetime::is_keeper(&workspace)? {
+                halo_node::delegated()?;
+                return node_home::lifetime::keep(&workspace);
+            }
             adopted::become_at_start(&workspace, Role::Node, host::protocol::CURRENT)?;
             halo_node::delegated()?;
             let handed = handed_sockets()?;
@@ -1367,7 +1413,7 @@ fn execute(cli: Cli) -> Result<(), String> {
         #[cfg(unix)]
         Verb::Service(verb) => service::execute(&workspace, verb),
         #[cfg(unix)]
-        Verb::Start => lifetime::start(&workspace),
+        Verb::Start { renew } => lifetime::start(&workspace, renew),
         #[cfg(unix)]
         Verb::Stop => lifetime::stop(&workspace),
         #[cfg(unix)]
@@ -1863,7 +1909,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         #[cfg(unix)]
         Verb::Service(_) => unreachable!("handled before the client is built"),
         #[cfg(unix)]
-        Verb::Start | Verb::Stop | Verb::Watch => {
+        Verb::Start { .. } | Verb::Stop | Verb::Watch | Verb::Nodes | Verb::Get { .. } => {
             unreachable!("handled before the client is built")
         }
         Verb::Blob(BlobVerb::Get { id }) => match client.blob(blob_id(&id)?).await.sentence()? {
@@ -1942,7 +1988,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             };
             println!(
                 "{}",
-                hex::encode(abi::encode(&noded::invite(&identity, grant)))
+                hex::encode(abi::encode(&node_home::invite(&identity, grant)))
             );
             Ok(())
         }

@@ -273,7 +273,7 @@ fn install(
         log: dir.join(LOG),
     };
     service::keep_private(&unit.log)?;
-    service::install(&unit).map_err(said)?;
+    service::install(&unit, || Ok(())).map_err(said)?;
     let installed = serde_json::json!({
         "address": format!("http://{http}"),
         "stops_at_logout": node_home::stops_at_logout(),

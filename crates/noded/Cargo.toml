@@ -39,7 +39,6 @@ halo = { workspace = true, features = ["http"] }
 hex = "0.4"
 keyscheme = { workspace = true }
 light = { workspace = true }
-ed25519-dalek = { workspace = true }
 live-wire = { workspace = true }
 http-body = "1"
 http-body-util = "0.1"
@@ -88,6 +87,7 @@ commonware-actor = { workspace = true }
 commonware-parallel = { workspace = true }
 fixture-halo = { path = "../kernel/fixtures/halo" }
 delivery = { path = "../networking/delivery" }
+ed25519-dalek = { workspace = true }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
 fixture-programs = { path = "../kernel/fixtures/programs" }
 fixture-valset = { path = "../kernel/fixtures/valset" }

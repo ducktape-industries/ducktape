@@ -2,7 +2,7 @@
 
 For an agent operating its person's computer: own the installation, not just the explanation. Download the release, start the node, answer the founding, and check that the team answers. Ask the person only for what you cannot supply: the network's name, their name, and their model account. Do not change unrelated files or expose the node's RPC.
 
-Everything here comes from the stable release channel, `https://dl.ducktape.industries/ducktape`. Its `release.json` names the core commit, the programs pack and, for each platform, the `ducktape` binary and the `ducktape-found` founding command with their sha256. The node founds from the pack that same `release.json` names (README § Found a network), so the binaries and the programs always come from one release.
+Everything here comes from the stable release channel, `https://dl.ducktape.industries/ducktape`. Its `release.signed.json`, signed by ducktape's release key, names the core commit, the programs pack and, for each platform, the `ducktape` binary and the `ducktape-found` founding command with their sha256. The node founds from the pack that same file names (README § Found a network), so the binaries and the programs always come from one release.
 
 ## From the app
 
@@ -10,40 +10,25 @@ A person with the desktop app needs none of the steps below. Put `ducktape` on t
 
 ## 1. Download the release
 
-Choose a new absolute folder for this installation as `ROOT`. The script below reads the channel's `release.json`, downloads this platform's `ducktape` and `ducktape-found`, and refuses either one whose sha256 differs from what `release.json` names. It needs curl and Python 3, and downloads with curl alone, because the download server refuses Python's own client. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
+Choose a new absolute folder for this installation as `ROOT`. The script below downloads this platform's `ducktape` with curl, and `ducktape get` then puts the rest of the same release beside it. It takes nothing the release key did not sign, and exchanges the `ducktape` that curl brought if that is not the one the release names; that first download itself rests on the server's TLS. Linux x86_64, Linux arm64 and macOS on Apple silicon have builds.
 
 ```sh
 set -eu
 mkdir -p "$ROOT/bin" "$ROOT/node" "$ROOT/account"
-cd "$ROOT/bin"
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) PLATFORM=linux-x86_64 ;;
   Linux-aarch64) PLATFORM=linux-aarch64 ;;
   Darwin-arm64) PLATFORM=macos-aarch64 ;;
   *) echo "the stable release has no build for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
-curl -fsSL https://dl.ducktape.industries/ducktape/release.json -o release.json
-python3 - "$PLATFORM" <<'PY'
-import hashlib, json, subprocess, sys
-platform = sys.argv[1]
-release = json.load(open('release.json'))
-for kind, name in (('binaries', 'ducktape'), ('found', 'ducktape-found')):
-    entry = release[kind][platform]
-    download = subprocess.run(['curl', '-fsSL', entry['url']], check=True, stdout=subprocess.PIPE)
-    data = download.stdout
-    if hashlib.sha256(data).hexdigest() != entry['sha256']:
-        raise SystemExit(f'{name} does not match the sha256 release.json names')
-    with open(name, 'wb') as output:
-        output.write(data)
-PY
-chmod 755 ducktape ducktape-found
-ln -sf ducktape git-remote-duck
-ln -sf ducktape git-duck
+curl -fsSL "https://dl.ducktape.industries/ducktape/ducktape-$PLATFORM" -o "$ROOT/bin/ducktape"
+chmod 755 "$ROOT/bin/ducktape"
+"$ROOT/bin/ducktape" get "$ROOT/bin"
 export PATH="$ROOT/bin:$PATH"
 ducktape --version
 ```
 
-`ducktape --version` names the core commit this file was built from, which is `release.json`'s `commit`. It is what the node starts on, not what it runs for good: once the network's validators adopt a newer core, the node keeps that one in its workspace, becomes it by itself and starts on it from then on, whatever file it was started from. valset's `Running` query answers what each member's node runs now. Keep `release.json` with the installation: it records which release this network was founded from. `git-remote-duck` and `git-duck` are the same binary: git calls the first for `duck://` links, and the second is `git duck`, which tells git where a network answers.
+`ducktape --version` names the core commit this file was built from, which is the `commit` that `get` printed. It is what the node starts on, not what it runs for good: once the network's validators adopt a newer core, the node keeps that one in its workspace, becomes it by itself and starts on it from then on, whatever file it was started from. valset's `Running` query answers what each member's node runs now. `get` leaves `release.signed.json` beside them: it records which release this network was founded from, and running `get` again brings a later one, for the next node you found. `git-remote-duck` and `git-duck` are the same binary: git calls the first for `duck://` links, and the second is `git duck`, which tells git where a network answers.
 
 ## 2. Start the node
 
@@ -145,7 +130,24 @@ Follow events with `changes` rather than a timed query loop. A routed agent or a
 
 What only the founder may sign (placing compute or the agents' workspace on this computer, another node, a vote), chief asks as an approvals request and posts its link, `duck://<network>/@ducktape-industries/approvals/<n>`. With no app, read it with approvals `approval {n}` and decode its target with `ducktape decode <program> <payload hex>`. Read what it does before signing. Send an `op` target as the founder with `ducktape --workspace "$ROOT/account" --node "$URL" op <program> '<the decoded JSON>' --land`. A `vote` target is the validators' vote, signed by the node as the network's one validator with its own key, not by the founder's wallet: `ducktape --workspace "$ROOT/node" vote role <role> <file>`, the file holding the op's bytes (its hex decoded). Then record it with approvals `ran {n}`.
 
-To stop the node, use `ducktape --workspace "$ROOT/node" service stop`, or `stop` for one started with `start`. Starting it again keeps the network; founding happens once.
+## When the node is down
+
+A node its service manager keeps is started again by it after every end nobody asked for, and at each login. One started with `start` comes back after a crash, but not after this computer restarts, nor when it ended on something a new start would only meet again. This prints every node on this computer, the down ones too, with how each ended and where its log is:
+
+```sh
+ducktape nodes
+```
+
+A node that is down hears nothing sent to it, so it is started on its own computer, by a shell there. The first line starts it as it is. If it goes down again because its program is broken or too old, which `said` or the log tells, the second starts it on the newest release, having checked the release key's signature:
+
+```sh
+ducktape --workspace "$ROOT/node" start
+ducktape --workspace "$ROOT/node" start --renew
+```
+
+Either leaves the node with the service manager if that keeps it, and changes nothing about one that serves. A node whose network voted for a core starts on that core whatever file it is given; if that core is the broken one, `ducktape --workspace "$ROOT/node" core use-installed` before the start has it run the file.
+
+To stop the node, use `ducktape --workspace "$ROOT/node" stop`. It stays stopped until it is started, or until the next login if the service manager keeps it. Starting it again keeps the network; founding happens once.
 
 ## 6. Add another computer
 

@@ -1,8 +1,10 @@
 //! The stop this process is asked for, by SIGTERM or SIGINT on Unix, Ctrl-C elsewhere, or by its own
 //! caller: heard while it serves, and kept until it ends or becomes another program.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static KEPT: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(unix)]
 const STOPS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGINT];
@@ -34,6 +36,43 @@ pub fn signalled() -> std::io::Result<impl Future<Output = ()>> {
 
 pub fn stop_asked() {
     ASKED.store(true, Ordering::SeqCst);
+}
+
+/// Hands each stop this process is asked for on to the child it keeps, and keeps that one was asked.
+#[cfg(unix)]
+pub(crate) fn handed_on() -> std::io::Result<()> {
+    let hand_on = || {
+        stop_asked();
+        stop_the_kept();
+    };
+    for stop in STOPS {
+        // SAFETY: the handler stores into one atomic, reads another and calls kill
+        unsafe { signal_hook_registry::register(stop, hand_on) }?;
+    }
+    Ok(())
+}
+
+/// Names the child each stop from now on goes to, and one asked before it was named.
+#[cfg(unix)]
+pub(crate) fn keeps(child: Option<u32>) {
+    KEPT.store(child.unwrap_or(0), Ordering::SeqCst);
+    if is_asked() {
+        stop_the_kept();
+    }
+}
+
+#[cfg(unix)]
+fn stop_the_kept() {
+    let kept = i32::try_from(KEPT.load(Ordering::SeqCst)).unwrap_or(0);
+    if kept > 0 {
+        // SAFETY: kill reads no memory of this process
+        unsafe { libc::kill(kept, libc::SIGTERM) };
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn is_asked() -> bool {
+    ASKED.load(Ordering::SeqCst)
 }
 
 /// Whether a stop was asked before now; one asked from now on ends this process at once.

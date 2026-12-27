@@ -26,7 +26,7 @@ nothing cites is deleted, not archived.
 | Question | Read |
 | --- | --- |
 | Which operator scripts and harnesses live under `ops/` | [`../ops/README.md`](../ops/README.md) |
-| How can my agent start a private network from the stable release, with or without the app, and let another computer or person in | [`start-a-network.md`](start-a-network.md) |
+| How can my agent start a private network from the stable release, with or without the app, let another computer or person in, and bring back a node that is down | [`start-a-network.md`](start-a-network.md) |
 | How do I host a network on a server or in Kubernetes that others reach, connect an agent of my own, read a network from outside, or push to its repositories | [`found-a-network.md`](found-a-network.md) |
 
 `docs/superpowers/` is gitignored planning scratch; nothing under it ships.

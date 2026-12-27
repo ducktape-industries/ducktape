@@ -121,8 +121,7 @@ pub async fn set_up<E: Context>(
     let server = Server::start(port, app);
     let published = crate::founding::published(halo);
     let online = Arc::new(Online::new(
-        crate::catalog::online::published(),
-        crate::catalog::online::release_key(),
+        node_home::release::Channel::of_this_build(),
         workspace.dir(),
     ));
     workspace.forget_founding()?;

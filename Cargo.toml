@@ -40,7 +40,8 @@
 #   crates/node-client/ — the client a node's clients speak that wire with,
 #                        without the node and without halo
 #   crates/node-home/  — a node's home folder without the node: keys,
-#                        node.toml, logs and page
+#                        node.toml, logs and page; a node on the computer it
+#                        runs on: its release, start, keeper, stop and list
 #   crates/noded/      — the daemon library: the /v1 http+ws surface, the
 #                        lookup mesh, the chain's stores in the home
 #   crates/device-code/ — the code a new device joins an account by, the

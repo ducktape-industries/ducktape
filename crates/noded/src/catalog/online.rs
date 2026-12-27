@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use abi::Refusal;
 use arc_swap::ArcSwapOption;
+use node_home::release::{Channel, FILE as RELEASE};
 use serde::Deserialize;
 use tokio::sync::watch;
 
@@ -16,30 +17,15 @@ use super::Shelf;
 
 mod joined;
 mod offer;
-mod signed;
 
 pub use offer::Framed;
 
-const PUBLISHER: &str = "https://dl.ducktape.industries";
 const FOLDER: &str = "apps";
 const CURRENT: &str = "current";
 const PART: &str = ".part";
-const RELEASE: &str = "release.signed.json";
-const RELEASE_KEY: &str = "3721171804411e59328178ff23468bd7573b9c15c8dbaf6312b546112773da87";
 const PACK_PREFIX: &str = "programs-";
 const PACK_SUFFIX: &str = ".tar.zst";
 const MB: u64 = 1_000_000;
-
-pub fn published() -> String {
-    match option_env!("DUCKTAPE_PUBLISHED") {
-        Some(published) => published.to_owned(),
-        None => format!("{}/ducktape", PUBLISHER),
-    }
-}
-
-pub fn release_key() -> &'static str {
-    option_env!("DUCKTAPE_RELEASE_KEY").unwrap_or(RELEASE_KEY)
-}
 
 #[derive(Deserialize)]
 struct Release {
@@ -64,8 +50,7 @@ pub enum Fetch {
 pub struct Online(Arc<Inner>);
 
 struct Inner {
-    published: String,
-    release_key: String,
+    channel: Channel,
     dir: PathBuf,
     kept: ArcSwapOption<Kept>,
     reads: Joined<Result<Arc<Release>, Refusal>>,
@@ -78,12 +63,11 @@ struct Inner {
 }
 
 impl Online {
-    pub fn new(published: String, release_key: &str, workspace: &Path) -> Online {
+    pub fn new(channel: Channel, workspace: &Path) -> Online {
         let dir = workspace.join(FOLDER);
         sweep_parts(&dir);
         Online(Arc::new(Inner {
-            published: published.trim_end_matches('/').to_owned(),
-            release_key: release_key.to_owned(),
+            channel,
             dir,
             kept: ArcSwapOption::empty(),
             reads: Joined::default(),
@@ -96,7 +80,7 @@ impl Online {
     }
 
     pub fn release(&self) -> String {
-        self.0.release()
+        self.0.channel.url()
     }
 
     pub fn fetch(&self) -> watch::Receiver<Fetch> {
@@ -181,7 +165,7 @@ impl Inner {
         if whole {
             return Ok(());
         }
-        let url = format!("{}/{pack}", self.published);
+        let url = format!("{}/{pack}", self.channel.at());
         self.told(Fetch::Downloading { got: 0, of: None });
         let downloading = |got: u64, of: Option<u64>| {
             let of = of.map(|of| of / MB);
@@ -300,10 +284,6 @@ impl Inner {
         aside
     }
 
-    fn release(&self) -> String {
-        format!("{}/{RELEASE}", self.published)
-    }
-
     async fn read(self: &Arc<Self>) -> Result<Arc<Release>, Refusal> {
         let inner = self.clone();
         let reading = async move {
@@ -316,24 +296,14 @@ impl Inner {
     }
 
     async fn released(&self) -> Result<Release, Refusal> {
-        let url = self.release();
-        let unread = |what: &str, error: &dyn std::fmt::Display| {
-            refused(format!("the release channel's {url}: {what}: {error}"))
-        };
-        let unsent = |what: &str, error: reqwest::Error| unread(what, &error.without_url());
-        let answer = reqwest::get(&url)
-            .await
-            .map_err(|error| unsent("not reached", error))?;
-        let answer = answer
-            .error_for_status()
-            .map_err(|error| unsent("refused", error))?;
-        let body = answer
-            .bytes()
-            .await
-            .map_err(|error| unsent("cut short", error))?;
-        let text = signed::opened(&body, &self.release_key)
-            .map_err(|error| unread("does not read", &error))?;
-        serde_json::from_str(&text).map_err(|error| unread("does not read", &error))
+        let signed = self.channel.signed().await;
+        let signed = signed.map_err(|why| refused(format!("the release channel's {why}")))?;
+        serde_json::from_str(&signed.manifest).map_err(|error| {
+            let url = self.channel.url();
+            refused(format!(
+                "the release channel's {url}: does not read: {error}"
+            ))
+        })
     }
 }
 

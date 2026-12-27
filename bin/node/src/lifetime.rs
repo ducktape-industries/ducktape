@@ -1,82 +1,94 @@
-//! `ducktape start`, `stop` and `watch`: a workspace's node started in a session of its own, apart
-//! from whoever asks, handed its HTTP socket and the workspace's hold; stopped; watched to its end.
+//! `ducktape start`, `stop`, `watch`, `nodes` and `get`, said as JSON: what this computer does for a node that no frame
+//! reaches while it is down, each done by `node_home` for whoever asks.
 use std::fmt::Display;
-use std::fs::OpenOptions;
-use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
-use std::process::{Command, Stdio};
 
-use node_home::service::{self, LOG};
-use node_home::{End, Hold, Holder, Keeping, NodeEnded, Record};
-use noded::{Settings, Workspace};
+use node_home::lifetime::{self, Ended, Running};
+use node_home::nodes::{self, Node, Stands, Unread};
+use node_home::release::{Channel, Placed};
+use node_home::{NodeEnded, Record, Workspace};
+use serde_json::json;
 
-#[derive(Debug, PartialEq, Eq)]
-struct Answer {
-    address: SocketAddr,
-    setup_code: Option<String>,
-}
-
-pub fn start(workspace: &Workspace) -> Result<(), String> {
-    let dir = service::workspace_dir(workspace.dir())?;
-    service::uninstall(&service::service_id(&dir))?;
-    let hold = match workspace.hold(Holder::Start) {
-        Ok(hold) => hold,
-        Err(node_home::Error::Held(_)) => return already_running(workspace, &dir),
-        Err(error) => return Err(error.to_string()),
+pub fn start(workspace: &Workspace, renew: bool) -> Result<(), String> {
+    let renewed = match renew {
+        true => renewed(workspace)?,
+        false => false,
     };
-    let (answer, pid) = match launched(workspace, &dir, &hold) {
-        Ok(launched) => launched,
-        Err(why) => {
-            hold.ended(End::Failed { said: why.clone() })
-                .map_err(said)?;
-            return Err(why);
-        }
+    let start = match renewed {
+        true => lifetime::start_anew,
+        false => lifetime::start,
     };
-    hold.left_to_another_process();
-    print_started(&dir, &answer, pid, true);
+    let running = start(workspace, &this_program()?)?;
+    let mut said = said_running(&running);
+    said["renewed"] = renewed.into();
+    println!("{said}");
     Ok(())
 }
 
 pub fn stop(workspace: &Workspace) -> Result<(), String> {
-    let record = match workspace.keeping().map_err(said)? {
-        Keeping::Free(record) => return print_ended(workspace, record.as_ref()),
-        Keeping::Kept(record) => record,
-    };
-    let dir = workspace.dir().display();
-    let Some(record) = record else {
-        return Err(format!(
-            "{dir}: its hold is being taken and names no process yet"
-        ));
-    };
-    let kept_by_a_node = record.holder == Holder::Run;
-    if !kept_by_a_node {
-        let holder = record.holder.name();
-        return Err(format!("{dir}: {holder} keeps this workspace, not a node"));
-    }
-    let node_ended = record.end.is_some();
-    if node_ended {
-        return print_ended(workspace, Some(&record));
-    }
-    let process = format!("process {}", record.pid);
-    let pid = i32::try_from(record.pid).map_err(on(&process))?;
-    let pid = rustix::process::Pid::from_raw(pid)
-        .ok_or_else(|| format!("{dir}: its hold names no process"))?;
-    rustix::process::kill_process(pid, rustix::process::Signal::TERM).map_err(on(&process))?;
-    let record = workspace.let_go().map_err(said)?;
-    print_ended(workspace, record.as_ref())
+    println!("{}", said_ended(&lifetime::stop(workspace)?));
+    Ok(())
 }
 
 pub fn watch(workspace: &Workspace) -> Result<(), String> {
     ends_with_its_asker()?;
-    let record = workspace.let_go().map_err(said)?;
-    print_ended(workspace, record.as_ref())
+    println!("{}", said_ended(&lifetime::watch(workspace)?));
+    Ok(())
+}
+
+pub fn nodes() -> Result<(), String> {
+    for node in nodes::here(&ducktape_home::root()?) {
+        println!("{}", said_node(&node));
+    }
+    Ok(())
+}
+
+pub fn get(folder: &Path) -> Result<(), String> {
+    let channel = Channel::of_this_build();
+    let (placed, commit) = super::client_runtime()?.block_on(async {
+        let release = channel.newest().await.map_err(said)?;
+        let placed = release.commands(folder, |_, _| {}).await.map_err(said)?;
+        Ok::<_, String>((placed, release.commit().map(str::to_owned)))
+    })?;
+    let folder = node_home::service::workspace_dir(folder)?;
+    let got = json!({
+        "folder": folder.display().to_string(),
+        "commit": commit,
+        "placed": placed == Placed::Now,
+        "newer_there": placed == Placed::Newer,
+    });
+    println!("{got}");
+    Ok(())
+}
+
+/// The program a node runs where its workspace has none of its own: the one this command is.
+pub fn this_program() -> Result<std::path::PathBuf, String> {
+    std::env::current_exe().map_err(|error| format!("this program's own path: {error}"))
+}
+
+pub fn said_running(running: &Running) -> serde_json::Value {
+    json!({
+        "address": format!("http://{}", running.address),
+        "setup_code": running.setup_code,
+        "workspace": running.workspace.display().to_string(),
+        "pid": running.pid,
+        "started": running.started,
+        "stops_at_logout": node_home::stops_at_logout(),
+    })
+}
+
+fn renewed(workspace: &Workspace) -> Result<bool, String> {
+    let channel = Channel::of_this_build();
+    let renewing = lifetime::renew(workspace, &channel, |_, _| {});
+    let placed = super::client_runtime()?.block_on(renewing).map_err(said)?;
+    Ok(placed == Some(Placed::Now))
 }
 
 fn ends_with_its_asker() -> Result<(), String> {
     let stdin = std::io::stdin();
-    let kind = rustix::fs::fstat(&stdin).map_err(on("stdin"))?.st_mode;
+    let kind = rustix::fs::fstat(&stdin).map_err(|error| format!("stdin: {error}"))?;
     let asker_holds_a_pipe =
-        rustix::fs::FileType::from_raw_mode(kind) == rustix::fs::FileType::Fifo;
+        rustix::fs::FileType::from_raw_mode(kind.st_mode) == rustix::fs::FileType::Fifo;
     if asker_holds_a_pipe {
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut stdin.lock(), &mut std::io::sink());
@@ -86,107 +98,54 @@ fn ends_with_its_asker() -> Result<(), String> {
     Ok(())
 }
 
-fn launched(workspace: &Workspace, dir: &Path, hold: &Hold) -> Result<(Answer, u32), String> {
-    let (answer, http) = settled(workspace)?;
-    let log = dir.join(LOG);
-    service::keep_private(&log)?;
-    let output = OpenOptions::new()
-        .append(true)
-        .open(&log)
-        .map_err(on(log.display()))?;
-    let errors = output.try_clone().map_err(on(log.display()))?;
-    let program = std::env::current_exe().map_err(on("this program's own path"))?;
-    let mut command = Command::new(&program);
-    command
-        .args(crate::service::run_arguments(workspace, dir)?)
-        .stdin(Stdio::null())
-        .stdout(output)
-        .stderr(errors);
-    service::hand_over(&mut command, &http, hold.handed().map_err(said)?)?;
-    let node = command.spawn().map_err(on(program.display()))?;
-    Ok((answer, node.id()))
+fn said_ended(ended: &Ended) -> serde_json::Value {
+    let mut said = said_end(&ended.node);
+    said["log"] = ended.log.display().to_string().into();
+    said
 }
 
-fn settled(workspace: &Workspace) -> Result<(Answer, TcpListener), String> {
-    let (http, _) = noded::settle_sockets(workspace, &Settings::default()).map_err(said)?;
-    let named = http.at();
-    let http = http.tcp().map_err(on(named))?;
-    let address = http.local_addr().map_err(on(named))?;
-    workspace
-        .write_http(address)
-        .map_err(on(workspace.dir().display()))?;
-    let setup_code = workspace.waiting_setup_code().map_err(said)?;
-    let setup_code = setup_code.map(|code| code.to_string());
-    Ok((
-        Answer {
-            address,
-            setup_code,
-        },
-        http,
-    ))
-}
-
-fn already_running(workspace: &Workspace, dir: &Path) -> Result<(), String> {
-    let shown = dir.display();
-    let Keeping::Kept(Some(record)) = workspace.keeping().map_err(said)? else {
-        return Err(format!(
-            "{shown}: its hold changed hands while start read it"
-        ));
-    };
-    let kept_by_a_node = record.holder == Holder::Run;
-    if !kept_by_a_node {
-        let holder = record.holder.name();
-        return Err(format!("{shown}: {holder} keeps this workspace"));
-    }
-    let answer = adopted(workspace)?;
-    print_started(dir, &answer, record.pid, false);
-    Ok(())
-}
-
-fn adopted(workspace: &Workspace) -> Result<Answer, String> {
-    let address = workspace.http().map_err(on(workspace.dir().display()))?;
-    let setup_code = workspace.waiting_setup_code().map_err(said)?;
-    let setup_code = setup_code.map(|code| code.to_string());
-    Ok(Answer {
-        address,
-        setup_code,
-    })
-}
-
-fn print_started(dir: &Path, answer: &Answer, pid: u32, started: bool) {
-    let started = serde_json::json!({
-        "address": format!("http://{}", answer.address),
-        "setup_code": answer.setup_code,
-        "workspace": dir.display().to_string(),
-        "pid": pid,
-        "started": started,
-        "stops_at_logout": node_home::stops_at_logout(),
-    });
-    println!("{started}");
-}
-
-fn print_ended(workspace: &Workspace, record: Option<&Record>) -> Result<(), String> {
-    let dir = service::workspace_dir(workspace.dir())?;
-    println!("{}", ended(&NodeEnded::of(record), &dir.join(LOG)));
-    Ok(())
-}
-
-fn ended(node: &NodeEnded, log: &Path) -> serde_json::Value {
-    let log = log.display().to_string();
+fn said_end(node: &NodeEnded) -> serde_json::Value {
     match node {
-        NodeEnded::Asked => serde_json::json!({ "ended": "asked", "log": log }),
-        NodeEnded::Crashed => serde_json::json!({ "ended": "crashed", "log": log }),
-        NodeEnded::Failed(said) => {
-            serde_json::json!({ "ended": "failed", "said": said, "log": log })
-        }
-        NodeEnded::Outdated(version) => {
-            serde_json::json!({ "ended": "outdated", "version": version, "log": log })
-        }
+        NodeEnded::Asked => json!({ "ended": "asked" }),
+        NodeEnded::Crashed => json!({ "ended": "crashed" }),
+        NodeEnded::Failed(said) => json!({ "ended": "failed", "said": said }),
+        NodeEnded::Outdated(version) => json!({ "ended": "outdated", "version": version }),
     }
 }
 
-fn on<E: Display>(object: impl Display) -> impl FnOnce(E) -> String {
-    move |error| format!("{object}: {error}")
+fn said_node(node: &Result<Node, Unread>) -> serde_json::Value {
+    let node = match node {
+        Ok(node) => node,
+        Err(unread) => {
+            let workspace = unread.workspace.display().to_string();
+            return json!({ "workspace": workspace, "unread": unread.why });
+        }
+    };
+    let ended = |record: &Option<Record>| match record {
+        Some(record) => said_end(&NodeEnded::of(Some(record))),
+        None => json!({}),
+    };
+    let (stands, mut said) = match &node.stands {
+        Stands::Runs(pid) => ("runs", json!({ "pid": pid })),
+        Stands::Starts => ("starts", json!({})),
+        Stands::Down(record) => ("down", ended(record)),
+    };
+    let network = node.network.as_ref();
+    said["workspace"] = node.workspace.display().to_string().into();
+    said["network"] = network.map(|(network, _)| network.as_str()).into();
+    said["time"] = network.map(|(_, time)| *time).into();
+    said["address"] = node.address.map(|at| format!("http://{at}")).into();
+    said["stands"] = stands.into();
+    said["stopped"] = node.stays_stopped.into();
+    said["service"] = node.service.as_deref().into();
+    said["program"] = shown(node.program.as_deref());
+    said["node_keys"] = shown(node.keys.as_deref());
+    said["log"] = node.log.display().to_string().into();
+    said
+}
+
+fn shown(path: Option<&Path>) -> serde_json::Value {
+    path.map(|path| path.display().to_string()).into()
 }
 
 fn said(error: impl Display) -> String {
@@ -195,59 +154,86 @@ fn said(error: impl Display) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::PathBuf;
 
-    use node_home::NodeEnded;
-    use noded::Workspace;
-    use serde_json::json;
+    use node_home::{End, Holder, Phase};
+
+    use super::*;
 
     #[test]
     fn each_end_says_itself_and_where_the_log_is() {
-        let log = Path::new("/w/service.log");
-        let asked = super::ended(&NodeEnded::Asked, log);
-        assert_eq!(asked, json!({ "ended": "asked", "log": "/w/service.log" }));
-        let crashed = super::ended(&NodeEnded::Crashed, log);
+        let ended = |node| {
+            let log = PathBuf::from("/w/service.log");
+            said_ended(&Ended { node, log })
+        };
+        let log = "/w/service.log";
         assert_eq!(
-            crashed,
-            json!({ "ended": "crashed", "log": "/w/service.log" })
+            ended(NodeEnded::Asked),
+            json!({ "ended": "asked", "log": log })
         );
-        let failed = super::ended(&NodeEnded::Failed("the disk is full".to_owned()), log);
-        let said =
-            json!({ "ended": "failed", "said": "the disk is full", "log": "/w/service.log" });
-        assert_eq!(failed, said);
-        let outdated = super::ended(&NodeEnded::Outdated(3), log);
-        let adopted = json!({ "ended": "outdated", "version": 3, "log": "/w/service.log" });
-        assert_eq!(outdated, adopted);
+        assert_eq!(
+            ended(NodeEnded::Crashed),
+            json!({ "ended": "crashed", "log": log })
+        );
+        let said = "the disk is full";
+        assert_eq!(
+            ended(NodeEnded::Failed(said.to_owned())),
+            json!({ "ended": "failed", "said": said, "log": log })
+        );
+        assert_eq!(
+            ended(NodeEnded::Outdated(3)),
+            json!({ "ended": "outdated", "version": 3, "log": log })
+        );
     }
 
     #[test]
-    fn a_fresh_workspace_is_answered_from_what_start_settles_before_the_node_runs() {
-        let home = tempfile::tempdir().unwrap();
-        let workspace = Workspace::at(home.path());
-        let (answer, http) = super::settled(&workspace).unwrap();
-        assert_eq!(http.local_addr().unwrap(), answer.address);
-        assert!(answer.setup_code.is_some());
-        assert_eq!(workspace.http().unwrap(), answer.address);
-        assert_eq!(super::adopted(&workspace).unwrap(), answer);
-    }
-
-    #[test]
-    fn a_start_whose_usual_port_another_program_has_answers_where_the_node_is() {
-        let home = tempfile::tempdir().unwrap();
-        let workspace = Workspace::at(home.path());
-        let (usual, _another_programs) = super::settled(&workspace).unwrap();
-        let (answer, http) = super::settled(&workspace).unwrap();
-        assert_ne!(answer.address, usual.address);
-        assert_eq!(http.local_addr().unwrap(), answer.address);
-        assert_eq!(super::adopted(&workspace).unwrap(), answer);
-    }
-
-    #[test]
-    fn a_node_that_has_bound_no_socket_yet_is_refused_naming_its_workspace() {
-        let home = tempfile::tempdir().unwrap();
-        let workspace = Workspace::at(home.path());
-        let refused = super::adopted(&workspace).unwrap_err();
-        let dir = home.path().display().to_string();
-        assert!(refused.starts_with(&dir), "{refused}");
+    fn a_node_says_where_it_is_whether_it_runs_and_how_the_last_one_ended() {
+        let said = "the disk is full";
+        let record = Record {
+            holder: Holder::Run,
+            pid: 7,
+            keeper: None,
+            phase: Phase::Serving,
+            end: Some(End::Failed {
+                said: said.to_owned(),
+            }),
+        };
+        let node = |stands| {
+            said_node(&Ok(Node {
+                workspace: PathBuf::from("/w"),
+                keys: None,
+                network: Some(("pond".to_owned(), 9)),
+                address: Some("127.0.0.1:8080".parse().unwrap()),
+                stands,
+                stays_stopped: false,
+                service: None,
+                program: Some(PathBuf::from("/w/bin/ducktape")),
+                log: PathBuf::from("/w/service.log"),
+            }))
+        };
+        let same = json!({
+            "workspace": "/w", "network": "pond", "time": 9, "address": "http://127.0.0.1:8080",
+            "stopped": false, "service": null, "program": "/w/bin/ducktape", "node_keys": null,
+            "log": "/w/service.log",
+        });
+        let with = |said: serde_json::Value| {
+            let mut all = same.clone();
+            let all_of = all.as_object_mut().unwrap();
+            all_of.extend(said.as_object().unwrap().clone());
+            all
+        };
+        let runs = with(json!({ "stands": "runs", "pid": 8 }));
+        assert_eq!(node(Stands::Runs(Some(8))), runs);
+        let down = with(json!({ "stands": "down", "ended": "failed", "said": said }));
+        assert_eq!(node(Stands::Down(Some(record))), down);
+        assert_eq!(node(Stands::Down(None)), with(json!({ "stands": "down" })));
+        let unread = said_node(&Err(Unread {
+            workspace: PathBuf::from("/gone"),
+            why: "there is no such folder".to_owned(),
+        }));
+        assert_eq!(
+            unread,
+            json!({ "workspace": "/gone", "unread": "there is no such folder" })
+        );
     }
 }

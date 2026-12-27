@@ -1,10 +1,11 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use abi::carrier::valset::{Grant, INVITE_NAMESPACE, Invite};
 use abi::role::halo::{Coordinator, Coordinators};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Copying, DecodeExt as _};
-use commonware_cryptography::ed25519;
+use commonware_cryptography::{Signer as _, ed25519};
 use rand_core::CryptoRng;
 use serde::Deserialize;
 use stored::Stored;
@@ -26,6 +27,7 @@ const COORDINATORS: &str = "coordinators.toml";
 const LISTED: &str = "coordinators";
 const FOUNDING: &str = "open-founding";
 const KNOWN_NETWORK: &str = "known-network";
+const PROGRAMS: &str = "bin";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HaloOwner {
@@ -242,6 +244,16 @@ impl Workspace {
 
     pub fn keys_dir(&self) -> &Path {
         &self.keys
+    }
+
+    /// Where a workspace keeps a `ducktape` of its own, in place of the one it is started with.
+    pub fn programs_dir(&self) -> PathBuf {
+        self.dir.join(PROGRAMS)
+    }
+
+    pub fn own_program(&self) -> Option<PathBuf> {
+        let program = self.programs_dir().join(crate::release::DUCKTAPE);
+        Some(program).filter(|program| program.exists())
     }
 
     pub fn runtime_dir(&self) -> PathBuf {
@@ -606,6 +618,16 @@ impl Workspace {
     fn write_record<T: Stored>(&self, name: &str, record: &T) -> Result<()> {
         std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
         whole::replace(&self.dir.join(name), &stored::encode(record))
+    }
+}
+
+/// What lets whoever holds it join the network `grant` names, signed by a node's key: a network takes a validator's.
+pub fn invite(identity: &ed25519::PrivateKey, grant: Grant) -> Invite {
+    let signature = identity.sign(INVITE_NAMESPACE, &grant.preimage());
+    Invite {
+        issuer: identity.public_key().as_ref().to_vec(),
+        grant,
+        signature: signature.as_ref().to_vec(),
     }
 }
 

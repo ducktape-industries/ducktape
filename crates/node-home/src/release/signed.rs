@@ -78,3 +78,40 @@ fn signature(text: &str) -> Result<Signature, String> {
     hex::decode_to_slice(text, &mut signature).map_err(|error| format!("signature: {error}"))?;
     Ok(Signature::from_bytes(&signature))
 }
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::SigningKey;
+
+    use super::opened;
+
+    const SIGNED_BY_THE_SECOND_KEY: &str = include_str!("handed_over.json");
+
+    #[test]
+    fn a_release_is_read_under_any_key_the_pinned_one_leads_to_and_no_other() {
+        let public = |seed: u8| {
+            let signer = SigningKey::from_bytes(&[seed; 32]);
+            hex::encode(signer.verifying_key().as_bytes())
+        };
+        let changed = |change: &dyn Fn(&mut Vec<serde_json::Value>)| {
+            let mut file: serde_json::Value =
+                serde_json::from_str(SIGNED_BY_THE_SECOND_KEY).unwrap();
+            change(file["handovers"].as_array_mut().unwrap());
+            opened(file.to_string().as_bytes(), &public(1))
+        };
+        for pinned in [1, 2] {
+            let text = opened(SIGNED_BY_THE_SECOND_KEY.as_bytes(), &public(pinned)).unwrap();
+            assert_eq!(
+                text, "{\"pack\": \"p\"}\n",
+                "a build that pins seed {pinned}"
+            );
+        }
+        assert!(opened(SIGNED_BY_THE_SECOND_KEY.as_bytes(), &public(4)).is_err());
+        assert!(changed(&|handovers| handovers.truncate(1)).is_ok());
+        assert!(changed(&|handovers| handovers.clear()).is_err());
+        assert!(changed(&|handovers| drop(handovers.remove(0))).is_err());
+        assert!(changed(&|handovers| handovers[0]["to"] = public(4).into()).is_err());
+        assert!(changed(&|handovers| handovers[1]["to"] = public(4).into()).is_err());
+        assert!(changed(&|handovers| handovers[0]["from_sequence"] = 0_u64.into()).is_err());
+    }
+}

@@ -134,6 +134,18 @@ pub(super) fn at_start(moves: Moves) -> (Option<BlobId>, Moves) {
     (runs, Moves { worked, tries })
 }
 
+/// Whether the next start here runs another core than the run that just ended did. That run was started on the record
+/// `began` and leaves `left`: where the two say the same, a new start only meets what this one met.
+pub(crate) fn next_is_another(began: Option<Moves>, left: Option<&Moves>) -> bool {
+    let Some(tried) = left.and_then(|left| left.tries.as_ref()) else {
+        return false;
+    };
+    match tried.step {
+        Step::Next | Step::Started => began.as_ref() != left,
+        Step::Failed { .. } => began.map(|began| at_start(began).1).as_ref() != left,
+    }
+}
+
 pub(super) fn started(workspace: &Path, role: Role, moves: &Moves) -> Result<()> {
     write(workspace, role, moves)
 }
@@ -288,6 +300,33 @@ mod tests {
             tries: None,
         };
         assert_eq!(at_start(done.clone()), (Some(B), done));
+    }
+
+    #[test]
+    fn a_start_runs_another_core_only_after_a_run_that_moved_the_record_on() {
+        let next = |began: &Option<Moves>, left: &Moves| next_is_another(began.clone(), Some(left));
+        let failed = |why: &str| trying(Step::Failed { why: why.into() });
+        let worked = |core: BlobId| Moves {
+            worked: Some(core),
+            tries: None,
+        };
+        let on_a = Some(worked(A));
+        for moved_in_place in [trying(Step::Next), trying(Step::Started), failed("no")] {
+            assert!(next(&on_a, &moved_in_place), "{moved_in_place:?}");
+            assert!(next(&None, &moved_in_place), "{moved_in_place:?}");
+        }
+        let on_b = Some(trying(Step::Next));
+        assert!(next(&on_b, &trying(Step::Started)), "B left no word");
+        assert!(next(&on_b, &failed("no")), "B said why");
+        assert!(!next(&on_b, &trying(Step::Next)), "B is not here to run");
+        assert!(!next(&on_b, &worked(B)), "B worked before it failed");
+        let back_from_b = Some(trying(Step::Started));
+        assert!(!next(&back_from_b, &failed(UNSAID)), "A failed after B");
+        assert!(!next(&back_from_b, &trying(Step::Started)), "A never ran");
+        let on_a_again = Some(failed("no"));
+        assert!(!next(&on_a_again, &failed("no")), "A failed after B");
+        assert!(!next(&on_a, &worked(A)));
+        assert!(!next_is_another(None, None));
     }
 
     #[test]

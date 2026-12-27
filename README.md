@@ -763,12 +763,15 @@ LaunchAgent `industries.ducktape.node.<id>` on macOS, `ducktape-<id>.socket` and
 four bytes in hex of the SHA-256 of the workspace's absolute path, so each
 workspace is a service of its own and every verb acts on the workspace it is
 given. A service already running as install would define it is left running. Each runs
-`ducktape --workspace <workspace> run` with the binary install ran as, starts it
+`ducktape --workspace <workspace> run` with the workspace's own `bin/ducktape`, or
+with the binary install ran as where there is none, starts it
 again at each login and after every end that was not asked for, however often it
 fails (ten seconds apart), and appends its output to the workspace's
-`service.log`. `node_home::service::node_workspaces` reads the definitions back as
-the workspaces whose nodes are kept so, which is how the desktop app finds a node
-it did not make; it has such a node serve on where it last answered
+`service.log`. A node that `start` or a terminal runs ends only once its service is
+defined, and `start` runs it again where the service manager then does not take it.
+`node_home::service::registered` reads the definitions back as
+the nodes kept so, which is how `ducktape nodes` and the desktop app find a node
+they did not make; the app has such a node serve on where it last answered
 (`Workspace::keep_http` puts that address in `node.toml`), whatever a flag or the
 file named. The service manager holds the node's `http` socket (the
 one `node.toml` keeps, settled first as setup does) and hands it to the node,
@@ -779,31 +782,76 @@ fails, while launchd starts the node all the same, which comes to have it as at 
 Install prints one line of JSON: `address`, the URL the node answers at, and `setup_code`, the code a
 workspace that founded and joined no network waits under (`null` once it has).
 `ducktape service status` says whether the service manager runs the node,
-`ducktape service stop` stops it until the next login or install, and
+`ducktape service stop` stops it until the next login, install or start, and
 `ducktape service uninstall` stops it and removes the definition, keeping the
-workspace. Install's JSON also names `workspace`, the folder it installed.
+workspace. Install's JSON also names `workspace`, the folder it installed, and `pid`
+and `started` as start does.
 
-The app keeps its nodes without a service manager. `ducktape start` starts the
-workspace's node as `ducktape --workspace <workspace> run` in a session of its
-own, apart from whoever asked, so it keeps running when the asker ends, with its
-output appended to `service.log`. Whoever started it runs it again when it goes
-away: the app watches each node it started and starts one that crashed again for
-as long as the app itself runs, and starts them all as it opens. A node that has
-to outlive the app and come back by itself is one for `service install`. Start
-first takes the workspace from the service manager if `service install`
-registered it there, as `service uninstall`
-does, then takes the workspace's hold, binds the `http` socket `node.toml` keeps
-(a free one while another program has a picked one, "Configure a node") and hands both to the node the way systemd hands a socket: `LISTEN_PID` names
-the node, `LISTEN_FDS` counts the descriptors from 3 on and `LISTEN_FDNAMES`
-names them `http:hold`. A node takes descriptor 3 as its HTTP socket whatever
+What a computer does for a node on it, from its first start to its stop, is
+`node_home`'s, and each verb below only prints what that answered, so the command
+line, an agent and the desktop app each have all of it with neither of the others
+there. None of it is an op. A node that is down hears no frame, and no network learns
+anything from its start or its stop; what a network does hear, that a node takes
+another core or leaves for good, is an op like any other (valset's `CoreUpdate` and
+`leave`).
+
+`ducktape start` has the workspace's node run. Where the service manager keeps the
+workspace, it is told to start the node and goes on keeping it, and a definition that
+names another program than the workspace's own `bin/ducktape` is first written over
+with that one. Any other node start runs in a session of its own, apart from whoever
+asked, so it goes on when the asker ends, until the computer restarts: one that has to
+come back by itself is one for `service install`. What start starts is the node's
+keeper, `ducktape --workspace <workspace> run` on the program install would take. The
+keeper runs that same line as its child, the node, and runs it again for as long as
+that may mend it: when it ended `crashed` or `outdated` in `watch`'s words below, and
+when it failed but its next start runs another core, as one does after a voted core
+that ended before its work here was done (the last core that worked runs then). It
+ends with a node that was stopped or that failed any other way, which stays down. Both
+append to `service.log`.
+
+Start takes the workspace's hold, binds the `http` socket `node.toml` keeps
+(a free one while another program has a picked one, "Configure a node") and hands both
+to the keeper the way systemd hands a socket: `LISTEN_PID` names
+the process, `LISTEN_FDS` counts the descriptors from 3 on and `LISTEN_FDNAMES`
+names them `http:hold`. The keeper keeps both and hands them so to each node it runs,
+which it names itself to in `DUCKTAPE_KEEPER`, so a node that comes back answers where
+it did. A node takes descriptor 3 as its HTTP socket whatever
 its name, and the one named `hold` as its hold; handed none, it takes the hold
-itself. On Linux a node started so first moves itself, as the same process,
+itself. On Linux the keeper first moves itself, as the same process,
 into a cgroup the user's systemd delegates to it (see the halo's cgroups below),
-so `LISTEN_PID` still names it. Start prints one line of JSON: `address`, `setup_code` and `workspace`
-as install does, `pid`, and `started`, false when a node already runs there.
-`ducktape stop` sends that node SIGTERM and waits until it lets the hold go, and
+so `LISTEN_PID` still names it, and its node runs there beside it. Start prints one
+line of JSON: `address`, `setup_code` and `workspace`
+as install does, `pid`, the process a stop goes to, `started`, false when a node
+already runs there, and `renewed`.
+
+`ducktape start --renew` first puts the release channel's `ducktape` in the
+workspace's own `bin`, beside the `release.signed.json` that names it. One there that
+a signed file beside it names, of a release as new or newer, stays; any other is
+exchanged, among them one that nothing there accounts for, however new it is. It takes
+only what the release key signed ("Found a network" says how), and where the channel
+is not reached, the key did not sign or a download is not what the release names,
+nothing is changed and nothing started. It is how a node whose program is broken or
+too old to start comes back, one its service starts again and again among them: a node
+that runs but does not serve is ended, and started on the program just put there. A
+node that serves is left as it is, with `renewed` false, since its core is its
+network's vote to choose. One whose workspace adopted a core starts on that core all
+the same; where that is the broken one, `ducktape core use-installed` has the next
+start take the file instead.
+
+`ducktape stop` has the node stop, through the service manager where that keeps it,
+waits until it lets the hold go, and leaves `stopped-in-app` in the workspace, by which
+whoever starts nodes on this computer unasked, as the app does, leaves it down. The
+next process that takes the hold removes it. Starts, stops and installs of one
+workspace go one at a time, by a lock on its `turn`: a start during another waits and
+answers the node that one started. `ducktape nodes` prints each node on this computer as
+a line of JSON, down or not, read from its own workspace: the ducktape home's own, those
+the app keeps there and those the service manager keeps anywhere. One that does not read
+says why under `unread` and hides no other. `ducktape get FOLDER` puts the release's
+`ducktape` and `ducktape-found` in a folder with the names git runs `ducktape` by,
+checked and exchanged as `--renew` does.
+
 `ducktape watch` waits until no process keeps the workspace, or until
-the pipe on its stdin closes, so it ends with whoever asked it. Both print how the
+the pipe on its stdin closes, so it ends with whoever asked it. Watch and stop print how the
 node ended as one line of JSON: `ended` is `asked` when a signal or a shutdown
 stopped it, `crashed` when a new start may mend what ended it (it went away
 after it began serving, lost what it serves on, or broke once its state had
@@ -1051,7 +1099,8 @@ node starting its halo, on a workspace another process holds is refused with
 `another process holds <workspace>/hold` before it writes anything. The holder
 writes `hold.toml` beside it, replaced whole at each write: who it is, its pid,
 whether it has begun serving and, when it ends on its own, how. `ducktape start`
-keeps the hold as `start` until the node it hands it to writes its own record.
+keeps the hold as `start` until the keeper it hands it to writes its own record, and
+a node under a keeper names that process too, as `keeper`.
 
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in
@@ -1144,7 +1193,8 @@ ed25519 signature over `ducktape:node-release` followed by that text. A build pi
 after it, signed by the first over `ducktape:release-key-handover`, both keys and the sequence in
 eight big-endian bytes. The node takes a release signed by the key it pins or one those lead to,
 so a node that is out goes on reading its channel when the key changes, and refuses any other,
-so no server it downloads from decides what it runs. It keeps no memory of the handovers: once a
+so no server it downloads from decides what it runs. `node_home::release` reads the channel so for
+the node, for `ducktape get` and for `start --renew`. It keeps no memory of the handovers: once a
 new key signs, `RELEASE_KEY` is raised to it, and a core built from then on takes nothing the
 old one signs.
 The node seats itself as the one validator. It publishes its configured halo socket only
@@ -1684,6 +1734,10 @@ each named by the code's id, so `ducktape query`, `ducktape op` and
 `ducktape mcp` ask the node for a code's sections once, not on every call; an id names its bytes, so a kept
 schema never goes stale, and one that no longer reads is fetched and kept
 again.
+
+Whoever starts the node on this computer may leave two things more there: `bin/`, a `ducktape` of
+the workspace's own with the `release.signed.json` it came of, which `start` and `service install`
+run in place of the one they are, and `turn` and `stopped-in-app`, said with them above.
 
 Beside those files the ducktape home holds folders of its own, all named by
 `crates/ducktape-home`: `local/` and `nodes/<id>/`, the workspaces of the nodes
@@ -2519,7 +2573,7 @@ votes on until the stop reaches it, and marshal stores each block it votes for
 (`chain::Taken`), so the next start is handed them all. The workspace's record, which
 `ducktape watch` and the app act on, says to start the node again if its state
 closed past the height it began at, or if it removed a corrupt state to join
-again. Otherwise, a state that did not close included, it says the node failed
+again: the node's keeper does. Otherwise, a state that did not close included, it says the node failed
 and why. The service manager reads no record: it starts the node again after
 every end that was not asked for. A disk too full to take the record keeps the
 one before it, so such an end reads as `crashed`; the process still ends with
@@ -3138,13 +3192,13 @@ and the kernel keeps on there what `keepers` still hands down. Until the new hal
 cgroup again, the keepers share the CPU by thread. A service written by hand needs the same
 four lines: `Delegate=yes`, `DelegateSubgroup=halo`, `KillMode=process` and that
 `ExecStopPost`. Started any other way (`ducktape start`, the app, a shell),
-a node or halo that serves finds itself outside a `halo` leaf, and
+a node's keeper, or a node or halo that serves without one, finds itself outside a `halo` leaf, and
 `halo_node::delegated` asks the user's systemd for a scope with its cgroup
 delegated (`systemd-run --user --scope --collect -p Delegate=yes`, tried once
 with `true` first), a new scope at each start. systemd-run runs the process's own image again as the same
 process, so its pid, descriptors and environment stay, under `lead`, which makes
 the scope's `halo` leaf, moves into it and runs the line the process was started
-with; there `delegated` finds the leaf and returns. A scope, like a `--user`
+with; there `delegated` finds the leaf and returns, as it does in each node that keeper runs. A scope, like a `--user`
 service, lives as long as the user's systemd, which ends with the user's last
 session unless the account lingers. `service install` and `ducktape start` turn
 lingering on for the account they run as, which systemd lets an account do for

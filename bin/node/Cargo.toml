@@ -49,5 +49,6 @@ borsh = { workspace = true }
 commonware-codec = { workspace = true }
 fixture-wasm = { workspace = true }
 node-seal = { path = "../../crates/networking/node-seal", features = ["reach"] }
+stored = { workspace = true }
 tempfile = { workspace = true }
 wat = "1"

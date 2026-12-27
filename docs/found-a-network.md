@@ -157,9 +157,9 @@ second computer, stop its node, put your copy of the key in the place of its own
 and start it again:
 
 ```sh
-ducktape --workspace "$ROOT/node" service stop
+ducktape --workspace "$ROOT/node" stop
 cp /path/to/your/copy/identity.key "$ROOT/node/identity.key"
-ducktape --workspace "$ROOT/node" service install
+ducktape --workspace "$ROOT/node" start
 ```
 
 `ducktape --workspace "$ROOT/node" status` then shows the height growing, and

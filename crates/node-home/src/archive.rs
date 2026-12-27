@@ -12,12 +12,28 @@ pub async fn fetched(
     name: &str,
     url: &str,
     sha256: &[u8; 32],
-    mut told: impl FnMut(u64, Option<u64>),
+    told: impl FnMut(u64, Option<u64>),
 ) -> Result<bytes::Bytes> {
-    let failed = |what: &str, error: reqwest::Error| {
-        let error = error.without_url();
-        Error::Setup(format!("the {name} at {url}: {what}: {error}"))
-    };
+    let bytes = downloaded(url, told)
+        .await
+        .map_err(|why| Error::Setup(format!("the {name} at {url}: {why}")))?;
+    let got: [u8; 32] = Sha256::digest(&bytes).into();
+    if got != *sha256 {
+        return Err(Error::Setup(format!(
+            "the {name} at {url} are not the ones this build names: sha256 {} is not {}",
+            hex::encode(got),
+            hex::encode(sha256)
+        )));
+    }
+    Ok(bytes.into())
+}
+
+/// What `url` answers, whole, or why not, in words that leave the URL to whoever asked.
+pub(crate) async fn downloaded(
+    url: &str,
+    mut told: impl FnMut(u64, Option<u64>),
+) -> std::result::Result<Vec<u8>, String> {
+    let failed = |what: &str, error: reqwest::Error| format!("{what}: {}", error.without_url());
     let answer = reqwest::get(url)
         .await
         .map_err(|error| failed("not reached", error))?;
@@ -31,15 +47,7 @@ pub async fn fetched(
         bytes.extend_from_slice(&chunk);
         told(bytes.len() as u64, of);
     }
-    let got: [u8; 32] = Sha256::digest(&bytes).into();
-    if got != *sha256 {
-        return Err(Error::Setup(format!(
-            "the {name} at {url} are not the ones this build names: sha256 {} is not {}",
-            hex::encode(got),
-            hex::encode(sha256)
-        )));
-    }
-    Ok(bytes.into())
+    Ok(bytes)
 }
 
 pub fn unpacked(dir: &Path, name: &str) -> Option<String> {

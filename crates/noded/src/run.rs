@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use abi::Outcome;
-use abi::carrier::valset::{Grant, INVITE_NAMESPACE, Invite};
+use abi::carrier::valset::Invite;
 use abi::carrier::{self, valset};
 use abi::role;
 use blob::contract::Bundle;
@@ -478,15 +478,6 @@ pub(crate) fn listed_before(workspace: &Workspace) -> abi::role::halo::Coordinat
 pub(crate) fn kept_source(workspace: &Workspace) -> Result<Option<Kept>> {
     let kept = workspace.source()?.map(|text| Kept::read(&text));
     kept.transpose().map_err(crate::node_halo::halo_failed)
-}
-
-pub fn invite(identity: &PrivateKey, grant: Grant) -> Invite {
-    let signature = identity.sign(INVITE_NAMESPACE, &grant.preimage());
-    Invite {
-        issuer: identity.public_key().as_ref().to_vec(),
-        grant,
-        signature: signature.as_ref().to_vec(),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1207,8 +1198,7 @@ async fn start<E: Context>(
         sessions,
         key: identity.clone(),
         catalog: crate::catalog::online::Online::new(
-            crate::catalog::online::published(),
-            crate::catalog::online::release_key(),
+            node_home::release::Channel::of_this_build(),
             workspace.dir(),
         ),
         founding: founding_open.as_ref().map(|(open, _)| open.clone()),

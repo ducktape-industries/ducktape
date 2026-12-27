@@ -1,6 +1,7 @@
 //! A workspace's process kept running by the OS's service manager (launchd on macOS, systemd
 //! --user elsewhere) or started apart by `ducktape start`, either way handed its HTTP socket, and
 //! by start its hold, so it answers from the moment it starts: the node's and the halo's.
+//! `run` has the manager run it where it does not, `start` anew where nothing keeps its workspace.
 use std::ffi::CStr;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
@@ -44,7 +45,16 @@ impl From<String> for Refused {
     }
 }
 
-pub use manager::{install, name, node_workspaces, standing, stop, uninstall};
+/// A node the service manager keeps, as its definition has it run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registered {
+    pub workspace: PathBuf,
+    /// Where its key is, for one that is not in its workspace.
+    pub keys: Option<PathBuf>,
+    pub program: PathBuf,
+}
+
+pub use manager::{arguments, install, name, registered, run, standing, start, stop, uninstall};
 
 /// The address the service manager keeps for the process in `workspace`, which install told whoever
 /// asked: that process serves there or not at all, handed the socket or not.
@@ -62,19 +72,18 @@ pub fn status(id: &str) -> Result<String, String> {
     Ok(standing)
 }
 
-/// The workspaces of the nodes defined in `folder`, each file named with what stands `before` and `after` its id: those
-/// a node runs from by its folder alone, so neither a halo's nor one whose key is kept elsewhere.
-fn node_workspaces_in(
+/// The nodes defined in `folder`, each file named with what stands `before` and `after` its id, by their workspaces'
+/// order: a halo's definition there is none of them.
+fn registered_in(
     folder: &Path,
     (before, after): (&str, &str),
     arguments: fn(&str) -> Option<Vec<String>>,
-) -> Result<Vec<PathBuf>, String> {
-    let unread = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+) -> Result<Vec<Registered>, String> {
     let entries = match std::fs::read_dir(folder) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         read => read.map_err(|error| unread(folder, error))?,
     };
-    let mut workspaces = Vec::new();
+    let mut nodes = Vec::new();
     for entry in entries {
         let path = entry.map_err(|error| unread(folder, error))?.path();
         let name = path.file_name().and_then(|name| name.to_str());
@@ -86,21 +95,46 @@ fn node_workspaces_in(
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             read => read.map_err(|error| unread(&path, error))?,
         };
-        workspaces.extend(arguments(&defined).as_deref().and_then(node_workspace));
+        nodes.extend(arguments(&defined).as_deref().and_then(node_of));
     }
-    workspaces.sort();
-    Ok(workspaces)
+    nodes.sort_by(|one, other| one.workspace.cmp(&other.workspace));
+    Ok(nodes)
 }
 
-fn node_workspace(arguments: &[String]) -> Option<PathBuf> {
-    match arguments {
-        [_, flag, workspace, verb] if flag == "--workspace" && verb == "run" => {
-            Some(PathBuf::from(workspace))
+fn unread(path: &Path, error: std::io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
+fn node_of(arguments: &[String]) -> Option<Registered> {
+    let (program, workspace, keys) = match arguments {
+        [program, flag, workspace, verb] if flag == "--workspace" && verb == "run" => {
+            (program, workspace, None)
         }
-        _ => None,
-    }
+        [program, flag, workspace, keys_flag, keys, verb]
+            if flag == "--workspace" && keys_flag == "--node-keys" && verb == "run" =>
+        {
+            (program, workspace, Some(keys))
+        }
+        _ => return None,
+    };
+    Some(Registered {
+        workspace: PathBuf::from(workspace),
+        keys: keys.map(PathBuf::from),
+        program: PathBuf::from(program),
+    })
 }
 
+fn arguments_in(
+    defined: &Path,
+    arguments: fn(&str) -> Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(defined).map_err(|error| unread(defined, error))?;
+    let read = arguments(&text).filter(|arguments| !arguments.is_empty());
+    read.ok_or_else(|| format!("{}: it names no program", defined.display()))
+}
+
+const KEEPER: &str = "DUCKTAPE_KEEPER";
+const KEEPER_C: &CStr = c"DUCKTAPE_KEEPER";
 const FIRST_HANDED: RawFd = 3;
 const FIRST_SPARE: RawFd = 10;
 const HANDED_HOLD: &str = "hold";
@@ -117,9 +151,17 @@ struct Listened {
     hold: Option<RawFd>,
 }
 
+/// Whether this process was handed a workspace's hold, read before it takes what it was handed.
+pub fn hands_a_hold() -> bool {
+    listened_here().is_some_and(|listened| listened.hold.is_some())
+}
+
+fn listened_here() -> Option<Listened> {
+    listened(|name| std::env::var(name).ok(), std::process::id())
+}
+
 pub fn handed() -> Result<Handed, String> {
-    let listened = listened(|name| std::env::var(name).ok(), std::process::id());
-    let handed = match listened {
+    let handed = match listened_here() {
         Some(listened) => {
             // SAFETY: whoever LISTEN_PID names this process for handed it these descriptors
             let http = unsafe { TcpListener::from_raw_fd(FIRST_HANDED) };
@@ -163,12 +205,47 @@ pub fn hand_over(command: &mut Command, http: &TcpListener, hold: OwnedFd) -> Re
     use std::os::unix::process::CommandExt as _;
     let http = rustix::io::fcntl_dupfd_cloexec(http, FIRST_SPARE).map_err(said)?;
     let hold = rustix::io::fcntl_dupfd_cloexec(&hold, FIRST_SPARE).map_err(said)?;
-    // SAFETY: the closure runs in the forked child before exec, and calls only setsid, dup2,
-    // getpid and setenv, on descriptors and strings made before the fork
+    // SAFETY: the closure runs in the forked child before exec, and calls only dup2, getpid and
+    // setenv, on descriptors and strings made before the fork
     unsafe {
         command.pre_exec(move || in_child(&http, &hold));
     }
     Ok(())
+}
+
+/// Names this process to the node it is about to start, as the one that keeps it.
+pub(crate) fn kept_by_this(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    let named = || {
+        let mut digits = [0; 11];
+        let parent = parent().unwrap_or_default();
+        set_env(KEEPER_C, decimal(parent, &mut digits))
+    };
+    // SAFETY: the closure runs in the forked child before exec, and calls only getppid and setenv,
+    // on strings made in the child
+    unsafe {
+        command.pre_exec(named);
+    }
+}
+
+/// The process that keeps this node, while it is there to: one named to it that is still its parent.
+pub(crate) fn keeper() -> Option<u32> {
+    let named = std::env::var(KEEPER).ok()?.parse().ok();
+    parent().filter(|parent| Some(*parent) == named)
+}
+
+fn parent() -> Option<u32> {
+    let parent = rustix::process::getppid()?;
+    Some(parent.as_raw_nonzero().get().unsigned_abs())
+}
+
+/// Has the program run in a session of its own, so it stays when whoever asked for it goes.
+pub(crate) fn set_apart(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: the closure runs in the forked child before exec, and calls setsid alone
+    unsafe {
+        command.pre_exec(|| rustix::process::setsid().map(drop).map_err(Into::into));
+    }
 }
 
 /// Hands the socket and the hold to the program this process itself is about to turn into.
@@ -193,7 +270,6 @@ fn both_placed(http: &OwnedFd, hold: &OwnedFd) -> std::io::Result<()> {
 }
 
 fn in_child(http: &OwnedFd, hold: &OwnedFd) -> std::io::Result<()> {
-    rustix::process::setsid()?;
     both_placed(http, hold)?;
     let pid = rustix::process::getpid()
         .as_raw_nonzero()
@@ -395,6 +471,13 @@ fn launchd_standing(printed: &str) -> Standing {
     }
 }
 
+/// The process `launchctl kickstart -p` says it started or found running: the last number in what it prints.
+#[cfg(any(target_os = "macos", test))]
+fn kickstarted(printed: &str) -> Option<u32> {
+    let numbers = printed.split(|letter: char| !letter.is_ascii_digit());
+    numbers.filter_map(|number| number.parse().ok()).next_back()
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
 const SYSTEMD_FILES: (&str, &str) = ("ducktape-", ".service");
 
@@ -498,8 +581,8 @@ mod manager {
     use std::path::PathBuf;
 
     use super::{
-        LAUNCHD_FILES, Refused, SOCKET, Standing, Unit, home, launchd_arguments, launchd_label,
-        ran, remove,
+        LAUNCHD_FILES, Refused, Registered, SOCKET, Standing, Unit, home, launchd_arguments,
+        launchd_label, ran, remove,
     };
 
     pub fn name(id: &str) -> String {
@@ -515,8 +598,16 @@ mod manager {
         Ok(folder()?.join(format!("{}{after}", launchd_label(id))))
     }
 
-    pub fn node_workspaces() -> Result<Vec<PathBuf>, String> {
-        super::node_workspaces_in(&folder()?, LAUNCHD_FILES, launchd_arguments)
+    pub fn registered() -> Result<Vec<Registered>, String> {
+        super::registered_in(&folder()?, LAUNCHD_FILES, launchd_arguments)
+    }
+
+    pub fn arguments(id: &str) -> Result<Option<Vec<String>>, String> {
+        let plist = plist(id)?;
+        match plist.exists() {
+            true => super::arguments_in(&plist, launchd_arguments).map(Some),
+            false => Ok(None),
+        }
     }
 
     pub fn kept_http(id: &str) -> Option<SocketAddr> {
@@ -536,7 +627,10 @@ mod manager {
         ran("launchctl", &["print", &service(id)]).is_ok()
     }
 
-    pub fn install(unit: &Unit) -> Result<(), Refused> {
+    pub fn install(
+        unit: &Unit,
+        make_way: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), Refused> {
         let path = plist(&unit.id)?;
         let defined = super::plist(unit);
         let held = std::fs::read_to_string(&path).is_ok_and(|held| held == defined);
@@ -550,11 +644,32 @@ mod manager {
             .and_then(|()| std::fs::write(&path, defined));
         written.map_err(|error| format!("{}: {error}", path.display()))?;
         stop(&unit.id)?;
-        ran(
-            "launchctl",
-            &["bootstrap", &domain(), &path.display().to_string()],
-        )?;
+        make_way()?;
+        load(&unit.id)?;
         Ok(())
+    }
+
+    fn load(id: &str) -> Result<(), String> {
+        let path = plist(id)?.display().to_string();
+        ran("launchctl", &["bootstrap", &domain(), &path]).map(drop)
+    }
+
+    fn kickstart(id: &str, how: &str) -> Result<u32, String> {
+        let printed = ran("launchctl", &["kickstart", how, &service(id)])?;
+        let process = super::kickstarted(&printed);
+        process.ok_or_else(|| format!("launchctl kickstart named no process: {}", printed.trim()))
+    }
+
+    pub fn run(id: &str) -> Result<u32, String> {
+        kickstart(id, "-p")
+    }
+
+    pub fn start(id: &str) -> Result<u32, String> {
+        if loaded(id) {
+            return kickstart(id, "-kp");
+        }
+        load(id)?;
+        run(id)
     }
 
     pub fn stop(id: &str) -> Result<(), String> {
@@ -713,7 +828,7 @@ mod manager {
     use std::path::PathBuf;
 
     use super::{
-        Refused, SYSTEMD_FILES, Standing, Unit, home, ran, remove, systemd_arguments,
+        Refused, Registered, SYSTEMD_FILES, Standing, Unit, home, ran, remove, systemd_arguments,
         systemd_service_name as service, systemd_socket_name as socket,
     };
 
@@ -730,8 +845,16 @@ mod manager {
         Ok(config.join("systemd").join("user"))
     }
 
-    pub fn node_workspaces() -> Result<Vec<PathBuf>, String> {
-        super::node_workspaces_in(&folder()?, SYSTEMD_FILES, systemd_arguments)
+    pub fn registered() -> Result<Vec<Registered>, String> {
+        let systemd = Systemd::here()?;
+        match systemd.runs_here {
+            true => super::registered_in(&systemd.folder, SYSTEMD_FILES, systemd_arguments),
+            false => Ok(Vec::new()),
+        }
+    }
+
+    pub fn arguments(id: &str) -> Result<Option<Vec<String>>, String> {
+        Systemd::here()?.arguments(id)
     }
 
     pub fn kept_http(id: &str) -> Option<SocketAddr> {
@@ -773,7 +896,40 @@ mod manager {
             })
         }
 
-        pub(super) fn install(&self, unit: &Unit) -> Result<(), Refused> {
+        /// How the service this computer's systemd starts as `id` runs, and none for a definition it will never start.
+        pub(super) fn arguments(&self, id: &str) -> Result<Option<Vec<String>>, String> {
+            let service = self.folder.join(service(id));
+            let is_kept = self.runs_here && service.exists() && self.is_enabled(id);
+            match is_kept {
+                true => super::arguments_in(&service, systemd_arguments).map(Some),
+                false => Ok(None),
+            }
+        }
+
+        fn enabled(&self, id: &str) -> [PathBuf; 2] {
+            [
+                self.folder.join("default.target.wants").join(service(id)),
+                self.folder.join("sockets.target.wants").join(socket(id)),
+            ]
+        }
+
+        fn is_enabled(&self, id: &str) -> bool {
+            self.enabled(id).iter().any(|link| link.is_symlink())
+        }
+
+        /// Has systemd do `what` to the service, saying where it does not answer that the node is that service's.
+        pub(super) fn told(&self, what: &str, id: &str) -> Result<(), String> {
+            let service = service(id);
+            self.answers()
+                .map_err(|why| left_as_it_was(&service, &why))?;
+            (self.ask)(&[what, &service]).map(drop)
+        }
+
+        pub(super) fn install(
+            &self,
+            unit: &Unit,
+            make_way: impl FnOnce() -> Result<(), String>,
+        ) -> Result<(), Refused> {
             self.answers().map_err(Refused::NoManager)?;
             let (service, socket) = (service(&unit.id), socket(&unit.id));
             let socket_defined = super::systemd_socket(unit.http);
@@ -793,9 +949,25 @@ mod manager {
             written.map_err(|error| format!("{}: {error}", self.folder.display()))?;
             (self.ask)(&["daemon-reload"])?;
             (self.ask)(&["stop", &service, &socket])?;
+            make_way()?;
             (self.ask)(&["enable", "--now", &socket])?;
             (self.ask)(&["enable", "--now", &service])?;
             Ok(())
+        }
+
+        /// Has systemd stop what it runs of the service, one it would not start by itself too. Where it does not
+        /// answer, only one it starts by itself is an error: any other is then nobody's but the node's own.
+        pub(super) fn stop(&self, id: &str) -> Result<(), String> {
+            let (service, socket) = (service(id), socket(id));
+            let is_here = self.runs_here && self.folder.join(&service).exists();
+            if !is_here {
+                return Ok(());
+            }
+            match self.answers() {
+                Ok(()) => (self.ask)(&["stop", &service, &socket]).map(drop),
+                Err(why) if self.is_enabled(id) => Err(left_as_it_was(&service, &why)),
+                Err(_) => Ok(()),
+            }
         }
 
         pub(super) fn uninstall(&self, id: &str) -> Result<(), String> {
@@ -804,19 +976,12 @@ mod manager {
             if !installed {
                 return Ok(());
             }
-            let enabled = [
-                self.folder.join("default.target.wants").join(&service),
-                self.folder.join("sockets.target.wants").join(&socket),
-            ];
+            let enabled = self.enabled(id);
             let answers = self.answers();
-            let will_start = self.runs_here && enabled.iter().any(|link| link.is_symlink());
+            let will_start = self.runs_here && self.is_enabled(id);
             match &answers {
                 Ok(()) => _ = (self.ask)(&["disable", "--now", &service, &socket])?,
-                Err(why) if will_start => {
-                    return Err(format!(
-                        "this workspace is kept running as {service}, which was left as it is: {why}"
-                    ));
-                }
+                Err(why) if will_start => return Err(left_as_it_was(&service, why)),
                 Err(_) => {}
             }
             let defined = [self.folder.join(&service), self.folder.join(&socket)];
@@ -830,17 +995,39 @@ mod manager {
         }
     }
 
-    pub fn install(unit: &Unit) -> Result<(), Refused> {
-        Systemd::here()?.install(unit)
+    fn left_as_it_was(service: &str, why: &str) -> String {
+        format!("this workspace is kept running as {service}, which was left as it is: {why}")
+    }
+
+    pub fn install(
+        unit: &Unit,
+        make_way: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), Refused> {
+        Systemd::here()?.install(unit, make_way)
+    }
+
+    pub fn run(id: &str) -> Result<u32, String> {
+        Systemd::here()?.told("start", id)?;
+        process(id)
+    }
+
+    pub fn start(id: &str) -> Result<u32, String> {
+        Systemd::here()?.told("restart", id)?;
+        process(id)
+    }
+
+    fn process(id: &str) -> Result<u32, String> {
+        match standing(id)? {
+            Standing::Running(pid) => Ok(pid),
+            Standing::Absent | Standing::Stopped => Err(format!(
+                "{} ended as it started: its log says why",
+                service(id)
+            )),
+        }
     }
 
     pub fn stop(id: &str) -> Result<(), String> {
-        let (service, socket) = (service(id), socket(id));
-        let installed = folder()?.join(&service).exists();
-        if !installed {
-            return Ok(());
-        }
-        systemctl(&["stop", &service, &socket]).map(drop)
+        Systemd::here()?.stop(id)
     }
 
     pub fn uninstall(id: &str) -> Result<(), String> {
@@ -1077,10 +1264,10 @@ mod tests {
     }
 
     #[test]
-    fn the_nodes_a_manager_keeps_are_those_whose_folder_alone_runs_them() {
+    fn the_nodes_a_manager_keeps_are_read_from_their_definitions_and_no_halo_is_one() {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path().join("agents");
-        let nodes = |names, arguments| node_workspaces_in(&folder, names, arguments).unwrap();
+        let nodes = |names, arguments| registered_in(&folder, names, arguments).unwrap();
         assert!(nodes(LAUNCHD_FILES, launchd_arguments).is_empty());
         std::fs::create_dir(&folder).unwrap();
         let define = |id: &str, arguments: &[&str]| {
@@ -1112,7 +1299,12 @@ mod tests {
         define("0000000d", &keys_elsewhere);
         std::fs::write(folder.join("com.example.other.plist"), b"other").unwrap();
         std::fs::write(folder.join("ducktape-0000000a.socket"), b"other").unwrap();
-        let kept = [PathBuf::from("/a"), PathBuf::from("/b")];
+        let node = |workspace: &str, keys: Option<&str>| Registered {
+            workspace: PathBuf::from(workspace),
+            keys: keys.map(PathBuf::from),
+            program: PathBuf::from("/bin/ducktape"),
+        };
+        let kept = [node("/a", None), node("/b", None), node("/d", Some("/k"))];
         assert_eq!(nodes(LAUNCHD_FILES, launchd_arguments), kept);
         assert_eq!(nodes(SYSTEMD_FILES, systemd_arguments), kept);
     }
@@ -1131,7 +1323,8 @@ mod tests {
     fn an_install_no_manager_answers_writes_nothing() {
         let folder = tempfile::tempdir().unwrap();
         for runs_here in [true, false] {
-            let refused = silent(folder.path(), runs_here).install(&unit());
+            let refused =
+                silent(folder.path(), runs_here).install(&unit(), || panic!("it runs on"));
             assert!(matches!(refused, Err(Refused::NoManager(_))), "{refused:?}");
         }
         assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
@@ -1165,6 +1358,107 @@ mod tests {
         assert_eq!(left(), 3, "a service systemd starts lost its definition");
         silent(folder, false).uninstall(&unit.id).unwrap();
         assert_eq!(left(), 0, "a computer with no systemd kept a service");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_node_makes_way_once_its_service_is_defined_and_before_that_runs() {
+        use std::cell::RefCell;
+        thread_local!(static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+        let folder = tempfile::tempdir().unwrap();
+        let systemd = manager::Systemd {
+            folder: folder.path().to_owned(),
+            runs_here: true,
+            ask: |asked| {
+                SAID.with_borrow_mut(|said| said.push(asked[0].to_owned()));
+                match asked[0] {
+                    "is-active" => Err("inactive".to_owned()),
+                    _ => Ok(String::new()),
+                }
+            },
+        };
+        let unit = unit();
+        let make_way = || {
+            assert!(folder.path().join(systemd_service_name(&unit.id)).exists());
+            SAID.with_borrow_mut(|said| said.push("made way".to_owned()));
+            Ok(())
+        };
+        systemd.install(&unit, make_way).unwrap();
+        let said = SAID.take();
+        assert_eq!(
+            said[said.len() - 4..],
+            ["stop", "made way", "enable", "enable"]
+        );
+        assert_eq!(
+            systemd.arguments(&unit.id).unwrap(),
+            None,
+            "none enabled it"
+        );
+        let refused = systemd.install(&unit, || Err("it does not end".to_owned()));
+        assert!(matches!(refused, Err(Refused::Failed(_))), "{refused:?}");
+        assert_eq!(SAID.take().last().unwrap(), "stop");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_workspace_is_the_services_only_where_systemd_will_start_it_and_says_so_when_unheard() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let unit = unit();
+        let service = systemd_service_name(&unit.id);
+        let of = |runs_here| silent(folder, runs_here).arguments(&unit.id).unwrap();
+        assert_eq!(of(true), None);
+        std::fs::write(folder.join(&service), systemd_service(&unit)).unwrap();
+        assert_eq!(of(true), None, "an install that never took effect");
+        let enabled = folder.join("default.target.wants");
+        std::fs::create_dir(&enabled).unwrap();
+        std::os::unix::fs::symlink(folder.join(&service), enabled.join(&service)).unwrap();
+        assert_eq!(of(true), Some(unit.arguments.clone()));
+        assert_eq!(of(false), None, "a copy on a computer with no systemd");
+        let unheard = silent(folder, true).told("restart", &unit.id).unwrap_err();
+        assert!(unheard.contains(&service), "{unheard}");
+        assert!(unheard.contains("over ssh or at the desktop"), "{unheard}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_stop_reaches_a_service_systemd_runs_and_would_not_start_by_itself() {
+        use std::cell::RefCell;
+        thread_local!(static SAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let unit = unit();
+        let service = systemd_service_name(&unit.id);
+        let heard = manager::Systemd {
+            folder: folder.to_owned(),
+            runs_here: true,
+            ask: |asked| {
+                SAID.with_borrow_mut(|said| said.push(asked.join(" ")));
+                Ok(String::new())
+            },
+        };
+        heard.stop(&unit.id).unwrap();
+        assert_eq!(SAID.take(), [""; 0], "nothing is defined");
+        std::fs::write(folder.join(&service), systemd_service(&unit)).unwrap();
+        assert_eq!(heard.arguments(&unit.id).unwrap(), None, "none enabled it");
+        heard.stop(&unit.id).unwrap();
+        let stopped = format!("stop {service} {}", systemd_socket_name(&unit.id));
+        assert_eq!(SAID.take().pop(), Some(stopped));
+        silent(folder, true).stop(&unit.id).unwrap();
+        let enabled = folder.join("default.target.wants");
+        std::fs::create_dir(&enabled).unwrap();
+        std::os::unix::fs::symlink(folder.join(&service), enabled.join(&service)).unwrap();
+        let unheard = silent(folder, true).stop(&unit.id).unwrap_err();
+        assert!(unheard.contains(&service), "{unheard}");
+        silent(folder, false).stop(&unit.id).unwrap();
+    }
+
+    #[test]
+    fn a_kickstarted_process_is_the_number_launchctl_ends_on() {
+        assert_eq!(kickstarted("4242\n"), Some(4242));
+        let told = "service spawned with pid: 4242\n";
+        assert_eq!(kickstarted(told), Some(4242));
+        assert_eq!(kickstarted(""), None);
     }
 
     #[test]

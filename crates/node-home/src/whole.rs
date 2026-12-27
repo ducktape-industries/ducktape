@@ -24,6 +24,14 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     written().on(path.display())
 }
 
+pub(crate) fn replace_program(path: &Path, bytes: &[u8]) -> Result<()> {
+    let written = || {
+        beside(path, bytes, runnable())?.persist(path)?;
+        folder_synced(path)
+    };
+    written().on(path.display())
+}
+
 pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let written = || {
         beside(path, bytes, Builder::new())?.persist(path)?;
@@ -81,8 +89,16 @@ fn folder(path: &Path) -> &Path {
 }
 
 fn readable() -> Builder<'static, 'static> {
+    with_mode(0o666)
+}
+
+fn runnable() -> Builder<'static, 'static> {
+    with_mode(0o777)
+}
+
+fn with_mode(mode: u32) -> Builder<'static, 'static> {
     let mut builder = Builder::new();
-    builder.permissions(std::fs::Permissions::from_mode(0o666));
+    builder.permissions(std::fs::Permissions::from_mode(mode));
     builder
 }
 
