@@ -426,11 +426,11 @@ enum Verb {
     },
     #[cfg(unix)]
     #[command(
-        about = "put the newest release's ducktape and ducktape-found in FOLDER, checked against \
-                 the release key's signature, with git-remote-duck and git-duck, the names git runs \
-                 ducktape by. A ducktape there that a signed file beside it names, of a release as \
-                 new or newer, stays; any other is exchanged. Prints JSON: folder, commit, placed \
-                 and newer_there"
+        about = "put the newest release's commands in FOLDER, checked against the release key's \
+                 signature: ducktape, ducktape-found, the others that release names for this \
+                 computer, and git-remote-duck and git-duck, the names git runs ducktape by. A \
+                 ducktape there that a signed file beside it names, of a release as new or newer, \
+                 stays; any other is exchanged. Prints JSON: folder, commit, placed and newer_there"
     )]
     Get { folder: PathBuf },
     #[command(subcommand, about = "the content-addressed blobs the node holds")]

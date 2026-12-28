@@ -38,7 +38,7 @@ steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/
 
 [[jobs]]
 id = "linux-x86_64"
-inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
+inputs = [{path = "app", forge = {repo = "app", rev = "main"}}, {path = "programs", forge = {repo = "programs", rev = "main"}}]
 runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
@@ -48,7 +48,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 
 [[jobs]]
 id = "linux-aarch64"
-inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
+inputs = [{path = "app", forge = {repo = "app", rev = "main"}}, {path = "programs", forge = {repo = "programs", rev = "main"}}]
 runs-on = ["after-landing"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
@@ -58,7 +58,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 
 [[jobs]]
 id = "macos-aarch64"
-inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
+inputs = [{path = "app", forge = {repo = "app", rev = "main"}}, {path = "programs", forge = {repo = "programs", rev = "main"}}]
 runs-on = ["mac-release"]
 image = "rust-1.96.1"
 steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]

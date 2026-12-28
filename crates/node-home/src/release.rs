@@ -95,6 +95,9 @@ struct Named {
     binaries: BTreeMap<String, Program>,
     #[serde(default)]
     found: BTreeMap<String, Program>,
+    /// The other commands of the release, by the name each goes by in a folder.
+    #[serde(default)]
+    commands: BTreeMap<String, BTreeMap<String, Program>>,
 }
 
 #[derive(Deserialize)]
@@ -215,7 +218,7 @@ impl Release<'_> {
     }
 
     /// Puts what a person or an agent types in `folder`: `ducktape` as [`Release::place`] does, the founding command of
-    /// the same release, and the names git runs ducktape by.
+    /// the same release, the other commands it names for this platform, and the names git runs ducktape by.
     pub async fn commands(
         &self,
         folder: &Path,
@@ -223,12 +226,13 @@ impl Release<'_> {
     ) -> Result<Placed, Refused> {
         let placed = self.place_anew(folder, &mut told).await?;
         if placed != Placed::Newer {
-            let found = self.program(&self.names.found, FOUND, &adopted::platform())?;
-            let path = folder.join(FOUND);
-            let held = sum_of(path.clone()).await?;
-            let is_this_one = held.as_deref() == Some(found.sha256.as_str());
-            if !is_this_one {
-                put(path, found.fetched(told).await?).await?;
+            let platform = adopted::platform();
+            let found = self.program(&self.names.found, FOUND, &platform)?;
+            found.put_at(folder.join(FOUND), &mut told).await?;
+            for (name, built) in &self.names.commands {
+                if let Some(command) = built.get(&platform) {
+                    command.put_at(folder.join(name), &mut told).await?;
+                }
             }
         }
         for name in GIT_NAMES {
@@ -261,6 +265,20 @@ impl Release<'_> {
 }
 
 impl Program {
+    /// Puts it at `path`, unless what is there is it.
+    async fn put_at(
+        &self,
+        path: PathBuf,
+        told: impl FnMut(u64, Option<u64>),
+    ) -> Result<(), Refused> {
+        let held = sum_of(path.clone()).await?;
+        let is_this_one = held.as_deref() == Some(self.sha256.as_str());
+        match is_this_one {
+            true => Ok(()),
+            false => Ok(put(path, self.fetched(told).await?).await?),
+        }
+    }
+
     async fn fetched(&self, told: impl FnMut(u64, Option<u64>)) -> Result<Vec<u8>, Refused> {
         let url = &self.url;
         let program = archive::downloaded(url, told).await;
@@ -380,6 +398,8 @@ mod tests {
         Published { channel, files }
     }
 
+    const LETTERS: &str = "ducktape-letters";
+
     fn key(byte: u8) -> SigningKey {
         SigningKey::from_bytes(&[byte; 32])
     }
@@ -392,8 +412,10 @@ mod tests {
 
         fn release(&self, by: &SigningKey, time: u64, ducktape: &[u8]) {
             let found = [ducktape, b" founds"].concat();
+            let letters = [ducktape, b" writes"].concat();
             self.put(DUCKTAPE, ducktape);
             self.put(FOUND, &found);
+            self.put(LETTERS, &letters);
             let named = |name: &str, bytes: &[u8]| {
                 let url = format!("{}/{name}", self.channel.at());
                 let sha256 = hex::encode(Sha256::digest(bytes));
@@ -404,6 +426,10 @@ mod tests {
                 "time": time,
                 "binaries": named(DUCKTAPE, ducktape),
                 "found": named(FOUND, &found),
+                "commands": {
+                    LETTERS: named(LETTERS, &letters),
+                    "ducktape-elsewhere": { "another-platform": { "url": "", "sha256": "" } },
+                },
             });
             let manifest = manifest.to_string();
             let signature = by.sign(&[signed::RELEASE_NS, manifest.as_bytes()].concat());
@@ -516,19 +542,24 @@ mod tests {
             release.commands(folder, |_, _| {}).await.unwrap()
         };
         let found = || std::fs::read_to_string(folder.join(FOUND)).unwrap();
+        let letters = || std::fs::read_to_string(folder.join(LETTERS)).unwrap();
         publisher.release(&key(7), 20, b"first");
         std::fs::write(folder.join(DUCKTAPE), "first").unwrap();
         std::fs::write(folder.join("git-duck"), "another's").unwrap();
         assert_eq!(get().await, Placed::Before, "curl put it there");
         assert_eq!(found(), "first founds");
+        assert_eq!(letters(), "first writes");
+        assert!(!folder.join("ducktape-elsewhere").exists());
         for name in GIT_NAMES {
             assert_eq!(std::fs::read_to_string(folder.join(name)).unwrap(), "first");
         }
         publisher.release(&key(7), 21, b"later");
         assert_eq!(get().await, Placed::Now);
         assert_eq!(found(), "later founds");
+        assert_eq!(letters(), "later writes");
         publisher.release(&key(7), 20, b"first");
         assert_eq!(get().await, Placed::Newer);
         assert_eq!(found(), "later founds");
+        assert_eq!(letters(), "later writes");
     }
 }
