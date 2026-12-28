@@ -411,10 +411,102 @@ impl Spoken {
 /// Where a peer asks from by each carrier's word, while that word is an ask.
 type Asked = HashMap<PublicKey, Vec<SocketAddr>>;
 
-/// Where to answer each key that asked for a peer, by the link it asked over.
-type Askers = HashMap<PublicKey, HashMap<usize, mpsc::Sender<Said>>>;
+/// What a key last said through a coordinator to another, and where it is answered on each link it
+/// said so over. One said over a link for the first time is an ask of its own: what an earlier link
+/// brought may be forgotten where it went.
+struct Ask {
+    introduction: Introduction,
+    answers: HashMap<usize, mpsc::Sender<Said>>,
+}
 
-/// The peers whose outbox holds a word about a key, or that the key asked for, by that key.
+/// Who asked a coordinator for each key, by that key, and the keys each asked for. An ask stands as
+/// long as a link it came over, whether the key it is for is linked or not.
+#[derive(Default)]
+struct Askers {
+    of: HashMap<PublicKey, HashMap<PublicKey, Ask>>,
+    asked: HashMap<PublicKey, HashSet<PublicKey>>,
+}
+
+impl Askers {
+    fn first_heard_over(
+        &mut self,
+        link: usize,
+        asker: &PublicKey,
+        to: &PublicKey,
+        introduction: Introduction,
+        answers: mpsc::Sender<Said>,
+    ) -> bool {
+        let asked = self.asked.entry(asker.clone()).or_default();
+        asked.insert(to.clone());
+        let of = self.of.entry(to.clone()).or_default();
+        let ask = of.entry(asker.clone()).or_insert_with(|| Ask {
+            introduction: introduction.clone(),
+            answers: HashMap::new(),
+        });
+        ask.introduction = introduction;
+        ask.answers.insert(link, answers).is_none()
+    }
+
+    fn standing_asks(&self, to: &PublicKey) -> impl Iterator<Item = (&PublicKey, &Introduction)> {
+        let of = self.of.get(to).into_iter().flatten();
+        of.map(|(asker, ask)| (asker, &ask.introduction))
+            .filter(|(_, introduction)| introduction.reply)
+    }
+
+    fn answer(&self, home: &Home, to: &PublicKey, said: &Said) {
+        for asker in self.of.get(to).into_iter().flat_map(HashMap::keys) {
+            self.answer_one(home, to, asker, said);
+        }
+    }
+
+    fn answer_one(&self, home: &Home, to: &PublicKey, asker: &PublicKey, said: &Said) {
+        let ask = self.of.get(to).and_then(|of| of.get(asker));
+        for answers in ask.into_iter().flat_map(|ask| ask.answers.values()) {
+            answer(home, answers.clone(), said.clone());
+        }
+    }
+
+    fn end(&mut self, asker: &PublicKey, to: &PublicKey) {
+        if let Some(of) = self.of.get_mut(to) {
+            of.remove(asker);
+            if of.is_empty() {
+                self.of.remove(to);
+            }
+        }
+        if let Some(asked) = self.asked.get_mut(asker) {
+            asked.remove(to);
+            if asked.is_empty() {
+                self.asked.remove(asker);
+            }
+        }
+    }
+
+    fn end_over_link_or_every_link(&mut self, asker: &PublicKey, link: Option<usize>) {
+        let asked = self.asked.get(asker).cloned();
+        for to in asked.into_iter().flatten() {
+            let of = self.of.get_mut(&to);
+            let Some(ask) = of.and_then(|of| of.get_mut(asker)) else {
+                continue;
+            };
+            ask.answers
+                .retain(|over, _| link.is_some_and(|link| link != *over));
+            if ask.answers.is_empty() {
+                self.end(asker, &to);
+            }
+        }
+    }
+
+    fn end_all_but_asks(&mut self, to: &PublicKey) {
+        let of = self.of.get(to).into_iter().flatten();
+        let answered = of.filter(|(_, ask)| !ask.introduction.reply);
+        let answered: Vec<PublicKey> = answered.map(|(asker, _)| asker.clone()).collect();
+        for asker in answered {
+            self.end(&asker, to);
+        }
+    }
+}
+
+/// The peers whose outbox holds a word about a key, by that key.
 #[derive(Default)]
 struct Carriers(HashMap<PublicKey, HashSet<PublicKey>>);
 
@@ -508,7 +600,6 @@ struct Peer {
     ended: watch::Sender<Option<Whereabouts>>,
     outbox: Mutex<Outbox>,
     asks: Mutex<Asked>,
-    askers: Mutex<Askers>,
     posted: watch::Sender<()>,
     theirs: watch::Sender<Option<HashMap<String, LaneId>>>,
 }
@@ -527,7 +618,6 @@ impl Default for Peer {
             ended: watch::channel(None).0,
             outbox: Mutex::default(),
             asks: Mutex::default(),
-            askers: Mutex::default(),
             posted: watch::channel(()).0,
             theirs: watch::channel(None).0,
         }
@@ -688,42 +778,7 @@ impl Peer {
         }
     }
 
-    fn askers(&self) -> std::sync::MutexGuard<'_, Askers> {
-        self.askers
-            .lock()
-            .expect("the askers lock is never poisoned")
-    }
-
-    fn answer_askers(&self, home: &Home, said: &Said) {
-        let askers = std::mem::take(&mut *self.askers());
-        for answers in askers.into_values().flat_map(HashMap::into_values) {
-            answer(home, answers, said.clone());
-        }
-    }
-
-    fn answer_asker(&self, home: &Home, asker: &PublicKey, said: &Said) {
-        let askers = self.askers();
-        for answers in askers.get(asker).into_iter().flat_map(HashMap::values) {
-            answer(home, answers.clone(), said.clone());
-        }
-    }
-
-    /// Whether `asker` asks for this peer over `link` for the first time: an ask of its own, since the
-    /// one it said over an earlier link may be forgotten where it went.
-    fn asked_over(&self, asker: &PublicKey, link: usize, answers: mpsc::Sender<Said>) -> bool {
-        let mut askers = self.askers();
-        let over = askers.entry(asker.clone()).or_default();
-        over.insert(link, answers).is_none()
-    }
-
-    fn unask_over(&self, asker: &PublicKey, link: usize) {
-        if let Some(links) = self.askers().get_mut(asker) {
-            links.remove(&link);
-        }
-    }
-
     fn unask(&self, asker: &PublicKey) {
-        self.askers().remove(asker);
         let held = self
             .outbox
             .lock()
@@ -812,7 +867,6 @@ impl Peer {
     }
 
     fn forget_word(&self, key: &PublicKey) {
-        self.askers().remove(key);
         let held = self
             .outbox
             .lock()
@@ -947,6 +1001,7 @@ pub struct Links {
     reach: Arc<dyn Reach>,
     peers: Mutex<HashMap<PublicKey, Arc<Peer>>>,
     carriers: Mutex<Carriers>,
+    askers: Mutex<Askers>,
     mine: watch::Sender<Vec<SocketAddr>>,
     outside: watch::Sender<Vec<IpAddr>>,
     seen: Mutex<Seeing>,
@@ -1070,6 +1125,7 @@ impl Links {
             reach,
             peers: Mutex::default(),
             carriers: Mutex::default(),
+            askers: Mutex::default(),
             mine: watch::channel(seeing.mine()).0,
             outside: watch::channel(Vec::new()).0,
             seen: Mutex::new(seeing),
@@ -1533,6 +1589,12 @@ impl Links {
             .expect("the carriers lock is never poisoned")
     }
 
+    fn askers(&self) -> std::sync::MutexGuard<'_, Askers> {
+        self.askers
+            .lock()
+            .expect("the askers lock is never poisoned")
+    }
+
     fn stir(&self) {
         for (key, peer) in self.all() {
             if peer.direct() {
@@ -1934,17 +1996,22 @@ impl Links {
         let answer = unlinked.then(|| Said::Unlinked {
             to: to.as_ref().to_vec(),
         });
-        let Some(carried) = carried else {
-            return answer;
-        };
         let introduction = Introduction {
             place,
             reply,
             proof,
         };
-        let mut carriers = self.carriers();
-        carriers.hold(from, &to);
-        let anew = self.coordinator && carried.asked_over(from, link, answers);
+        let mut askers = self.askers();
+        let stands = self.coordinator && to != self.me && (reply || carried.is_some());
+        let anew =
+            stands && askers.first_heard_over(link, from, &to, introduction.clone(), answers);
+        let Some(carried) = carried else {
+            if !stands {
+                askers.end(from, &to);
+            }
+            return answer;
+        };
+        self.carriers().hold(from, &to);
         carried.post(|outbox| outbox.pass(from, introduction, anew));
         answer
     }
@@ -1963,12 +2030,11 @@ impl Links {
         let Ok(to) = PublicKey::decode(Copying(to)) else {
             return;
         };
-        if let Some(asked) = self.known(from) {
-            let declined = Said::Declined {
-                from: from.as_ref().to_vec(),
-            };
-            asked.answer_asker(self.quic.home(), &to, &declined);
-        }
+        let declined = Said::Declined {
+            from: from.as_ref().to_vec(),
+        };
+        self.askers()
+            .answer_one(self.quic.home(), from, &to, &declined);
     }
 
     fn met(
@@ -2239,6 +2305,10 @@ impl Links {
         let spoken = spoken.or_else(|| begun(&connection).now_or_never()?.ok());
         let peer = peers.entry(key.clone()).or_default().clone();
         peer.adopt(link);
+        for (asker, introduction) in self.askers().standing_asks(key) {
+            self.carriers().hold(asker, key);
+            peer.post(|outbox| outbox.pass(asker, introduction.clone(), false));
+        }
         let asked_for = called && path == Path::Direct;
         if asked_for {
             let there = far(&connection);
@@ -2311,25 +2381,22 @@ impl Links {
         if stranded {
             self.members.unlink(key);
         }
-        let carriers = self.carriers();
-        let carrying = carriers.0.get(key).into_iter().flatten();
-        for carrying in carrying.filter_map(|carrier| peers.get(carrier)) {
-            match connection {
-                Some(connection) if !unlinked => {
-                    carrying.unask_over(key, connection.stable_id());
-                }
-                _ => carrying.unask(key),
+        let mut askers = self.askers();
+        let over = connection.filter(|_| !unlinked);
+        askers.end_over_link_or_every_link(key, over.map(quinn::Connection::stable_id));
+        if over.is_none() {
+            let carriers = self.carriers();
+            let carrying = carriers.0.get(key).into_iter().flatten();
+            for carrying in carrying.filter_map(|carrier| peers.get(carrier)) {
+                carrying.unask(key);
             }
         }
-        drop(carriers);
-        if let Some(asked) = peers.get(key).filter(|_| unlinked) {
-            asked.answer_askers(
-                self.quic.home(),
-                &Said::Unlinked {
-                    to: key.as_ref().to_vec(),
-                },
-            );
+        if unlinked {
+            let to = key.as_ref().to_vec();
+            askers.answer(self.quic.home(), key, &Said::Unlinked { to });
+            askers.end_all_but_asks(key);
         }
+        drop(askers);
         let gone = unlinked && !self.members.dialable(key);
         let forgotten = gone.then(|| peers.remove(key)).flatten();
         if let Some(forgotten) = &forgotten {
@@ -5138,7 +5205,7 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinator_answers_an_ask_for_a_key_it_holds_no_link_to_and_keeps_nothing_of_it() {
+    fn an_ask_for_a_key_with_no_link_is_answered_and_passed_on_each_time_that_key_links() {
         runtime::Runner::default().start(|context| async move {
             let (coordinator, key, meeting) = coordinated(&context);
             let asking = PrivateKey::from_seed(1).public_key();
@@ -5158,18 +5225,34 @@ mod tests {
             assert_eq!(say(&coordinator, &asking, ask()), Some(unlinked));
             let kept = coordinator.peer(&asking).said();
             assert!(kept.is_empty(), "{kept:?}");
-            let later = started(&context.child("asked"), 2, Vec::new());
-            meeting(&later);
-            coordinator.linked(&asked).await;
-            assert_eq!(say(&coordinator, &asking, ask()), None);
             let mut told = asker.peer(&asked).told.subscribe();
-            drop(later);
-            let left = told.wait_for(|told| told.unmet.get(&key) == Some(&Unmet::Unlinked));
-            let answered = left.await;
-            assert!(
-                answered.is_ok(),
-                "an asker hears that the key it was passed on to left"
-            );
+            for start in ["first", "again"] {
+                let node = started(&context.child(start), 2, Vec::new());
+                meeting(&node);
+                coordinator.linked(&asked).await;
+                let passed = coordinator.peer(&asked).said();
+                let who = asking.as_ref().to_vec();
+                let hears = |said: &Said| match said {
+                    Said::Introduced { from, reply, .. } => *reply && *from == who,
+                    _ => false,
+                };
+                assert!(
+                    passed.iter().any(|(_, said)| hears(said)),
+                    "{start}: a key that links hears who asked for it before: {passed:?}"
+                );
+                assert_eq!(say(&coordinator, &asking, ask()), None);
+                asker.peer(&asked).tell(|told| {
+                    told.unmet.clear();
+                    true
+                });
+                drop(node);
+                let left = told.wait_for(|told| told.unmet.get(&key) == Some(&Unmet::Unlinked));
+                let answered = left.await;
+                assert!(
+                    answered.is_ok(),
+                    "an asker hears that the key it was passed on to left"
+                );
+            }
         });
     }
 
@@ -5204,6 +5287,114 @@ mod tests {
             }
             let kept = coordinator.peer(&asking).said();
             assert!(kept.is_empty(), "{kept:?}");
+            assert_eq!(coordinator.askers().of.len(), made_up.len());
+            let link = coordinator.peer(&asking).live().unwrap();
+            coordinator.release(coordinator.peers(), &asking, Some(&link));
+            let askers = coordinator.askers();
+            assert!(
+                askers.of.is_empty() && askers.asked.is_empty(),
+                "what a link asked ends with it"
+            );
+        });
+    }
+
+    #[test]
+    fn a_coordinator_keeps_for_a_key_with_no_link_the_asks_alone_and_none_taken_back() {
+        runtime::Runner::default().start(|context| async move {
+            let (coordinator, _, meeting) = coordinated(&context);
+            let [here, there] = [1, 2].map(|seed| PrivateKey::from_seed(seed).public_key());
+            let one = started(&context.child("one"), 1, Vec::new());
+            let other = started(&context.child("other"), 2, Vec::new());
+            for node in [&one, &other] {
+                meeting(node);
+                coordinator.linked(&node.me).await;
+            }
+            let word = |to: &PublicKey, at: &[SocketAddr], reply: bool| Said::Introduce {
+                to: to.as_ref().to_vec(),
+                addrs: control::written(at),
+                reply,
+            };
+            let at: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
+            let asked_for = |key: &PublicKey| coordinator.askers().of.contains_key(key);
+            say(&coordinator, &here, word(&there, &at, false));
+            say(&coordinator, &there, word(&here, &at, true));
+            assert!(asked_for(&there) && asked_for(&here));
+            let link = coordinator.peer(&there).live().unwrap();
+            coordinator.release(coordinator.peers(), &there, Some(&link));
+            assert!(!asked_for(&here), "who left asks no more");
+            assert!(!asked_for(&there), "who left is told no answer");
+            say(&coordinator, &here, word(&there, &at, false));
+            assert!(!asked_for(&there), "an answer to who left goes nowhere");
+            say(&coordinator, &here, word(&there, &at, true));
+            assert!(asked_for(&there), "an ask waits for who left");
+            say(&coordinator, &here, word(&there, &[], false));
+            assert!(!asked_for(&there), "an ask taken back waits for no one");
+        });
+    }
+
+    struct LetsIn;
+
+    impl Admission for LetsIn {
+        fn admits(
+            &self,
+            _: PublicKey,
+            _: Option<Vec<u8>>,
+        ) -> futures::future::BoxFuture<'static, Verdict> {
+            futures::future::ready(Verdict::Admitted).boxed()
+        }
+
+        fn strangers(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_device_left_open_is_linked_again_once_the_node_it_lost_has_started_again() {
+        on_a_clock_that_waits(|context| async move {
+            let internet = Internet::default();
+            let router = |kind: Kind, last: u8| {
+                Router::new(kind, std::net::Ipv4Addr::new(203, 0, 113, last), &internet)
+            };
+            let coordinator = Links::coordinate(
+                &context.child("coordinator"),
+                PrivateKey::from_seed(9),
+                router(Kind::Open, 9).behind(9100).unwrap().into(),
+                crate::reach::Https::shared(),
+            )
+            .unwrap();
+            let listed = Seat {
+                halo: Some("203.0.113.9:9100".to_owned()),
+                ..seat(coordinator.me.clone(), 0)
+            };
+            let start = |name: &'static str, seed: u64, host: Arc<Host>| {
+                Links::start(
+                    &context.child(name),
+                    PrivateKey::from_seed(seed),
+                    Arc::new(Members::default()),
+                    host.into(),
+                    None,
+                    Queues::default(),
+                    crate::reach::Https::shared(),
+                    (seed == 2).then(|| Arc::new(LetsIn) as Arc<dyn Admission>),
+                    Arc::default(),
+                )
+                .unwrap()
+            };
+            let home = router(Kind::Cone, 2);
+            let node_key = PrivateKey::from_seed(2).public_key();
+            let device = start("device", 1, router(Kind::Cone, 1).behind(9100).unwrap());
+            holding(&device, &node_key, vec![listed.clone()]);
+            for (name, port) in [("first", 9100), ("again", 9101), ("later", 9102)] {
+                tokio::time::sleep(quic::IDLE).await;
+                assert!(!device.holds_link(&node_key), "{name}: the node is away");
+                let node = start(name, 2, home.behind(port).unwrap());
+                node.seated(node.members.coordinate([listed.clone()]));
+                tokio::time::sleep(quic::IDLE).await;
+                assert!(
+                    device.peer(&node_key).direct(),
+                    "{name}: a device that stayed is linked once its node is there"
+                );
+            }
         });
     }
 
@@ -6444,14 +6635,14 @@ mod tests {
             let link = coordinator.known(&asking).unwrap().live().unwrap();
             coordinator.heard(&asking, link.stable_id(), ask);
             assert_eq!(carried.said().len(), 1);
-            assert_eq!(carried.askers().len(), 1);
+            assert!(coordinator.askers().asked.contains_key(&asking));
             asker.quic.endpoint().close(0u32.into(), b"gone");
             coordinator.unlink(&asking);
             while !carried.said().is_empty() {
                 told.changed().await.unwrap();
             }
             assert!(
-                carried.askers().is_empty(),
+                !coordinator.askers().asked.contains_key(&asking),
                 "an asker that left is answered no more"
             );
             coordinator.unpeered(vec![asking]);

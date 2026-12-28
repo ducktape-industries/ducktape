@@ -2952,8 +2952,11 @@ vote changes. A node keeps a link to each over UDP, offering the ALPN
 `ducktape-coordinator` alone, so the coordinator's `Seen` tells it the public
 address and port its NAT gives it. It asks each coordinator for an introduction
 to every key it keeps, or that linked in and was let in, and holds no direct link to,
-relayed or not, and asks again on each new link to a coordinator, so whichever
-end reaches the coordinator later finds the other there. A
+relayed or not, and asks again on each new link to a coordinator. An ask stands at the
+coordinator while a link it came over does, and is passed on each time the key it is for links there,
+so whichever end reaches the coordinator later finds the other there, also where one end alone
+knows the other: a device left open is introduced again to a node that started again and knows
+no device. A
 coordinator (`halo coordinate`: the same binary under its workspace's key,
 joining no network) takes any key's link, passes an ask on with the address it
 saw the link the ask came over at in place of the written one, keeping beside it only the
@@ -3124,11 +3127,13 @@ lasts, so how many streams a key already holds never keeps it from opening
 another. What the other sends and this end has not read is bounded for the link
 as a whole, at the bytes the first 100 streams may hold, however many are open.
 One message two linked keys say below the lanes is at most a lane table with one
-lane a number, the control stream ends at a longer one unread, and a coordinator
-keeps nothing for a key it holds no link to: it answers each ask for one on the
-link that asked, and reads the next ask once that answer is on its way. When a
-key it passed an ask on to lets go of its last link, it answers that ask the
-same way, so the asker waits for no one who left.
+lane a number, and the control stream ends at a longer one unread. A coordinator
+answers each ask for a key it holds no link to on the link that asked, and reads
+the next ask once that answer is on its way. When a key it passed an ask on to
+lets go of its last link, it answers that ask the same way, so the asker learns
+at once that no one is there. Of what a key says to another it keeps the last word
+alone, and for a key with no link only an ask, until the asker takes it back or the
+last link it came over ends.
 `--halo-datagrams` is how many datagrams from linked keys wait for the node to
 read them; past it a datagram is dropped.
 
