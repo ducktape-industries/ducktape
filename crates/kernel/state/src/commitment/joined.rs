@@ -5,6 +5,7 @@ use std::future::Future;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use commonware_runtime::telemetry::metrics::{Metric, Registered};
@@ -12,8 +13,10 @@ use commonware_runtime::{
     Blob, BlobVersion, Clock, Error, Handle, IoBufMut, IoBufs, IoBufsMut, Metrics, Name,
     ReadOptions, Storage, Supervisor, WriteOptions,
 };
-use futures::{Stream, StreamExt as _, stream};
+use futures::future::try_join_all;
+use futures::{FutureExt as _, Stream, StreamExt as _, stream};
 
+use super::runtime;
 use super::touched::Touches;
 use crate::place;
 
@@ -24,12 +27,33 @@ pub struct Partitions<E> {
     new_files: NewFiles,
 }
 
-/// When the disk is sure to hold a file that is made, with the header it begins with.
-#[derive(Clone, Copy)]
+/// When the disk is sure to hold a file that is made, and what a journal syncs of it.
+#[derive(Clone)]
 pub(crate) enum NewFiles {
     SureAtOnce,
     /// Once a join has all of a program, which is signed unfinished until then.
-    SureAtTheEnd,
+    SureAtTheEnd(Begun),
+}
+
+/// The syncs a join began, which the disk works off together while the join goes on.
+#[derive(Clone, Default)]
+pub(crate) struct Begun(Arc<Mutex<Vec<Handle<()>>>>);
+
+impl Begun {
+    fn syncs(&self) -> MutexGuard<'_, Vec<Handle<()>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn begin(&self, blob: &impl Blob) {
+        let sync = blob.start_sync().await;
+        self.syncs().push(sync);
+    }
+
+    pub(crate) async fn ended(&self) -> crate::Result<()> {
+        let syncs = std::mem::take(&mut *self.syncs());
+        try_join_all(syncs).await.map_err(runtime)?;
+        Ok(())
+    }
 }
 
 impl<E> Partitions<E> {
@@ -51,6 +75,7 @@ pub struct Joined<B> {
     blob: B,
     file: PathBuf,
     touches: Touches,
+    new_files: NewFiles,
 }
 
 struct Run {
@@ -158,11 +183,20 @@ impl<B: Blob> Blob for Joined<B> {
     }
 
     fn sync(&self) -> impl Future<Output = Result<(), Error>> + Send {
-        self.blob.sync()
+        match &self.new_files {
+            NewFiles::SureAtOnce => self.blob.sync().boxed(),
+            NewFiles::SureAtTheEnd(begun) => begun.begin(&self.blob).map(Ok).boxed(),
+        }
     }
 
     fn start_sync(&self) -> impl Future<Output = Handle<()>> + Send {
-        self.blob.start_sync()
+        match &self.new_files {
+            NewFiles::SureAtOnce => self.blob.start_sync().boxed(),
+            NewFiles::SureAtTheEnd(begun) => {
+                let begins = begun.begin(&self.blob);
+                begins.map(|()| Handle::ready(Ok(()))).boxed()
+            }
+        }
     }
 }
 
@@ -178,7 +212,7 @@ impl<E: Storage> Storage for Partitions<E> {
         let context = &self.context;
         let (blob, size, version) = match self.new_files {
             NewFiles::SureAtOnce => context.open_versioned(partition, name, versions).await?,
-            NewFiles::SureAtTheEnd => context.open_unsynced(partition, name, versions).await?,
+            NewFiles::SureAtTheEnd(_) => context.open_unsynced(partition, name, versions).await?,
         };
         let file = place::file(partition, name);
         let may_be_new = size == 0;
@@ -189,6 +223,7 @@ impl<E: Storage> Storage for Partitions<E> {
             blob,
             file,
             touches: self.touches.clone(),
+            new_files: self.new_files.clone(),
         };
         Ok((joined, size, version))
     }
@@ -227,7 +262,8 @@ impl<E: Supervisor> Supervisor for Partitions<E> {
     }
 
     fn child(&self, label: &'static str) -> Self {
-        Partitions::new(self.context.child(label), &self.touches).making(self.new_files)
+        let new_files = self.new_files.clone();
+        Partitions::new(self.context.child(label), &self.touches).making(new_files)
     }
 
     fn with_attribute(self, key: &'static str, value: impl std::fmt::Display) -> Self {

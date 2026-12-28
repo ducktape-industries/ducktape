@@ -1385,9 +1385,11 @@ whole snapshot before anything is adopted: the join logs
 `join_snapshot_refused`, removes what it moved and syncs the state by proof, as
 it does from a source that keeps no snapshot. A join cut off while it takes copies
 in starts over, and the next begins by removing what is left of them.
-Either way a program is written from nothing without waiting for the disk to hold each
-new file and its name, and until all of it is there and was opened from the disk, a sign
-stands beside its files (`commitment-<name>-unfinished`). Whoever finds the sign takes
+Either way a program is written from nothing without waiting for each file it fills:
+the join asks the disk to hold the file and goes on, and waits for all of them
+together once the program is there, since a disk makes many files sure in about the
+time it takes for one. Until then, and until the program was opened from the disk, a
+sign stands beside its files (`commitment-<name>-unfinished`). Whoever finds the sign takes
 nothing of them, for a power cut may have left any part: a join that was stopped keeps
 the programs it had finished and writes the others from nothing again.
 A snapshot sits at an epoch's

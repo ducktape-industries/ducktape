@@ -116,7 +116,7 @@ impl<E: Context> Engine<E> {
                     pinned_nodes: Some(pinned),
                 };
                 let files = Partitions::new(context.child("merkle"), &touches);
-                Nodes::init_sync(files.making(new_files), sync).await?
+                Nodes::init_sync(files.making(new_files.clone()), sync).await?
             }
         };
         let nodes = grown(nodes, &log).await?;
@@ -148,7 +148,7 @@ impl<E: Context> Engine<E> {
             log,
             ..
         } = files;
-        let partitions = Partitions::new(context, touches).making(*new_files);
+        let partitions = Partitions::new(context, touches).making(new_files.clone());
         let nodes = match Nodes::init(partitions, &Tree::new(), config).await {
             Ok(nodes) => nodes,
             Err(merkle::Error::MissingNode(_)) => return Ok(None),

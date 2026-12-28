@@ -9,7 +9,7 @@ use commonware_storage::{
     },
 };
 
-use crate::commitment::{Engine, Files, NewFiles, Partitions, Touches, config, unfinished};
+use crate::commitment::{Begun, Engine, Files, NewFiles, Partitions, Touches, config, unfinished};
 use crate::{Commitment, Error, Op, Result, SyncTarget};
 
 pub struct Receiving<E: Context + Spawner> {
@@ -84,8 +84,11 @@ impl<E: Context + Spawner> Receiving<E> {
         Ok(self)
     }
 
+    /// Has the disk hold what came so far, unless a stop would start the program over anyway.
     pub async fn sync(mut self) -> Result<Self> {
-        self.files.log = self.files.log.sync().await?;
+        if matches!(self.files.new_files, NewFiles::SureAtOnce) {
+            self.files.log = self.files.log.sync().await?;
+        }
         Ok(self)
     }
 
@@ -105,7 +108,7 @@ impl<E: Context + Spawner> Receiving<E> {
         }
         self.files.log = self.files.log.sync().await?;
         let nodes = config(&self.name).nodes;
-        let new_files = self.files.new_files;
+        let new_files = self.files.new_files.clone();
         let engine = Engine::received(
             &self.context,
             nodes,
@@ -117,7 +120,8 @@ impl<E: Context + Spawner> Receiving<E> {
         .await?;
         match new_files {
             NewFiles::SureAtOnce => Commitment::over(self.name, engine).await,
-            NewFiles::SureAtTheEnd => {
+            NewFiles::SureAtTheEnd(begun) => {
+                Box::pin(begun.ended()).await?;
                 drop(engine);
                 let context = self.context.child("found");
                 let found = Box::pin(Commitment::found(context, &self.name)).await?;
@@ -158,8 +162,8 @@ async fn from_nothing<E: Context + Spawner>(
     Commitment::destroy_named(context, name).await?;
     unfinished::begins(context, name).await?;
     let touches = Touches::default();
-    let new_files = NewFiles::SureAtTheEnd;
-    let files = Partitions::new(context.child("fresh"), &touches).making(new_files);
+    let new_files = NewFiles::SureAtTheEnd(Begun::default());
+    let files = Partitions::new(context.child("fresh"), &touches).making(new_files.clone());
     let log = variable::Journal::init_at_size(files, config(name).log, start).await?;
     Ok(Files {
         touches,

@@ -1,5 +1,7 @@
-//! A disk that knows which of its bytes and names are sure. It counts the syncs it is asked for,
-//! stops where a test says, and leaves of what no sync covered whatever a power cut may leave.
+//! A disk that knows which of its bytes and names are sure. It counts the syncs it is asked for and
+//! ends one that was only begun when somebody waits for it. A file that is closed keeps nothing no
+//! sync covers, as the runtime's contract allows. The disk stops where a test says, and leaves of
+//! what was not sure whatever a power cut may leave.
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::RangeInclusive;
@@ -32,6 +34,7 @@ struct Held {
     steps: usize,
     stops_at: Option<usize>,
     syncs: usize,
+    waits: usize,
     unsure_names: usize,
 }
 
@@ -43,13 +46,15 @@ struct File {
 #[derive(Default)]
 struct Bytes {
     now: Vec<u8>,
+    /// What the last sync begun covers, until somebody waits for it.
+    begun: Option<Vec<u8>>,
     sure: Option<Vec<u8>>,
     is_torn: bool,
 }
 
 impl Bytes {
-    fn is_sure(&self) -> bool {
-        self.sure.as_ref() == Some(&self.now)
+    fn is_covered(&self) -> bool {
+        self.begun.as_ref().or(self.sure.as_ref()) == Some(&self.now)
     }
 
     fn after(&self, cut: Cut, is_whole: bool) -> Bytes {
@@ -65,6 +70,7 @@ impl Bytes {
         let has_header = is_whole || self.sure.is_some();
         Bytes {
             is_torn: zeros && !has_header,
+            begun: None,
             sure: has_header.then(|| now.clone()),
             now,
         }
@@ -72,29 +78,50 @@ impl Bytes {
 }
 
 impl Held {
+    fn has_stopped(&self) -> bool {
+        self.stops_at == Some(self.steps)
+    }
+
     fn step(&mut self) -> Result<(), Error> {
-        if self.stops_at == Some(self.steps) {
+        if self.has_stopped() {
             return Err(Error::Closed);
         }
         self.steps += 1;
         Ok(())
     }
 
-    fn sync(&mut self, bytes: &Mutex<Bytes>) -> Result<(), Error> {
+    fn begin(&mut self, bytes: &Mutex<Bytes>) -> Result<(), Error> {
         self.step()?;
         let mut bytes = bytes.lock().unwrap();
-        if !bytes.is_sure() {
+        if !bytes.is_covered() {
             self.syncs += 1;
-            bytes.sure = Some(bytes.now.clone());
+            bytes.begun = Some(bytes.now.clone());
         }
         Ok(())
+    }
+
+    fn end(&mut self, bytes: &Mutex<Bytes>) -> Result<(), Error> {
+        self.step()?;
+        let mut bytes = bytes.lock().unwrap();
+        if let Some(begun) = bytes.begun.take() {
+            self.waits += 1;
+            bytes.sure = Some(begun);
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self, bytes: &Mutex<Bytes>) -> Result<(), Error> {
+        self.begin(bytes)?;
+        self.end(bytes)
     }
 
     fn sync_names(&mut self, partition: &str) -> Result<(), Error> {
         self.step()?;
         let files = self.folders.get_mut(partition).into_iter().flatten();
         let mut unsure = files.filter(|(_, file)| !file.is_name_sure).peekable();
-        self.syncs += usize::from(unsure.peek().is_some());
+        let is_owed = unsure.peek().is_some();
+        self.syncs += usize::from(is_owed);
+        self.waits += usize::from(is_owed);
         unsure.for_each(|(_, file)| file.is_name_sure = true);
         Ok(())
     }
@@ -115,6 +142,17 @@ impl Disk {
 
     pub fn syncs(&self) -> usize {
         self.held().syncs
+    }
+
+    pub fn waits(&self) -> usize {
+        self.held().waits
+    }
+
+    pub fn syncs_under_way(&self) -> usize {
+        let held = self.held();
+        let files = held.folders.values().flat_map(BTreeMap::values);
+        let under_way = files.filter(|file| file.bytes.lock().unwrap().begun.is_some());
+        under_way.count()
     }
 
     pub fn unsure_names(&self) -> usize {
@@ -150,6 +188,7 @@ impl Disk {
             let files = files.iter().map(|(name, file)| {
                 let now = file.bytes.lock().unwrap().now.clone();
                 let bytes = Bytes {
+                    begun: None,
                     sure: Some(now.clone()),
                     now,
                     is_torn: false,
@@ -206,6 +245,19 @@ impl Disk {
 pub struct Laid {
     disk: Disk,
     bytes: Arc<Mutex<Bytes>>,
+}
+
+impl Drop for Laid {
+    fn drop(&mut self) {
+        if self.disk.held().has_stopped() {
+            return;
+        }
+        let mut bytes = self.bytes.lock().unwrap();
+        if !bytes.is_covered() {
+            let covered = bytes.begun.as_ref().or(bytes.sure.as_ref());
+            bytes.now = covered.cloned().unwrap_or_default();
+        }
+    }
 }
 
 impl Blob for Laid {
@@ -265,7 +317,14 @@ impl Blob for Laid {
     }
 
     async fn start_sync(&self) -> Handle<()> {
-        Handle::ready(self.disk.held().sync(&self.bytes))
+        if let Err(error) = self.disk.held().begin(&self.bytes) {
+            return Handle::ready(Err(error));
+        }
+        let (disk, bytes) = (self.disk.clone(), Arc::downgrade(&self.bytes));
+        Handle::from_future(async move {
+            let bytes = bytes.upgrade();
+            bytes.map_or(Ok(()), |bytes| disk.held().end(&bytes))
+        })
     }
 }
 

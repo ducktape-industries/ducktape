@@ -41,7 +41,7 @@ pub(crate) mod unfinished;
 pub(crate) use engine::Engine;
 pub use engine::Files;
 use engine::Reader;
-pub(crate) use joined::{NewFiles, Partitions};
+pub(crate) use joined::{Begun, NewFiles, Partitions};
 use rows::Header;
 pub use rows::{Index, Rows};
 pub use touched::Touched;

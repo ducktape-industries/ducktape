@@ -1,5 +1,6 @@
-//! A join waits for the disk once for each file and each folder. Cut at any step, by a power cut
-//! too, it leaves a program it finished whole and takes nothing of one it did not.
+//! A join asks the disk once for each file and each folder, and waits for all of a program's files
+//! together. Cut at any step, by a power cut too, it leaves a program it finished whole and takes
+//! nothing of one it did not.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -92,7 +93,7 @@ fn assert_damaged(error: &Error) {
 }
 
 #[test]
-fn a_join_waits_for_the_disk_once_for_each_file_and_folder() {
+fn a_join_asks_the_disk_once_for_each_file_and_folder() {
     deterministic::Runner::default().start(|context| async move {
         let mut source = Source::new(context).await;
         source.writes(0, 0..80_000).await;
@@ -112,6 +113,38 @@ fn a_join_waits_for_the_disk_once_for_each_file_and_folder() {
             assert!(files >= 80, "{files} files");
             assert!(syncs <= files + 48, "{syncs} syncs for {files} files");
         }
+    });
+}
+
+#[test]
+fn a_join_waits_for_no_full_file_until_it_has_all_of_a_program_and_then_for_all_of_them() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut source = Source::new(context).await;
+        source.writes(0, 0..80_000).await;
+        let serving = source.serving();
+        let target = serving.target.clone();
+        let operations = serving
+            .ops(*target.range.start(), NonZeroU64::MAX)
+            .await
+            .unwrap();
+
+        let disk = Disk::default();
+        let context = on(&source.context, &disk);
+        let receiving = Commitment::receive(context, JOINED, None, target).await;
+        let receiving = receiving.unwrap();
+        let (files, waits) = (disk.files(), disk.waits());
+        let receiving = receiving.append(&operations).await.unwrap();
+        let receiving = receiving.sync().await.unwrap();
+        assert!(disk.files() >= files + 38, "{} files", disk.files());
+        let waits = disk.waits() - waits;
+        assert!(waits <= 4, "{waits} waits before all of it was there");
+        let under_way = disk.syncs_under_way();
+        assert!(under_way >= 32, "{under_way} syncs under way at once");
+
+        let pinned = serving.pinned().await.unwrap();
+        let joined = receiving.finish(pinned).await.unwrap();
+        assert_eq!(joined.target().unwrap(), serving.target);
+        assert_eq!(disk.syncs_under_way(), 0);
     });
 }
 

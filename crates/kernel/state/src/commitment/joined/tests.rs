@@ -10,6 +10,7 @@ fn joined<B>(blob: B) -> Joined<B> {
         blob,
         file: PathBuf::new(),
         touches: Touches::default(),
+        new_files: NewFiles::SureAtOnce,
     }
 }
 
