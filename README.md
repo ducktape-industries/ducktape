@@ -3856,7 +3856,11 @@ streams, so a length, an offset or a range of `/v1` counts the answer's own byte
 never the coded ones. These leave as they are whatever the request takes: an answer
 too small to shrink, a part of one (`content-range`), one that already names its
 coding, a session's (`/v1/session`), and one whose route says `cache-control:
-no-transform`, which holds for a proxy on the way too. Those routes are
+no-transform`, which holds for a proxy on the way too. `/v1/blobs` and `/v1/blob/get`
+say so of blobs that the node keeps in about the bytes they are, since its store packs
+every body and knows what each came to: an archive, a picture or a film, which coding
+would cost the node's time and shrink by a few hundredths
+(`noded::server::stays_as_kept`). The routes that always say so are
 `/v1/blobs/zstd` and `/v1/blobs/ranges/zstd`, one zstd stream inside already; `/v1/sync` and
 `/v1/snapshot`, which a joining node reads in bulk, the first as zstd frames where it asks so
 (above); and `/v1/pin`, `/v1/pin/close`, `/v1/sync/hold` and `/v1/blobs/hold`, a few bytes and

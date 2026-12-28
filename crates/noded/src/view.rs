@@ -13,7 +13,7 @@ use bytes::Bytes;
 use consensus::Network;
 use host::{Layer, Snapshot, Source, Tip};
 use node::Node;
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 use crate::census::Asking;
 use crate::changes::Told;
@@ -28,7 +28,7 @@ pub struct View<E: Context> {
     pub(crate) paced_since: u64,
     status: Bytes,
     programs: OnceLock<Bytes>,
-    readers: OnceLock<Arc<crate::readers::Readers>>,
+    readers: OnceCell<Arc<crate::readers::Readers>>,
     recognised: Arc<crate::readers::Recognised>,
     pub(crate) asking: Asking,
     sync: Arc<statesync::Published<E>>,
@@ -78,7 +78,7 @@ impl<E: Context> View<E> {
             paced_since,
             status: Bytes::from(abi::encode(&status)),
             programs: OnceLock::new(),
-            readers: OnceLock::new(),
+            readers: OnceCell::new(),
             recognised: facts.recognised.clone(),
             asking: facts.asking.clone(),
             sync: Arc::new(statesync::Published::of(node, anchor)?),
@@ -128,18 +128,21 @@ impl<E: Context> View<E> {
         Ok(Bytes::from(abi::encode(&programs)))
     }
 
+    /// Asked of the programs once for a view, by the first who wants it, while the rest wait for what
+    /// that one is told. A refusal is not kept: the next asks again.
     pub(crate) async fn readers(
         &self,
         time: u64,
     ) -> host::Result<std::result::Result<Arc<crate::readers::Readers>, Refusal>> {
-        if let Some(readers) = self.readers.get() {
-            return Ok(Ok(readers.clone()));
-        }
-        let readers = match crate::readers::readers(&self.source(), time).await? {
-            Ok(readers) => Arc::new(readers),
-            Err(refusal) => return Ok(Err(refusal)),
+        let asking = async || match crate::readers::readers(&self.source(), time).await {
+            Ok(Ok(readers)) => Ok(Arc::new(readers)),
+            Ok(Err(refusal)) => Err(Ok(Err(refusal))),
+            Err(error) => Err(Err(error)),
         };
-        Ok(Ok(self.readers.get_or_init(|| readers).clone()))
+        match self.readers.get_or_try_init(asking).await {
+            Ok(readers) => Ok(Ok(readers.clone())),
+            Err(untold) => untold,
+        }
     }
 
     pub(crate) fn read_by_everyone(&self) -> bool {

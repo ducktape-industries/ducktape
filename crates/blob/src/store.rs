@@ -603,7 +603,7 @@ impl Blobs {
     }
 
     /// The bytes a blob takes on the disk, none once it is gone.
-    fn weighs(&self, id: &BlobId) -> Result<u64> {
+    pub fn weighs(&self, id: &BlobId) -> Result<u64> {
         if let Some(bytes) = self.reading().weighs(id)? {
             return Ok(bytes);
         }

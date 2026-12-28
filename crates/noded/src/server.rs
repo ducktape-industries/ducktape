@@ -940,16 +940,34 @@ fn ran(program: &str, queried: host::Queried) -> Reply<Vec<u8>> {
     }
 }
 
-async fn blob_get<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Option<Vec<u8>>> {
+async fn blob_get<E: Context>(
+    ctx: Ctx<E>,
+    headers: axum::http::HeaderMap,
+    Capped(body): Capped,
+) -> Response {
     let id: BlobId = match abi::decode(&body) {
         Ok(id) => id,
-        Err(refusal) => return Reply::Refused(refusal),
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
     let view = match ctx.view() {
         Ok(view) => view,
-        Err(error) => return failed(error),
+        Err(error) => return failed::<()>(error).into_response(),
     };
-    match served(&ctx, &view, id).await {
+    let ids: Arc<[BlobId]> = Arc::new([id]);
+    let stays = stays_as_kept(&ctx, &view, &headers, &ids).await;
+    let answer = framed(&ctx, &view, id).await;
+    match stays {
+        true => coding::as_it_is(answer),
+        false => answer.into_response(),
+    }
+}
+
+async fn framed<E: Context>(
+    ctx: &Ctx<E>,
+    view: &Arc<View<E>>,
+    id: BlobId,
+) -> Reply<Option<Vec<u8>>> {
+    match served(ctx, view, id).await {
         Ok(Read::Bytes(framed)) => Reply::Answered(Some(framed)),
         Ok(Read::Unnamed) => Reply::Answered(None),
         Ok(Read::Fetching) => Reply::Refused(unheld(id)),
@@ -1000,8 +1018,50 @@ async fn blobs<E: Context>(
         Ok(view) => view,
         Err(error) => return failed::<()>(error).into_response(),
     };
+    let ids: Arc<[BlobId]> = ids.into();
+    let stays = stays_as_kept(&ctx, &view, &headers, &ids).await;
     let answer = parts(pieces(ctx, view, ids, Records::asked(&headers)));
-    (StatusCode::OK, Body::from_stream(answer)).into_response()
+    let answer = (StatusCode::OK, Body::from_stream(answer));
+    match stays {
+        true => coding::as_it_is(answer),
+        false => answer.into_response(),
+    }
+}
+
+/// Whether coding an answer that carries these blobs would send about as many bytes, for which the
+/// store is asked only where the request takes a coding. One it cannot tell of is coded.
+async fn stays_as_kept<E: Context>(
+    ctx: &Ctx<E>,
+    view: &Arc<View<E>>,
+    headers: &axum::http::HeaderMap,
+    ids: &Arc<[BlobId]>,
+) -> bool {
+    if !coding::taken(headers) {
+        return false;
+    }
+    let (at, view, ids) = (ctx.clone(), view.clone(), ids.clone());
+    let stays = move || {
+        let mut told = Vec::with_capacity(ids.len());
+        for id in ids.iter() {
+            if named(&at, &view, id)? {
+                told.push(*id);
+            }
+        }
+        stay_as_kept(at.blobs().store(), &told)
+    };
+    matches!(ctx.asker().offload(stays).await, Ok(Ok(true)))
+}
+
+/// What the store tells of its own bodies, and nothing where one of them is not here.
+fn stay_as_kept(store: &blob::Blobs, ids: &[BlobId]) -> crate::Result<bool> {
+    let mut kept = coding::Kept::default();
+    for id in ids {
+        let Some(size) = store.size(id)? else {
+            return Ok(false);
+        };
+        kept.holds(size, store.weighs(id)?);
+    }
+    Ok(kept.stays())
 }
 
 /// Each part of each piece; a piece this node had no room to read ends the answer, since a record of
@@ -1208,11 +1268,10 @@ fn within(body: u64, offset: u64, len: u64) -> std::io::Result<std::ops::Range<u
 fn pieces<E: Context>(
     ctx: Ctx<E>,
     view: Arc<View<E>>,
-    ids: Vec<BlobId>,
+    ids: Arc<[BlobId]>,
     records: Records,
 ) -> impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static {
     let count = Bytes::copy_from_slice(&(ids.len() as u32).to_le_bytes());
-    let ids: Arc<[BlobId]> = ids.into();
     let reads = futures::stream::try_unfold(0, move |from| {
         let (ctx, view, ids) = (ctx.clone(), view.clone(), ids.clone());
         async move {
@@ -1293,7 +1352,7 @@ async fn blobs_zstd<E: Context>(
     };
     let asker = ctx.asker().clone();
     let answer = compressed(
-        pieces(ctx, view, ids, Records::asked(&headers)),
+        pieces(ctx, view, ids.into(), Records::asked(&headers)),
         compressor,
         asker,
     );
@@ -1431,20 +1490,24 @@ async fn served<E: Context>(ctx: &Ctx<E>, view: &Arc<View<E>>, id: BlobId) -> cr
     served_part(ctx, view, id, Part::Framed).await
 }
 
+/// Whether this node answers what a blob is: the state names it, or something here does.
+fn named<E: Context>(ctx: &Ctx<E>, view: &View<E>, id: &BlobId) -> crate::Result<bool> {
+    let source = view.source();
+    let readable = tokio::runtime::Handle::current().block_on(source.readable(id, ctx.now()))?;
+    let retained = ctx.blobs().store().retention().kept(id)?;
+    Ok(readable || retained || ctx.blobs().opened(id))
+}
+
 fn held<E: Context>(
     ctx: &Ctx<E>,
     view: &View<E>,
     id: &BlobId,
     part: &Part,
 ) -> crate::Result<Option<Read>> {
-    let source = view.source();
-    let readable = tokio::runtime::Handle::current().block_on(source.readable(id, ctx.now()))?;
-    let store = ctx.blobs().store();
-    let retained = store.retention().kept(id)?;
-    let unserved = !readable && !retained && !ctx.blobs().opened(id);
-    if unserved {
+    if !named(ctx, view, id)? {
         return Ok(Some(Read::Unnamed));
     }
+    let store = ctx.blobs().store();
     if !store.has(id)? {
         return Ok(None);
     }
@@ -2870,6 +2933,7 @@ fn seen_from(headers: &HeaderMap, peer: IpAddr) -> IpAddr {
 
 #[cfg(test)]
 mod tests {
+    mod as_kept;
     mod half_sent;
     mod sections;
     mod zstd_batches;

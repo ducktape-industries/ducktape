@@ -18,6 +18,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 const BROTLI_QUALITY: i32 = 5;
 const BROTLI_WINDOW_BITS: i32 = 20;
 const LEAST_THAT_SHRINKS: u64 = 512;
+const LEAST_THAT_TELLS: u64 = 1 << 16;
 const HTTP2_DEFAULT_FRAME: usize = 1 << 14;
 const NO_TRANSFORM: &str = "no-transform";
 
@@ -29,6 +30,33 @@ enum Coding {
 
 pub(super) fn coded(routes: Router) -> Router {
     routes.layer(axum::middleware::from_fn(answered))
+}
+
+pub(super) fn taken(headers: &HeaderMap) -> bool {
+    Coding::taken(headers).is_some()
+}
+
+/// What the bodies of an answer measure, and what they take where they are kept packed. A short one
+/// may shrink more beside its like than it does alone, so what it takes says nothing.
+#[derive(Default)]
+pub(super) struct Kept {
+    whole: u64,
+    packed: u64,
+}
+
+impl Kept {
+    pub(super) fn holds(&mut self, body: u64, takes: u64) {
+        self.whole += body;
+        if body >= LEAST_THAT_TELLS {
+            self.packed += takes;
+        }
+    }
+
+    /// Whether they would lose less than a tenth. Archives, pictures and films lose a few hundredths,
+    /// text and code more than half.
+    pub(super) fn stays(&self) -> bool {
+        self.packed * 10 > self.whole * 9
+    }
 }
 
 pub(super) fn as_it_is(answer: impl IntoResponse) -> Response {

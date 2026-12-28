@@ -1,9 +1,12 @@
+use std::sync::Barrier;
+
 use abi::prove::{Asked, Prove};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use fixture_probe::Step;
 use node::{Frame, Preconfirm, Signing as _, Taken};
 
+use crate::census::Asking;
 use crate::turns::Party;
 use crate::view::Speculative;
 use crate::view::tests::{ACCOUNT, Founded, NETWORK, TIME, founded_on, genesis, person};
@@ -394,6 +397,39 @@ fn a_network_that_is_not_closed_answers_any_key() {
             assert!(founded.next.read_by_everyone());
         });
     }
+}
+
+#[test]
+fn a_view_asked_by_many_at_once_asks_the_programs_who_reads_once() {
+    const AT_ONCE: usize = 4;
+    let closed = declared_by_the_probe(QueryPolicy::Closed);
+    founded_on(closed, |founded| async move {
+        let told_to = |view: Arc<View<_>>| {
+            let (asking, told) = Asking::by_the_node();
+            let mut view = Arc::into_inner(view).unwrap();
+            view.asking = asking;
+            (Arc::new(view), told)
+        };
+        let (alone, mut told_alone) = told_to(founded.first);
+        assert!(alone.readers(TIME).await.unwrap().is_ok());
+        let (view, mut told) = told_to(founded.next);
+        let together = Arc::new(Barrier::new(AT_ONCE));
+        let asked = std::iter::repeat_with(|| {
+            let (view, together) = (view.clone(), together.clone());
+            tokio::task::spawn_blocking(move || {
+                together.wait();
+                let reading = view.readers(TIME);
+                tokio::runtime::Handle::current().block_on(reading)
+            })
+        });
+        for readers in futures::future::join_all(asked.take(AT_ONCE)).await {
+            assert!(readers.unwrap().unwrap().is_ok());
+        }
+        let of_one = std::iter::from_fn(|| told_alone.try_recv().ok()).count();
+        let of_many = std::iter::from_fn(|| told.try_recv().ok()).count();
+        assert!(of_one > 0);
+        assert_eq!(of_many, of_one);
+    });
 }
 
 #[test]
