@@ -282,7 +282,8 @@ always answered.
 
 Whom a network answers is its own to say: `queries` in its founding file, and
 `ducktape vote queries` afterwards. `closed` answers only its own accounts and
-computers, `signed` anyone whose query a key signs, and `open` unsigned queries too.
+computers and takes an upload from them alone, `signed` answers anyone whose query a key
+signs, and `open` unsigned queries too.
 On the last two its status, its code and its blobs take no key:
 
 ```sh

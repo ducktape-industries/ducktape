@@ -37,7 +37,7 @@ pub fn readers_key(program: &str) -> Vec<u8> {
 mod program {
     use abi::carrier::access::{Readable, Reader};
     use abi::kernel::access::{Action, Need, Ownership, Party, Resource};
-    use abi::{Env, Origin, Principal, Refusal, Scan, reason};
+    use abi::{Env, Origin, Principal, ProgramId, Refusal, Scan, reason};
     use program::{Execute, Program, Query, Reads};
 
     use crate::{Op, READERS, list_key, readers_key};
@@ -142,6 +142,18 @@ mod program {
     }
 
     impl Program for Access {
+        /// `params` hold the read lists it starts with, none where they are empty.
+        fn init(ctx: &mut Execute, _env: &Env, params: &[u8]) -> Result<(), Refusal> {
+            let lists: Vec<(ProgramId, Vec<Vec<u8>>)> = match params.is_empty() {
+                true => Vec::new(),
+                false => abi::decode(params)?,
+            };
+            for (program, readers) in lists {
+                set_readers(ctx, &program, Some(readers));
+            }
+            Ok(())
+        }
+
         fn kernel(ctx: &mut Execute, env: &Env, ask: abi::kernel::Ask) -> Result<(), Refusal> {
             Self::execute(ctx, env, &ask.inner())
         }

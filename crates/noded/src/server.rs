@@ -1836,6 +1836,8 @@ impl Unput {
 
 /// Takes the node's state only once the put is read, and lets it go before the blobs follow: an
 /// upload comes in as slowly as its sender likes.
+/// Whoever may read no blob of this network leaves none here either, not even until their put is
+/// refused.
 async fn verified_put<E: Context>(
     ctx: &Ctx<E>,
     caller: &Caller,
@@ -1860,6 +1862,11 @@ async fn verified_put<E: Context>(
         .fresh(submission.anchor, &id)
         .map_err(|error| Unput::Failed(error.into()))?;
     fresh.map_err(Unput::Refused)?;
+    let newest = ctx.newest().map_err(Unput::Failed)?;
+    let key = submission.signer.clone();
+    let judging = crate::readers::admit(&asker, newest, key, ctx.now(), (), |()| Reading::Blob);
+    let judged = judging.await.map_err(Unput::Failed)?;
+    judged.map_err(Unput::Refused)?;
     asker.recognised();
     Ok(VerifiedPut {
         asker,

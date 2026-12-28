@@ -3973,8 +3973,9 @@ program declares for anyone in its code's `ducktape.anyone` section
 whole key, which is how another network meets this one. The code of a program that
 declares something is itself served (`/v1/blobs` and the routes under it that read one) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
-lets its bearer join and read nothing before. `/v1/submit` and the blob puts take what
-they always took, since what is sent is judged by the programs. A lane this node would
+lets its bearer join and read nothing before. `/v1/submit` takes what it always took,
+since a frame is judged by the programs. An upload is taken from whoever may read a blob,
+judged by the key that signed its put before a byte of it is on the disk. A lane this node would
 dial for its caller under its own key (`/v1/lane/call`) it dials for its own alone, and
 halo gives blobs to seated members alone (`ducktape/blobs`, capped `Critical`). The
 lists of `server::api` hold every route by who it answers, and a test fails on one that
@@ -4230,7 +4231,8 @@ Large bytes travel as blobs, never in a frame. `ducktape blob put FILE…
 --kind K` frames each file as a blob of kind `K` and uploads the files to the
 node together with a `Put` frame, signed by the active wallet key's account,
 that names each blob by id, length and kind. The node keeps the bytes only
-when the frame is a valid put naming exactly those blobs, then submits it.
+when that key may read a blob here and the frame is a valid put naming exactly
+those blobs, then submits it.
 Whatever sizes the line brings, the node gathers an upload to a piece of a MiB
 (`blob::PIECE_BYTES`) before one turn of a blocking thread writes and hashes it, and
 the client reads its file by the same piece. On a busy machine such a turn waits

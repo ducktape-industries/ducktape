@@ -1,10 +1,11 @@
 // Source lint: every route the node's own router serves is in one of the lists that say who it
 // answers, but a founding's channel, which only its setup code opens. What answers anyone is named
-// here too, so it is widened on purpose; a handler judged by what its request names asks the judge, itself or in a
-// function of the server it hands the whole ask to. Every tell has a route, which reads its ask alone,
-// so a client that carries one unread has the node do nothing but answer.
+// here too, so it is widened on purpose. A handler judged by what its request names, or by who
+// signed the put it opens with, asks the judge, itself or in a function of the server it hands the
+// whole ask to. Every tell has a route, which reads its ask alone, so a client that carries one
+// unread has the node do nothing but answer.
 
-const ANYONE: [(&str, &[&str]); 4] = [
+const ANYONE: [(&str, &[&str]); 3] = [
     (
         "answered_to_anyone",
         &[
@@ -27,14 +28,6 @@ const ANYONE: [(&str, &[&str]); 4] = [
         ],
     ),
     ("fork_steps", &["route::FORK_AS", "route::FORK_ADVANCE"]),
-    (
-        "uploads",
-        &[
-            "route::CATALOG_PUT",
-            "route::BLOB_PUT",
-            "route::BLOB_PUT_PART",
-        ],
-    ),
     ("router", &["halo::RELAY_ROUTE", "halo::SEEN_ROUTE"]),
 ];
 
@@ -44,7 +37,8 @@ const JUDGED: [(&str, &str); 3] = [
     ("copies", "judged_as_the_chain(daemon, copies())"),
 ];
 
-const NAMED: &str = "judged_by_what_they_name";
+/// Those judged by what they name, and those judged by who signed the put they open with.
+const ASKING: [&str; 2] = ["judged_by_what_they_name", "uploads"];
 
 const JUDGES: [&str; 6] = [
     "admitted(&ctx, ",
@@ -100,7 +94,10 @@ fn routed(body: &str) -> Vec<(&str, &str)> {
 }
 
 fn asks_a_judge(body: &str, functions: &[(&str, &str)]) -> bool {
-    let handed_on = |name: &str| body.contains(&format!(" {name}(ctx, "));
+    let handed_on = |name: &str| {
+        let calls = [format!(" {name}(ctx, "), format!(" {name}(&ctx, ")];
+        calls.iter().any(|call| body.contains(call))
+    };
     let asks_there = |(name, body): &(&str, &str)| handed_on(name) && asks_a_judge(body, functions);
     JUDGES.iter().any(|judge| body.contains(judge)) || functions.iter().any(asks_there)
 }
@@ -120,21 +117,23 @@ fn every_route_is_listed_by_who_it_answers() {
                 assert!(api.contains(layered), "{name} is not judged")
             }
             (false, None, Some((_, named))) => assert_eq!(routes, *named, "{name} answers anyone"),
-            (false, None, None) => assert_eq!(*name, NAMED, "{name} routes {routes:?}"),
+            (false, None, None) => assert!(ASKING.contains(name), "{name} routes {routes:?}"),
         }
     }
 }
 
 #[test]
-fn a_handler_judged_by_what_its_request_names_asks_the_judge() {
+fn a_handler_judged_by_what_its_request_names_or_who_signed_it_asks_the_judge() {
     let source = server();
     let functions = functions(&source);
     let body_of = |named: &str| functions.iter().find(|(name, _)| *name == named).unwrap().1;
-    let handlers = routed(body_of(NAMED));
-    assert!(!handlers.is_empty());
-    for (path, handler) in handlers {
-        let asks = asks_a_judge(body_of(handler), &functions);
-        assert!(asks, "{path} is answered by {handler}, which asks no judge");
+    for list in ASKING {
+        let handlers = routed(body_of(list));
+        assert!(!handlers.is_empty());
+        for (path, handler) in handlers {
+            let asks = asks_a_judge(body_of(handler), &functions);
+            assert!(asks, "{path} is answered by {handler}, which asks no judge");
+        }
     }
 }
 

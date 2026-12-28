@@ -14,11 +14,11 @@ const ASKED: Vec<Step> = Vec::new();
 const MET: &[u8] = b"met";
 
 fn listed(unread: &[&str], account: Option<u64>, member: bool) -> Judged {
-    let readable = Readable {
-        account,
+    Judged::Listed {
         unread: unread.iter().map(|name| (*name).to_owned()).collect(),
-    };
-    Judged::Listed { readable, member }
+        own: member || account.is_some(),
+        member,
+    }
 }
 
 fn undeclared(_: Of<'_>) -> host::Result<Arc<Anyone>> {
@@ -211,6 +211,18 @@ fn declared_by_the_probe(policy: QueryPolicy) -> impl FnOnce(&PrivateKey) -> hos
     }
 }
 
+/// As [`declared_by_the_probe`], where a read list on the probe lets nobody in.
+fn listed_by_the_probe(policy: QueryPolicy) -> impl FnOnce(&PrivateKey) -> host::Genesis {
+    move |key| {
+        let mut genesis = declared_by_the_probe(policy)(key);
+        let mut programs = genesis.programs.iter_mut();
+        let access = programs.find(|founding| founding.program == "access");
+        let nobody: Vec<Vec<u8>> = Vec::new();
+        access.unwrap().params = abi::encode(&vec![("probe", nobody)]);
+        genesis
+    }
+}
+
 struct Asks {
     declared: Vec<u8>,
     undeclared: Vec<u8>,
@@ -316,6 +328,22 @@ fn newest(founded: &Founded) -> Judging {
     }
 }
 
+/// The newest a node knows once the pool answered for the op that gives `newcomer` an account, which
+/// no block holds yet.
+async fn foreseeing(founded: &mut Founded, newcomer: &[u8]) -> Judging {
+    let base = founded.first.clone();
+    let makes = abi::encode(&(newcomer.to_vec(), ACCOUNT + 1));
+    let frame = Frame::sign(&person(), NETWORK, base.tip(), None, "identity", makes);
+    let (from, client, on) = (Party::Strangers, node::Source::Client, Preconfirm::On);
+    let taken = founded.mempool.submit(frame.encode(), from, client, on);
+    assert!(matches!(taken.await, Ok(Ok(Taken::New(Some(_))))));
+    let foreseen = Speculative::over(base, founded.mempool.speculative().clone(), 1);
+    Newest {
+        foreseen: Some(Arc::new(foreseen)),
+        ..newest(founded)
+    }
+}
+
 async fn answered(newest: &Judging, key: &[u8], reads: &[Read<'_>]) -> Vec<bool> {
     let mut answered = Vec::new();
     for read in reads {
@@ -377,22 +405,39 @@ fn an_account_reads_from_the_answer_that_foresaw_it_and_is_kept_once_a_block_hol
             let newcomer = public(&PrivateKey::from_seed(9));
             let before = answered(&newest, &newcomer, &asks.for_its_own()).await;
             assert_eq!(before, [false; 12]);
-            let base = founded.first.clone();
-            let makes = abi::encode(&(newcomer.clone(), ACCOUNT + 1));
-            let frame = Frame::sign(&person(), NETWORK, base.tip(), None, "identity", makes);
-            let (from, client, on) = (Party::Strangers, node::Source::Client, Preconfirm::On);
-            let taken = founded.mempool.submit(frame.encode(), from, client, on);
-            assert!(matches!(taken.await, Ok(Ok(Taken::New(Some(_))))));
-            let foreseen = Speculative::over(base, founded.mempool.speculative().clone(), 1);
-            let newest = Newest {
-                foreseen: Some(Arc::new(foreseen)),
-                ..newest
-            };
+            let newest = foreseeing(&mut founded, &newcomer).await;
             let after = answered(&newest, &newcomer, &asks.for_its_own()).await;
             assert_eq!(after, [true; 12]);
             assert!(newest.recognised().accounts.load().by_key.is_empty());
         },
     );
+}
+
+#[test]
+fn under_read_lists_too_an_account_is_one_from_the_answer_that_foresaw_it() {
+    let reads = || {
+        [
+            Read::Blob,
+            Read::Program("valset"),
+            Read::Program("probe"),
+            Read::Chain,
+        ]
+    };
+    for (policy, strangers) in [
+        (QueryPolicy::Closed, [false, false, false, false]),
+        (QueryPolicy::Signed, [false, true, false, false]),
+    ] {
+        founded_on(listed_by_the_probe(policy), |mut founded| async move {
+            let newcomer = public(&PrivateKey::from_seed(9));
+            let before = answered(&newest(&founded), &newcomer, &reads()).await;
+            assert_eq!(before, strangers);
+            let newest = foreseeing(&mut founded, &newcomer).await;
+            for account in [newcomer, public(&person())] {
+                let read = answered(&newest, &account, &reads()).await;
+                assert_eq!(read, [true, true, false, false]);
+            }
+        });
+    }
 }
 
 #[test]

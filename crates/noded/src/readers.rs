@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use abi::carrier;
-use abi::carrier::access::{Readable, Reader};
+use abi::carrier::access::Reader;
 use abi::kernel::validators::QueryPolicy;
 use abi::section::anyone::{Anyone, SECTION};
 use abi::{AccountNumber, BlobId, Origin, ProgramId, Refusal, Root, Scan, prove, reason, role};
@@ -119,7 +119,10 @@ fn unanswered(refusal: &Refusal) -> Refusal {
 pub(crate) enum Judged {
     Open,
     Listed {
-        readable: Readable,
+        /// The programs whose read lists keep the reader out.
+        unread: Vec<ProgramId>,
+        /// An account's key or a member's.
+        own: bool,
         member: bool,
     },
     /// Neither an account's key nor a member's, on a network that answers its own alone.
@@ -134,23 +137,24 @@ impl Judged {
     ) -> host::Result<Result<(), Refusal>> {
         let (admitted, refused) = match self {
             Judged::Open => return Ok(Ok(())),
-            Judged::Listed { readable, member } => {
-                let keeps_out =
-                    |program: &str| readable.unread.iter().any(|unread| unread == program);
+            Judged::Listed {
+                unread,
+                own,
+                member,
+            } => {
+                let keeps_out = |program: &str| unread.iter().any(|unread| unread == program);
                 let admitted = match read {
                     Read::Query { program, .. }
                     | Read::Carried { program, .. }
                     | Read::Scan { program, .. }
                     | Read::Program(program) => !keeps_out(program),
-                    Read::Chain => *member || readable.unread.is_empty(),
+                    Read::Chain => *member || unread.is_empty(),
                     Read::Rows(asked) => {
                         *member
-                            || readable.unread.is_empty()
+                            || unread.is_empty()
                             || (!keeps_out(&asked.program) && for_anyone(read, declared)?)
                     }
-                    Read::Blob | Read::Blobs(_) => {
-                        *member || readable.account.is_some() || for_anyone(read, declared)?
-                    }
+                    Read::Blob | Read::Blobs(_) => *own || for_anyone(read, declared)?,
                     Read::Frame | Read::Lane => true,
                 };
                 (admitted, unlisted(read))
@@ -226,29 +230,31 @@ async fn judged<E: Context>(
         Ok(readers) => readers,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    if readers.everyone() {
+        return Ok(Ok(Judged::Open));
+    }
     let member = readers.members.iter().any(|member| member == key);
-    let own = match (readers.closed(), member) {
-        (true, false) => account(newest, key, time).await?.is_some(),
-        (true, true) | (false, _) => true,
-    };
-    if !own {
+    let own = member || account(newest, key, time).await?.is_some();
+    let outside = readers.closed() && !own;
+    if outside {
         return Ok(Ok(Judged::Outside));
     }
     if readers.listed.is_empty() {
         return Ok(Ok(Judged::Open));
     }
     let unsigned = key.is_empty();
-    let readable = match unsigned {
-        true => Readable {
-            account: None,
-            unread: readers.listed.clone(),
-        },
-        false => match readable(&newest.source(), time, Reader::Key(key.to_vec())).await? {
-            Ok(readable) => readable,
+    let unread = match unsigned {
+        true => readers.listed.clone(),
+        false => match kept_from(&newest.source(), time, key).await? {
+            Ok(unread) => unread,
             Err(refusal) => return Ok(Err(refusal)),
         },
     };
-    Ok(Ok(Judged::Listed { readable, member }))
+    Ok(Ok(Judged::Listed {
+        unread,
+        own,
+        member,
+    }))
 }
 
 pub(crate) async fn admitted<E: Context>(
@@ -323,7 +329,7 @@ pub(crate) async fn unread<E: Context>(
         };
         Ok::<_, host::Error>(Ok(match judged {
             Judged::Open => Vec::new(),
-            Judged::Listed { readable, .. } => readable.unread,
+            Judged::Listed { unread, .. } => unread,
             Judged::Outside => asked_by_nobody(&newest)?,
         }))
     };
@@ -347,13 +353,13 @@ pub(crate) async fn readers<E: Context>(
     source: &Source<'_, E>,
     time: u64,
 ) -> host::Result<Result<Readers, Refusal>> {
-    let unsigned = match readable(source, time, Reader::Key(Vec::new())).await? {
-        Ok(unsigned) => unsigned,
+    let listed = match kept_from(source, time, &[]).await? {
+        Ok(listed) => listed,
         Err(refusal) => return Ok(Err(refusal)),
     };
     let mut readers = Readers {
         policy: policy(source, time).await?,
-        listed: unsigned.unread,
+        listed,
         members: Vec::new(),
     };
     if readers.everyone() {
@@ -385,21 +391,21 @@ fn another(program: &str, read: &str) -> Refusal {
     )
 }
 
-async fn readable<E: Context>(
+/// The programs whose read lists keep `key` out. Whether it reads as an account is [`account`]'s to
+/// say, which also reads what no block holds yet.
+async fn kept_from<E: Context>(
     source: &Source<'_, E>,
     time: u64,
-    reader: Reader,
-) -> host::Result<Result<Readable, Refusal>> {
+    key: &[u8],
+) -> host::Result<Result<Vec<ProgramId>, Refusal>> {
     if source.roles().get(role::ACCESS).is_none() {
-        return Ok(Ok(Readable {
-            account: None,
-            unread: Vec::new(),
-        }));
+        return Ok(Ok(Vec::new()));
     }
+    let reader = Reader::Key(key.to_vec());
     let asked = carrier::Read::Access(carrier::access::Read::Readable { reader });
     let answer = carried_answer(source, Layer::Confirmed, time, asked).await?;
     Ok(answer.and_then(|answer| match answer {
-        carrier::Answer::Access(carrier::access::Answer::Readable(readable)) => Ok(readable),
+        carrier::Answer::Access(carrier::access::Answer::Readable(readable)) => Ok(readable.unread),
         _ => Err(another("access", "Readable")),
     }))
 }

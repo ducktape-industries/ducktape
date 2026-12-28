@@ -20,7 +20,7 @@ probe mixed: spent 623741 crossings [55837, 60300, 62504, 71397, 74061, 76307, 8
 probe mixed on 623679: spent 623679 crossings [55837, 60300, 62504, 71397, 74061, 76307, 84909] verdict Ok(Err(Refusal { reason: "probe", sentence: "the ledger's refusal" }))
 probe mixed on 623678: spent 623678 crossings [55837, 60300, 62504, 71397, 74061, 76307, 84909] verdict Err(Trap("the run spent its fuel"))
 probe spin on 1000000: spent 1000000 crossings [] verdict Err(Trap("the run spent its fuel"))
-fixture_access init: spent 20365 crossings [] verdict Ok(Ok(()))
+fixture_access init: spent 20488 crossings [] verdict Ok(Ok(()))
 fixture_access execute: spent 21378 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 fixture_access query: spent 19928 crossings [] verdict Ok(Err(Refusal { reason: "unsupported", sentence: "the fixture access answers no query" }))
 fixture_awaiter init: spent 22637 crossings [] verdict Ok(Ok(()))
@@ -86,7 +86,7 @@ proposal wide-arithmetic: refused
 proposal custom-page-sizes: refused
 proposal stack-switching: refused
 proposal shared-everything-threads: refused
-counted fixture_access init: spent 25698 crossings [] verdict Ok(Ok(()))
+counted fixture_access init: spent 25857 crossings [] verdict Ok(Ok(()))
 counted fixture_access execute: spent 27356 crossings [] verdict Ok(Err(Refusal { reason: "protocol", sentence: "Unexpected length of input" }))
 counted fixture_access query: spent 25368 crossings [] verdict Ok(Err(Refusal { reason: "unsupported", sentence: "the fixture access answers no query" }))
 counted fixture_awaiter init: spent 28955 crossings [] verdict Ok(Ok(()))
