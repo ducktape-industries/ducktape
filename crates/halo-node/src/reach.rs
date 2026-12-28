@@ -20,6 +20,7 @@ use crate::{Error, Result};
 
 const SOCKET: &str = node_home::names::HALO_SOURCE;
 const MEMBER: &str = "halo:";
+pub(crate) const SPENT: &str = "this invite was used already, or withdrawn: ask for a new one";
 
 /// Has an account vouch for a halo's key to a node, which then lets that key in: asked with the
 /// node's key and the halo's.
@@ -70,6 +71,17 @@ impl Source {
         match Pass::read(text) {
             Ok(pass) => Ok(Source::Access(Box::new(pass))),
             Err(Unread::Prefix) => Ok(Source::Address(text.trim().to_owned())),
+            Err(unread) => Err(unread),
+        }
+    }
+
+    /// The nodes a text somebody handed over to add this computer by leads through, any of them
+    /// alike: more than one where no node signed it.
+    pub fn handed(text: &str) -> std::result::Result<Vec<Source>, Unread> {
+        let through = |pass| Source::Access(Box::new(pass));
+        match Pass::handed(text) {
+            Ok(passes) => Ok(passes.into_iter().map(through).collect()),
+            Err(Unread::Prefix) => Source::read(text).map(|address| vec![address]),
             Err(unread) => Err(unread),
         }
     }
@@ -269,7 +281,7 @@ async fn lanes_told(
             }
         };
         if let Err(unmet) = sought {
-            return Err(Error::Setup(unreached(coordinators, &unmet, shown)));
+            return Err(unreached(coordinators, &unmet, shown));
         }
         if let Some(lanes) = told_over_its_link(halo, node).await {
             return Ok(lanes);
@@ -331,10 +343,16 @@ fn named(coordinators: &[Seat]) -> String {
     at.join(", ")
 }
 
-fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)], shown: Option<&Proof>) -> String {
+/// Unreached where another node of the network may still be, whatever this one did.
+fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)], shown: Option<&Proof>) -> Error {
     if unmet.is_empty() {
-        return "the node has no address and no coordinator is listed to reach it through"
-            .to_owned();
+        let why = "the node has no address and no coordinator is listed to reach it through";
+        return Error::Setup(why.to_owned());
+    }
+    let turned_away_by_its_invite = matches!(shown, Some(Proof::Invite { .. }))
+        && unmet.iter().any(|(_, step)| *step == Unmet::Declined);
+    if turned_away_by_its_invite {
+        return Error::Setup(SPENT.to_owned());
     }
     let steps: Vec<String> = unmet
         .iter()
@@ -356,7 +374,7 @@ fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)], shown: Option<
             format!("{at} {why}")
         })
         .collect();
-    format!("the node was not reached: {}", steps.join("; "))
+    Error::Unreached(format!("the node was not reached: {}", steps.join("; ")))
 }
 
 fn turned_away(shown: Option<&Proof>) -> &'static str {

@@ -128,6 +128,7 @@ pub mod route {
     pub const HALO_SELF: &str = "/v1/halo/self";
     pub const HALO_DOOR: &str = "/v1/halo/door";
     pub const HALO_DOOR_SETTLED: &str = "/v1/halo/door?settled";
+    pub const HALO_STANDS: &str = "/v1/halo/stands";
     pub const LISTED: &str = "/v1/listed";
     pub const LANE_CALL: &str = "/v1/lane/call";
     pub const FORK_AS: &str = "/v1/fork/as";
@@ -931,6 +932,15 @@ pub enum HaloSelf {
     },
     /// The node is seated with no direct halo address, so it dials none.
     Unaddressed,
+}
+
+/// How a halo stands on the network that lists it: its key there, whether the account it names owns it or is still
+/// asked, and each grant it would accept that its computer cannot do, by name, with why.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct HaloStands {
+    pub key: Vec<u8>,
+    pub owned: bool,
+    pub lacks: Vec<(String, String)>,
 }
 
 /// The UDP port of this computer that only keys the node knows come in by, over IPv6 or through a port

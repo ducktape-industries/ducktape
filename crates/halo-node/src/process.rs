@@ -11,9 +11,14 @@ use commonware_runtime::tokio::{Config, Runner};
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use node_home::adopted::{self, Role, Stayed, moves};
-use node_home::{End, HaloNode, Hold, Holder, Logs, On as _, Settings, Workspace};
+use node_home::{End, HaloNode, Hold, Holder, Keeping, Logs, On as _, Settings, Workspace};
 
+use crate::HaloStands;
 use crate::reach::{Source, Vouch};
+
+mod words;
+
+pub use words::{Lent, words};
 
 #[derive(Clone, Debug, Default)]
 pub struct Bootstrap {
@@ -45,6 +50,8 @@ impl Bootstrap {
             .unwrap_or_default();
         let run_cpus = kept.as_ref().and_then(|kept| kept.run_cpus.clone());
         let light = kept.as_ref().and_then(|kept| kept.light.clone());
+        let invited = kept.as_ref().filter(|kept| kept.owner == owner);
+        let invited = invited.and_then(|kept| kept.invited.clone());
         let peers = self
             .peers
             .clone()
@@ -58,6 +65,7 @@ impl Bootstrap {
             opens,
             run_cpus,
             light,
+            invited,
         })
     }
 }
@@ -215,15 +223,22 @@ fn joining(
     let Some(node) = bootstrap.join.clone() else {
         return Ok(Joining::Joined);
     };
-    if workspace.halo_node().map_err(said)?.is_some() {
+    let hosted = stop.is_some();
+    let comes_back = !hosted && workspace.unlisted().is_some();
+    let stays = !comes_back && workspace.halo_node().map_err(said)?.is_some();
+    if stays {
         return Ok(Joining::Joined);
     }
-    let source = Source::read(&node).map_err(said)?;
-    let Some(owner) = bootstrap.owner else {
-        return Err(Ended::Failed(
-            "joining a network needs --owner: the account that owns this halo".to_owned(),
-        ));
-    };
+    let sources = Source::handed(&node).map_err(said)?;
+    if let [Source::Address(at)] = sources.as_slice() {
+        let is_http = at.starts_with("http://") || at.starts_with("https://");
+        if !is_http {
+            return Err(Ended::Failed(format!(
+                "{at:?} is neither an invite nor a node's http address"
+            )));
+        }
+    }
+    let owner = bootstrap.owner;
     let taken;
     let hold = match held {
         Held::Run(hold) => hold,
@@ -232,11 +247,16 @@ fn joining(
             &taken
         }
     };
+    if comes_back {
+        left(workspace)?;
+    }
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {
         let key = workspace.identity_or_create(&mut context).map_err(said)?;
-        let joining = crate::join::joined(&context, &workspace, &key, &source, owner, hold, vouch);
+        let joining = crate::join::joined_through_any(
+            &context, &workspace, &key, &sources, owner, hold, vouch,
+        );
         let joined = match stop {
             None => joining.await,
             Some(stop) => tokio::select! {
@@ -249,6 +269,75 @@ fn joining(
             .map_err(|error| Ended::Failed(said(error)))
     })
 }
+
+pub fn left(workspace: &Workspace) -> Result<(), String> {
+    let book = crate::mesh::book::FILE;
+    workspace.leave_as_halo_node(&[book]).map_err(said)
+}
+
+/// How a halo that the service manager just started stands once it stands somewhere.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The network lists it.
+    Listed(HaloStands),
+    /// The network does not list it, by an invite it did not take or by taking it off its list, now
+    /// or before, and why: it runs again only once it joins anew.
+    Unlisted(String),
+    /// It ended first, and what it said.
+    Ended(String),
+}
+
+pub fn settled(
+    workspace: &Workspace,
+    base: String,
+    halo: &Workspace,
+    pid: u32,
+) -> Result<Settled, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(said)?;
+    let (tell, mut gone) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tell.send(node_home::service::exited(pid));
+    });
+    let listed = runtime.block_on(async {
+        let listed = async {
+            let node = node_client::Client::new(base);
+            node.listed().await.map_err(said)?;
+            let at = halo.http().map_err(said)?;
+            let halo = node_client::Client::new(format!("http://{at}"));
+            halo.halo_stands().await.map_err(said)
+        };
+        let told = tokio::select! {
+            listed = listed => listed,
+            _ = &mut gone => return Err(ENDED.to_owned()),
+        };
+        let ends_itself = told.as_ref().is_err_and(|why| why.contains(crate::GONE));
+        if ends_itself {
+            let _ = gone.await;
+        }
+        told
+    });
+    match listed {
+        Ok(stands) => Ok(Settled::Listed(stands)),
+        Err(why) => ended(workspace, why),
+    }
+}
+
+pub fn ended(workspace: &Workspace, else_why: String) -> Result<Settled, String> {
+    if let Some(why) = workspace.unlisted() {
+        return Ok(Settled::Unlisted(why));
+    }
+    let (Keeping::Free(record) | Keeping::Kept(record)) = workspace.keeping().map_err(said)?;
+    let kept = match record.and_then(|record| record.end) {
+        Some(End::Failed { said } | End::Lost { said }) => Some(said),
+        _ => None,
+    };
+    Ok(Settled::Ended(kept.unwrap_or(else_why)))
+}
+
+pub const ENDED: &str = "it stopped before the network listed it";
 
 fn said(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -274,12 +363,18 @@ pub fn run(
     if is_a_process {
         moves::began(workspace.dir(), Role::Halo).map_err(said)?;
     }
-    let ran = match runner.joining(workspace, bootstrap, hold) {
-        Ok(Joining::Joined) => served(
+    let joined = runner.joining(workspace, bootstrap, hold);
+    let unlisted = workspace.unlisted().filter(|_| is_a_process);
+    let ran = match (joined, unlisted) {
+        (Ok(Joining::Joined), Some(why)) => {
+            eprintln!("halo: {why}");
+            Ok(())
+        }
+        (Ok(Joining::Joined), None) => served(
             workspace, page, flags, bootstrap, http, relay, desktop, runner, hold,
         ),
-        Ok(Joining::Stopped) => Ok(()),
-        Err(ended) => Err(ended),
+        (Ok(Joining::Stopped), _) => Ok(()),
+        (Err(ended), _) => Err(ended),
     };
     if is_a_process {
         let dir = workspace.dir();
@@ -360,6 +455,10 @@ fn served(
             stopped,
         );
         let stayed = match running.await {
+            Err(crate::Error::Unlisted(why)) => {
+                tracing::warn!(target: "ducktape::halo", event = "halo_ends_unlisted", "{why}");
+                return home.mark_unlisted(&why).map_err(|error| Ended::Failed(said(error)));
+            }
             Err(crate::Error::Outdated) => {
                 adopted::become_in_place(&home, Role::Halo, &kept, hold, node_home::was_asked)
             }
@@ -477,6 +576,49 @@ mod tests {
         let joining = runner.joining(&workspace, &bootstrap, &hold);
         assert!(matches!(joining, Ok(super::Joining::Stopped)));
         assert!(workspace.halo_node().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_workspace_the_network_took_off_runs_nothing_until_a_join_there_under_a_new_key_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = node_home::Workspace::at(dir.path());
+        workspace.mark_unlisted(crate::GONE).unwrap();
+        let settings = node_home::Settings::default();
+        let run = |bootstrap: &super::Bootstrap| {
+            let hold = workspace.hold(node_home::Holder::Run).unwrap();
+            let process = RunBy::Process;
+            super::run(
+                &workspace, None, &settings, bootstrap, None, None, None, process, &hold,
+            )
+        };
+        assert_eq!(run(&super::Bootstrap::default()), Ok(()));
+        let ended = super::ended(&workspace, "gone".to_owned());
+        assert_eq!(ended, Ok(super::Settled::Unlisted(crate::GONE.to_owned())));
+        for left in ["identity.key", "halo-node.toml"] {
+            std::fs::write(dir.path().join(left), b"old").unwrap();
+        }
+        let none_there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = none_there.local_addr().unwrap();
+        drop(none_there);
+        let anew = super::Bootstrap {
+            owner: Some(21),
+            join: Some(format!("http://{address}")),
+            ..super::Bootstrap::default()
+        };
+        assert!(matches!(run(&anew), Err(Ended::Failed(_))));
+        assert!(workspace.halo_node().unwrap().is_none());
+        assert!(workspace.identity().is_ok(), "a new key is minted");
+        assert_eq!(run(&super::Bootstrap::default()), Ok(()));
+        assert_eq!(workspace.unlisted().as_deref(), Some(crate::GONE));
+    }
+
+    #[test]
+    fn a_text_that_is_neither_an_invite_nor_an_address_is_refused_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = node_home::Workspace::at(dir.path());
+        let refused = super::joined(&workspace, "home".to_owned(), Some(21)).unwrap_err();
+        assert!(refused.contains("neither an invite nor"), "{refused}");
+        assert!(!dir.path().join("identity.key").exists());
     }
 
     #[test]

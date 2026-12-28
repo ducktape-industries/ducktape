@@ -25,14 +25,24 @@ pub enum Readiness {
         runs: Option<PathBuf>,
         opened: Vec<PathBuf>,
     },
+    /// It confines a shell to a folder, and not a run of its own.
     Refused(String),
+    /// It confines nothing.
+    Unconfining(String),
 }
 
 impl Readiness {
     pub fn refused(&self) -> Option<&str> {
         match self {
             Readiness::Ready { .. } => None,
-            Readiness::Refused(why) => Some(why),
+            Readiness::Refused(why) | Readiness::Unconfining(why) => Some(why),
+        }
+    }
+
+    pub fn unconfining(&self) -> Option<&str> {
+        match self {
+            Readiness::Ready { .. } | Readiness::Refused(_) => None,
+            Readiness::Unconfining(why) => Some(why),
         }
     }
 }
@@ -40,11 +50,13 @@ impl Readiness {
 const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's folder is private and \
                           its keeper can stop its process group";
 
+const NO_BUBBLEWRAP: &str = "bubblewrap is not installed: install the package bubblewrap";
+
 pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
     let (confiner, xcode) = match System::THIS {
         System::Linux => (bubblewrap().await, None),
         System::Mac => (Ok(None), xcode().await),
-        System::Other => return Readiness::Refused(UNCONFINED.to_owned()),
+        System::Other => return Readiness::Unconfining(UNCONFINED.to_owned()),
     };
     let kernel = sandbox::backend()
         .map(drop)
@@ -59,7 +71,7 @@ pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
 }
 
 async fn bubblewrap() -> Result<Option<PathBuf>, String> {
-    let bwrap = backend::on_path("bwrap").ok_or("bwrap is not on this computer's PATH")?;
+    let bwrap = backend::on_path("bwrap").ok_or(NO_BUBBLEWRAP)?;
     mounts_proc(&bwrap)
         .await
         .map_err(|why| format!("bwrap gives a run no /proc of its own: {why}"))?;
@@ -139,13 +151,14 @@ pub fn verdict(found: Found) -> Readiness {
         xcode,
         opened,
     } = found;
-    match kernel.and(confiner) {
-        Ok(runs) => Readiness::Ready {
+    match (kernel, confiner) {
+        (Ok(()), Ok(runs)) => Readiness::Ready {
             xcode,
             runs,
             opened,
         },
-        Err(why) => Readiness::Refused(why),
+        (Ok(()), Err(why)) => Readiness::Refused(why),
+        (Err(why), _) => Readiness::Unconfining(why),
     }
 }
 
@@ -177,12 +190,13 @@ mod tests {
         };
         assert_eq!(runs, Some(PathBuf::from("/c/keepers")));
         let lacking = Found {
-            confiner: Err("bwrap is not on this computer's PATH".to_owned()),
+            confiner: Err(NO_BUBBLEWRAP.to_owned()),
             ..ready()
         };
         let refused = verdict(lacking);
         let why = refused.refused().unwrap();
-        assert!(why.contains("bwrap is not"), "{why}");
+        assert!(why.contains("install the package bubblewrap"), "{why}");
+        assert_eq!(refused.unconfining(), None, "a shell needs no bubblewrap");
         let unconfined = Found {
             kernel: Err("this macOS offers no /usr/bin/sandbox-exec".to_owned()),
             ..ready()
@@ -197,6 +211,7 @@ mod tests {
         let refused = verdict(old_kernel);
         let why = refused.refused().unwrap();
         assert!(why.contains("Linux 6.12"), "{why}");
+        assert_eq!(refused.unconfining(), Some(why));
     }
 
     #[test]

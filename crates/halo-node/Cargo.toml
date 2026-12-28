@@ -36,6 +36,7 @@ seating = { workspace = true }
 ducklink = { workspace = true }
 node-home = { workspace = true }
 node-seal = { path = "../networking/node-seal", features = ["reach"] }
+program-client = { workspace = true }
 rand = "0.8"
 reqwest = { workspace = true, features = ["http2"] }
 rustix = { workspace = true, features = ["event"] }

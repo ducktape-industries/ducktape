@@ -146,6 +146,24 @@ async fn an_older_node_is_asked_for_each_code_once_and_its_sections_are_cut_here
 }
 
 #[tokio::test]
+async fn a_code_carries_no_schema_only_where_the_node_read_it() {
+    let bare = BlobId::Sha256([1; 32]);
+    let sections = post(move |body: Bytes| async move {
+        let asked: Vec<(BlobId, String)> = abi::decode(&body).unwrap();
+        let served = asked.iter().map(|(code, _)| match *code == bare {
+            true => held(None),
+            false => Served::Absent,
+        });
+        abi::encode(&served.collect::<Vec<Served>>())
+    });
+    let client = node(Router::new().route(route::BLOBS_SECTIONS, sections)).await;
+    let read = fetched(&client, "chat", &bare).await;
+    assert!(matches!(read, Err(Error::NoSchema(_))), "{read:?}");
+    let unheld = fetched(&client, "chat", &BlobId::Sha256([2; 32])).await;
+    assert!(matches!(unheld, Err(Error::Said(_))), "{unheld:?}");
+}
+
+#[tokio::test]
 async fn an_answer_short_of_a_section_is_refused() {
     let sections = post(|| async { abi::encode(&Vec::<Served>::new()) });
     let client = node(Router::new().route(route::BLOBS_SECTIONS, sections)).await;
@@ -207,4 +225,6 @@ async fn a_reader_the_node_answers_nothing_hears_why_and_not_that_the_program_do
         found.unwrap_err().to_string(),
         "refused: unauthorized: this network answers its own alone"
     );
+    let read = interface(dir.path(), &client, "halo").await;
+    assert!(matches!(read, Err(Error::Unlisted(_))));
 }

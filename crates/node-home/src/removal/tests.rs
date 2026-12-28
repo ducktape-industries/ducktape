@@ -281,6 +281,24 @@ async fn a_node_that_does_not_answer_goes_only_whatever_its_network_says() {
 }
 
 #[tokio::test]
+async fn a_halo_its_network_took_off_the_list_goes_unasked_and_a_node_marked_so_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(dir.path().join("halo"));
+    keyed(&workspace, 3);
+    let lent = "chain_id = \"pond\"\npeers = []\nowner = 1\n";
+    std::fs::write(workspace.dir().join("halo-node.toml"), lent).unwrap();
+    let refused = remove(&workspace, Over::Nothing, || {}).await.unwrap_err();
+    assert!(matches!(refused, Refused::Unasked(_)), "{refused}");
+    workspace.mark_unlisted("the network took it off").unwrap();
+    std::fs::write(workspace.dir().join("network"), b"pond").unwrap();
+    let refused = remove(&workspace, Over::Nothing, || {}).await.unwrap_err();
+    assert!(matches!(refused, Refused::Unasked(_)), "{refused}");
+    std::fs::remove_file(workspace.dir().join("network")).unwrap();
+    remove(&workspace, Over::Nothing, || {}).await.unwrap();
+    assert!(!workspace.dir().exists());
+}
+
+#[tokio::test]
 async fn what_no_node_wrote_stays_and_is_named_and_a_removal_cut_short_goes_on_unasked() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());

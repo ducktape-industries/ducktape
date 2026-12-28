@@ -454,6 +454,38 @@ fn a_bare_run_sees_each_line_through_its_tree_and_reaches_only_the_lines_a_step_
     assert!(!read.contains(&lines[1]) && !write.contains(&lines[1]));
 }
 
+#[test]
+fn a_run_reads_the_folders_its_machine_names_and_the_systems_where_it_names_none() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("runs/r-1");
+    let tree = dir.join(TREE);
+    let run = steps(vec![step(&["make"])]);
+    made(&tree, &run, &[], false).unwrap();
+    let offered = root.path().join("toolchains");
+    for named in [Vec::new(), vec![offered.clone()]] {
+        let machine = Machine {
+            read: named.clone(),
+            ..shell_machine(root.path())
+        };
+        let runs = Run {
+            machine: &machine,
+            dir: &dir,
+            tree: &tree,
+            steps: &run,
+            lines: &[],
+            way: &told::NONE,
+            network: None,
+        };
+        launched(&runs, &Wrapping::Bare, ruled).unwrap();
+        let (read, _) = RULED.with(|ruled| ruled.borrow_mut().pop().unwrap());
+        let system = sandbox::system().read;
+        assert!(!system.is_empty());
+        let reads_the_system = system.iter().all(|path| read.contains(path));
+        assert_eq!(reads_the_system, named.is_empty(), "{read:?}");
+        assert_eq!(read.contains(&offered), !named.is_empty());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_tree_path_through_a_symlink_at_any_part_is_refused() {

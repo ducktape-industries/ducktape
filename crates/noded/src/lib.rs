@@ -213,7 +213,7 @@ pub enum Error {
     Unforked,
     #[error("session: {0}")]
     Session(String),
-    #[error("setup: {0}")]
+    #[error("{0}")]
     Setup(String),
     #[error("the node's halo ended: {0}")]
     HaloEnded(String),

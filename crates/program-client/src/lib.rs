@@ -25,6 +25,13 @@ pub enum Error {
     Client(#[from] node_client::Error),
     #[error("{0}")]
     Said(String),
+    /// The program's code was read, and it names no op or query.
+    #[error("{0}")]
+    NoSchema(String),
+    /// The node answers this key nothing of the program: an older one's code, on a network that
+    /// answers its own alone, says nothing of what anyone may ask of it.
+    #[error("this network lists no program named {0} to this key")]
+    Unlisted(String),
 }
 
 impl From<String> for Error {
@@ -54,7 +61,8 @@ pub async fn of_role(
 
 pub async fn interface(dir: &Path, client: &Client, program: &str) -> Result<Interface, Error> {
     let programs = client.programs().await?;
-    let code = programs.get(program).ok_or_else(|| unknown(program))?;
+    let unlisted = || Error::Unlisted(program.to_owned());
+    let code = programs.get(program).ok_or_else(unlisted)?;
     interface_of(dir, client, program, code).await
 }
 
@@ -178,16 +186,18 @@ pub async fn guide(
 
 async fn fetched(client: &Client, program: &str, code: &BlobId) -> Result<Vec<u8>, Error> {
     let schema = section(client, code, borsh_json::SECTION).await?;
-    Ok(schema_of(program, code, schema)?)
+    carried(program, code, schema)?.ok_or_else(|| Error::NoSchema(no_schema(program)))
+}
+
+fn no_schema(program: &str) -> String {
+    format!(
+        "program {program}'s code carries no {} section, so it has no schema",
+        borsh_json::SECTION
+    )
 }
 
 pub fn schema_of(program: &str, code: &BlobId, schema: Section) -> Result<Vec<u8>, String> {
-    carried(program, code, schema)?.ok_or_else(|| {
-        format!(
-            "program {program}'s code carries no {} section, so it has no schema",
-            borsh_json::SECTION
-        )
-    })
+    carried(program, code, schema)?.ok_or_else(|| no_schema(program))
 }
 
 pub fn carried(program: &str, code: &BlobId, section: Section) -> Result<Option<Vec<u8>>, String> {

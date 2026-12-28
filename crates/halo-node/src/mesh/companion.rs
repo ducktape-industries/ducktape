@@ -12,6 +12,7 @@ fn saved() -> HaloNode {
         opens: Vec::new(),
         run_cpus: None,
         light: None,
+        invited: None,
     }
 }
 

@@ -116,7 +116,7 @@ enum Start {
     Unowned,
     Serve {
         home: Workspace,
-        halo_node: HaloNode,
+        halo_node: Box<HaloNode>,
     },
     Join {
         home: Workspace,
@@ -159,7 +159,10 @@ fn start(
     }
     match (joined, owner) {
         (Err(error), _) => Start::Refused(error.to_string()),
-        (Ok(Some(halo_node)), _) => Start::Serve { home, halo_node },
+        (Ok(Some(joined)), _) => Start::Serve {
+            home,
+            halo_node: Box::new(joined),
+        },
         (Ok(None), Ok(Some(owner))) => Start::Join { home, owner },
         (Ok(None), Ok(None)) => Start::Unowned,
         (Ok(None), Err(error)) => Start::Refused(error.to_string()),
@@ -251,7 +254,7 @@ async fn attempted<E: Context>(daemon: Arc<Daemon<E>>, kept: Arc<Kept>) -> NodeH
             Ok(owner) => joined(home, owner, kept.node.clone(), &member).await,
             Err(error) => Err(error),
         },
-        Start::Serve { home, halo_node } => held(home, halo_node, &member),
+        Start::Serve { home, halo_node } => held(home, *halo_node, &member),
     };
     let served = match readied {
         Ok(ready) => {
@@ -350,7 +353,9 @@ fn ready(
         .tcp()
         .on(format!("the halo's http {}", http_at.at()))?;
     let udp = udp_at.udp().on(format!("the halo's udp {}", udp_at.at()))?;
-    http_at.missed("http", http.local_addr()?);
+    let serves_at = http.local_addr()?;
+    home.write_http(serves_at)?;
+    http_at.missed("http", serves_at);
     udp_at.missed("halo", udp.local_addr()?);
     Ok(Ready {
         halo: home.identity()?,
@@ -631,6 +636,7 @@ mod tests {
             opens: Vec::new(),
             run_cpus: None,
             light: None,
+            invited: None,
         }
     }
 
@@ -690,7 +696,7 @@ mod tests {
     fn a_halo_that_joined_before_is_served_as_it_joined() {
         let started = start(key(), Ok(Some(halo_node())), Ok(None), home());
         assert!(
-            matches!(&started, Start::Serve { halo_node: served, .. } if *served == halo_node())
+            matches!(&started, Start::Serve { halo_node: served, .. } if **served == halo_node())
         );
     }
 
@@ -741,6 +747,8 @@ mod tests {
         let settings = home.settings_file();
         let readied = ready(home, halo_node(), hold, &member).unwrap();
         assert_ne!(readied.http.local_addr().unwrap(), http_at);
+        let told = readied.home.http().unwrap();
+        assert_eq!(told, readied.http.local_addr().unwrap());
         assert_ne!(readied.udp.local_addr().unwrap(), udp_at);
         let kept = std::fs::read_to_string(settings).unwrap();
         assert!(kept.starts_with(&usual), "{kept}");

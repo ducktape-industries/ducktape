@@ -24,7 +24,7 @@ node-client = { workspace = true }
 node-seal = { path = "../networking/node-seal" }
 rand_core = { workspace = true }
 reqwest = { workspace = true }
-rustix = { workspace = true, features = ["thread"] }
+rustix = { workspace = true, features = ["event", "system", "thread"] }
 serde = { workspace = true }
 serde_ignored = "0.1"
 serde_json = { workspace = true }

@@ -1,41 +1,160 @@
-//! A halo joining a network through one of its members: the peers and chain id it reaches the
-//! network by, from that member's status and seating, and the validators its light node trusts, as
-//! the member's state records them for an epoch, kept in its workspace with the account that owns it.
+//! A halo joining a network through one of its members: the peers and chain id it reaches the network by, from that
+//! member's status and seating, the validators its light node trusts, as the member's state records them for an epoch,
+//! and who owns it, with the word of that account's invite where one brought it, all kept in its workspace.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 
+use abi::chain::Layer;
+use abi::kernel::identity::{INVITE_NAMESPACE, InviteUse};
+use abi::role;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use node_client::Client;
-use node_home::{HaloNode, Hold, LightSettings, Place, Workspace};
+use node_home::{HaloNode, Hold, Invited, LightSettings, Place, Workspace};
 use node_seal::reach::Pass;
+use serde_json::{Value, json};
 
 use crate::reach::{self, Meeting, Source, Vouch};
 use crate::{Error, Result, Service};
+
+/// Joins through the first of `sources` that is reached, each a node of one network.
+pub async fn joined_through_any<E: commonware_runtime::Metrics>(
+    context: &E,
+    workspace: &Workspace,
+    key: &PrivateKey,
+    sources: &[Source],
+    owner: Option<u64>,
+    hold: &Hold,
+    vouch: Option<&Vouch>,
+) -> Result<HaloNode> {
+    first_reached(sources, async |source| {
+        joined(context, workspace, key, source, owner, hold, vouch).await
+    })
+    .await
+}
+
+async fn first_reached<S, T>(sources: &[S], join: impl AsyncFn(&S) -> Result<T>) -> Result<T> {
+    let mut last = "the invite names no node".to_owned();
+    for source in sources {
+        match join(source).await {
+            Err(Error::Unreached(why)) => last = why,
+            ended => return ended,
+        }
+    }
+    Err(Error::Unreached(match sources.len() {
+        0 | 1 => last,
+        all => {
+            format!("none of the {all} nodes the invite names was reached; the last one: {last}")
+        }
+    }))
+}
 
 pub async fn joined<E: commonware_runtime::Metrics>(
     context: &E,
     workspace: &Workspace,
     key: &PrivateKey,
     source: &Source,
-    owner: u64,
+    owner: Option<u64>,
     hold: &Hold,
     vouch: Option<&Vouch>,
 ) -> Result<HaloNode> {
     match source {
         Source::Address(base) => {
+            let owner = owner.ok_or_else(|| {
+                Error::Setup(
+                    "joining by an address needs --owner: the account that owns this halo"
+                        .to_owned(),
+                )
+            })?;
             let client = Client::new(base.clone());
             let without_an_address = vouch.map_or(Unaddressed::No, Unaddressed::Vouched);
-            join(workspace, key, &client, owner, hold, without_an_address).await
+            let by = Owner::named(owner);
+            join(workspace, key, &client, by, hold, without_an_address).await
         }
         Source::Access(pass) => {
             let meeting = Meeting::vouched(pass, &key.public_key(), vouch).await?;
             let reached = reach::met(context, key, &meeting, workspace.dir()).await?;
-            meeting.keep(workspace.dir());
             let client = &reached.client;
+            let owner = match owner {
+                Some(owner) => Owner::named(owner),
+                None => Owner {
+                    account: inviter(workspace.dir(), client, key, pass).await?,
+                    invite: Some(pass),
+                },
+            };
+            meeting.keep(workspace.dir());
             join(workspace, key, client, owner, hold, Unaddressed::Introduced).await
         }
     }
+}
+
+/// Whom a halo that joins is to be owned by, and the invite of theirs it came by.
+struct Owner<'a> {
+    account: u64,
+    invite: Option<&'a Pass>,
+}
+
+impl Owner<'_> {
+    fn named(account: u64) -> Self {
+        Owner {
+            account,
+            invite: None,
+        }
+    }
+}
+
+fn invited(pass: &Pass, network: &str, key: &PrivateKey) -> Option<Invited> {
+    let used = InviteUse {
+        network: network.as_bytes().to_vec(),
+        scheme: abi::Scheme::Ed25519,
+        key: key.public_key().as_ref().to_vec(),
+    };
+    let proof = pass.invite_signs(INVITE_NAMESPACE, &used.preimage())?;
+    Some(Invited {
+        invite: abi::hex(&pass.invite_key()?),
+        proof: abi::hex(&proof),
+    })
+}
+
+/// Whose computer the invite in `pass` makes this one. An identity program from before invites were
+/// made for a computer says whose invite it is, which was the same then.
+async fn inviter(dir: &Path, client: &Client, key: &PrivateKey, pass: &Pass) -> Result<u64> {
+    let invite = pass.invite_key().ok_or_else(|| {
+        Error::Setup(
+            "this text holds no invite, so it does not say whose this computer is: name the account with --owner"
+                .to_owned(),
+        )
+    })?;
+    let client = client.clone().asking_as(key.clone());
+    let status = client.status().await?;
+    let identity =
+        (status.roles.bound(role::IDENTITY)).map_err(|refusal| setup(refusal.sentence))?;
+    let interface = program_client::of_role(dir, &client, &status, role::IDENTITY).await;
+    let interface = interface.map_err(|unread| match unread {
+        program_client::Error::Client(why) => Error::Client(why),
+        why => setup(why.to_string()),
+    })?;
+    let invite = json!({ "key": abi::hex(&invite) });
+    let (asked, reply, owner) = match interface.encode_query(&json!({ "node_invite": invite })) {
+        Err(borsh_json::Fault::UnknownVariant { .. }) => {
+            let asked = interface.encode_query(&json!({ "invite": invite }));
+            (asked, "/number", "/number")
+        }
+        asked => (asked, "/node_invite", "/node_invite/owner"),
+    };
+    let asked = asked.map_err(|fault| setup(fault.to_string()))?;
+    let answer = client.ask(Layer::Confirmed, identity, asked).await?;
+    let told = program_client::reply(&interface, identity, &answer).map_err(setup)?;
+    let holds_none = told.pointer(reply) == Some(&Value::Null);
+    if holds_none {
+        return Err(setup(reach::SPENT.to_owned()));
+    }
+    let owner = told.pointer(owner).and_then(Value::as_u64);
+    owner.ok_or_else(|| setup(told.to_string()))
+}
+
+fn setup(why: String) -> Error {
+    Error::Setup(why)
 }
 
 /// How a halo finds its network at every start where no validator of it names an address.
@@ -103,7 +222,7 @@ impl LocalMember<'_> {
             workspace,
             key,
             client,
-            owner,
+            Owner::named(owner),
             hold,
             Unaddressed::Beside(self),
         )
@@ -133,7 +252,7 @@ async fn join(
     workspace: &Workspace,
     key: &PrivateKey,
     client: &Client,
-    owner: u64,
+    owner: Owner<'_>,
     _hold: &Hold,
     without_an_address: Unaddressed<'_>,
 ) -> Result<HaloNode> {
@@ -154,14 +273,16 @@ async fn join(
         validators: trust.validators.iter().map(hex::encode).collect(),
         verify: false,
     };
+    let invited = (owner.invite).and_then(|pass| invited(pass, &status.network, key));
     let halo_node = HaloNode {
         chain_id: status.network,
         peers,
-        owner,
+        owner: owner.account,
         accepts: None,
         opens: Vec::new(),
         run_cpus: None,
         light: Some(light),
+        invited,
     };
     halo_node.trusts(workspace.settings()?.light)?;
     workspace.join_as_halo_node(&halo_node)?;
@@ -210,7 +331,38 @@ mod companion;
 mod tests {
     use std::net::IpAddr;
 
-    use super::dialed_from_this_host as dialed;
+    use abi::kernel::identity::{INVITE_NAMESPACE, InviteUse};
+    use commonware_codec::{Copying, DecodeExt as _};
+    use commonware_cryptography::ed25519::{PrivateKey, PublicKey, Signature};
+    use commonware_cryptography::{Signer as _, Verifier as _};
+    use node_seal::reach::{Access, Pass};
+
+    use super::{dialed_from_this_host as dialed, invited};
+
+    #[test]
+    fn an_invites_word_is_for_this_key_on_this_network_as_identity_reads_it() {
+        let node = PrivateKey::from_seed(2);
+        let access = Access {
+            node: node.public_key().as_ref().try_into().unwrap(),
+            chain: "home#1".to_owned(),
+            coordinators: Vec::new(),
+            sequence: 1,
+        };
+        let pass = Pass::inviting(access.sign(&node));
+        let key = PrivateKey::from_seed(3);
+        let kept = invited(&pass, "home", &key).unwrap();
+        assert_eq!(kept.invite, abi::hex(&pass.invite_key().unwrap()));
+        let used = InviteUse {
+            network: b"home".to_vec(),
+            scheme: abi::Scheme::Ed25519,
+            key: key.public_key().as_ref().to_vec(),
+        };
+        let invite = pass.invite_key().unwrap();
+        let invite = PublicKey::decode(Copying(invite.as_slice())).unwrap();
+        let proof = hex::decode(&kept.proof).unwrap();
+        let proof = Signature::decode(Copying(proof.as_slice())).unwrap();
+        assert!(invite.verify(INVITE_NAMESPACE, &used.preimage(), &proof));
+    }
 
     #[test]
     fn a_validator_this_host_holds_is_written_as_a_loopback_peer_beside_its_own_address() {

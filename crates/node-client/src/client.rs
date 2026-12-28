@@ -20,9 +20,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
     self, Ask, BlockAsk, Blocks, Change, CoreAsk, CoreOffer, CoreSource, FactsAsk, FactsPage,
-    Finalized, Follow, HaloDoor, HaloSelf, Head, Located, MissingAsk, MissingPage, Network, Page,
-    PartPut, PinClose, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER, SessionRoute, Status,
-    Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef, activity, route,
+    Finalized, Follow, HaloDoor, HaloSelf, HaloStands, Head, Located, MissingAsk, MissingPage,
+    Network, Page, PartPut, PinClose, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER,
+    SessionRoute, Status, Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef,
+    activity, route,
 };
 use crate::{Error, Result};
 
@@ -321,6 +322,10 @@ impl Client {
             StatusCode::OK => Ok(crate::wire::listed_halo(&body)),
             status => Err(unanswered(status, &body)),
         }
+    }
+
+    pub async fn halo_stands(&self) -> Result<HaloStands> {
+        self.fetch(route::HALO_STANDS).await
     }
 
     pub async fn call_lane(&self, call: &crate::wire::LaneCall) -> Result<Vec<u8>> {

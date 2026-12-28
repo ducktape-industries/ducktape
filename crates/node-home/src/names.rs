@@ -57,4 +57,5 @@ names! {
     STOPPED = "stopped-in-app",
     TOOLS = "tools",
     TURN = "turn",
+    UNLISTED = "unlisted",
 }

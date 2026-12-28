@@ -1,8 +1,15 @@
+use std::collections::BTreeMap;
 use std::future::IntoFuture as _;
 use std::sync::Arc;
 
+use abi::open::Open;
+use abi::{BlobId, Refusal, reason};
+use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use futures::FutureExt as _;
-use node_seal::reach::{Access, Coordinator, Proof};
+use node_client::wire::{Ask, Query, Served, Status, route};
+use node_seal::reach::{Access, Coordinator, Proof, Signed};
 
 use super::*;
 use crate::mesh::book::Book;
@@ -18,27 +25,193 @@ fn bytes(key: &PublicKey) -> [u8; 32] {
 }
 
 /// What the node of seed 1 tells of itself, naming `coordinators`.
-fn access(coordinators: Vec<Coordinator>) -> String {
+fn signed(coordinators: Vec<Coordinator>) -> Signed {
     let access = Access {
         node: bytes(&key(1).public_key()),
         chain: NETWORK.to_owned(),
         coordinators,
         sequence: 1,
     };
-    let signed = access.sign(&key(1));
+    access.sign(&key(1))
+}
+
+fn access(coordinators: Vec<Coordinator>) -> String {
+    let signed = signed(coordinators);
     let invite = None;
     Pass { signed, invite }.write()
 }
 
-/// A client of a node that tells `access`.
-async fn telling(access: String) -> Client {
+async fn serving(routes: Router) -> Client {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
     let listener = listener.await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let told = axum::routing::get(move || std::future::ready(access.clone()));
-    let router = axum::Router::new().route(node_client::wire::route::ACCESS, told);
-    tokio::spawn(axum::serve(listener, router).into_future());
+    tokio::spawn(axum::serve(listener, routes).into_future());
     Client::new(base)
+}
+
+/// A client of a node that tells `access`.
+async fn telling(access: String) -> Client {
+    let told = get(move || std::future::ready(access.clone()));
+    serving(Router::new().route(route::ACCESS, told)).await
+}
+
+#[derive(borsh::BorshSchema)]
+#[allow(dead_code)]
+struct Identity {
+    op: u8,
+    query: Asks,
+    reply: Tells,
+}
+
+#[derive(borsh::BorshSchema)]
+#[allow(dead_code)]
+enum Asks {
+    Invite { key: Vec<u8> },
+    NodeInvite { key: Vec<u8> },
+}
+
+#[derive(borsh::BorshSchema, borsh::BorshSerialize)]
+#[allow(dead_code)]
+enum Tells {
+    Number(Option<u64>),
+    NodeInvite(Option<Open<NodeInvite>>),
+}
+
+#[derive(borsh::BorshSchema, borsh::BorshSerialize)]
+struct NodeInvite {
+    owner: u64,
+    asks: bool,
+}
+
+/// An identity program from before an invite was made for a computer.
+#[derive(borsh::BorshSchema)]
+#[allow(dead_code)]
+struct OlderIdentity {
+    op: u8,
+    query: OlderAsks,
+    reply: OlderTells,
+}
+
+#[derive(borsh::BorshSchema)]
+#[allow(dead_code)]
+enum OlderAsks {
+    Invite { key: Vec<u8> },
+}
+
+#[derive(borsh::BorshSchema, borsh::BorshSerialize)]
+enum OlderTells {
+    Number(Option<u64>),
+}
+
+/// A client of a node whose identity program is `I` and answers `tells` to whoever signs.
+async fn answering_only_who_signs<I: borsh::BorshSchema>(
+    tells: &impl borsh::BorshSerialize,
+) -> Client {
+    let tells = abi::encode(tells);
+    let identity = "identity";
+    let status = Status {
+        network: NETWORK.to_owned(),
+        time: 0,
+        block_time_ms: 1000,
+        epoch_length: 64,
+        height: 5,
+        tip: [5; 32],
+        root: abi::Root([0; 32]),
+        epoch: 0,
+        identity: Vec::new(),
+        contract: 0,
+        genesis: [0; 32],
+        roles: abi::Roles::declared([(role::IDENTITY, identity)]).unwrap(),
+    };
+    let programs = BTreeMap::from([(identity.to_owned(), BlobId::Sha256([1; 32]))]);
+    let schema = borsh::schema::BorshSchemaContainer::for_type::<I>();
+    let section = Served::Held(abi::encode(&Some(abi::encode(&schema))));
+    let sections = abi::encode(&Vec::from([section]));
+    let answering = move |asked: bytes::Bytes| async move {
+        let asked: Query = abi::decode(&asked).unwrap();
+        match asked.ask {
+            Ask::Signed(_) => (StatusCode::OK, abi::encode(&tells)),
+            Ask::Unsigned { .. } => {
+                let why = "this network answers those who sign";
+                let refusal = Refusal::new(reason::UNAUTHORIZED, why);
+                (StatusCode::BAD_REQUEST, abi::encode(&refusal))
+            }
+        }
+    };
+    let routes = Router::new()
+        .route(route::STATUS, get(|| async move { abi::encode(&status) }))
+        .route(
+            route::PROGRAMS,
+            get(|| async move { abi::encode(&programs) }),
+        )
+        .route(route::BLOBS_SECTIONS, post(|| async move { sections }))
+        .route(route::QUERY, post(answering));
+    serving(routes).await
+}
+
+async fn whose(node: Client) -> Result<u64> {
+    let invited = Pass {
+        signed: signed(Vec::new()),
+        invite: Some([9; 32]),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    inviter(dir.path(), &node, &key(2), &invited).await
+}
+
+#[tokio::test]
+async fn whose_the_invite_makes_it_is_asked_in_the_name_of_the_computer_that_joins() {
+    let for_seven = NodeInvite {
+        owner: 7,
+        asks: true,
+    };
+    let stands = Tells::NodeInvite(Some(Open::of(&for_seven)));
+    let node = answering_only_who_signs::<Identity>(&stands).await;
+    assert_eq!(whose(node).await.unwrap(), 7);
+    let older = answering_only_who_signs::<OlderIdentity>(&OlderTells::Number(Some(7))).await;
+    assert_eq!(whose(older).await.unwrap(), 7);
+}
+
+#[tokio::test]
+async fn an_invite_that_brings_in_no_computer_any_more_is_said_to_be_spent() {
+    let nodes = [
+        answering_only_who_signs::<Identity>(&Tells::NodeInvite(None)).await,
+        answering_only_who_signs::<OlderIdentity>(&OlderTells::Number(None)).await,
+    ];
+    for node in nodes {
+        let Err(why) = whose(node).await else {
+            panic!("an invite the network does not hold names nobody");
+        };
+        assert_eq!(why.to_string(), reach::SPENT);
+    }
+}
+
+#[tokio::test]
+async fn a_network_is_joined_through_the_first_of_its_nodes_that_is_there() {
+    let away = |node: &u8| Err(Error::Unreached(format!("node {node} is off")));
+    let through = |there: u8| {
+        first_reached(&[1, 2, 3], async move |node| match *node == there {
+            true => Ok(there),
+            false => away(node),
+        })
+    };
+    assert_eq!(through(2).await.unwrap(), 2);
+    let nowhere = through(9).await.unwrap_err().to_string();
+    assert!(nowhere.contains("none of the 3 nodes"), "{nowhere}");
+    assert!(nowhere.contains("node 3 is off"), "{nowhere}");
+    let alone: Result<u8> = first_reached(&[1], async |node| away(node)).await;
+    assert_eq!(alone.unwrap_err().to_string(), "node 1 is off");
+}
+
+#[tokio::test]
+async fn an_invite_one_node_turns_away_is_tried_at_no_other() {
+    let asked = std::cell::Cell::new(0);
+    let spent: Result<u8> = first_reached(&[1, 2], async |_| {
+        asked.set(asked.get() + 1);
+        Err(setup(reach::SPENT.to_owned()))
+    })
+    .await;
+    assert_eq!(spent.unwrap_err().to_string(), reach::SPENT);
+    assert_eq!(asked.get(), 1);
 }
 
 fn word() -> Vouch {

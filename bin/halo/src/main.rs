@@ -4,6 +4,8 @@
 #[macro_use]
 extern crate node_home;
 
+mod join;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,6 +28,7 @@ use node_home::{Holder, Place, Settings, Workspace};
     ),
     after_help = concat!(
         "To start:\n",
+        "  halo join '<invite>'                              join the network of an invite and keep running\n",
         "  halo --join <member-address> --owner <account>   join a network through a member node and run\n",
         "  halo service install                             keep this workspace's halo running\n",
         "  halo                                             run with this workspace's saved settings"
@@ -88,6 +91,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Verb {
+    #[command(
+        about = "bring this computer into the network of an invite and keep its halo running \
+                 under the OS's service manager: it is a computer of the account the invite is for \
+                 from then on, at once or once that account says yes. Said again on a computer \
+                 that is in, it starts the halo afresh, which looks again at what the computer can do"
+    )]
+    Join {
+        #[arg(
+            value_name = "INVITE",
+            help = "the text of the invite made for this computer, in quotes"
+        )]
+        invite: String,
+    },
     #[command(
         subcommand,
         about = "keep this workspace's halo running under the OS's service manager"
@@ -174,6 +190,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         halo_node::process::joined(&workspace, node.clone(), bootstrap.owner)?;
     }
     match cli.verb {
+        Some(Verb::Join { invite }) => Ok(join::join(&workspace, &flags, &invite)?),
         Some(Verb::Service(verb)) => Ok(serviced(
             &workspace,
             &flags,
@@ -219,7 +236,15 @@ fn serviced(
     let dir = service::workspace_dir(workspace.dir())?;
     let id = service::service_id(&dir);
     match verb {
-        ServiceVerb::Install => install(workspace, flags, bootstrap, web, relay, &dir, id),
+        ServiceVerb::Install => {
+            let http = install(workspace, flags, bootstrap, web, relay, &dir, id)?;
+            let installed = serde_json::json!({
+                "address": format!("http://{http}"),
+                "stops_at_logout": node_home::stops_at_logout(),
+            });
+            println!("{installed}");
+            Ok(())
+        }
         ServiceVerb::Status => service::status(&id).map(|standing| println!("{standing}")),
         ServiceVerb::Stop => service::stop(&id),
         ServiceVerb::Uninstall => service::uninstall(&id),
@@ -234,7 +259,10 @@ fn install(
     relay: Option<SocketAddr>,
     dir: &Path,
     id: String,
-) -> Result<(), String> {
+) -> Result<SocketAddr, String> {
+    if let Some(why) = workspace.unlisted() {
+        return Err(why);
+    }
     bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let (http, _) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let http = http.at();
@@ -274,12 +302,7 @@ fn install(
     };
     service::keep_private(&unit.log)?;
     service::install(&unit, || Ok(())).map_err(said)?;
-    let installed = serde_json::json!({
-        "address": format!("http://{http}"),
-        "stops_at_logout": node_home::stops_at_logout(),
-    });
-    println!("{installed}");
-    Ok(())
+    Ok(http)
 }
 
 fn said(error: impl std::fmt::Display) -> String {

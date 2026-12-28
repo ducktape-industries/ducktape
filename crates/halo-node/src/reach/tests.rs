@@ -458,7 +458,7 @@ fn an_access_text_naming_no_coordinator_says_so() {
 fn an_unreached_node_is_told_by_what_each_coordinator_did() {
     let key = PrivateKey::from_seed(9).public_key();
     let coordinators = [seat(key.clone(), Some("meet.example:9100".to_owned()))];
-    let told = |step| unreached(&coordinators, &[(key.clone(), step)], None);
+    let told = |step| unreached(&coordinators, &[(key.clone(), step)], None).to_string();
     let steps = [
         (Unmet::Unreached, "did not answer this computer"),
         (Unmet::Unlinked, "holds no link to the node"),
@@ -474,5 +474,25 @@ fn an_unreached_node_is_told_by_what_each_coordinator_did() {
         assert!(said.contains("meet.example:9100"), "{said}");
         assert!(said.contains(words), "{said}");
     }
-    assert!(unreached(&[], &[], None).contains("no coordinator is listed"));
+    let listed_nowhere = unreached(&[], &[], None).to_string();
+    assert!(
+        listed_nowhere.contains("no coordinator is listed"),
+        "{listed_nowhere}"
+    );
+}
+
+#[test]
+fn a_computer_turned_away_with_an_invite_is_told_the_invite_is_spent_and_nothing_else() {
+    let node = PrivateKey::from_seed(9).public_key();
+    let coordinators = [seat(node.clone(), Some("meet.example:9100".to_owned()))];
+    let shown = Proof::invited(&PrivateKey::from_seed(5), node.as_ref(), &[7; 32]);
+    let told = |step| unreached(&coordinators, &[(node.clone(), step)], Some(&shown));
+    let Error::Setup(spent) = told(Unmet::Declined) else {
+        panic!("another node would turn it away as well");
+    };
+    assert_eq!(spent, SPENT);
+    let Error::Unreached(off) = told(Unmet::Unlinked) else {
+        panic!("another node may be there");
+    };
+    assert!(off.contains("meet.example:9100"), "{off}");
 }

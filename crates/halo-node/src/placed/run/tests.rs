@@ -716,7 +716,7 @@ async fn landing(
     pooled(post().await)?;
     let locating = located_in(&mut heads, 3, find);
     let located = posted_until(locating, &mut rejoins, post).await?;
-    verdict(located.expect("the next block holds the frame"))
+    verdict(located.expect("the next block holds the frame")).map_err(Unlanded::refusal)
 }
 
 #[tokio::test]
@@ -757,8 +757,13 @@ async fn landings_in_flight_as_their_node_restarts_all_end_and_let_the_runs_read
 fn a_frame_found_carried_answers_its_receipt_and_one_kept_without_says_so() {
     let held = kept(Outcome::Applied { output: vec![4] });
     assert_eq!(verdict(located(Some(held))), Ok(vec![4]));
-    let told = verdict(located(None)).unwrap_err();
-    assert_eq!(told.reason, reason::WRONG_STATE);
+    let refusal = Refusal::new(reason::WRONG_STATE, "the invite is for a person");
+    let refused = kept(Outcome::Rejected(refusal.clone()));
+    let told = verdict(located(Some(refused)));
+    assert_eq!(told, Err(Unlanded::Refused(refusal)));
+    let Err(Unlanded::Unknown(told)) = verdict(located(None)) else {
+        panic!("a frame with no receipt is not known to be refused");
+    };
     assert!(told.sentence.contains("block 5"), "{}", told.sentence);
 }
 

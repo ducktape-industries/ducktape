@@ -57,7 +57,7 @@ fn stop(workspace: &Workspace) -> Result<(), String> {
     }
 }
 
-fn not_installed(refused: Refused) -> String {
+pub fn not_installed(refused: Refused) -> String {
     match refused {
         Refused::NoManager(why) => format!(
             "no service was installed. {why}. `ducktape start` keeps this node running without one, until this computer \

@@ -40,7 +40,18 @@ pub use open_files::raise_open_file_limit;
 pub use signal::{signalled, stop_asked, was_asked};
 pub use sockets::{Place, settle_sockets};
 pub use web::{Pairing, Placement, Web};
-pub use workspace::{Descriptor, HaloNode, HaloOwner, Workspace, coordinators_in, invite};
+pub use workspace::{Descriptor, HaloNode, HaloOwner, Invited, Workspace, coordinators_in, invite};
+
+pub fn computer_name() -> String {
+    let named = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    match named.split_once('.') {
+        Some((name, _)) if !name.is_empty() => name.to_owned(),
+        _ => named,
+    }
+}
 
 const PREFLIGHT_KEPT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 
@@ -93,7 +104,7 @@ pub enum Error {
         .0.display()
     )]
     ForeignForkKeys(std::path::PathBuf),
-    #[error("setup: {0}")]
+    #[error("{0}")]
     Setup(String),
     #[error("another process holds {}", .0.display())]
     Held(std::path::PathBuf),

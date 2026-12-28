@@ -2,6 +2,8 @@
 extern crate node_home;
 
 mod device;
+#[cfg(unix)]
+mod join;
 mod json;
 #[cfg(unix)]
 mod lifetime;
@@ -324,6 +326,26 @@ enum Verb {
     Mcp,
     #[cfg(unix)]
     #[command(
+        about = "bring this computer into the network of an invite as a full node, which keeps a \
+                 copy of everything in it, and keep it running under the OS's service manager; it \
+                 is lent too, as a computer of the account the invite is for, at once or once that \
+                 account says yes. Said again on a computer that keeps a copy, it starts the node \
+                 afresh"
+    )]
+    Join {
+        #[arg(
+            value_name = "INVITE",
+            help = "the text of the invite made for this computer, in quotes"
+        )]
+        invite: String,
+        #[arg(
+            value_name = "NODE_INVITE",
+            help = "the validator's invite that came with it, in hex, as `ducktape invite` prints one"
+        )]
+        node_invite: String,
+    },
+    #[cfg(unix)]
+    #[command(
         subcommand,
         about = "this workspace's node kept running by the OS's service manager (launchd on \
                  macOS, systemd --user elsewhere), across terminals, app restarts and logins"
@@ -437,6 +459,22 @@ enum Verb {
                  here, until that account is made or the invite is withdrawn"
     )]
     Access,
+    #[command(
+        about = "print the line that adds a computer to this network, to paste at that computer's \
+                 terminal, with an invite in it that the active wallet's account makes. A line a \
+                 person makes for their own computer makes the first one it runs on theirs with \
+                 nothing more to say, so it goes to that computer alone; any other brings in one \
+                 that asks its owner. It stands until a computer uses it or it is withdrawn"
+    )]
+    InviteComputer {
+        #[arg(
+            long,
+            value_name = "ACCOUNT",
+            help = "whose computer it will be, by account number: a person's own if none is named, \
+                    and an agent's person's"
+        )]
+        owner: Option<u64>,
+    },
     #[command(
         about = "make the active wallet key an account of this network and print the account's \
                  number. A network that answers its own accounts alone takes a new one by \
@@ -1444,6 +1482,11 @@ fn execute(cli: Cli) -> Result<(), String> {
             ended(&workspace, &hold, ran)
         }
         #[cfg(unix)]
+        Verb::Join {
+            invite,
+            node_invite,
+        } => join::join(&workspace, &invite, &node_invite),
+        #[cfg(unix)]
         Verb::Service(verb) => service::execute(&workspace, verb),
         #[cfg(unix)]
         Verb::Start { renew } => lifetime::start(&workspace, renew),
@@ -1587,7 +1630,10 @@ fn run(
     flags.http = flags.http.or(kept_http(workspace).map(Place::Only));
     let joining = join.source.clone().filter(|_| !workspace.joined());
     if let Some(source) = joining {
-        let stopped = joined_first(workspace, source, join, &flags)?;
+        let ink = Ink::of_stdout();
+        println!("\n  {}\n", ink.bold("ducktape · joining a network"));
+        let told = |stage| print!("{}", joining_here(&ink, &stage, workspace.dir()));
+        let stopped = joined_first(workspace, source, join, &flags, told)?;
         if stopped {
             return Ok(());
         }
@@ -1947,7 +1993,8 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         #[cfg(unix)]
         Verb::Service(_) => unreachable!("handled before the client is built"),
         #[cfg(unix)]
-        Verb::Start { .. }
+        Verb::Join { .. }
+        | Verb::Start { .. }
         | Verb::Stop
         | Verb::Watch
         | Verb::Remove { .. }
@@ -2043,6 +2090,30 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let op = serde_json::json!({ "invite": { "key": hex::encode(invite) } });
             identity_landed(workspace, client, &status, &op).await?;
             println!("{}", pass.linked());
+            Ok(())
+        }
+        Verb::InviteComputer { owner } => {
+            let pass = Pass::read(&client.access().await.sentence()?).sentence()?;
+            if pass.signed.access.coordinators.is_empty() {
+                return Err(
+                    "this network names no coordinator, so no line leads a computer here: the \
+                     validators' vote names one"
+                        .to_owned(),
+                );
+            }
+            let pass = Pass::inviting(pass.signed);
+            let invite = pass.invite_key().ok_or("a new invite holds no key")?;
+            let status = client.status().await.sentence()?;
+            let named = serde_json::json!({ "key": hex::encode(invite), "owner": owner });
+            let op = serde_json::json!({ "invite_node": named });
+            let made = identity_landed(workspace, client, &status, &op).await?;
+            let join = made["returned"]["join"].as_str();
+            let join = join.ok_or_else(|| format!("identity answered no command: {made}"))?;
+            println!("{join} '{}'", pass.linked());
+            eprintln!(
+                "Paste this at the terminal of the computer to add. It works once, for the first \
+                 computer that runs it, so give it to nobody but whoever sits there."
+            );
             Ok(())
         }
         Verb::Account { name, access } => {
@@ -2612,6 +2683,7 @@ fn joined_first(
     source: String,
     join: JoinArgs,
     flags: &Settings,
+    told: impl Fn(Joining) + Send,
 ) -> Result<bool, String> {
     let invite = join.invite.map(|hex| decode_invite(&hex)).transpose()?;
     let source = Source::read(&source).sentence()?;
@@ -2623,8 +2695,6 @@ fn joined_first(
     Runner::new(runtime_config(workspace)).start(|context| async move {
         Logs::install(log.as_deref())?;
         let mut signalled = Box::pin(signalled().sentence()?);
-        let ink = Ink::of_stdout();
-        println!("\n  {}\n", ink.bold("ducktape · joining a network"));
         let joining = noded::join(
             Steady::new(context),
             workspace,
@@ -2632,7 +2702,7 @@ fn joined_first(
             join.address,
             halo,
             invite,
-            |stage| print!("{}", joining_here(&ink, &stage, workspace.dir())),
+            told,
         );
         tokio::select! {
             joined = joining => joined.sentence().map(|()| false),
@@ -2844,13 +2914,17 @@ fn set_up_here(ink: &Ink, set_up: &noded::SetUp, key: &std::path::Path) -> Strin
     )
 }
 
+fn at_most(within: std::time::Duration) -> String {
+    match within.as_secs() {
+        seconds @ 0..120 => format!("{seconds} seconds"),
+        seconds => format!("{} minutes", seconds.div_ceil(60)),
+    }
+}
+
 fn joining_here(ink: &Ink, stage: &Joining, workspace: &Path) -> String {
     let (network, height) = match stage {
         Joining::Seating { network, within } => {
-            let within = match within.as_secs() {
-                seconds @ 0..120 => format!("{seconds} seconds"),
-                seconds => format!("{} minutes", seconds.div_ceil(60)),
-            };
+            let within = at_most(*within);
             return format!(
                 "  {network} gives this computer its seat as its next epoch begins, within {within}.\n"
             );
@@ -3633,6 +3707,7 @@ mod tests {
             text,
             super::JoinArgs::default(),
             &Settings::default(),
+            |_| {},
         );
         let said = unlisted.unwrap_err();
         assert!(said.contains("no coordinator is listed"), "{said}");

@@ -213,3 +213,50 @@ fn an_invite_signs_what_its_key_verifies_and_a_pass_without_one_signs_nothing() 
     };
     assert_eq!(uninvited.invite_signs(b"use", b"this key"), None);
 }
+
+// The line the identity program makes, as its own test in programs (identity's `line/tests.rs`) holds it.
+const BY_NO_NODE: &str = concat!(
+    "duck://#TMAAAAABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAECAAAAA",
+    "OBXW4ZABAAAAAPYAAAAAGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYB",
+    "AAAAAFYAAAAAAEQAAAAHEZLMMF4S4ZLYMFWXA3DFHI4TCMBQA4AAAAAAAAAAAAIAAAAAEAQC",
+    "AIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQAAAAAAAIJBEEQSCIJBEEQSCIJ",
+    "BEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBE",
+);
+
+#[test]
+fn a_text_no_node_signed_leads_through_each_member_it_names_and_opens_no_app() {
+    let passes = Pass::handed(BY_NO_NODE).unwrap();
+    let through: Vec<[u8; 32]> = (passes.iter())
+        .map(|pass| pass.signed.access.node)
+        .collect();
+    assert_eq!(through, [[1; 32], [2; 32]]);
+    let secret = PrivateKey::decode(Copying([9; 32].as_slice())).unwrap();
+    for pass in &passes {
+        let access = &pass.signed.access;
+        assert_eq!((access.chain.as_str(), access.sequence), ("pond", 7));
+        let relay = Coordinator {
+            key: [3; 32],
+            at: "relay.example:9100".into(),
+        };
+        assert_eq!(access.coordinators, [relay]);
+        let device = [5; 32];
+        let proof = pass.invited(&device).unwrap();
+        assert_eq!(
+            proof.invite(&access.node, &device).as_ref(),
+            secret.public_key().as_ref().first_chunk()
+        );
+    }
+    assert_eq!(Pass::read(BY_NO_NODE), Err(Unread::Unsigned));
+}
+
+#[test]
+fn a_text_a_node_signed_is_handed_over_as_the_one_pass_it_is_only_while_it_holds() {
+    let node = PrivateKey::from_seed(1);
+    let pass = Pass::inviting(access(&node, 3).sign(&node));
+    assert_eq!(Pass::handed(&pass.linked()), Ok(vec![pass.clone()]));
+    for signature in [vec![0; 64], Vec::new()] {
+        let mut forged = pass.clone();
+        forged.signed.signature = signature;
+        assert_eq!(Pass::handed(&forged.linked()), Err(Unread::Signature));
+    }
+}

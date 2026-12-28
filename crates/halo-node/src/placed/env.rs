@@ -253,7 +253,7 @@ fn wrapper(
 ) -> Result<Wrapper, Refusal> {
     let runs = match ready {
         Readiness::Ready { runs, .. } => runs,
-        Readiness::Refused(why) => return Err(unconfinable(why)),
+        Readiness::Refused(why) | Readiness::Unconfining(why) => return Err(unconfinable(why)),
     };
     match System::THIS {
         System::Linux => {

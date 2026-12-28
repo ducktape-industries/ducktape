@@ -124,10 +124,12 @@ pub async fn counted(
     })
 }
 
+/// Whether a network may count on what runs in the workspace. A halo its network took off the list has ended by itself,
+/// so there is nobody left to ask and nothing to ask about.
 fn holds_a_network(workspace: &Workspace) -> bool {
-    HELD_BY
-        .iter()
-        .any(|name| workspace.dir().join(name).exists())
+    let holds = |name: &str| workspace.dir().join(name).exists();
+    let is_listed = holds(names::HALO_NODE) && workspace.unlisted().is_none();
+    holds(names::DESCRIPTOR) || is_listed
 }
 
 /// Waits until the workspace's network goes on without its node, which may stop from then on: what [`remove`] waits for

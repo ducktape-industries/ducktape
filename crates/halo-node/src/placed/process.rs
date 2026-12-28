@@ -701,7 +701,7 @@ impl Processes {
     fn runs(&self) -> Runs {
         let keepers = match &self.0.ready {
             Readiness::Ready { runs, .. } => runs.clone(),
-            Readiness::Refused(_) => None,
+            Readiness::Refused(_) | Readiness::Unconfining(_) => None,
         };
         Runs {
             keepers,
@@ -998,7 +998,7 @@ impl Processes {
     ) -> Result<Started, Refusal> {
         let (xcode, opened) = match &self.0.ready {
             Readiness::Ready { xcode, opened, .. } => (xcode.clone(), opened.clone()),
-            Readiness::Refused(why) => {
+            Readiness::Refused(why) | Readiness::Unconfining(why) => {
                 return Err(failed(format!(
                     "this computer runs no confined work: {why}"
                 )));

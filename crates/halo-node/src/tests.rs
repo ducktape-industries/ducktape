@@ -1,11 +1,13 @@
 //! The halo's own HTTP address as the base another process on its computer dials, what it answers at
-//! /v1/listed, and the folders its halo-node.toml opens to confined runs.
+//! /v1/listed and /v1/halo/stands, and the folders its halo-node.toml opens to confined runs.
 use std::path::PathBuf;
 
 use axum::extract::State;
 use axum::http::StatusCode;
 
-use crate::{Listing, Registration, TAKEN_OFF, answered_listed, opened, reachable_base};
+use crate::{
+    Listing, Registration, TAKEN_OFF, answered_listed, answered_stands, opened, reachable_base,
+};
 
 #[tokio::test]
 async fn listed_waits_until_the_halo_is_listed_and_names_it_or_says_why_it_is_not() {
@@ -14,7 +16,9 @@ async fn listed_waits_until_the_halo_is_listed_and_names_it_or_says_why_it_is_no
     let answer = || {
         answered_listed(State(Listing {
             registration: registration.subscribe(),
-            halo: halo.clone(),
+            key: vec![7; 32],
+            taken_off: TAKEN_OFF,
+            lacks: tokio::sync::watch::Sender::new(None),
         }))
     };
     let waiting = answer();
@@ -28,6 +32,41 @@ async fn listed_waits_until_the_halo_is_listed_and_names_it_or_says_why_it_is_no
     registration.send_replace(Registration::TakenOff);
     let taken_off = (StatusCode::SERVICE_UNAVAILABLE, TAKEN_OFF.to_owned());
     assert_eq!(answer().await, taken_off);
+}
+
+#[tokio::test]
+async fn stands_waits_for_the_list_and_the_tried_computer_and_says_its_key_its_owner_and_its_lacks()
+{
+    let tried = tokio::sync::watch::Sender::new(None);
+    let registration = tokio::sync::watch::Sender::new(Registration::Unasked);
+    let answer = || {
+        answered_stands(State(Listing {
+            registration: registration.subscribe(),
+            key: vec![7; 32],
+            taken_off: TAKEN_OFF,
+            lacks: tried.clone(),
+        }))
+    };
+    let waiting = answer();
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let lacks = vec![(
+        "process".to_owned(),
+        "bubblewrap is not installed".to_owned(),
+    )];
+    tried.send_replace(Some(lacks.clone()));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let stands = |owned| {
+        abi::encode(&crate::HaloStands {
+            key: vec![7; 32],
+            owned,
+            lacks: lacks.clone(),
+        })
+    };
+    registration.send_replace(Registration::Asked);
+    assert_eq!(waiting.await, (StatusCode::OK, stands(false)));
+    registration.send_replace(Registration::Held);
+    assert_eq!(answer().await, (StatusCode::OK, stands(true)));
 }
 
 #[test]

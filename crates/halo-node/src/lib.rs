@@ -26,10 +26,13 @@ use node_home::{CpuList, HaloNode, Workspace};
 pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
 pub use members::{Ask, Members};
+pub use node_client::wire::HaloStands;
 pub use reach::{Kept, Reached, Source, Vouch, lanes_told_by, reached};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
+pub const HALO_STANDS: &str = node_client::wire::route::HALO_STANDS;
 pub const TAKEN_OFF: &str = "the network took this halo off its list: start it again to ask once more, under a new identity.key if its owner had claimed it";
+pub const GONE: &str = "the network took this computer off its list, so nothing runs here: add it again with a new invite, by `halo join`";
 /// The newest protocol version this halo's light node executes.
 pub const EXECUTES: u64 = host::protocol::CURRENT;
 pub use placed::{
@@ -51,8 +54,10 @@ pub enum Error {
     Home(#[from] node_home::Error),
     #[error(transparent)]
     Lane(#[from] halo::Taken),
-    #[error("setup: {0}")]
+    #[error("{0}")]
     Setup(String),
+    #[error("{0}")]
+    Unreached(String),
     #[error("the node stopped")]
     Stopped,
     #[error("no relay serves this halo: {0}")]
@@ -61,6 +66,9 @@ pub enum Error {
     EndpointLost,
     #[error("the network adopted a core, which this workspace now holds")]
     Outdated,
+    /// The network does not list this halo, and why: it runs again only once it joins anew.
+    #[error("{0}")]
+    Unlisted(String),
     #[error("its owner asked this computer to start again")]
     AskedAgain {
         /// The height it was asked at, which the next run has met.
@@ -208,10 +216,19 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             }
         });
     }
-    let listing = registration.subscribe();
+    let listing = Listing {
+        registration: registration.subscribe(),
+        key: key.public_key().as_ref().to_vec(),
+        taken_off: match moves {
+            true => GONE,
+            false => TAKEN_OFF,
+        },
+        lacks: tokio::sync::watch::Sender::new(None),
+    };
+    let lacks = listing.lacks.clone();
     let claiming = registration.subscribe();
     let routes = attached::routes(attached.client()?, &key)
-        .merge(listed_route(listing, key.public_key().as_ref()))
+        .merge(listed_routes(listing))
         .merge(door_routes(doors.clone()));
     let tunnels = [member, attached];
     let book = mesh::book::Book::open(workspace.dir());
@@ -272,6 +289,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             key,
             network,
             halo_node.owner,
+            halo_node.invited.clone(),
             workspace.dir().to_path_buf(),
             &mesh.halo,
             ready,
@@ -290,6 +308,9 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         )
     });
     let heads = host.as_ref().map(placed::Host::heads);
+    lacks.send_replace(Some(
+        host.as_ref().map(placed::Host::lacks).unwrap_or_default(),
+    ));
     let ended = Box::pin(async move {
         let lost = mesh.halo.endpoint_lost();
         let way_in = mesh.way_in();
@@ -328,17 +349,37 @@ async fn relayed(relay: Option<std::net::TcpListener>, relaying: halo::Relaying)
 #[derive(Clone)]
 struct Listing {
     registration: tokio::sync::watch::Receiver<Registration>,
-    halo: String,
+    key: Vec<u8>,
+    taken_off: &'static str,
+    lacks: tokio::sync::watch::Sender<Option<Vec<(String, String)>>>,
 }
 
-fn listed_route(registration: tokio::sync::watch::Receiver<Registration>, halo: &[u8]) -> Router {
-    let listing = Listing {
-        registration,
-        halo: node_client::wire::listed_as(halo),
-    };
+fn listed_routes(listing: Listing) -> Router {
     Router::new()
         .route(LISTED, axum::routing::get(answered_listed))
+        .route(HALO_STANDS, axum::routing::get(answered_stands))
         .with_state(listing)
+}
+
+async fn answered_stands(
+    axum::extract::State(mut listing): axum::extract::State<Listing>,
+) -> (axum::http::StatusCode, Vec<u8>) {
+    let mut tried = listing.lacks.subscribe();
+    let told = tried.wait_for(Option::is_some).await;
+    let lacks = told.ok().and_then(|told| told.clone());
+    let listed = listing.registration.wait_for(|at| at.is_listed()).await;
+    let owned = listed.map(|at| *at == Registration::Held);
+    match (lacks, owned) {
+        (Some(lacks), Ok(owned)) => {
+            let stands = HaloStands {
+                key: listing.key,
+                owned,
+                lacks,
+            };
+            (axum::http::StatusCode::OK, abi::encode(&stands))
+        }
+        _ => (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+    }
 }
 
 async fn answered_listed(
@@ -349,9 +390,10 @@ async fn answered_listed(
         .wait_for(|at| *at != Registration::Unasked);
     let why = match settled.await.map(|at| *at) {
         Ok(Registration::Asked | Registration::Held) => {
-            return (axum::http::StatusCode::OK, listing.halo);
+            let listed = node_client::wire::listed_as(&listing.key);
+            return (axum::http::StatusCode::OK, listed);
         }
-        Ok(Registration::TakenOff) => TAKEN_OFF,
+        Ok(Registration::TakenOff) => listing.taken_off,
         Ok(Registration::Unasked) | Err(_) => {
             "this halo hosts no placements, so it never lists itself"
         }

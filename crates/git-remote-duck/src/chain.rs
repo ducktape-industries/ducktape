@@ -357,6 +357,7 @@ mod tests {
                 opens: Vec::new(),
                 run_cpus: None,
                 light: None,
+                invited: None,
             };
             workspace.join_as_halo_node(&joined).unwrap();
             let flags = node_home::Settings {

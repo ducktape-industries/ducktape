@@ -657,7 +657,7 @@ impl Answered {
         match landing {
             Ok(located) => Answered {
                 since: Since::Block(located.height),
-                answer: verdict(located),
+                answer: verdict(located).map_err(Unlanded::refusal),
             },
             Err(refusal) => Answered {
                 since: Since::Now,
@@ -1564,7 +1564,8 @@ async fn landed(served: &Served, node: &Client, placed: &Placed, payload: &[u8])
     let landing = async {
         let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
         placed.reaches(&program)?;
-        served.landing(node, &program, op).await
+        let landing = served.landing(node, &program, op).await;
+        landing.map_err(Unlanded::refusal)
     };
     Answered::of_landing(landing.await)
 }
@@ -1635,20 +1636,25 @@ impl Served {
         node: &Client,
         program: &str,
         op: Vec<u8>,
-    ) -> Result<Vec<u8>, Refusal> {
+    ) -> Result<Vec<u8>, Unlanded> {
         verdict(self.landing(node, program, op).await?)
     }
 
-    async fn landing(&self, node: &Client, program: &str, op: Vec<u8>) -> Result<Located, Refusal> {
+    async fn landing(
+        &self,
+        node: &Client,
+        program: &str,
+        op: Vec<u8>,
+    ) -> Result<Located, Unlanded> {
         let mut newest = self.newest.subscribe();
         let mut rejoins = self.rejoined.subscribe();
         loop {
-            let head = signable(&mut newest)?;
+            let head = signable(&mut newest).map_err(Unlanded::Unknown)?;
             let frame = self.signed(head, program, op.clone());
             let send = || node.submit(frame.encode(), Preconfirm::Off);
-            pooled(self.posted(send).await)?;
+            pooled(self.posted(send).await).map_err(Unlanded::Unpooled)?;
             let located = self.located(node, &frame, &mut newest, &mut rejoins);
-            if let Some(located) = located.await? {
+            if let Some(located) = located.await.map_err(Unlanded::Unknown)? {
                 return Ok(located);
             }
         }
@@ -1927,16 +1933,46 @@ fn applied(outcome: Outcome) -> Result<Vec<u8>, Refusal> {
     }
 }
 
-fn verdict(located: Located) -> Result<Vec<u8>, Refusal> {
+/// Why an op this halo signed did not apply, or is not known to have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Unlanded {
+    /// The network ran it and refused it, as its receipt says.
+    Refused(Refusal),
+    /// The node took it to no block.
+    Unpooled(Refusal),
+    /// Whether it applied is unknown.
+    Unknown(Refusal),
+}
+
+impl Unlanded {
+    pub(super) fn refusal(self) -> Refusal {
+        match self {
+            Unlanded::Refused(refusal)
+            | Unlanded::Unpooled(refusal)
+            | Unlanded::Unknown(refusal) => refusal,
+        }
+    }
+
+    pub(super) fn key_stopped(&self) -> bool {
+        match self {
+            Unlanded::Refused(refusal) | Unlanded::Unpooled(refusal) => {
+                refusal.reason == reason::UNAUTHORIZED
+            }
+            Unlanded::Unknown(_) => false,
+        }
+    }
+}
+
+fn verdict(located: Located) -> Result<Vec<u8>, Unlanded> {
     match located.tx.receipt {
-        Some(receipt) => applied(receipt.outcome),
-        None => Err(Refusal::new(
+        Some(receipt) => applied(receipt.outcome).map_err(Unlanded::Refused),
+        None => Err(Unlanded::Unknown(Refusal::new(
             reason::WRONG_STATE,
             format!(
                 "the frame landed at block {}, and the node keeps no receipt of how it applied",
                 located.height
             ),
-        )),
+        ))),
     }
 }
 

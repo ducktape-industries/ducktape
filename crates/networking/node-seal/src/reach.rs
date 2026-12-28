@@ -1,6 +1,6 @@
-//! What a client holds to reach a node from anywhere: the node's own signed word of its key, the
-//! name of its network and that network's coordinators with their sequence, maybe with an
-//! invite's secret; and the proof a device key carries so that node's halo admits it.
+//! What a client holds to reach a node from anywhere: the node's own signed word of its key, its network's
+//! name and coordinators with their sequence, maybe with an invite's secret, or the same as a program wrote
+//! it, unsigned, to add a computer by; and the proof a device key carries so that node's halo admits it.
 use abi::open::{self, Open};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Copying, DecodeExt as _};
@@ -75,6 +75,13 @@ struct Told {
     sequence: u64,
 }
 
+/// What a text no node signed tells beside: more members, each as good as the first.
+#[derive(BorshDeserialize)]
+struct ToldByNoNode {
+    _told: Told,
+    others: Vec<[u8; 32]>,
+}
+
 #[derive(BorshSerialize, BorshDeserialize)]
 struct Text {
     told: Vec<u8>,
@@ -113,6 +120,10 @@ pub enum Unread {
     Shape,
     #[error("the node's signature does not hold over this access info")]
     Signature,
+    #[error(
+        "no node signed this access info, so it adds a computer by `halo join` and nothing else"
+    )]
+    Unsigned,
 }
 
 impl Access {
@@ -180,6 +191,15 @@ impl Signed {
         };
         node.verify(ACCESS, &self.told, &signature)
     }
+
+    fn by_no_node(&self) -> bool {
+        self.form == Form::Open && self.signature.is_empty()
+    }
+
+    fn members(&self) -> Vec<[u8; 32]> {
+        let others = open::read(&self.told).map_or_else(Vec::new, |told: ToldByNoNode| told.others);
+        [vec![self.access.node], others].concat()
+    }
 }
 
 impl Pass {
@@ -221,12 +241,38 @@ impl Pass {
     }
 
     pub fn read(text: &str) -> Result<Pass, Unread> {
+        Pass::written_in(text)?.signed_by_its_node()
+    }
+
+    /// The passes of a text somebody handed over to add a computer by: the one its node signed, or,
+    /// of a text no node signed, one for each member it names, any of which leads in. Such a text is
+    /// worth what whoever handed it over is, so what a node's address answers is read by `read` first.
+    pub fn handed(text: &str) -> Result<Vec<Pass>, Unread> {
+        let pass = Pass::written_in(text)?;
+        if !pass.signed.by_no_node() {
+            return pass.signed_by_its_node().map(|pass| vec![pass]);
+        }
+        let through = |node| {
+            let mut pass = pass.clone();
+            pass.signed.access.node = node;
+            pass
+        };
+        Ok(pass.signed.members().into_iter().map(through).collect())
+    }
+
+    fn written_in(text: &str) -> Result<Pass, Unread> {
         let letters = letters_in(text).ok_or(Unread::Prefix)?;
         let bytes = read_letters(&letters).ok_or(Unread::Letters)?;
         let pass = Pass::strict(&bytes).or_else(|| Pass::told(&bytes));
-        let pass = pass.ok_or(Unread::Shape)?;
-        match pass.signed.holds() {
-            true => Ok(pass),
+        pass.ok_or(Unread::Shape)
+    }
+
+    fn signed_by_its_node(self) -> Result<Pass, Unread> {
+        if self.signed.by_no_node() {
+            return Err(Unread::Unsigned);
+        }
+        match self.signed.holds() {
+            true => Ok(self),
             false => Err(Unread::Signature),
         }
     }

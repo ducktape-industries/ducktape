@@ -38,7 +38,7 @@ pub enum Error {
     Unheld { held: u64 },
     #[error("the forward ended before the far side's bytes did")]
     Cut,
-    #[error("setup: {0}")]
+    #[error("{0}")]
     Setup(String),
     #[error("the node lacks {} of the blobs the read lists", .0.len())]
     Missing(Vec<BlobId>),

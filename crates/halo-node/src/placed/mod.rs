@@ -7,6 +7,7 @@ pub(crate) mod blobs;
 mod compute;
 mod core;
 mod follow;
+mod halo_op;
 mod heads;
 mod state;
 
@@ -28,7 +29,6 @@ mod env;
 mod feeds;
 mod http;
 mod images;
-mod lacks;
 mod lane;
 mod locks;
 mod process;
@@ -64,15 +64,17 @@ use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
 use node_client::Client;
 use node_client::wire::Head;
+use node_home::Invited;
 use node_home::adopted::{self, Role, moves};
 use runtime::Side;
 use tokio::sync::{mpsc, watch};
 
 use crate::attached::OwnApi;
 use crate::mesh::vouched::keyed;
-use crate::{Error, LightNode, Result, Seek, Sought, TAKEN_OFF};
+use crate::{Error, GONE, LightNode, Result, Seek, Sought, TAKEN_OFF};
+use halo_op::Unsaid;
 use lane::{Arrival, Lanes};
-use run::{Handing, Placed, Served};
+use run::{Handing, Placed, Served, Unlanded};
 use state::{Claim, Moved};
 use telling::{Telling, Untaken};
 use tenancy::{Tenancy, Work};
@@ -95,17 +97,20 @@ pub(crate) struct Host {
     served: Arc<Served>,
     me: Vec<u8>,
     owner: AccountNumber,
+    invited: Option<Invited>,
+    refused: Option<String>,
     registration: watch::Sender<Registration>,
     own_row: Reconciled,
     /// Whether a follow tells the halo as its own row moves.
     own_row_followed: bool,
+    listed_by: Option<u64>,
     home: PathBuf,
     running: Running,
     unrunnable: BTreeMap<String, Unrunnable>,
     reconciled: Reconciled,
     unread: u64,
     accepts: Vec<Capability>,
-    lacked: lacks::Lacked,
+    lacked: halo_op::Lacked,
     description: Description,
     telling: Telling,
     way_moves: watch::Receiver<u64>,
@@ -202,6 +207,12 @@ enum Description {
     Refused,
 }
 
+impl Registration {
+    pub(crate) fn is_listed(self) -> bool {
+        matches!(self, Registration::Asked | Registration::Held)
+    }
+}
+
 fn registration(was: Registration, node: Option<&Listed>, owner: AccountNumber) -> Registration {
     let Some(node) = node else {
         return match was {
@@ -220,6 +231,15 @@ fn registration(was: Registration, node: Option<&Listed>, owner: AccountNumber) 
     }
 }
 
+fn as_far_as(listed_by: u64, height: u64) -> std::result::Result<(), String> {
+    match height < listed_by {
+        true => Err(format!(
+            "the member it reads through is at block {height}, before block {listed_by}, where the halo was listed"
+        )),
+        false => Ok(()),
+    }
+}
+
 fn own_row(now: Registration, followed: bool) -> Reconciled {
     match now {
         Registration::Unasked => Reconciled::Owed,
@@ -234,8 +254,19 @@ fn bound_in(roles: Option<&abi::Roles>, role: &str) -> std::result::Result<Strin
     Ok(program.clone())
 }
 
-fn key_stopped(refusal: &abi::Refusal) -> bool {
-    refusal.reason == abi::reason::UNAUTHORIZED
+fn ends_the_invite(unlanded: &Unlanded) -> Option<String> {
+    use abi::reason::{INVALID_INPUT, NOT_FOUND, WRONG_STATE};
+    if unlanded.key_stopped() {
+        return Some(GONE.to_owned());
+    }
+    let Unlanded::Refused(refusal) = unlanded else {
+        return None;
+    };
+    match refusal.reason.as_str() {
+        NOT_FOUND => Some(crate::reach::SPENT.to_owned()),
+        WRONG_STATE | INVALID_INPUT => Some(refusal.sentence.clone()),
+        _ => None,
+    }
 }
 
 pub(crate) async fn hosted(host: Option<Host>) -> Result<()> {
@@ -258,6 +289,7 @@ impl Host {
         key: PrivateKey,
         network: String,
         owner: AccountNumber,
+        invited: Option<Invited>,
         home: PathBuf,
         halo: &halo::Halo,
         ready: compute::ready::Readiness,
@@ -298,9 +330,12 @@ impl Host {
             served: Arc::new(served),
             me,
             owner,
+            invited,
+            refused: None,
             registration,
             own_row: Reconciled::Owed,
             own_row_followed: false,
+            listed_by: None,
             home,
             running: Running::default(),
             unrunnable: BTreeMap::new(),
@@ -314,6 +349,11 @@ impl Host {
             moves,
             again,
         }
+    }
+
+    pub(crate) fn lacks(&self) -> Vec<(String, String)> {
+        let named = |(grant, why): &(Capability, String)| (grant.as_str().to_owned(), why.clone());
+        self.lacked.iter().map(named).collect()
     }
 
     pub(crate) fn heads(&self) -> watch::Receiver<Option<Head>> {
@@ -374,6 +414,13 @@ impl Host {
                 Woke::Head(head) => self.headed(head).await,
                 Woke::Moved(moved) => self.moved(&moved).await,
                 Woke::Closed => return Err(Error::Client(node_client::Error::Closed)),
+            }
+            let gone = *self.registration.borrow() == Registration::TakenOff
+                && self.reconciled == Reconciled::Current;
+            let ends = gone && self.moves;
+            if ends {
+                let why = self.refused.take();
+                return Err(Error::Unlisted(why.unwrap_or_else(|| GONE.to_owned())));
             }
         }
     }
@@ -456,7 +503,7 @@ impl Host {
         }
     }
 
-    async fn register(&mut self) -> std::result::Result<(), String> {
+    async fn own_node(&self) -> std::result::Result<Option<Listed>, String> {
         let asked = abi::encode(&carrier::Read::Halo(carrier::halo::Read::Node {
             key: self.me.clone(),
         }));
@@ -471,6 +518,27 @@ impl Host {
         else {
             return Err("halo answered Node with something else".to_owned());
         };
+        Ok(node)
+    }
+
+    async fn listed_node(&mut self) -> std::result::Result<Option<Listed>, String> {
+        let node = self.own_node().await?;
+        let as_known = node.is_some() == self.listed_by.is_some();
+        if as_known {
+            return Ok(node);
+        }
+        let status = self.served.client.status().await;
+        let height = status.map_err(|error| error.to_string())?.height;
+        let Some(listed_by) = self.listed_by else {
+            self.listed_by = Some(height);
+            return Ok(node);
+        };
+        as_far_as(listed_by, height)?;
+        self.own_node().await
+    }
+
+    async fn register(&mut self) -> std::result::Result<(), String> {
+        let node = self.listed_node().await?;
         let was = *self.registration.borrow();
         let now = registration(was, node.as_ref(), self.owner);
         self.stands(now);
@@ -481,17 +549,58 @@ impl Host {
     }
 
     async fn ask_owner(&mut self) -> std::result::Result<(), String> {
+        if let Some(invited) = &self.invited {
+            let register = halo_op::register_invited(&node_home::computer_name(), invited);
+            let node = self.served.node();
+            match halo_op::said(&self.served, &node, &register).await {
+                Ok(()) => return Ok(()),
+                Err(Unsaid::Untaken(why)) => tracing::info!(
+                    target: TARGET,
+                    event = "halo_invite_unread",
+                    %why,
+                    "the network's halo program reads no invite, so the halo asks its owner instead"
+                ),
+                Err(Unsaid::Unread(why)) => return Err(why),
+                Err(Unsaid::Unlanded(unlanded)) => return self.uninvited(unlanded).await,
+            }
+        }
         let register = carrier::halo::Act::Register { owner: self.owner };
         let op = abi::encode(&carrier::Act::Halo(register));
         let node = self.served.node();
         match self.served.land(&node, carrier::PROGRAM, op).await {
             Ok(_) => Ok(()),
-            Err(refusal) if key_stopped(&refusal) => {
+            Err(unlanded) if unlanded.key_stopped() => {
                 self.stands(Registration::TakenOff);
                 Ok(())
             }
-            Err(refusal) => Err(refusal.sentence),
+            Err(unlanded) => Err(unlanded.refusal().sentence),
         }
+    }
+
+    async fn uninvited(&mut self, unlanded: Unlanded) -> std::result::Result<(), String> {
+        let ends = ends_the_invite(&unlanded);
+        let said = unlanded.refusal().sentence;
+        let Some(why) = ends else {
+            return Err(said);
+        };
+        let listed = self.listed_node().await?;
+        let is_its_owners = listed.is_some_and(|node| node.owner == Some(self.owner));
+        if is_its_owners {
+            return Ok(());
+        }
+        tracing::warn!(
+            target: TARGET,
+            event = "halo_uninvited",
+            why = %said,
+            "the network did not take the invite this computer joined by"
+        );
+        if !self.moves {
+            self.invited = None;
+            return Err(why);
+        }
+        self.refused = Some(why);
+        self.stands(Registration::TakenOff);
+        Ok(())
     }
 
     fn stands(&mut self, now: Registration) {
@@ -503,7 +612,8 @@ impl Host {
         self.reconciled = Reconciled::Owed;
         self.description = Description::Owed;
         self.telling.unlisted();
-        if was != now {
+        let taken_off = was != now && self.refused.is_none();
+        if taken_off {
             tracing::warn!(
                 target: TARGET,
                 event = "halo_taken_off",
@@ -526,11 +636,12 @@ impl Host {
                 }
                 self.say_lacked().await;
             }
-            Err(refusal) => {
+            Err(unlanded) => {
+                let why = unlanded.refusal().sentence;
                 tracing::warn!(
                     target: TARGET,
                     event = "halo_undescribed",
-                    why = %refusal.sentence,
+                    %why,
                     "the chain refused the grants this computer accepts; the halo tells them again once its row, a placement or a program's code moves"
                 );
                 self.description = Description::Refused;
@@ -575,26 +686,37 @@ impl Host {
         }
         let op = abi::encode(&carrier::Act::Halo(carrier::halo::Act::Runs(runs.clone())));
         let node = self.served.node();
-        self.served.land(&node, carrier::PROGRAM, op).await?;
+        let landed = self.served.land(&node, carrier::PROGRAM, op).await;
+        landed.map_err(Unlanded::refusal)?;
         Ok(())
     }
 
     async fn say_lacked(&self) {
-        if self.lacked.is_empty() {
+        let lacked = self.lacked.iter().cloned();
+        let (in_part, mut told): (halo_op::Lacked, halo_op::Lacked) =
+            lacked.partition(|(grant, _)| self.accepts.contains(grant));
+        self.say(&told).await;
+        if !in_part.is_empty() {
+            told.extend(in_part);
+            self.say(&told).await;
+        }
+    }
+
+    async fn say(&self, lacked: &halo_op::Lacked) {
+        if lacked.is_empty() {
             return;
         }
         let node = self.served.node();
-        let said = match lacks::told(&self.served, &node, &self.lacked).await {
-            Ok((program, op)) => (self.served.land(&node, &program, op).await)
-                .map(drop)
-                .map_err(|refusal| refusal.sentence),
-            Err(lacks::Unsaid::Untaken) => Err(
-                "the network's halo program takes no reason yet, only which grants it cannot do"
-                    .to_owned(),
-            ),
-            Err(lacks::Unsaid::Unread(why)) => Err(why),
-        };
-        if let Err(why) = said {
+        let reasons = halo_op::lacks(lacked);
+        let unsaid = halo_op::said(&self.served, &node, &reasons).await.err();
+        let why = unsaid.map(|unsaid| match unsaid {
+            Unsaid::Untaken(why) => {
+                format!("the network's halo program takes no reason yet, only which grants it cannot do: {why}")
+            }
+            Unsaid::Unread(why) => why,
+            Unsaid::Unlanded(unlanded) => unlanded.refusal().sentence,
+        });
+        if let Some(why) = why {
             tracing::warn!(
                 target: TARGET,
                 event = "halo_lacks_unsaid",
@@ -615,12 +737,13 @@ impl Host {
         let node = self.served.node();
         match self.served.land(&node, carrier::PROGRAM, op).await {
             Ok(_) => unrunnable.answered = Some(Answered::Heard(id)),
-            Err(refusal) => {
+            Err(unlanded) => {
+                let why = unlanded.refusal().sentence;
                 tracing::warn!(
                     target: TARGET,
                     event = "unrunnable_untold",
                     id,
-                    why = %refusal.sentence,
+                    %why,
                     "the chain refused to hear that a slot's code cannot run here; the halo tells it again once its row, a placement or a program's code moves"
                 );
                 unrunnable.answered = Some(Answered::Refused(id));
@@ -1047,28 +1170,33 @@ fn grants_served(
     accepts: Vec<Capability>,
     ready: &compute::ready::Readiness,
     desktop: &desktop::Shown,
-) -> (Vec<Capability>, lacks::Lacked) {
+) -> (Vec<Capability>, halo_op::Lacked) {
     let displayed = desktop.is_some();
-    let lack = |grant: &Capability| match grant {
-        Capability::Process => ready.refused().map(str::to_owned),
-        Capability::Screen | Capability::Input if !displayed => Some(UNDISPLAYED.to_owned()),
+    let none_of = |grant: &Capability| match grant {
+        Capability::Process => ready.refused(),
+        Capability::Screen | Capability::Input if !displayed => Some(UNDISPLAYED),
         _ => None,
     };
-    let lacked: lacks::Lacked = (accepts.iter())
-        .filter_map(|grant| Some((*grant, lack(grant)?)))
+    let in_part = |grant: &Capability| match grant {
+        Capability::Shell => ready.unconfining(),
+        _ => None,
+    };
+    let lacked: halo_op::Lacked = (accepts.iter())
+        .filter_map(|grant| Some((*grant, none_of(grant).or(in_part(grant))?.to_owned())))
+        .collect();
+    let accepts: Vec<Capability> = (accepts.into_iter())
+        .filter(|grant| none_of(grant).is_none())
         .collect();
     for (grant, why) in &lacked {
         tracing::warn!(
             target: TARGET,
-            event = "grant_unaccepted",
+            event = "grant_lacked",
             grant = grant.as_str(),
+            accepted = accepts.contains(grant),
             %why,
-            "this computer cannot do this grant, so it does not accept it"
+            "this computer cannot do this grant; one it accepts even so, it does unconfined alone"
         );
     }
-    let accepts = (accepts.into_iter())
-        .filter(|grant| lack(grant).is_none())
-        .collect();
     (accepts, lacked)
 }
 
@@ -1589,6 +1717,16 @@ mod current_tests {
                 vec![Capability::Shell, Capability::Submit],
                 vec![(Capability::Process, "no bwrap here".to_owned())]
             )
+        );
+        let unconfining = compute::ready::Readiness::Unconfining("an old kernel".to_owned());
+        let why = |grant| (grant, "an old kernel".to_owned());
+        assert_eq!(
+            grants_served(all.clone(), &unconfining, &None),
+            (
+                vec![Capability::Shell, Capability::Submit],
+                vec![why(Capability::Process), why(Capability::Shell)]
+            ),
+            "a shell its owner lets reach everything still runs there"
         );
         assert_eq!(
             grants_served(

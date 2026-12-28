@@ -13,7 +13,7 @@ use stored::Stored;
 use crate::config::{LightSettings, Settings, cpu_list};
 use crate::names::{
     ANCHOR, COORDINATORS, COORDINATORS_LISTED as LISTED, DESCRIPTOR, FOUNDING, HALO, HALO_NODE,
-    HTTP, IDENTITY, KNOWN_NETWORK, NODE, OWNER, PROGRAMS, RUNTIME, SETUP_CODE, SOURCE,
+    HTTP, IDENTITY, KNOWN_NETWORK, NODE, OWNER, PROGRAMS, RUNTIME, SETUP_CODE, SOURCE, UNLISTED,
 };
 use crate::{CpuList, Error, On as _, Place, Result, whole};
 
@@ -125,6 +125,26 @@ pub struct HaloNode {
     pub run_cpus: Option<CpuList>,
     #[serde(default)]
     pub light: Option<LightSettings>,
+    #[serde(default)]
+    pub invited: Option<Invited>,
+}
+
+/// The invite a halo joined by, in hex: its key, and its secret's word that it is for this halo's
+/// key, which is of no use to any other.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Invited {
+    pub invite: String,
+    pub proof: String,
+}
+
+impl Invited {
+    fn text(&self) -> String {
+        format!(
+            "\n[invited]\ninvite = {}\nproof = {}\n",
+            toml::Value::String(self.invite.clone()),
+            toml::Value::String(self.proof.clone()),
+        )
+    }
 }
 
 impl HaloNode {
@@ -185,8 +205,10 @@ impl HaloNode {
         };
         let light = self.light.as_ref().map(LightSettings::text);
         let light = light.unwrap_or_default();
+        let invited = self.invited.as_ref().map(Invited::text);
+        let invited = invited.unwrap_or_default();
         format!(
-            "chain_id = {}\npeers = {}\nowner = {}\n{accepts}{opens}{run_cpus}{light}",
+            "chain_id = {}\npeers = {}\nowner = {}\n{accepts}{opens}{run_cpus}{light}{invited}",
             toml::Value::String(self.chain_id.clone()),
             toml::Value::Array(peers),
             self.owner,
@@ -461,9 +483,39 @@ impl Workspace {
             .map_err(|error| Error::Setup(format!("{HALO_NODE}: {error}")))
     }
 
+    pub fn listed_halo_node(&self) -> Result<Option<HaloNode>> {
+        match self.unlisted() {
+            Some(_) => Ok(None),
+            None => self.halo_node(),
+        }
+    }
+
+    pub fn holds_a_halo_node(&self) -> bool {
+        self.dir.join(HALO_NODE).exists()
+    }
+
     pub fn join_as_halo_node(&self, halo_node: &HaloNode) -> Result<()> {
         std::fs::create_dir_all(&self.dir).on(self.dir.display())?;
-        whole::replace(&self.dir.join(HALO_NODE), halo_node.text().as_bytes())
+        whole::replace(&self.dir.join(HALO_NODE), halo_node.text().as_bytes())?;
+        self.forget_unlisted()
+    }
+
+    pub fn mark_unlisted(&self, why: &str) -> Result<()> {
+        whole::replace(&self.dir.join(UNLISTED), why.as_bytes())
+    }
+
+    pub fn unlisted(&self) -> Option<String> {
+        std::fs::read_to_string(self.dir.join(UNLISTED)).ok()
+    }
+
+    pub fn forget_unlisted(&self) -> Result<()> {
+        removed([self.dir.join(UNLISTED)].into_iter())
+    }
+
+    pub fn leave_as_halo_node(&self, left: &[&str]) -> Result<()> {
+        let left = left.iter().copied().chain([RUNTIME, HALO_NODE]);
+        let kept_here = left.map(|name| self.dir.join(name));
+        removed([self.identity_path()].into_iter().chain(kept_here))
     }
 
     pub fn halo_owner(&self) -> Result<Option<HaloOwner>> {
@@ -524,19 +576,7 @@ impl Workspace {
             .iter()
             .copied()
             .chain([ANCHOR, SOURCE, LISTED, KNOWN_NETWORK]);
-        for path in left.map(|name| self.dir.join(name)) {
-            let removed = match path.is_dir() {
-                true => std::fs::remove_dir_all(&path),
-                false => std::fs::remove_file(&path),
-            };
-            match removed {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(Error::io(path.display(), error));
-                }
-                Err(_) | Ok(()) => {}
-            }
-        }
-        Ok(())
+        removed(left.map(|name| self.dir.join(name)))
     }
 
     pub fn http(&self) -> Result<SocketAddr> {
@@ -630,6 +670,22 @@ fn read<T: Stored>(bytes: &[u8]) -> Result<T> {
     stored::decode(bytes).map_err(|unread| Error::Corrupt(unread.to_string()))
 }
 
+fn removed(paths: impl Iterator<Item = PathBuf>) -> Result<()> {
+    for path in paths {
+        let removed = match path.is_dir() {
+            true => std::fs::remove_dir_all(&path),
+            false => std::fs::remove_file(&path),
+        };
+        match removed {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(Error::io(path.display(), error));
+            }
+            Err(_) | Ok(()) => {}
+        }
+    }
+    Ok(())
+}
+
 /// The coordinators a folder's `coordinators.toml` lists; an empty file lists none.
 pub fn coordinators_in(folder: &Path) -> Result<Option<Coordinators>> {
     let path = folder.join(COORDINATORS);
@@ -646,6 +702,40 @@ pub fn coordinators_in(folder: &Path) -> Result<Option<Coordinators>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_halo_the_network_does_not_list_has_its_settings_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = super::Workspace::at(dir.path());
+        assert!(!workspace.holds_a_halo_node());
+        std::fs::write(dir.path().join(HALO_NODE), b"damaged").unwrap();
+        assert!(workspace.listed_halo_node().is_err());
+        workspace.mark_unlisted("used already").unwrap();
+        assert_eq!(workspace.listed_halo_node().unwrap(), None);
+        assert!(workspace.holds_a_halo_node());
+    }
+
+    #[test]
+    fn a_halo_that_leaves_its_network_forgets_it_and_its_key_and_keeps_what_was_made_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = super::Workspace::at(dir.path());
+        assert_eq!(workspace.unlisted(), None);
+        workspace.mark_unlisted("used already").unwrap();
+        assert_eq!(workspace.unlisted().as_deref(), Some("used already"));
+        std::fs::create_dir_all(workspace.runtime_dir()).unwrap();
+        std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+        for left in ["identity.key", "halo-node.toml", "book.json", "node.toml"] {
+            std::fs::write(dir.path().join(left), b"").unwrap();
+        }
+        workspace.leave_as_halo_node(&["book.json"]).unwrap();
+        let mut kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["node.toml", "notes", "unlisted"]);
+        workspace.leave_as_halo_node(&[]).unwrap();
+    }
+
     use commonware_cryptography::Signer as _;
     use commonware_runtime::Runner as _;
 
@@ -718,8 +808,14 @@ mod tests {
             opens: vec!["/private/var/folders/ab/cdef".to_owned()],
             run_cpus: Some(CpuList::parse("0").unwrap()),
             light: Some(light("duckpond")),
+            invited: Some(super::Invited {
+                invite: "09".repeat(32),
+                proof: "07".repeat(64),
+            }),
         };
+        workspace.mark_unlisted("used already").unwrap();
         workspace.join_as_halo_node(&written).unwrap();
+        assert_eq!(workspace.unlisted(), None);
         assert!(dir.path().join(HALO_NODE).exists());
         assert_eq!(workspace.halo_node().unwrap(), Some(written));
     }
@@ -747,6 +843,7 @@ mod tests {
             opens: Vec::new(),
             run_cpus: None,
             light: Some(light("duckpond")),
+            invited: None,
         };
         assert_eq!(joined.trusts(None).unwrap(), joined.light);
         let set = LightSettings {

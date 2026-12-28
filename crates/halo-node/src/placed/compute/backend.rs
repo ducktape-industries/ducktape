@@ -555,7 +555,10 @@ fn rules(
     toolchain: Option<&Path>,
 ) -> sandbox::Rules {
     let machine = run.machine;
-    let mut read = machine.read.clone();
+    let mut read = match machine.read.is_empty() {
+        true => sandbox::system().read,
+        false => machine.read.clone(),
+    };
     read.extend(machine.opened.iter().cloned());
     read.extend(toolchain.map(Path::to_path_buf));
     read.extend(lent.map(Path::to_path_buf));

@@ -54,7 +54,9 @@ pub struct Registered {
     pub program: PathBuf,
 }
 
-pub use manager::{arguments, install, name, registered, run, standing, start, stop, uninstall};
+pub use manager::{
+    arguments, exited, install, name, registered, run, standing, start, stop, uninstall,
+};
 
 /// The address the service manager keeps for the process in `workspace`, which install told whoever
 /// asked: that process serves there or not at all, handed the socket or not.
@@ -684,7 +686,7 @@ mod manager {
         Ok(())
     }
 
-    fn exited(pid: u32) -> Result<(), String> {
+    pub fn exited(pid: u32) -> Result<(), String> {
         use std::ffi::{c_int, c_void};
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         #[repr(C)]
@@ -1030,6 +1032,22 @@ mod manager {
         Systemd::here()?.stop(id)
     }
 
+    pub fn exited(pid: u32) -> Result<(), String> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let unwatched = |why: String| format!("watching pid {pid} for its exit: {why}");
+        let named = i32::try_from(pid).ok().and_then(Pid::from_raw);
+        let named = named.ok_or_else(|| unwatched("it names no process".to_owned()))?;
+        let process = match pidfd_open(named, PidfdFlags::empty()) {
+            Err(rustix::io::Errno::SRCH) => return Ok(()),
+            opened => opened.map_err(|errno| unwatched(errno.to_string()))?,
+        };
+        let mut watched = [PollFd::new(&process, PollFlags::IN)];
+        rustix::io::retry_on_intr(|| poll(&mut watched, None))
+            .map(drop)
+            .map_err(|errno| unwatched(errno.to_string()))
+    }
+
     pub fn uninstall(id: &str) -> Result<(), String> {
         Systemd::here()?.uninstall(id)
     }
@@ -1132,6 +1150,20 @@ mod tests {
         assert!(workspace().hold(crate::Holder::Run).is_err());
         workspace().handed_hold(handed.hold.unwrap()).unwrap();
         says("second", &handed.http.unwrap());
+    }
+
+    #[test]
+    fn a_process_is_waited_for_until_it_is_gone_and_one_gone_already_is_not() {
+        let mut child = Command::new("sleep").arg("600").spawn().unwrap();
+        let pid = child.id();
+        let (told, hears) = std::sync::mpsc::channel();
+        let watching = std::thread::spawn(move || told.send(exited(pid)).unwrap());
+        assert!(hears.try_recv().is_err());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(hears.recv().unwrap(), Ok(()));
+        watching.join().unwrap();
+        assert_eq!(exited(pid), Ok(()));
     }
 
     #[test]

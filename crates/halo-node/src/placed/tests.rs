@@ -52,6 +52,13 @@ fn a_node_whose_row_goes_was_taken_off_and_does_not_list_itself_again() {
 }
 
 #[test]
+fn a_member_behind_the_block_a_halo_was_listed_at_cannot_say_it_was_taken_off() {
+    assert!(as_far_as(40, 39).unwrap_err().contains("before block 40"));
+    assert_eq!(as_far_as(40, 40), Ok(()));
+    assert_eq!(as_far_as(40, 41), Ok(()));
+}
+
+#[test]
 fn an_unclaimed_halo_reads_its_own_row_at_each_head_only_while_no_follow_tells_of_it() {
     let read_again = |now, followed| own_row(now, followed) == Reconciled::Owed;
     assert!(read_again(Registration::Asked, false));
@@ -64,8 +71,28 @@ fn an_unclaimed_halo_reads_its_own_row_at_each_head_only_while_no_follow_tells_o
 }
 
 #[test]
+fn a_refused_invite_ends_the_halo_for_good_and_a_refusal_of_the_moment_does_not() {
+    use abi::reason::{ANCHOR, INVALID_INPUT, NOT_FOUND, UNAUTHORIZED, WRONG_STATE};
+    let said = |reason| abi::Refusal::new(reason, "said by the network");
+    let ends = |reason| ends_the_invite(&Unlanded::Refused(said(reason)));
+    assert_eq!(ends(NOT_FOUND).as_deref(), Some(crate::reach::SPENT));
+    assert_eq!(ends(UNAUTHORIZED).as_deref(), Some(GONE));
+    for reason in [WRONG_STATE, INVALID_INPUT] {
+        assert_eq!(ends(reason).as_deref(), Some("said by the network"));
+    }
+    assert_eq!(ends(ANCHOR), None);
+    let unpooled = |reason| ends_the_invite(&Unlanded::Unpooled(said(reason)));
+    assert_eq!(unpooled(UNAUTHORIZED).as_deref(), Some(GONE));
+    for reason in [NOT_FOUND, WRONG_STATE, INVALID_INPUT] {
+        assert_eq!(unpooled(reason), None);
+        assert_eq!(ends_the_invite(&Unlanded::Unknown(said(reason))), None);
+    }
+}
+
+#[test]
 fn a_register_refused_because_the_key_may_not_act_is_not_asked_again() {
-    let refused = |reason| key_stopped(&abi::Refusal::new(reason, "account 7 is suspended"));
+    let said = |reason| abi::Refusal::new(reason, "account 7 is suspended");
+    let refused = |reason| Unlanded::Unpooled(said(reason)).key_stopped();
     assert!(refused(abi::reason::UNAUTHORIZED));
     assert!(!refused(abi::reason::ANCHOR));
     assert!(!refused(abi::reason::WRONG_STATE));

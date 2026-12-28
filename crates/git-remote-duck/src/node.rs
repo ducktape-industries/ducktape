@@ -141,7 +141,7 @@ impl Node {
             .await
             .map_err(|error| match error {
                 program_client::Error::Client(error) => failure(error),
-                program_client::Error::Said(said) => Failure::Host(said),
+                said => Failure::Host(said.to_string()),
             })?;
         let read = Arc::new(read);
         self.interfaces

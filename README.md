@@ -860,7 +860,8 @@ computer: it stops, the service manager lets it go, and what it wrote in the wor
 its key and its copy of the chain among it. That is this computer's alone to do, which no frame
 reaches; leaving the network is a frame, and comes first. Remove asks the node what its network
 counts it as (`node_home::removal::counted`): it refuses while the network has a seat for its key or
-lists its halo, and where the node does not run to answer, and waits for the close of an open epoch
+lists its halo, and where the node does not run to answer (a halo the network took off its list has
+ended by itself and is asked nothing), and waits for the close of an open epoch
 that still needs its votes, since the validators left cannot finish one without them. A network's
 last validator goes only with `--ends-network`, which ends the network for everyone, and `--anyway`
 goes on whatever the network says. Every name a node or a halo writes stands in
@@ -1075,9 +1076,32 @@ does both, then has valset ask each validator's owner for a vote (`Ask`).
 `ducktape core put <commit>` does both for the core of that commit alone and prints
 the motion the vote names, for whoever asks from a command line or a script.
 
-A halo joins a network by itself and is kept running the same way:
-`halo --workspace <workspace> --join <member> --owner <account> service
-install`. `<member>` is a member node's HTTP address, or the access text its app or
+`halo join '<invite>'` makes the computer it is said on one of an account's computers, whole: it joins
+the network of the invite, gives the halo a service of its own and starts it, waits until the network
+lists it, and says in sentences what came of each, whose the computer is and what it cannot do yet, and
+why. `<invite>` is the access text (`duck://#…`) of an invite made for a computer: the nodes to reach the
+network through and the invite's secret. An invite is an op of the network's identity program
+(`InviteNode`), so any account makes one with neither an app nor this binary: sent with no key of its
+own, the op answers the whole line, whose text no node signed and which names each validator. The join
+tries those in turn until one is reached, and ends at the first that turns it away. Such a text does
+nothing else: an app that reads one to reach a network by refuses it. `ducktape invite-computer`, like an
+app, makes the secret on this side instead, puts it in the text a node signs and prints the line, which
+begins with the command that op answers (`--owner <account>` for somebody else's computer). The join asks the
+network whose computer the invite makes this, in the name of the halo's key, since a network may answer
+only who signs; an identity program that knows no invite for a computer says whose invite it is. It
+signs with that secret, once, that the invite is for this halo's key, and keeps the signature and the
+invite's key (`[invited]` in `halo-node.toml`), never the secret. The halo lists itself by it, in the op the interface
+of the network's halo program names (`register_invited`), so the computer is its owner's with nothing
+more to say, or asks them where the invite says it does; a halo program that reads no such op is sent
+`Register`, and the owner claims the computer (halo's `Claim`). Said again on the same computer the verb
+joins nothing and uses no invite: it starts the halo afresh, which tries again what the computer can do,
+as after a missing package was installed. A join that is refused leaves no workspace it made. The network's halo program names what was refused of
+the invite after it: used by another computer first, withdrawn, made for a person. The halo then ends as
+one that was taken off does (below). It refuses a folder that holds a node, whose own halo lends the
+computer.
+
+Each part of it is a verb or a flag too: `halo --workspace <workspace> --join <member> --owner <account>
+service install`. `<member>` is a member node's HTTP address, or the access text its app or
 `ducktape access` shows, which reaches a member behind a router (see "Any node joins
 through a running one" below): from an access text the halo also keeps the network's
 coordinators and that member with its proof of the invite, so it finds the network
@@ -1094,10 +1118,22 @@ line of JSON, `address`.
 `halo service status`, `stop` and `uninstall` act as `ducktape service`'s do.
 `GET /v1/listed` on a halo's HTTP answers 200 with the halo's key, in hex, once the halo program
 lists it as owned by, or asking, its owner, and waits until then. It answers 503 at once from a
-halo with no light node, which hosts nothing, and from one the network took off its
-list, with what to do: started again, a halo no account had claimed asks once more, and
-one its owner had claimed needs a new key first, since the network stopped the old
-one (`identity.key` moved away; a node mints its halo another at the next start).
+halo with no light node, which hosts nothing, and from one the network does not list, with what to do.
+`GET /v1/halo/stands` waits the same way and answers `node_wire::HaloStands`: its key, whether the owner has
+it or is still asked, and what its computer cannot do, each grant with why.
+
+A halo in a process of its own that the network took off its list, or whose invite it refused, ends
+for good: it writes why to `<workspace>/unlisted`, says it, and exits 0, so its service does not start it
+again, and every later start says the same and ends. Where the network's answer to the invite is not
+known, the halo offers it again. The next join there, by `halo join '<invite>'` or `--join`,
+starts anew: it forgets the old network, its peer book and `identity.key`, since the network stopped the
+old key, and keeps the folders its programs made. `unlisted` stays until that join is made, so a service
+left behind by one that failed still ends by itself. A halo reads that it was taken off only from a member
+that is at or past a block its row stood in, so one still behind ends nothing. A halo inside another
+process (a node's own, the app's) does not end. One whose invite was not taken asks its owner instead.
+One that was taken off says so until it is started again. Then it asks once more where no account had
+claimed it, and needs a new key first where one had (`identity.key` moved away; a node mints its halo
+another at the next start).
 Every node runs its own halo in
 its own process, from `<workspace>/halo`, unless its `node.toml` says
 `own_halo = false`. Its key is `halo/identity.key` in the node's keys folder: the
@@ -1350,8 +1386,8 @@ steps. A general failure can be restarted but never offers the desk. Neither `Do
 
 `Join { node, owner }` keeps its place in the setup wire and is refused: a node runs
 its own halo, and a computer that runs only a halo joins with
-`halo --join <member> --owner <account>` (below). A workspace's `halo-node.toml` is
-the `halo` binary's and `ducktape run` never reads it.
+`halo join '<invite>'`, or `halo --join <member> --owner <account>` (below). A workspace's
+`halo-node.toml` is the `halo` binary's and `ducktape run` never reads it.
 
 Any node joins through a running one: `ducktape run --join <source>` on a
 workspace that joined no network keeps in `node.toml` a socket for each of `listen`,
@@ -1501,6 +1537,18 @@ ducktape run --join https://a.example.org --halo-address b.example.org:9100 --in
   --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
 ducktape run --join 'duck://#<LETTERS>' --invite <hex>   # both behind routers
 ```
+
+`ducktape join '<invite>' '<node invite>'` does all of it on a computer an account adds, and keeps the
+node running: `<invite>` is an invite for a computer in a text a node signed, as `halo join '<invite>'` takes it, and
+`<node invite>` a validator's, as `--invite` does. It joins the node's own halo by the first, so the
+computer is lent from the node and is one of its owner's, copies the network, gives the node its
+service, waits until the network lists the halo, and says in sentences what came of each; of its log,
+errors alone reach the terminal. The first
+invite is used up as the node first runs. A join cut off before the copy was whole starts over when it
+is said again with the same two texts, and leaves the key the network enrolled; one refused before
+anything was enrolled leaves no workspace it made. Said on a computer that keeps a copy already, it
+starts the node afresh and uses no invite. It refuses a folder a halo of its own lends the computer
+from, since the two would share a key, unless the network took that halo off its list.
 
 Each epoch's first block carries, as its last frame, the root of the
 network's state after the previous epoch's last block (`node::Settled`): the
@@ -2029,12 +2077,14 @@ The halo program (`abi::role::halo`) holds these things. Lanes: each halo lane's
 name, id, class and whether it is served, opened by the validators' vote.
 Nodes: each halo lists itself with `Register { owner }`, signed with its own
 key, which asks that account to claim it; the account signs `Claim { node }` to
-become the node's owner. A halo reads its own row when it starts and each time
-that row moves: it sends Register while the row neither lists it under its owner nor
-asks that owner, tells the grants its computer accepts with `Describe`, and once the
-row goes, or its Register is refused because its key may not act, it was taken off the
-list: it stops what it ran, asks no more until it is started again, and says so at
-`/v1/listed`. None of this waits for the network's roles: a network that answers its own
+become the node's owner. One that brings its owner's invite for a computer sends that instead,
+in the program's own words (`halo-node`'s `placed/halo_op.rs`), and waits for nobody. A halo
+reads its own row when it starts and each time that row moves: it sends its invite or Register
+while the row neither lists it under its owner nor asks that owner, tells the grants its computer
+accepts with `Describe`, and once the row goes, or its Register is refused because its key may not act,
+it was taken off the list: it stops what it ran and says so at `/v1/listed`, and one in a process of its
+own ends for good (above), while one inside another asks no more until it is started again. None of this
+waits for the network's roles: a network that answers its own
 alone refuses a halo its roles, and every other follow, until the halo is claimed. The
 refusal stands: at each head the halo asks only for its own row, which anyone may, and it
 asks for the follows again once that row says it is claimed. That is also how it learns
@@ -2077,7 +2127,10 @@ sequence, signed by the node, as one `ducktape-access:` text; `?after=<sequence>
 What a person copies, sends or scans is one link (`Pass::linked`): `duck://#` and the text's letters in
 capitals, which a QR code writes short. It names no page, so nobody serves anything for it to open; a device
 opens it once it has the app. The letters say by their shape which text they are, so the link carries no prefix.
-`Pass::read` takes it, and the forms given out before it: 🦆 in place of the prefix, and the prefixed text after the
+`Pass::read` takes it, and refuses the text a network makes to add a computer by, which no node signed.
+`Pass::handed` takes that one too: a joining halo reads the text it is started with by it, whichever way it
+is started (`halo join '<invite>'`, `--join`, inside another program), so whoever passes on what a node's address
+answered reads it by `Pass::read` first, as the app does. It also takes the forms given out before it: 🦆 in place of the prefix, and the prefixed text after the
 `#` of any page's address. An app also reads
 `ducktape-home:` text, which may gain fields and ways to a coordinator: a node with more to
 say answers it beside this one, to an app whose request says it reads it. Its signing and
@@ -3176,6 +3229,9 @@ seccomp (Linux 6.12 or later), `bwrap` that gives a run its own `/proc`
 and a cgroup for runs apart from the halo's. Until those hold, it does not accept the
 `process` grant: it tells halo so and logs each that is missing, halo places no
 compute code on it, and it runs none placed before, so it is handed no run.
+A shell confined to its folders needs the kernel alone, not `bwrap`. On a computer
+whose kernel confines nothing the halo still accepts `shell`, for whoever its owner
+lets reach everything there, and tells halo why it does no more of it.
 
 Every run uses the operating system account that runs the halo. An operator
 who wants a separate account runs the halo there. A `Steps` ask's lines name
@@ -3202,8 +3258,9 @@ Xcode write there whatever `TMPDIR` says, so a run that archives with Xcode
 fails on a computer whose operator has not opened them. An operator who opens
 them shares them: every run the halo starts reads and writes what the
 account's other programs and other runs keep there, and the halo does not
-clean them at the end of a run. The offer's `read` folders are visible to every run it
-accepts; keep private data out of them.
+clean them at the end of a run. A run reads the offer's `read` folders alone, or, where the offer names
+none, the folders the computer's own programs lie in (`sandbox::system().read`), which core names for
+each platform. Every run it accepts sees them; keep private data out of them.
 
 The host runs each run in a folder of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a folder a
@@ -3325,7 +3382,7 @@ stops the halo.
 Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`), started
 from `/` with no environment at all: in user,
 pid, ipc and uts namespaces of its own and a mount namespace that binds only
-the offer's `read` paths, the halo's running program (each program the halo runs as
+the folders the run reads, the halo's running program (each program the halo runs as
 copies itself into the placement's `images` once, so a halo that became a voted core
 shows that core though its process is the same; the copying is done by a child that
 first drops every descriptor it inherited, so no descriptor crosses between it
@@ -3440,10 +3497,10 @@ and `/bin`), and each `NAME=VALUE` line of its `env` file is set with
 `${TOOLCHAIN}`, `${TREE}` and `${TMPDIR}` filled in, and `${WORK}`, `${OUT}`
 and `${CACHE}` as the tree's `work`, `out` and `cache`, so the env files
 machines keep read as they did. On macOS the folder `clang` lies in follows the toolchain's `bin`; the
-offer's `read` decides whether the run may read it. The run uses umask 077.
+folders a run reads decide whether it may read it. The run uses umask 077.
 Its writable folders are its tree and the lines it writes. On Linux
 Landlock also lets it write `/dev/null`, `/dev/zero` and `/dev/full`; read and
-execute only beneath the `read` folders,
+execute only beneath the folders it reads,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
 ports `connect` lists and its node's, on any host, and bind or listen on none
 unless its network is its own (above); signal no process, and reach no abstract unix
@@ -3718,6 +3775,7 @@ ducktape changes ducktape-industries/files  # follow a program's confirmed write
 ducktape query ducktape-industries/files '"head"'  # a signed read-only call, written and answered as JSON
 ducktape query ping --raw request.bin   # the same with borsh bytes, from a file or stdin
 ducktape account Ada --access 'duck://#…'  # the active key an account of this network, by the invite in the text `ducktape access` printed, which it uses up; prints its number. An open network takes one without --access
+ducktape invite-computer                # the line to paste on a computer, which adds it as the active account's; --owner <account> for somebody else's, who is asked
 ducktape device join                    # the active key onto an account you have: shows a code of 8 letters, waits until you type it on a device of that account and prints the account's number
 ducktape device add KQ4M-9XPT           # the device that shows this code, in a terminal or an app, onto the active key's account: says which key asks and signs once you agree; --fingerprint "1A2B 3C4D" agrees to that key alone, without asking
 ducktape seal <program> <node> <for>    # a value typed unseen on one line, or piped in byte for byte, sealed to a node for one program there, in hex: what stands in an op in place of the value. It asks no node

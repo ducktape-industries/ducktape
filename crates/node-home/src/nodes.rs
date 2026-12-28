@@ -74,7 +74,9 @@ fn nodes_of(
     let mut seen = BTreeSet::new();
     let has_node = |home: &Path| {
         let home = Workspace::at(home);
-        home.joined() || home.was_kept()
+        let is_a_halos = home.holds_a_halo_node() || home.unlisted().is_some();
+        let waits_for_a_network = home.was_kept() && !is_a_halos;
+        home.joined() || waits_for_a_network
     };
     let home = Some(home.to_owned()).filter(|home| has_node(home));
     let kept: Vec<PathBuf> = registered
@@ -219,6 +221,11 @@ mod tests {
         assert_eq!(read(Vec::new()).len(), 2, "the home ran none");
         drop(Workspace::at(home).hold(Holder::Run).unwrap());
         assert_eq!(read(Vec::new()).len(), 3);
+        std::fs::write(home.join("halo-node.toml"), "").unwrap();
+        assert_eq!(read(Vec::new()).len(), 2, "a halo alone runs there");
+        std::fs::remove_file(home.join("halo-node.toml")).unwrap();
+        Workspace::at(home).mark_unlisted("taken off").unwrap();
+        assert_eq!(read(Vec::new()).len(), 2, "and its next join broke off");
     }
 
     #[test]
