@@ -1406,7 +1406,8 @@ enrollment with the node's key and
 sends it to the program in the validators role. The source is a member's HTTP
 address, or its access text (`duck://#…`), which `ducktape access` prints and the app
 shows as a link and a QR code: the member's key, its network's coordinators and an
-invite. With a text the joining node opens a halo of its own, proves the invite
+invite. Where the network names no coordinator the text leads nobody here, which
+`ducktape access` says on stderr beside it. With a text the joining node opens a halo of its own, proves the invite
 to the member, and the coordinators introduce the two, so neither needs an
 address; everything the join then asks of the member's HTTP crosses that link.
 A halo opens only the lanes its own table lists, so this one first takes the table

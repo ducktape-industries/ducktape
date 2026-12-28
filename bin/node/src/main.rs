@@ -2090,6 +2090,13 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let op = serde_json::json!({ "invite": { "key": hex::encode(invite) } });
             identity_landed(workspace, client, &status, &op).await?;
             println!("{}", pass.linked());
+            if pass.signed.access.coordinators.is_empty() {
+                eprintln!(
+                    "This network names no coordinator, so this invite leads nobody here: it works \
+                     only on a device that already opened this node by its address. The validators' \
+                     vote names one, and an invite made after that leads a device here."
+                );
+            }
             Ok(())
         }
         Verb::InviteComputer { owner } => {
