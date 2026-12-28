@@ -154,11 +154,14 @@ async fn a_command_reads_programs_blobs_and_health_as_this_computer_and_the_rest
     let answer = lent.ask(Layer::Confirmed, "forge", b"refs".to_vec()).await;
     assert_eq!(answer.unwrap(), b"read");
     for route in [route::BLOBS, route::BLOBS_SECTIONS, route::BLOCK] {
-        let asked = lent.http().post(format!("{}{route}", lent.base()));
+        let asked = lent.http().unwrap().post(format!("{}{route}", lent.base()));
         let asked = asked.header(READ_HEADER, hex::encode(frame_of(&run)));
         asked.body("asked").send().await.unwrap();
     }
-    let unsigned = lent.http().get(format!("{}{}", lent.base(), route::HEALTH));
+    let unsigned = lent
+        .http()
+        .unwrap()
+        .get(format!("{}{}", lent.base(), route::HEALTH));
     assert_eq!(unsigned.send().await.unwrap().status(), StatusCode::OK);
     let heard = std::mem::take(&mut *heard.lock().unwrap());
     let [(query, by, body), blobs, sections, block, health] = heard.as_slice() else {
@@ -236,6 +239,7 @@ async fn nothing_that_was_not_told_the_path_asks_as_this_computer() {
     let elsewhere = lent(&PrivateKey::from_seed(2));
     let asked = plain
         .http()
+        .unwrap()
         .get(format!("{door}{elsewhere}{}", route::PROGRAMS));
     assert_eq!(asked.send().await.unwrap().status(), StatusCode::NOT_FOUND);
     let heard = heard.lock().unwrap();

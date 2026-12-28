@@ -262,6 +262,9 @@ pub(crate) mod tests {
     use node::Block;
     use node_client::wire::route;
     use statesync::{Anchor, Head};
+    use tokio::io::{
+        AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+    };
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use tokio::task::JoinHandle;
 
@@ -318,7 +321,8 @@ pub(crate) mod tests {
     }
 
     async fn told(client: Client) -> Option<u64> {
-        let asked = client.http().get(format!("{}/v1/named", client.base()));
+        let asked = client.http().ok()?;
+        let asked = asked.get(format!("{}/v1/named", client.base()));
         let answer = asked.send().await.ok()?.text().await.ok()?;
         answer.parse().ok()
     }
@@ -361,6 +365,79 @@ pub(crate) mod tests {
             others.remove(&next).unwrap().stopped().await;
             source.unreachable().await;
             assert_eq!(source.blob(id()).await, Err("no_member_linked"));
+        });
+    }
+
+    /// Answers each ask with the number of the connection it came on.
+    fn numbering(halo: &Halo) {
+        let backlog = crate::LoadConfig::default().halo_lane_backlog;
+        let lane = crate::halo::bind(halo, backlog).unwrap();
+        tokio::spawn(async move {
+            let mut taken: u64 = 0;
+            while let Some(inbound) = lane.accept().await {
+                taken += 1;
+                tokio::spawn(numbered(BufReader::new(Box::pin(inbound.stream)), taken));
+            }
+        });
+    }
+
+    async fn numbered(
+        mut asked: impl AsyncBufRead + AsyncWrite + Unpin,
+        nth: u64,
+    ) -> std::io::Result<()> {
+        let nth = nth.to_string();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{nth}",
+            nth.len()
+        );
+        loop {
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                let over = asked.read_line(&mut head).await? == 0;
+                if over {
+                    return Ok(());
+                }
+            }
+            asked.write_all(answer.as_bytes()).await?;
+            asked.flush().await?;
+        }
+    }
+
+    /// The number of the connection the source keeps, once two asks went on it.
+    async fn kept(source: &Source) -> u64 {
+        let mut before = asked_until(source, |_| true).await;
+        loop {
+            let now = asked_until(source, |_| true).await;
+            if now == before {
+                return now;
+            }
+            before = now;
+        }
+    }
+
+    #[test]
+    fn an_ask_made_once_the_links_moved_goes_on_no_connection_kept_from_before() {
+        runtime::Runner::default().start(|context| async move {
+            let (own, seat) = member(&context.child("own"), 1);
+            let (second, second_seat) = member(&context.child("second"), 2);
+            numbering(&second);
+            let mut seats = vec![seat, second_seat];
+            for halo in [&own, &second] {
+                halo.seat(seats.clone());
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = Workspace::at(dir.path());
+            let source = Source::of(&own, &workspace, PrivateKey::from_seed(1)).unwrap();
+            let kept = kept(&source).await;
+            let mut moves = source.moves();
+            let (third, third_seat) = member(&context.child("third"), 3);
+            seats.push(third_seat);
+            for halo in [&own, &second, &third] {
+                halo.seat(seats.clone());
+            }
+            moves.changed().await.unwrap();
+            assert_ne!(named(&source).await, Some(kept));
+            assert!(asked_until(&source, |_| true).await > kept);
         });
     }
 

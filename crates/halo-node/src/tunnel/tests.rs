@@ -113,6 +113,7 @@ async fn a_client_over_a_unix_socket_reaches_its_node_by_http_and_by_websocket()
     let client = Client::over_unix(path.clone()).unwrap();
     let answer = client
         .http()
+        .unwrap()
         .get(format!("{}/v1/answer", client.base()))
         .send()
         .await

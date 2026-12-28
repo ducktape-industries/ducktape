@@ -12,6 +12,7 @@ use halo_lane::LANE as HALO_LANE;
 use node_client::Client;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::mesh::TARGET;
@@ -48,8 +49,18 @@ impl Tunnel {
         &self.path
     }
 
+    /// Its client while it goes to one member alone.
     pub fn client(&self) -> node_client::Result<Client> {
         Client::over_unix(self.path.clone())
+    }
+
+    /// Its client while a guide has it go to one member after another, `moves` telling of each time
+    /// the one it goes to changes.
+    pub(crate) fn client_of_ways(
+        &self,
+        moves: watch::Receiver<u64>,
+    ) -> node_client::Result<Client> {
+        Client::over_ways(self.path.clone(), moves)
     }
 
     pub(crate) fn serve(

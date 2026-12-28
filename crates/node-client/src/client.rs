@@ -34,7 +34,7 @@ pub struct Pooled<S> {
 
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    keeping: Keeping,
     base: String,
     unix: Option<Arc<std::path::PathBuf>>,
     asker: Option<Arc<dyn Signer>>,
@@ -42,7 +42,6 @@ pub struct Client {
     anchor: Arc<Mutex<Option<Anchor>>>,
     keepalive: Option<Keepalive>,
     session: Option<Arc<Session>>,
-    follows: Arc<follows::Shared>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +72,7 @@ struct Anchor {
 impl Client {
     pub fn new(base: impl Into<String>) -> Client {
         Client {
-            http: reqwest::Client::new(),
+            keeping: Keeping::Always(Kept::over(reqwest::Client::new())),
             base: base.into(),
             unix: None,
             asker: None,
@@ -81,7 +80,6 @@ impl Client {
             anchor: Arc::default(),
             keepalive: None,
             session: None,
-            follows: Arc::default(),
         }
     }
 
@@ -95,7 +93,7 @@ impl Client {
             .tcp_keepalive_interval(keepalive.interval)
             .build()?;
         Ok(Client {
-            http,
+            keeping: Keeping::Always(Kept::over(http)),
             base: base.into(),
             unix: None,
             asker: None,
@@ -103,17 +101,32 @@ impl Client {
             anchor: Arc::default(),
             keepalive: Some(keepalive),
             session: None,
-            follows: Arc::default(),
         })
     }
 
     #[cfg(unix)]
     pub fn over_unix(path: std::path::PathBuf) -> Result<Client> {
-        let http = reqwest::Client::builder()
-            .unix_socket(path.clone())
-            .build()?;
-        Ok(Client {
-            http,
+        let keeping = Keeping::Always(Kept::over(kept::over_unix(&path)?));
+        Ok(Client::at_socket(path, keeping))
+    }
+
+    /// Over a Unix socket whose far end goes over ways that end and begin, `moves` telling each time
+    /// one did. No ask goes on a connection kept from before the last move, so whoever marks `moves`
+    /// seen, asks and has the ask cut is told by a later move.
+    #[cfg(unix)]
+    pub fn over_ways(
+        path: std::path::PathBuf,
+        moves: tokio::sync::watch::Receiver<u64>,
+    ) -> Result<Client> {
+        let until_moved = kept::UntilMoved::over(path.clone(), moves)?;
+        let keeping = Keeping::UntilMoved(Arc::new(Mutex::new(until_moved)));
+        Ok(Client::at_socket(path, keeping))
+    }
+
+    #[cfg(unix)]
+    fn at_socket(path: std::path::PathBuf, keeping: Keeping) -> Client {
+        Client {
+            keeping,
             base: LOCAL.to_owned(),
             unix: Some(Arc::new(path)),
             asker: None,
@@ -121,8 +134,7 @@ impl Client {
             anchor: Arc::default(),
             keepalive: None,
             session: None,
-            follows: Arc::default(),
-        })
+        }
     }
 
     pub fn sessioned(&self) -> Client {
@@ -253,8 +265,8 @@ impl Client {
         })
     }
 
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
+    pub fn http(&self) -> Result<reqwest::Client> {
+        Ok(self.keeping.kept()?.http)
     }
 
     pub fn base(&self) -> &str {
@@ -267,7 +279,7 @@ impl Client {
                 if let Some((session, carried)) = self.session_for(route::STATUS) {
                     return session.asked(self, carried, None, Vec::new()).await;
                 }
-                let response = self.http.get(self.url(route::STATUS)).send().await?;
+                let response = self.http()?.get(self.url(route::STATUS)).send().await?;
                 answered(response).await
             })
             .await?;
@@ -286,7 +298,7 @@ impl Client {
         let since = since.map(|since| format!("?since={since}"));
         let asked = &format!("{}{}", route::HEALTH, since.unwrap_or_default());
         self.answering(move |used| async move {
-            let request = self.read(self.http.get(self.url(asked)), &used).await?;
+            let request = self.read(self.http()?.get(self.url(asked)), &used).await?;
             let response = request.send().await?;
             let status = response.status();
             let body = response.bytes().await?;
@@ -315,7 +327,7 @@ impl Client {
     }
 
     pub async fn listed(&self) -> Result<Option<Vec<u8>>> {
-        let response = self.http.get(self.url(route::LISTED)).send().await?;
+        let response = self.http()?.get(self.url(route::LISTED)).send().await?;
         let status = response.status();
         let body = response.bytes().await?;
         match status {
@@ -510,7 +522,7 @@ impl Client {
                     let pass = self.passed(&used).await?;
                     return session.asked(self, carried, pass, body(ask)).await;
                 }
-                let asked = self.read(self.http.post(self.url(route)), &used).await?;
+                let asked = self.read(self.http()?.post(self.url(route)), &used).await?;
                 let response = asked.body(body(ask)).send().await?;
                 answered(response).await
             }
@@ -687,7 +699,7 @@ impl Client {
     ) -> Result<T> {
         let body = reqwest::Body::wrap_stream(futures::stream::iter(parts).flatten());
         let asked = self
-            .read(self.http.post(self.url(route)).body(body), used)
+            .read(self.http()?.post(self.url(route)).body(body), used)
             .await?;
         let response = asked.send().await?;
         answered(response).await
@@ -725,7 +737,7 @@ impl Client {
     pub async fn hold_blobs(&self, hold: &Frame) -> Result<BlobsHeld> {
         let response = self
             .answering(move |_| async move {
-                let asked = self.http.post(self.url(route::BLOBS_HOLD));
+                let asked = self.http()?.post(self.url(route::BLOBS_HOLD));
                 let response = asked.body(hold.encode()).send().await?;
                 let status = response.status();
                 if status != StatusCode::OK {
@@ -837,7 +849,10 @@ impl Client {
 
     pub async fn opened(&self, route: &str, body: Vec<u8>) -> Result<reqwest::Response> {
         let asked = self
-            .read(self.http.post(self.url(route)).body(body), &Used::default())
+            .read(
+                self.http()?.post(self.url(route)).body(body),
+                &Used::default(),
+            )
             .await?;
         let response = asked.send().await?;
         let status = response.status();
@@ -859,7 +874,10 @@ impl Client {
 
     pub async fn relayed(&self, route: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
         let asked = self
-            .read(self.http.post(self.url(route)).body(body), &Used::default())
+            .read(
+                self.http()?.post(self.url(route)).body(body),
+                &Used::default(),
+            )
             .await?;
         let response = asked.send().await?;
         let status = response.status().as_u16();
@@ -900,7 +918,7 @@ impl Client {
         &self,
         asked: &node_seal::channel::Asked,
     ) -> Result<(StatusCode, bytes::Bytes)> {
-        let sent = self.http.post(self.url(route::SETUP_ASK));
+        let sent = self.http()?.post(self.url(route::SETUP_ASK));
         let response = sent.body(asked.closed().to_vec()).send().await?;
         Ok((response.status(), response.bytes().await?))
     }
@@ -916,7 +934,7 @@ impl Client {
 
     async fn text(&self, route: &str) -> Result<String> {
         let asked = self
-            .read(self.http.get(self.url(route)), &Used::default())
+            .read(self.http()?.get(self.url(route)), &Used::default())
             .await?;
         let response = asked.send().await?;
         Ok(response.error_for_status()?.text().await?)
@@ -953,7 +971,8 @@ impl Client {
     /// Every head the node applies, from its newest; a slow reader takes the newest alone.
     pub async fn heads(&self) -> Result<impl Stream<Item = Result<Head>> + Unpin + use<>> {
         let anchor = self.anchor.clone();
-        let heads = match self.follows.on(self, wire::follows::Follows::heads).await? {
+        let follows = self.keeping.kept()?.follows;
+        let heads = match follows.on(self, wire::follows::Follows::heads).await? {
             Some(heads) => follows::heads(heads).left_stream(),
             None => {
                 let heads = self.socket::<Head>(route::HEADS.to_owned()).await?;
@@ -976,7 +995,8 @@ impl Client {
             .answering(move |used| async move {
                 let pass = self.passed(&used).await?;
                 let asked = |on: &wire::follows::Follows| on.follow(pass.clone(), asking.clone());
-                let Some(following) = self.follows.on(self, asked).await? else {
+                let follows = self.keeping.kept()?.follows;
+                let Some(following) = follows.on(self, asked).await? else {
                     return Ok(None);
                 };
                 following.opened().await.map_err(follows::ended)?;
@@ -1067,7 +1087,7 @@ impl Client {
 
     async fn fetch<T: BorshDeserialize>(&self, route: &str) -> Result<T> {
         self.answering(move |used| async move {
-            let asked = self.read(self.http.get(self.url(route)), &used).await?;
+            let asked = self.read(self.http()?.get(self.url(route)), &used).await?;
             let response = asked.send().await?;
             answered(response).await
         })
@@ -1091,7 +1111,7 @@ impl Client {
                     let pass = self.passed(&used).await?;
                     return session.asked(self, carried, pass, body.to_vec()).await;
                 }
-                let asked = self.read(self.http.post(self.url(route)), &used).await?;
+                let asked = self.read(self.http()?.post(self.url(route)), &used).await?;
                 let response = asked.body(body).send().await?;
                 answered(response).await
             }
@@ -1485,7 +1505,9 @@ pub use handed::Handed;
 pub use read::Leaf;
 
 mod follows;
+mod kept;
 mod session;
+use kept::{Keeping, Kept};
 use session::Session;
 
 enum Landing {

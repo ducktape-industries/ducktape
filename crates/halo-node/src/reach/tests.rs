@@ -139,7 +139,8 @@ fn answering(halo: &Halo) {
 }
 
 async fn said(client: &Client) -> String {
-    let asked = client.http().get(format!("{}/v1/status", client.base()));
+    let http = client.http().unwrap();
+    let asked = http.get(format!("{}/v1/status", client.base()));
     asked.send().await.unwrap().text().await.unwrap()
 }
 

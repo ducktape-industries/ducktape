@@ -134,7 +134,7 @@ impl Client {
         self.answering(move |used| {
             let body = body.clone();
             async move {
-                let asked = self.read(self.http.post(self.url(route)), &used).await?;
+                let asked = self.read(self.http()?.post(self.url(route)), &used).await?;
                 let asked = asked.header(OUTCOMES_HEADER, "1").body(body);
                 let response = asked.send().await?;
                 let status = response.status();

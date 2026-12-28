@@ -181,7 +181,9 @@ pub async fn serve<E: commonware_runtime::Metrics>(
 ) -> Result<()> {
     let key = workspace.identity()?;
     let [member, attached] = mesh::tunnels(workspace.dir())?;
-    let client = member.client()?.asking_as(key.clone());
+    let (moving, way_moves) = tokio::sync::watch::channel(0);
+    let client = member.client_of_ways(way_moves.clone())?;
+    let client = client.asking_as(key.clone());
     let Service {
         joined: halo_node,
         accepts,
@@ -206,7 +208,6 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             "the light node reads rows through its node, proving them only when it verifies"
         );
     }
-    let (moving, way_moves) = tokio::sync::watch::channel(0);
     if let Some(light) = light.clone() {
         let way_moves = way_moves.clone();
         tokio::spawn(async move {
@@ -228,7 +229,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     };
     let lacks = listing.lacks.clone();
     let claiming = registration.subscribe();
-    let routes = attached::routes(attached.client()?, &key)
+    let routes = attached::routes(attached.client_of_ways(way_moves.clone())?, &key)
         .merge(listed_routes(listing))
         .merge(door_routes(doors.clone()));
     let tunnels = [member, attached];

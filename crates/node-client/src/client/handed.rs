@@ -61,7 +61,7 @@ impl Client {
                 None => handed.body.clone(),
             };
             let request = self
-                .http
+                .http()?
                 .request(handed.method.clone(), self.url(&handed.at))
                 .headers(handed.headers.clone())
                 .body(body);

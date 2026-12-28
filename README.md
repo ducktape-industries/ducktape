@@ -2541,6 +2541,11 @@ has no member to go through (§ Halos). One that the member refuses or fails, or
 that finds no linked member telling its heads, has the halo ask its members
 again, once; if it is refused again the tunnel closes it, so the call asking
 through it fails instead of waiting.
+Each time the member it goes through changes, the calls made from then on go on
+connections made since (`Client::over_ways`), and a node's own asks do each time a link
+of its begins or ends. A connection kept from before may go over a link that has ended
+and not have heard so: a call sent on it is cut, and whoever made it would wait for a
+change that had already come.
 
 ## Configure a node
 

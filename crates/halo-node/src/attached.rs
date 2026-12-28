@@ -216,7 +216,11 @@ impl Attached {
         let (parts, body) = request.into_parts();
         let url = format!("{}{}", self.source.base(), asked_at(&parts.uri));
         let body = reqwest::Body::wrap_stream(body.into_data_stream());
-        let mut asked = self.source.http().request(parts.method, url).body(body);
+        let http = match self.source.http() {
+            Ok(http) => http,
+            Err(error) => return unanswered(error),
+        };
+        let mut asked = http.request(parts.method, url).body(body);
         for (name, value) in parts.headers.iter().filter(|(name, _)| forwarded(name)) {
             asked = asked.header(name, value);
         }

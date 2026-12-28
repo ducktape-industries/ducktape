@@ -176,7 +176,7 @@ impl Members {
     }
 
     pub fn client(&self) -> node_client::Result<Client> {
-        Client::over_unix(self.socket.clone())
+        Client::over_ways(self.socket.clone(), self.moves())
     }
 
     pub fn ask(&self, way: &Way) -> std::io::Result<Ask> {

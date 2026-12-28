@@ -410,6 +410,7 @@ async fn a_kept_alive_client_has_the_os_probe_both_its_http_and_its_websocket_so
     .unwrap();
     let answered = client
         .http()
+        .unwrap()
         .get(format!("http://{peer}/"))
         .send()
         .await
