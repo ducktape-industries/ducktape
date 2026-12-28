@@ -8,7 +8,12 @@ use node_home::{Settings, Workspace};
 
 use crate::{install, said};
 
-pub fn join(workspace: &Workspace, flags: &Settings, invite: &str) -> Result<(), String> {
+pub fn join(
+    workspace: &Workspace,
+    flags: &Settings,
+    invite: &str,
+    through: Vec<String>,
+) -> Result<(), String> {
     if let Some(network) = is_in(workspace)? {
         println!("This computer is in {network} already, so its halo starts afresh.");
         match kept_running(workspace, flags)? {
@@ -16,7 +21,7 @@ pub fn join(workspace: &Workspace, flags: &Settings, invite: &str) -> Result<(),
             settled => return told(&network, Lent::Before, settled),
         }
     }
-    joined(workspace, invite)?;
+    joined(workspace, invite, through)?;
     let network = is_in(workspace)?.ok_or("the join kept no network")?;
     println!("Joined {network}.");
     told(&network, Lent::Itself, kept_running(workspace, flags)?)
@@ -27,7 +32,7 @@ fn is_in(workspace: &Workspace) -> Result<Option<String>, String> {
     Ok(joined.map(|joined| joined.chain_id))
 }
 
-fn joined(workspace: &Workspace, invite: &str) -> Result<(), String> {
+fn joined(workspace: &Workspace, invite: &str, through: Vec<String>) -> Result<(), String> {
     if let Ok(Source::Address(_)) = Source::read(invite) {
         return Err(
             "that is no invite: copy the whole text you were given, with the quotes around it"
@@ -41,8 +46,12 @@ fn joined(workspace: &Workspace, invite: &str) -> Result<(), String> {
         ));
     }
     let was_here = workspace.dir().exists();
-    let joined = process::joined(workspace, invite.to_owned(), None);
-    let Err(why) = joined else {
+    let bootstrap = Bootstrap {
+        join: Some(invite.to_owned()),
+        through,
+        ..Bootstrap::default()
+    };
+    let Err(why) = process::joined(workspace, &bootstrap) else {
         return Ok(());
     };
     if !was_here {
@@ -93,7 +102,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(home.path().join("ducktape"));
         for text in ["", "home", "http://127.0.0.1:1"] {
-            let refused = join(&workspace, &Settings::default(), text).unwrap_err();
+            let refused = join(&workspace, &Settings::default(), text, Vec::new()).unwrap_err();
             assert!(refused.contains("that is no invite"), "{text}: {refused}");
         }
         assert!(!workspace.dir().exists());

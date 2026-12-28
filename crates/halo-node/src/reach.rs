@@ -1,5 +1,6 @@
-//! A node reached by its key, with no address: its network's coordinators introduce this computer's
-//! key to it over halo, and a client's every connection crosses that link.
+//! A node reached by its key: its network's coordinators introduce this computer's key to it over
+//! halo, or a line names the web address it registered, and a client's every connection crosses that
+//! link.
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
@@ -34,8 +35,12 @@ pub type Vouch = Arc<
 pub enum Source {
     /// Its HTTP address.
     Address(String),
-    /// The access text an app or `ducktape access` shows.
-    Access(Box<Pass>),
+    /// The access text an app or `ducktape access` shows, and the web address its node registered
+    /// where the line it stood on names one.
+    Access {
+        pass: Box<Pass>,
+        https: Option<String>,
+    },
 }
 
 /// The node a joined workspace syncs from again.
@@ -47,9 +52,11 @@ pub enum Kept {
     Member(PublicKey),
 }
 
-/// A member of a network, and the coordinators that introduce this computer to it.
+/// A member of a network, its web address where one is known, and the coordinators that introduce
+/// this computer to it.
 pub(crate) struct Meeting {
     pub(crate) node: PublicKey,
+    pub(crate) https: Option<String>,
     pub(crate) coordinators: Vec<Seat>,
     pub(crate) proof: Option<Vec<u8>>,
 }
@@ -66,24 +73,81 @@ struct Passage {
     own: Option<Arc<Halo>>,
 }
 
+/// The nodes a line leads through, each of one network, tried in turn.
+#[derive(Default)]
+pub(crate) struct Tried {
+    nodes: usize,
+    whys: Vec<String>,
+}
+
+impl Tried {
+    /// What the line ends with at the node just tried, or nothing where the next may still be there.
+    pub(crate) fn ended<T>(&mut self, tried: Result<T>) -> Option<Result<T>> {
+        match tried {
+            Err(Error::Unreached(why)) => {
+                self.nodes += 1;
+                if !self.whys.contains(&why) {
+                    self.whys.push(why);
+                }
+                None
+            }
+            ended => Some(ended),
+        }
+    }
+
+    /// Why none of them was reached, each in its own words.
+    pub(crate) fn none_reached(self) -> Error {
+        let whys = self.whys.join("; ");
+        Error::Unreached(match self.nodes {
+            0 => "the invite names no node".to_owned(),
+            1 => format!("the node was not reached: {whys}"),
+            nodes => format!("none of the {nodes} nodes the invite names was reached: {whys}"),
+        })
+    }
+}
+
 impl Source {
     pub fn read(text: &str) -> std::result::Result<Source, Unread> {
         match Pass::read(text) {
-            Ok(pass) => Ok(Source::Access(Box::new(pass))),
+            Ok(pass) => Ok(Source::introduced(pass)),
             Err(Unread::Prefix) => Ok(Source::Address(text.trim().to_owned())),
             Err(unread) => Err(unread),
         }
     }
 
-    /// The nodes a text somebody handed over to add this computer by leads through, any of them
-    /// alike: more than one where no node signed it.
-    pub fn handed(text: &str) -> std::result::Result<Vec<Source>, Unread> {
-        let through = |pass| Source::Access(Box::new(pass));
-        match Pass::handed(text) {
-            Ok(passes) => Ok(passes.into_iter().map(through).collect()),
-            Err(Unread::Prefix) => Source::read(text).map(|address| vec![address]),
-            Err(unread) => Err(unread),
+    fn introduced(pass: Pass) -> Source {
+        Source::Access {
+            pass: Box::new(pass),
+            https: None,
         }
+    }
+
+    /// The nodes a line somebody handed over to add this computer by leads through, any of them
+    /// alike: the members it names beside its `text`, each as `<key in hex>@<web address>`, then the
+    /// others the text names. A name that does not read is passed over, for the rest may lead there.
+    pub fn handed(text: &str, named: &[String]) -> std::result::Result<Vec<Source>, Unread> {
+        let passes = match Pass::handed(text) {
+            Ok(passes) => passes,
+            Err(Unread::Prefix) => return Source::read(text).map(|address| vec![address]),
+            Err(unread) => return Err(unread),
+        };
+        let named: Vec<([u8; 32], String)> =
+            named.iter().filter_map(|name| at_the_web(name)).collect();
+        let is_named = |pass: &Pass| {
+            let node = pass.signed.access.node;
+            named.iter().any(|(named, _)| *named == node)
+        };
+        let others = passes.iter().filter(|pass| !is_named(pass)).cloned();
+        let others: Vec<Source> = others.map(Source::introduced).collect();
+        let mut sources = Vec::new();
+        if let Some(pass) = passes.first() {
+            sources.extend(named.iter().map(|(node, https)| Source::Access {
+                pass: Box::new(pass.at(*node)),
+                https: Some(https.clone()),
+            }));
+        }
+        sources.extend(others);
+        Ok(sources)
     }
 
     /// What a workspace keeps of it: never an invite's secret, nor the coordinators, which the
@@ -91,7 +155,7 @@ impl Source {
     pub fn kept(&self) -> Result<Kept> {
         match self {
             Source::Address(base) => Ok(Kept::Address(base.clone())),
-            Source::Access(pass) => node_of(pass).map(Kept::Member),
+            Source::Access { pass, .. } => node_of(pass).map(Kept::Member),
         }
     }
 
@@ -99,7 +163,7 @@ impl Source {
     pub fn listed(&self) -> Coordinators {
         match self {
             Source::Address(_) => Coordinators::default(),
-            Source::Access(pass) => listed_in(pass),
+            Source::Access { pass, .. } => listed_in(pass),
         }
     }
 }
@@ -130,6 +194,7 @@ impl Meeting {
     pub(crate) fn invited(pass: &Pass, device: &PublicKey) -> Result<Meeting> {
         Ok(Meeting {
             node: node_of(pass)?,
+            https: None,
             coordinators: seating::coordinator_seats(&listed_in(pass)),
             proof: pass.invited(device.as_ref()).map(|proof| proof.write()),
         })
@@ -155,6 +220,14 @@ impl Meeting {
             proof: Some(vouched.map_err(Error::Setup)?.write()),
             ..invited
         })
+    }
+
+    /// The same meeting with a node known to be at `https` too.
+    pub(crate) fn at(self, https: Option<&String>) -> Meeting {
+        Meeting {
+            https: https.cloned(),
+            ..self
+        }
     }
 
     /// Keeps the node as the member the halo in `dir` finds its network by at every start.
@@ -184,6 +257,22 @@ impl Drop for Passage {
     }
 }
 
+/// Reaches the first of `sources` that is there, each a node of one network, and says which.
+pub async fn reached_any<'a, E: commonware_runtime::Metrics>(
+    context: &E,
+    key: &PrivateKey,
+    sources: &'a [Source],
+    dir: &Path,
+) -> Result<(Reached, &'a Source)> {
+    let mut tried = Tried::default();
+    for source in sources {
+        if let Some(ended) = tried.ended(reached(context, key, source, dir).await) {
+            return Ok((ended?, source));
+        }
+    }
+    Err(tried.none_reached())
+}
+
 /// Reaches `source` as `key`, whose own halo is not running yet.
 pub async fn reached<E: commonware_runtime::Metrics>(
     context: &E,
@@ -193,8 +282,8 @@ pub async fn reached<E: commonware_runtime::Metrics>(
 ) -> Result<Reached> {
     match source {
         Source::Address(base) => Ok(Reached::at(Client::new(base.clone()))),
-        Source::Access(pass) => {
-            let meeting = Meeting::invited(pass, &key.public_key())?;
+        Source::Access { pass, https } => {
+            let meeting = Meeting::invited(pass, &key.public_key())?.at(https.as_ref());
             met(context, key, &meeting, dir).await
         }
     }
@@ -222,9 +311,17 @@ async fn introduced<E: commonware_runtime::Metrics>(
 ) -> Result<Reached> {
     let Meeting {
         node,
+        https,
         coordinators,
         proof,
     } = meeting;
+    let member = Seat {
+        key: node.clone(),
+        halo: None,
+        https: https.clone(),
+        validator: false,
+    };
+    let ways = [coordinators.as_slice(), std::slice::from_ref(&member)].concat();
     let config = halo::Config {
         egress_bytes_per_sec: None,
         udp,
@@ -241,20 +338,16 @@ async fn introduced<E: commonware_runtime::Metrics>(
         target: TARGET,
         event = "halo_introducing",
         %node,
+        https = https.as_deref().unwrap_or_default(),
         coordinators = named(coordinators),
         proven = proof.is_some(),
-        "the network's coordinators introduce this computer to the node; one that does not know it answers only on the word of an account there, or while the invite in its access text stands"
+        "this computer calls the node at its web address, where it knows one, and the network's coordinators introduce the two; a node that does not know a computer they introduce answers it only on the word of an account there, or while the invite in its access text stands"
     );
-    halo.peer([Seat {
-        key: node.clone(),
-        halo: None,
-        https: None,
-        validator: false,
-    }]);
+    halo.peer([member]);
     halo.prove(node, proof.clone());
     halo.coordinate(coordinators.iter().cloned());
     let shown = proof.as_deref().and_then(Proof::read);
-    let lanes = lanes_told(&halo, node, coordinators, shown.as_ref()).await?;
+    let lanes = lanes_told(&halo, node, &ways, shown.as_ref()).await?;
     halo.plane().lanes(lanes);
     let halo = Arc::new(halo);
     let mut reached = over(halo.clone(), node.clone(), dir)?;
@@ -265,11 +358,11 @@ async fn introduced<E: commonware_runtime::Metrics>(
 }
 
 /// The lane table `node`, `shown` that proof, tells once it is linked, without which a halo opens no
-/// stream.
+/// stream. `ways` are the seats it is sought by: its own and the coordinators'.
 async fn lanes_told(
     halo: &Halo,
     node: &PublicKey,
-    coordinators: &[Seat],
+    ways: &[Seat],
     shown: Option<&Proof>,
 ) -> Result<Vec<Lane>> {
     loop {
@@ -281,7 +374,7 @@ async fn lanes_told(
             }
         };
         if let Err(unmet) = sought {
-            return Err(unreached(coordinators, &unmet, shown));
+            return Err(unreached(node, ways, &unmet, shown));
         }
         if let Some(lanes) = told_over_its_link(halo, node).await {
             return Ok(lanes);
@@ -308,6 +401,14 @@ async fn told_over_its_link(halo: &Halo, member: &PublicKey) -> Option<Vec<Lane>
 fn node_of(pass: &Pass) -> Result<PublicKey> {
     PublicKey::decode(Copying(pass.signed.access.node.as_slice()))
         .map_err(|_| Error::Setup("the access text names no node key".to_owned()))
+}
+
+/// The key and the web address of a member written `<key in hex>@<web address>`.
+fn at_the_web(name: &str) -> Option<([u8; 32], String)> {
+    let (key, address) = name.split_once('@')?;
+    let key: [u8; 32] = hex::decode(key).ok()?.try_into().ok()?;
+    PublicKey::decode(Copying(key.as_slice())).ok()?;
+    Some((key, seating::relay_address(Some(address))?))
 }
 
 fn listed_in(pass: &Pass) -> Coordinators {
@@ -343,11 +444,18 @@ fn named(coordinators: &[Seat]) -> String {
     at.join(", ")
 }
 
-/// Unreached where another node of the network may still be, whatever this one did.
-fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)], shown: Option<&Proof>) -> Error {
+/// Why `node` was not reached: unreached where another node of the network may still be, whatever
+/// this one did.
+fn unreached(
+    node: &PublicKey,
+    ways: &[Seat],
+    unmet: &[(PublicKey, Unmet)],
+    shown: Option<&Proof>,
+) -> Error {
     if unmet.is_empty() {
-        let why = "the node has no address and no coordinator is listed to reach it through";
-        return Error::Setup(why.to_owned());
+        return Error::Unreached(format!(
+            "{node} has no address and no coordinator is listed to reach it through"
+        ));
     }
     let turned_away_by_its_invite = matches!(shown, Some(Proof::Invite { .. }))
         && unmet.iter().any(|(_, step)| *step == Unmet::Declined);
@@ -357,8 +465,8 @@ fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)], shown: Option<
     let steps: Vec<String> = unmet
         .iter()
         .map(|(key, step)| {
-            let listed = coordinators.iter().find(|listed| listed.key == *key);
-            let at = listed.and_then(|listed| listed.halo.clone());
+            let way = ways.iter().find(|way| way.key == *key);
+            let at = way.and_then(|way| way.halo.clone().or(way.https.clone()));
             let at = at.unwrap_or_else(|| key.to_string());
             let why = match step {
                 Unmet::Unreached => "did not answer this computer",
@@ -375,7 +483,7 @@ fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)], shown: Option<
             format!("{at} {why}")
         })
         .collect();
-    Error::Unreached(format!("the node was not reached: {}", steps.join("; ")))
+    Error::Unreached(steps.join("; "))
 }
 
 fn turned_away(shown: Option<&Proof>) -> &'static str {

@@ -1,7 +1,7 @@
 //! `ducktape join '<invite>' '<node invite>'`: this computer made a full node of the invite's network, its node kept
 //! running and the computer lent to the account the invite is for, told at the terminal in sentences. Said again there, it
 //! starts the node afresh, or the copy over where that was cut off.
-use halo_node::process::{self, Lent, Settled};
+use halo_node::process::{self, Bootstrap, Lent, Settled};
 use node_home::{Holder, Workspace, lifetime, service};
 use noded::{Joining, Settings, Source};
 
@@ -11,13 +11,18 @@ use crate::{JoinArgs, Sentence as _, at_most, joined_first};
 
 const ERRORS_ALONE: &str = "error";
 
-pub fn join(workspace: &Workspace, invite: &str, node_invite: &str) -> Result<(), String> {
+pub fn join(
+    workspace: &Workspace,
+    invite: &str,
+    node_invite: &str,
+    through: Vec<String>,
+) -> Result<(), String> {
     let lent = if workspace.joined() {
         let network = network(workspace)?;
         println!("This computer keeps a copy of {network} already, so its node starts afresh.");
         Lent::Before
     } else {
-        copied(workspace, invite, node_invite)?;
+        copied(workspace, invite, node_invite, through)?;
         Lent::WithACopy
     };
     workspace.forget_unlisted().sentence()?;
@@ -28,18 +33,24 @@ fn network(workspace: &Workspace) -> Result<String, String> {
     Ok(workspace.descriptor().sentence()?.network)
 }
 
-fn copied(workspace: &Workspace, invite: &str, node_invite: &str) -> Result<(), String> {
+fn copied(
+    workspace: &Workspace,
+    invite: &str,
+    node_invite: &str,
+    through: Vec<String>,
+) -> Result<(), String> {
     if let Source::Address(_) = Source::read(invite).sentence()? {
         return Err(
             "that is no invite: copy the whole line you were given, with the quotes around each text"
                 .to_owned(),
         );
     }
+    let sources = Source::handed(invite, &through).sentence()?;
     crate::decode_invite(node_invite)?;
     gives_way(workspace)?;
     let was_here = workspace.dir().exists();
     let hold = workspace.hold(Holder::Join).sentence()?;
-    if let Err(why) = lent(workspace, invite) {
+    if let Err(why) = lent(workspace, invite, through) {
         if !was_here {
             std::fs::remove_dir_all(workspace.dir()).sentence()?;
         }
@@ -54,7 +65,7 @@ fn copied(workspace: &Workspace, invite: &str, node_invite: &str) -> Result<(), 
         ..Settings::default()
     };
     let told = |stage| println!("{}", copying(&stage));
-    let stopped = joined_first(workspace, invite.to_owned(), join, &flags, told)?;
+    let stopped = joined_first(workspace, sources, join, &flags, told)?;
     drop(hold);
     match stopped {
         true => {
@@ -91,12 +102,17 @@ fn gives_way(workspace: &Workspace) -> Result<(), String> {
     }
 }
 
-fn lent(workspace: &Workspace, invite: &str) -> Result<(), String> {
+fn lent(workspace: &Workspace, invite: &str, through: Vec<String>) -> Result<(), String> {
     let halo = workspace.halo();
     if halo.dir().exists() {
         std::fs::remove_dir_all(halo.dir()).sentence()?;
     }
-    process::joined(&halo, invite.to_owned(), None)
+    let bootstrap = Bootstrap {
+        join: Some(invite.to_owned()),
+        through,
+        ..Bootstrap::default()
+    };
+    process::joined(&halo, &bootstrap)
 }
 
 fn kept_running(workspace: &Workspace) -> Result<Settled, String> {
@@ -138,7 +154,7 @@ mod tests {
             ("http://127.0.0.1:1", "00", "that is no invite"),
             ("home", "00", "that is no invite"),
         ] {
-            let refused = join(&workspace, invite, node_invite).unwrap_err();
+            let refused = join(&workspace, invite, node_invite, Vec::new()).unwrap_err();
             assert!(refused.contains(why), "{invite}: {refused}");
         }
         assert!(!workspace.dir().exists());

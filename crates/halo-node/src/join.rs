@@ -14,7 +14,7 @@ use node_home::{HaloNode, Hold, Invited, LightSettings, Place, Workspace};
 use node_seal::reach::Pass;
 use serde_json::{Value, json};
 
-use crate::reach::{self, Meeting, Source, Vouch};
+use crate::reach::{self, Meeting, Source, Tried, Vouch};
 use crate::{Error, Result, Service};
 
 /// Joins through the first of `sources` that is reached, each a node of one network.
@@ -27,26 +27,14 @@ pub async fn joined_through_any<E: commonware_runtime::Metrics>(
     hold: &Hold,
     vouch: Option<&Vouch>,
 ) -> Result<HaloNode> {
-    first_reached(sources, async |source| {
-        joined(context, workspace, key, source, owner, hold, vouch).await
-    })
-    .await
-}
-
-async fn first_reached<S, T>(sources: &[S], join: impl AsyncFn(&S) -> Result<T>) -> Result<T> {
-    let mut last = "the invite names no node".to_owned();
+    let mut tried = Tried::default();
     for source in sources {
-        match join(source).await {
-            Err(Error::Unreached(why)) => last = why,
-            ended => return ended,
+        let joined = joined(context, workspace, key, source, owner, hold, vouch).await;
+        if let Some(ended) = tried.ended(joined) {
+            return ended;
         }
     }
-    Err(Error::Unreached(match sources.len() {
-        0 | 1 => last,
-        all => {
-            format!("none of the {all} nodes the invite names was reached; the last one: {last}")
-        }
-    }))
+    Err(tried.none_reached())
 }
 
 pub async fn joined<E: commonware_runtime::Metrics>(
@@ -71,8 +59,9 @@ pub async fn joined<E: commonware_runtime::Metrics>(
             let by = Owner::named(owner);
             join(workspace, key, &client, by, hold, without_an_address).await
         }
-        Source::Access(pass) => {
+        Source::Access { pass, https } => {
             let meeting = Meeting::vouched(pass, &key.public_key(), vouch).await?;
+            let meeting = meeting.at(https.as_ref());
             let reached = reach::met(context, key, &meeting, workspace.dir()).await?;
             let client = &reached.client;
             let owner = match owner {

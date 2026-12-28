@@ -27,7 +27,7 @@ pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
 pub use members::{Ask, Members};
 pub use node_client::wire::HaloStands;
-pub use reach::{Kept, Reached, Source, Vouch, lanes_told_by, reached};
+pub use reach::{Kept, Reached, Source, Vouch, lanes_told_by, reached_any};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub const HALO_STANDS: &str = node_client::wire::route::HALO_STANDS;

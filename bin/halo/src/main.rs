@@ -99,6 +99,15 @@ enum Verb {
     )]
     Join {
         #[arg(
+            long,
+            value_name = "NODE@ADDRESS",
+            value_delimiter = ',',
+            help = "members of the network to join it through, comma-delimited: each its node's key \
+                    in hex, @ and the wss:// address it registered. The line made for a computer \
+                    names them, and the network's coordinators lead to the others"
+        )]
+        through: Vec<String>,
+        #[arg(
             value_name = "INVITE",
             help = "the text of the invite made for this computer, in quotes"
         )]
@@ -185,12 +194,16 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         chain_id: cli.chain_id,
         owner: cli.owner,
         join: cli.join,
+        through: Vec::new(),
     };
-    if let (Some(_), Some(node)) = (&cli.verb, &bootstrap.join) {
-        halo_node::process::joined(&workspace, node.clone(), bootstrap.owner)?;
+    let joins_first = cli.verb.is_some() && bootstrap.join.is_some();
+    if joins_first {
+        halo_node::process::joined(&workspace, &bootstrap)?;
     }
     match cli.verb {
-        Some(Verb::Join { invite }) => Ok(join::join(&workspace, &flags, &invite)?),
+        Some(Verb::Join { through, invite }) => {
+            Ok(join::join(&workspace, &flags, &invite, through)?)
+        }
         Some(Verb::Service(verb)) => Ok(serviced(
             &workspace,
             &flags,

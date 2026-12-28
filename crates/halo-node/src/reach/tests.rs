@@ -190,7 +190,7 @@ async fn reached_from_another_home(
     seen.wait_for(|at| !at.is_empty()).await.unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    let Ok(Source::Access(shown)) = Source::read(&pass.write()) else {
+    let Ok(Source::Access { pass: shown, .. }) = Source::read(&pass.write()) else {
         panic!("an access text reads as one");
     };
     let meeting = Meeting::vouched(&shown, &joining.public_key(), vouch).await?;
@@ -322,6 +322,7 @@ fn a_join_whose_own_socket_is_gone_says_so() {
         socket.taken_back();
         let meeting = Meeting {
             node: node.public_key(),
+            https: None,
             coordinators: vec![seat(
                 meeting.public_key(),
                 Some(format!("{MEETING}:{HALO}")),
@@ -443,7 +444,7 @@ fn an_access_text_naming_no_coordinator_says_so() {
         let pass = Pass::inviting(access(&PrivateKey::from_seed(2), Vec::new()));
         let dir = tempfile::tempdir().unwrap();
         let joining = PrivateKey::from_seed(3);
-        let source = Source::Access(Box::new(pass));
+        let source = Source::introduced(pass);
         let Err(why) = reached(&context, &joining, &source, dir.path()).await else {
             panic!("reached a node through no coordinator");
         };
@@ -454,11 +455,153 @@ fn an_access_text_naming_no_coordinator_says_so() {
     });
 }
 
+/// The word a line has for the member `node` at `address`.
+fn on_a_line(node: &PrivateKey, address: &str) -> String {
+    format!("{}@{address}", hex::encode(node.public_key().as_ref()))
+}
+
+/// The text of an invite that leads to the node of seed 9 and names no coordinator.
+fn leading_nowhere() -> String {
+    Pass::inviting(access(&PrivateKey::from_seed(9), Vec::new())).write()
+}
+
+#[test]
+fn a_line_leads_to_the_members_it_names_and_then_to_the_others_of_its_text() {
+    let [other, shown] = [2, 9].map(PrivateKey::from_seed);
+    let ways = |named: &[String]| -> Vec<(PublicKey, Option<String>)> {
+        let sources = Source::handed(&leading_nowhere(), named).unwrap();
+        let ways = sources.into_iter().map(|source| match source {
+            Source::Access { pass, https } => (node_of(&pass).unwrap(), https),
+            Source::Address(at) => panic!("an invite leads to no address alone: {at}"),
+        });
+        ways.collect()
+    };
+    let web = || Some("wss://member.example:443".to_owned());
+    let met = (shown.public_key(), None);
+    assert_eq!(ways(&[]), [met.clone()]);
+    assert_eq!(
+        ways(&[on_a_line(&other, "wss://member.example")]),
+        [(other.public_key(), web()), met.clone()]
+    );
+    assert_eq!(
+        ways(&[on_a_line(&shown, "wss://member.example")]),
+        [(shown.public_key(), web())]
+    );
+    let no_key = (0..=u8::MAX)
+        .map(|byte| [byte; 32])
+        .find(|bytes| PublicKey::decode(Copying(bytes.as_slice())).is_err())
+        .unwrap();
+    let no_key = format!("{}@", hex::encode(no_key));
+    let unread = ["", "00@", &no_key].map(|key| format!("{key}wss://member.example"));
+    assert_eq!(ways(&unread), [met.clone()]);
+    assert_eq!(
+        ways(&[on_a_line(&other, "tcp://member.example:9100")]),
+        [met]
+    );
+}
+
+#[test]
+fn a_node_is_reached_at_the_web_address_its_line_names_with_no_coordinator_between() {
+    run(|context| async move {
+        let [node, joining] = [2, 3].map(PrivateKey::from_seed);
+        let admission = Vouching {
+            node: node.public_key(),
+            invite: None,
+            account: None,
+        };
+        let admission = Some(Arc::new(admission) as Arc<dyn halo::Admission>);
+        let member = started(&context.child("node"), &node, udp(), admission);
+        answering(&member);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+        let listener = listener.await.unwrap();
+        let at = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(member.relaying().serve(listener));
+
+        let sources = Source::handed(&leading_nowhere(), &[on_a_line(&node, &at)]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let reached = reached_any(&context, &joining, &sources, dir.path());
+        let (reached, source) = reached.await.unwrap();
+        assert_eq!(source.kept().unwrap(), Kept::Member(node.public_key()));
+        assert_eq!(said(&reached.client).await, "there");
+    });
+}
+
+#[test]
+fn a_web_address_that_does_not_answer_is_named_as_what_failed() {
+    run(|context| async move {
+        let [node, joining] = [9, 3].map(PrivateKey::from_seed);
+        let gone = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let at = format!("ws://{}", gone.local_addr().unwrap());
+        drop(gone);
+        let sources = Source::handed(&leading_nowhere(), &[on_a_line(&node, &at)]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let reached = reached_any(&context, &joining, &sources, dir.path());
+        let Err(Error::Unreached(why)) = reached.await else {
+            panic!("reached a node nothing answers for");
+        };
+        assert!(why.contains(&at), "{why}");
+        assert!(why.contains("did not answer this computer"), "{why}");
+    });
+}
+
+#[test]
+fn a_named_member_that_does_not_answer_is_told_beside_a_node_nothing_leads_to() {
+    run(|context| async move {
+        let [node, other, joining] = [2, 9, 3].map(PrivateKey::from_seed);
+        let gone = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let at = format!("ws://{}", gone.local_addr().unwrap());
+        drop(gone);
+        let sources = Source::handed(&leading_nowhere(), &[on_a_line(&node, &at)]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let reached = reached_any(&context, &joining, &sources, dir.path());
+        let Err(why) = reached.await else {
+            panic!("reached a node nothing answers for");
+        };
+        let nowhere = "has no address and no coordinator is listed to reach it through";
+        assert_eq!(
+            why.to_string(),
+            format!(
+                "none of the 2 nodes the invite names was reached: \
+                 {at} did not answer this computer; {} {nowhere}",
+                other.public_key()
+            )
+        );
+    });
+}
+
+#[test]
+fn a_line_ends_at_the_first_of_its_nodes_that_is_there_and_else_says_why_of_each() {
+    let off = |node: u8| Err::<u8, _>(Error::Unreached(format!("node {node} is off")));
+    let mut tried = Tried::default();
+    assert!(tried.ended(off(1)).is_none());
+    assert_eq!(tried.ended(Ok(2)).unwrap().unwrap(), 2);
+    let why = |nodes: &[u8]| {
+        let mut tried = Tried::default();
+        for node in nodes {
+            assert!(tried.ended(off(*node)).is_none());
+        }
+        tried.none_reached().to_string()
+    };
+    assert_eq!(why(&[]), "the invite names no node");
+    assert_eq!(why(&[1]), "the node was not reached: node 1 is off");
+    assert_eq!(
+        why(&[1, 2, 2]),
+        "none of the 3 nodes the invite names was reached: node 1 is off; node 2 is off"
+    );
+}
+
+#[test]
+fn an_invite_one_node_turns_away_is_tried_at_no_other() {
+    let turned_away: Result<()> = Err(Error::Setup(SPENT.to_owned()));
+    let ended = Tried::default().ended(turned_away).unwrap();
+    assert_eq!(ended.unwrap_err().to_string(), SPENT);
+}
+
 #[test]
 fn an_unreached_node_is_told_by_what_each_coordinator_did() {
     let key = PrivateKey::from_seed(9).public_key();
     let coordinators = [seat(key.clone(), Some("meet.example:9100".to_owned()))];
-    let told = |step| unreached(&coordinators, &[(key.clone(), step)], None).to_string();
+    let told = |step| unreached(&key, &coordinators, &[(key.clone(), step)], None).to_string();
     let steps = [
         (Unmet::Unreached, "did not answer this computer"),
         (Unmet::Unlinked, "holds no link to the node"),
@@ -474,7 +617,7 @@ fn an_unreached_node_is_told_by_what_each_coordinator_did() {
         assert!(said.contains("meet.example:9100"), "{said}");
         assert!(said.contains(words), "{said}");
     }
-    let listed_nowhere = unreached(&[], &[], None).to_string();
+    let listed_nowhere = unreached(&key, &[], &[], None).to_string();
     assert!(
         listed_nowhere.contains("no coordinator is listed"),
         "{listed_nowhere}"
@@ -486,7 +629,7 @@ fn a_computer_turned_away_with_an_invite_is_told_the_invite_is_spent_and_nothing
     let node = PrivateKey::from_seed(9).public_key();
     let coordinators = [seat(node.clone(), Some("meet.example:9100".to_owned()))];
     let shown = Proof::invited(&PrivateKey::from_seed(5), node.as_ref(), &[7; 32]);
-    let told = |step| unreached(&coordinators, &[(node.clone(), step)], Some(&shown));
+    let told = |step| unreached(&node, &coordinators, &[(node.clone(), step)], Some(&shown));
     let Error::Setup(spent) = told(Unmet::Declined) else {
         panic!("another node would turn it away as well");
     };

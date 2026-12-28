@@ -125,7 +125,7 @@ fn a_join_names_the_network_and_how_long_its_seat_may_take_before_it_waits_for_i
         let source = Source::read(&serving(a_closed_door).await).unwrap();
         let context = Steady::new(context);
         let hear = |stage| told.lock().unwrap().push(stage);
-        let joining = noded::join(context, &workspace, source, None, None, None, hear);
+        let joining = noded::join(context, &workspace, vec![source], None, None, None, hear);
         joining.await.expect_err("the network refuses it");
     });
     let seating = Joining::Seating {

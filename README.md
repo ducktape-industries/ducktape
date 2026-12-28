@@ -1103,7 +1103,13 @@ why. `<invite>` is the access text (`duck://#…`) of an invite made for a compu
 network through and the invite's secret. An invite is an op of the network's identity program
 (`InviteNode`), so any account makes one with neither an app nor this binary: sent with no key of its
 own, the op answers the whole line, whose text no node signed and which names each validator. The join
-tries those in turn until one is reached, and ends at the first that turns it away. Such a text does
+tries those in turn until one is reached, ends at the first that turns it away, and where none is
+reached says why of each. A text names a node
+by its key, so only a coordinator leads there. `--through <node key>@<wss:// address>`, comma-delimited
+for more, names members the join calls at the web address each registered, before those of the text and
+whether or not a coordinator answers: the key is what tells the node, whoever holds the address, and
+the invite takes the computer in at any of them. The command the op answers may carry it, so that every
+line made with that command does. A name in it that does not read is passed over. A text no node signed does
 nothing else: an app that reads one to reach a network by refuses it. `ducktape invite-computer`, like an
 app, makes the secret on this side instead, puts it in the text a node signs and prints the line, which
 begins with the command that op answers (`--owner <account>` for somebody else's computer). The join asks the
@@ -1569,8 +1575,8 @@ ducktape run --join 'duck://#<LETTERS>' --invite <hex>   # both behind routers
 
 `ducktape join '<invite>' '<node invite>'` does all of it on a computer an account adds, and keeps the
 node running: `<invite>` is an invite for a computer in a text a node signed, as `halo join '<invite>'` takes it, and
-`<node invite>` a validator's, as `--invite` does. It joins the node's own halo by the first, so the
-computer is lent from the node and is one of its owner's, copies the network, gives the node its
+`<node invite>` a validator's, as `--invite` does. `--through` names members as it does there, for the
+copy too. It joins the node's own halo by the first invite, so the computer is lent from the node and is one of its owner's, copies the network, gives the node its
 service, waits until the network lists the halo, and says in sentences what came of each; of its log,
 errors alone reach the terminal. The first
 invite is used up as the node first runs. A join cut off before the copy was whole starts over when it

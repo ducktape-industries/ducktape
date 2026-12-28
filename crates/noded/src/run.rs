@@ -430,17 +430,18 @@ pub enum Joining {
     },
 }
 
+/// Joins through the first of `sources` that is reached, each a node of one network.
 pub fn join<'a, E: Context>(
     context: E,
     workspace: &'a Workspace,
-    source: halo_node::Source,
+    sources: Vec<halo_node::Source>,
     address: Option<Endpoint>,
     halo: Option<String>,
     invite: Option<Invite>,
     told: impl Fn(Joining) + Send + 'a,
 ) -> Boxed<'a, Result<()>> {
     Box::pin(adopt(
-        context, workspace, source, address, halo, invite, told,
+        context, workspace, sources, address, halo, invite, told,
     ))
 }
 
@@ -453,7 +454,8 @@ pub fn enroll<'a, E: Context>(
 ) -> Boxed<'a, Result<()>> {
     Box::pin(async move {
         let identity = workspace.identity_or_create(&mut context)?;
-        let member = sourced(&context, workspace, &source).await?.client;
+        let (reached, _) = sourced(&context, workspace, std::slice::from_ref(&source)).await?;
+        let member = reached.client.clone();
         let pause = block_time(&member.status().await?);
         enrolled(&context, &identity, &member, pause, None, halo, invite).await?;
         let key = identity.public_key();
@@ -463,21 +465,17 @@ pub fn enroll<'a, E: Context>(
     })
 }
 
-pub(crate) async fn sourced<E: Context>(
+async fn sourced<'a, E: Context>(
     context: &E,
     workspace: &Workspace,
-    source: &halo_node::Source,
-) -> Result<Reached> {
+    sources: &'a [halo_node::Source],
+) -> Result<(Reached, &'a halo_node::Source)> {
     let identity = workspace.identity()?;
     let context = context.child("source");
-    let reached = halo_node::reached(&context, &identity, source, workspace.dir()).await;
-    asking(reached, identity)
-}
-
-fn asking(reached: halo_node::Result<Reached>, identity: PrivateKey) -> Result<Reached> {
-    let mut reached = reached.map_err(crate::node_halo::halo_failed)?;
+    let reached = halo_node::reached_any(&context, &identity, sources, workspace.dir()).await;
+    let (mut reached, source) = reached.map_err(crate::node_halo::halo_failed)?;
     reached.client = reached.client.asking_as(identity);
-    Ok(reached)
+    Ok((reached, source))
 }
 
 pub(crate) fn listed_before(workspace: &Workspace) -> abi::role::halo::Coordinators {
@@ -554,14 +552,14 @@ pub(crate) async fn founded<E: Context>(
 async fn adopt<E: Context>(
     mut context: E,
     workspace: &Workspace,
-    source: halo_node::Source,
+    sources: Vec<halo_node::Source>,
     address: Option<Endpoint>,
     halo: Option<String>,
     invite: Option<Invite>,
     told: impl Fn(Joining) + Send,
 ) -> Result<()> {
     let identity = workspace.identity_or_create(&mut context)?;
-    let reached = sourced(&context, workspace, &source).await?;
+    let (reached, source) = sourced(&context, workspace, &sources).await?;
     let member = reached.client.clone();
     let asked = member.status().await?;
     let pause = block_time(&asked);

@@ -123,7 +123,8 @@ pub fn seats<'a>(
         .collect()
 }
 
-fn relay_address(address: Option<&str>) -> Option<String> {
+/// The web address halo reaches a member at, where the one it registered is such an address.
+pub fn relay_address(address: Option<&str>) -> Option<String> {
     let endpoint: Endpoint = address?.parse().ok()?;
     let web = matches!(endpoint.scheme, Scheme::Ws | Scheme::Wss);
     web.then(|| endpoint.to_string())

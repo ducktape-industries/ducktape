@@ -1190,7 +1190,8 @@ impl Links {
     }
 
     /// Returns once `key` is linked, or once nothing is left to come of it: this node dials no such
-    /// key, or each coordinator that could introduce it has ended its step, named here. It names none
+    /// key, or the dial to the web address it is seated at has ended, named here by `key` itself, and
+    /// so has the step of each coordinator that could introduce it, named by its own. It names none
     /// once this node's own socket is gone, which is `endpoint_lost`'s to tell.
     pub async fn sought(self: &Arc<Self>, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
         loop {
@@ -1210,6 +1211,12 @@ impl Links {
             let told = peer.told.borrow().clone();
             let mut unmet = Vec::new();
             let mut asking = false;
+            if self.members.https(key).is_some() {
+                match peer.undialed(&told) {
+                    true => unmet.push((key.clone(), Unmet::Unreached)),
+                    false => asking = true,
+                }
+            }
             for coordinator in self.introducing(key) {
                 let carrier = self.peer(&coordinator);
                 woken.push(changes(carrier.changed.subscribe()));
@@ -4921,6 +4928,29 @@ mod tests {
                 Err(vec![(key.clone(), Unmet::Undialed { inside: false })]),
                 "an introduction to an address this node's socket cannot dial"
             );
+        });
+    }
+
+    #[test]
+    fn a_key_with_a_web_address_is_sought_until_the_dial_there_ends() {
+        runtime::Runner::default().start(|context| async move {
+            let asked = PrivateKey::from_seed(2).public_key();
+            let (relay, mut relays) = mpsc::unbounded_channel();
+            let asker = reaching(&context, 1, vec![], Arc::new(Relay(relay)));
+            let at_the_web = Seat {
+                https: Some("wss://far.example".to_owned()),
+                ..unaddressed(&asked)
+            };
+            let holder = asker.members.holder();
+            asker.peered(asker.members.peer(holder, [at_the_web]));
+            assert_eq!(relays.recv().await.as_deref(), Some("wss://far.example"));
+            let sought = asker.sought(&asked);
+            futures::pin_mut!(sought);
+            assert!(futures::poll!(sought.as_mut()).is_pending());
+            let peer = asker.peer(&asked);
+            let told = peer.told.borrow().clone();
+            peer.ended.send_replace(Some(told));
+            assert_eq!(sought.await, Err(vec![(asked.clone(), Unmet::Unreached)]));
         });
     }
 

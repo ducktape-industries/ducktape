@@ -252,12 +252,16 @@ impl Pass {
         if !pass.signed.by_no_node() {
             return pass.signed_by_its_node().map(|pass| vec![pass]);
         }
-        let through = |node| {
-            let mut pass = pass.clone();
-            pass.signed.access.node = node;
-            pass
-        };
-        Ok(pass.signed.members().into_iter().map(through).collect())
+        let members = pass.signed.members().into_iter();
+        Ok(members.map(|node| pass.at(node)).collect())
+    }
+
+    /// This pass at another member of its network, which takes a computer in by the same invite. The
+    /// node that signed it said nothing of that member.
+    pub fn at(&self, node: [u8; 32]) -> Pass {
+        let mut pass = self.clone();
+        pass.signed.access.node = node;
+        pass
     }
 
     fn written_in(text: &str) -> Result<Pass, Unread> {

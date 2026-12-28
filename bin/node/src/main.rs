@@ -334,6 +334,15 @@ enum Verb {
     )]
     Join {
         #[arg(
+            long,
+            value_name = "NODE@ADDRESS",
+            value_delimiter = ',',
+            help = "members of the network to join it through, comma-delimited: each its node's key \
+                    in hex, @ and the wss:// address it registered. The line made for a computer \
+                    names them, and the network's coordinators lead to the others"
+        )]
+        through: Vec<String>,
+        #[arg(
             value_name = "INVITE",
             help = "the text of the invite made for this computer, in quotes"
         )]
@@ -1484,9 +1493,10 @@ fn execute(cli: Cli) -> Result<(), String> {
         }
         #[cfg(unix)]
         Verb::Join {
+            through,
             invite,
             node_invite,
-        } => join::join(&workspace, &invite, &node_invite),
+        } => join::join(&workspace, &invite, &node_invite, through),
         #[cfg(unix)]
         Verb::Service(verb) => service::execute(&workspace, verb),
         #[cfg(unix)]
@@ -1634,7 +1644,8 @@ fn run(
         let ink = Ink::of_stdout();
         println!("\n  {}\n", ink.bold("ducktape · joining a network"));
         let told = |stage| print!("{}", joining_here(&ink, &stage, workspace.dir()));
-        let stopped = joined_first(workspace, source, join, &flags, told)?;
+        let sources = vec![Source::read(&source).sentence()?];
+        let stopped = joined_first(workspace, sources, join, &flags, told)?;
         if stopped {
             return Ok(());
         }
@@ -2688,13 +2699,12 @@ fn permits(text: &str) -> Result<NonZeroUsize, String> {
 
 fn joined_first(
     workspace: &Workspace,
-    source: String,
+    sources: Vec<Source>,
     join: JoinArgs,
     flags: &Settings,
     told: impl Fn(Joining) + Send,
 ) -> Result<bool, String> {
     let invite = join.invite.map(|hex| decode_invite(&hex)).transpose()?;
-    let source = Source::read(&source).sentence()?;
     noded::settle_sockets(workspace, flags).sentence()?;
     let settings = workspace.settings().sentence()?;
     let bound = flags.halo.or(settings.halo);
@@ -2706,7 +2716,7 @@ fn joined_first(
         let joining = noded::join(
             Steady::new(context),
             workspace,
-            source,
+            sources,
             join.address,
             halo,
             invite,
@@ -3711,7 +3721,7 @@ mod tests {
         let text = super::Pass::inviting(access.sign(&node)).write();
         let unlisted = super::joined_first(
             &workspace,
-            text,
+            vec![super::Source::read(&text).unwrap()],
             super::JoinArgs::default(),
             &Settings::default(),
             |_| {},

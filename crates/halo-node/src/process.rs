@@ -26,6 +26,8 @@ pub struct Bootstrap {
     pub chain_id: Option<String>,
     pub owner: Option<u64>,
     pub join: Option<String>,
+    /// The members `join`'s line names beside its text, as `Source::handed` reads them.
+    pub through: Vec<String>,
 }
 
 impl Bootstrap {
@@ -216,13 +218,9 @@ impl RunBy {
     }
 }
 
-pub fn joined(workspace: &Workspace, node: String, owner: Option<u64>) -> Result<(), String> {
-    let bootstrap = Bootstrap {
-        join: Some(node),
-        owner,
-        ..Bootstrap::default()
-    };
-    joining(workspace, &bootstrap, Held::Join, None, None)
+/// Joins by `bootstrap` alone, and ends once the workspace holds what it joined.
+pub fn joined(workspace: &Workspace, bootstrap: &Bootstrap) -> Result<(), String> {
+    joining(workspace, bootstrap, Held::Join, None, None)
         .map(drop)
         .map_err(|ended| ended.to_string())
 }
@@ -242,7 +240,7 @@ fn joining(
     if stays {
         return Ok(Joining::Joined);
     }
-    let sources = Source::handed(&node).map_err(said)?;
+    let sources = Source::handed(&node, &bootstrap.through).map_err(said)?;
     if let [Source::Address(at)] = sources.as_slice() {
         let is_http = at.starts_with("http://") || at.starts_with("https://");
         if !is_http {
@@ -654,7 +652,12 @@ mod tests {
     fn a_text_that_is_neither_an_invite_nor_an_address_is_refused_in_words() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = node_home::Workspace::at(dir.path());
-        let refused = super::joined(&workspace, "home".to_owned(), Some(21)).unwrap_err();
+        let bootstrap = super::Bootstrap {
+            join: Some("home".to_owned()),
+            owner: Some(21),
+            ..super::Bootstrap::default()
+        };
+        let refused = super::joined(&workspace, &bootstrap).unwrap_err();
         assert!(refused.contains("neither an invite nor"), "{refused}");
         assert!(!dir.path().join("identity.key").exists());
     }

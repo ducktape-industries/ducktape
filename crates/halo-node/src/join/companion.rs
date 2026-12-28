@@ -185,35 +185,6 @@ async fn an_invite_that_brings_in_no_computer_any_more_is_said_to_be_spent() {
     }
 }
 
-#[tokio::test]
-async fn a_network_is_joined_through_the_first_of_its_nodes_that_is_there() {
-    let away = |node: &u8| Err(Error::Unreached(format!("node {node} is off")));
-    let through = |there: u8| {
-        first_reached(&[1, 2, 3], async move |node| match *node == there {
-            true => Ok(there),
-            false => away(node),
-        })
-    };
-    assert_eq!(through(2).await.unwrap(), 2);
-    let nowhere = through(9).await.unwrap_err().to_string();
-    assert!(nowhere.contains("none of the 3 nodes"), "{nowhere}");
-    assert!(nowhere.contains("node 3 is off"), "{nowhere}");
-    let alone: Result<u8> = first_reached(&[1], async |node| away(node)).await;
-    assert_eq!(alone.unwrap_err().to_string(), "node 1 is off");
-}
-
-#[tokio::test]
-async fn an_invite_one_node_turns_away_is_tried_at_no_other() {
-    let asked = std::cell::Cell::new(0);
-    let spent: Result<u8> = first_reached(&[1, 2], async |_| {
-        asked.set(asked.get() + 1);
-        Err(setup(reach::SPENT.to_owned()))
-    })
-    .await;
-    assert_eq!(spent.unwrap_err().to_string(), reach::SPENT);
-    assert_eq!(asked.get(), 1);
-}
-
 fn word() -> Vouch {
     Arc::new(|node, halo| {
         let proof = Proof::Account {
