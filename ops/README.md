@@ -331,22 +331,26 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 - A kind is a program with the op, the query or the kernel's word it was called for, as the node counts them, and for a
   query also who asked it (`by`). The queries are those a client asked for one answer. Nothing is judged by a program's
   mean over its kinds: that moves with which of them came that day, though none became slower, and hides one that did.
-  What a kind was given still moves it, such as a query that carries another program's or an op that moves what is
-  left to move, so read what that kind does before calling its program slower.
+  What a kind was given still moves it, such as a query that carries another program's, a push of many files or an op
+  that moves what is left to move, so read what that kind does before calling its program slower.
 - A node counts in memory, so what it told is gone once it starts again, as it does to run the release that `mirror`
   puts out. `founds`, which `mirror` needs, therefore asks it at its end and keeps the answer (`told.json`): `cost`
   takes a quarter of an hour, and the node is often on the new release before it ends.
 - The list holds a day once, as `kinds` in the day's last release: what the day's releases each found is added up in
   `spent`, and `costs` is what one run and one query of each kind cost, the numbers a chart is drawn from. A program's
   runs and time are the sum of its kinds'. The newest day alone also keeps what the next is counted from: `told`, the
-  node's sums, and `least`, the cheapest each kind was. A day told as `used` holds sums by program, and nothing is held
-  to it. The record is made only as a release is, so what a day with none spent is in the next release's day. What a
-  node spent after a release asked it and before it starts again, for that release or for anything else, is in none, so
-  a day tells what a run cost and never how much the network did.
-- It fails the check, so whoever dispatched the release hears of it, where one run or one query of a kind costs
-  twice what it did at its cheapest. That cost is then what the next ones are held to, so a growth is said once and one
-  that came slowly is said too, however many releases it took. Where most kinds of run take twice their time at once, it
-  says that the node slowed and names none. A kind with fewer than 200 runs or queries in a day is not judged.
+  node's sums, and `least`, the cheapest each kind stayed at. A day told as `used` holds sums by program, and nothing is
+  held to it. The record is made only as a release is, so what a day with none spent is in the next release's day. What
+  a node spent after a release asked it and before it starts again, for that release or for anything else, is in none,
+  so a day tells what a run cost and never how much the network did.
+- It fails the check, so whoever dispatched the release hears of it, where one run or one query of a kind cost twice
+  its cheapest two days in a row, the day of this release and the last day before it. What one day costs is also what
+  was asked that day, so a day of heavy pushes, or of what an upgrade moves, is over before anything is said, and what
+  stays is said a day later. The cheapest is held the same way: it falls only to what a kind cost at most on two days in
+  a row, so one light day is no measure of the ones after it. What was said is then what the next days are held to, so a
+  growth is said once and one that came slowly is said too, however many days it took. Where most kinds of run take
+  twice their time at once, it says that the node slowed, names none and holds each to that much more from then on. A
+  kind with fewer than 200 runs or queries in a day is not judged by that day.
 - `mirror` does not need the check, so nothing it says holds a release back.
 
 ## The tests' disk

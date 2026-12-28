@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What a network in use spends on its programs, day after day: `told` prints what its node tells at `/v1/health` now,
 and `added` adds that, counted since the release before, to the newest release of the list `cost.py --releases` wrote,
-prints the day beside the last one, and ends 1 where one kind of run or query costs twice what it did at its cheapest.
+prints the day beside the last one, and ends 1 where one kind of run or query cost twice its cheapest two days in a row.
 ops/README.md § What a network's programs cost."""
 import argparse
 import json
@@ -63,25 +63,36 @@ def one_costs(spent):
     return {RUN: one(spent["runs"], 1e3), QUERY: one(spent["queries"], 1e6)}
 
 
-def grown(least, costs):
+def on_both(pick, one, other):
+    """What a kind costs one day is also what it was asked that day, so only two days in a row are believed."""
+    of_both = lambda was, now: {of: pick(was[of], cost) for of, cost in now.items() if of in was}
+    return {what: of_both(one[what], now) for what, now in other.items()}
+
+
+def cheapest(least, one, other):
+    cheaper = lambda was, now: was | {of: min(cost, was.get(of, cost)) for of, cost in now.items()}
+    return {what: cheaper(least[what], now) for what, now in on_both(max, one, other).items()}
+
+
+def grown(least, before, costs):
     kept, said = {}, []
-    for what, now in costs.items():
-        was = least.get(what, {})
+    for what, now in on_both(min, before, costs).items():
+        was = least[what]
         times = {of: cost / was[of] for of, cost in now.items() if was.get(of)}
         everywhere = statistics.median_low(times.values()) if what == RUN and times else 1
         if everywhere >= TWICE:
             slowed = f"every kind of run takes about {everywhere:.1f} times what it did at its cheapest"
             said.append(f"{slowed}: look at the node, not at one of them")
-            kept[what] = was | now
+            kept[what] = {of: cost * everywhere for of, cost in was.items()}
             continue
         over = {of: now[of] for of, more in times.items() if more >= TWICE * max(everywhere, 1)}
         said += [f"{of} costs {was[of]:.3g} → {cost:.3g} {what}" for of, cost in over.items()]
-        kept[what] = was | {of: min(cost, was.get(of, cost)) for of, cost in now.items()} | over
+        kept[what] = was | over
     return kept, said
 
 
 def added(releases, health):
-    """What the network spent on the day of `health`, the last day before it, and which kinds came to cost twice."""
+    """What the network spent on the day of `health`, the last day before it, and which kinds cost twice on both."""
     network, started = health["network"], health["build"]["started_ms"]
     day = datetime.fromtimestamp(health["tip"]["time_ms"] / 1000, timezone.utc).date().isoformat()
     kept = [release for release in releases[:-1] if release.get("kinds", {}).get("network") == network]
@@ -91,8 +102,12 @@ def added(releases, health):
     if last and last["day"] == day:
         spent = together(spent, last["spent"], 1)
         del kept[-1]["kinds"]
-    costs = one_costs(spent)
-    least, said = grown(last["least"] if last else {}, costs)
+    costs, said = one_costs(spent), []
+    least = last["least"] if last else {RUN: {}, QUERY: {}}
+    if last and last["day"] != day and len(earlier) > 1:
+        least = cheapest(least, *(whole["costs"] for whole in earlier[-2:]))
+    if earlier:
+        least, said = grown(least, earlier[-1]["costs"], costs)
     if last:
         del last["told"], last["least"]
     used = {"network": network, "day": day, "started_ms": started, "told": now, "spent": spent, "costs": costs}
