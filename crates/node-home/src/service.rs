@@ -434,6 +434,22 @@ fn launchd_address(plist: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(host.parse().ok()?, port.parse().ok()?))
 }
 
+/// Answers once launchd has closed `address`, where it listened for a service whose process has ended. launchd closes it a
+/// moment after that end and tells nobody (`bootout --wait` would, but macOS 15 refuses the flag); a connection waiting
+/// there ends as it does. Whoever else answers there hears at once that nothing is asked, and an address this computer
+/// has left since is not asked, for it leads to another one.
+#[cfg(any(target_os = "macos", test))]
+fn let_go(address: SocketAddr) {
+    use std::io::Read as _;
+    use std::net::{Shutdown, TcpStream, UdpSocket};
+    let is_here = UdpSocket::bind((address.ip(), 0)).is_ok();
+    let Some(Ok(mut waiting)) = is_here.then(|| TcpStream::connect(address)) else {
+        return;
+    };
+    let _ = waiting.shutdown(Shutdown::Write);
+    let _ = waiting.read(&mut [0]);
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn xml_escaped(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -635,8 +651,8 @@ mod manager {
     ) -> Result<(), Refused> {
         let path = plist(&unit.id)?;
         let defined = super::plist(unit);
-        let held = std::fs::read_to_string(&path).is_ok_and(|held| held == defined);
-        let standing_as_defined = held && loaded(&unit.id);
+        let before = std::fs::read_to_string(&path).ok();
+        let standing_as_defined = before.as_ref() == Some(&defined) && loaded(&unit.id);
         if standing_as_defined {
             return Ok(());
         }
@@ -645,7 +661,7 @@ mod manager {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&path, defined));
         written.map_err(|error| format!("{}: {error}", path.display()))?;
-        stop(&unit.id)?;
+        taken_off(&unit.id, before.as_deref().and_then(super::launchd_address))?;
         make_way()?;
         load(&unit.id)?;
         Ok(())
@@ -681,6 +697,10 @@ mod manager {
     }
 
     pub fn stop(id: &str) -> Result<(), String> {
+        taken_off(id, kept_http(id))
+    }
+
+    fn taken_off(id: &str, held: Option<SocketAddr>) -> Result<(), String> {
         let Ok(printed) = ran("launchctl", &["print", &service(id)]) else {
             return Ok(());
         };
@@ -688,6 +708,9 @@ mod manager {
         ran("launchctl", &["bootout", &service(id)])?;
         if let Standing::Running(pid) = standing {
             exited(pid)?;
+            if let Some(address) = held {
+                super::let_go(address);
+            }
         }
         Ok(())
     }
@@ -1178,6 +1201,37 @@ mod tests {
         assert_eq!(hears.recv().unwrap(), Ok(()));
         watching.join().unwrap();
         assert_eq!(exited(pid), Ok(()));
+    }
+
+    #[test]
+    fn a_service_is_off_once_launchd_has_closed_the_address_it_held_for_it() {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let launchd = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = launchd.local_addr().unwrap();
+        let (told, hears) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || {
+            let_go(address);
+            told.send(()).unwrap();
+        });
+        poll(&mut [PollFd::new(&launchd, PollFlags::IN)], None).unwrap();
+        assert!(hears.try_recv().is_err());
+        drop(launchd);
+        hears.recv().unwrap();
+        waiting.join().unwrap();
+        let_go(address);
+    }
+
+    #[test]
+    fn another_program_or_computer_at_the_address_of_a_service_taken_off_holds_nobody_up() {
+        let another = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = another.local_addr().unwrap();
+        let answers = std::thread::spawn(move || {
+            let (mut asked, _) = another.accept().unwrap();
+            std::io::copy(&mut asked, &mut std::io::sink()).unwrap()
+        });
+        let_go(address);
+        assert_eq!(answers.join().unwrap(), 0);
+        let_go("192.0.2.1:8545".parse().unwrap());
     }
 
     #[test]

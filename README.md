@@ -787,8 +787,11 @@ workspace that founded and joined no network waits under (`null` once it has).
 `ducktape service status` says whether the service manager runs the node,
 `ducktape service stop` stops it until the next login, install or start, and
 `ducktape service uninstall` stops it and removes the definition, keeping the
-workspace. Install's JSON also names `workspace`, the folder it installed, and `pid`
-and `started` as start does.
+workspace. Each answers once the service manager holds nothing of the node's any more, its `http`
+address included, so whoever asked may take that address, or install again, at once. launchd closes
+the address a moment after the node has ended and tells nobody, so on macOS the stop waits on a
+connection there, which ends as launchd closes it. Install's JSON also names `workspace`, the folder
+it installed, and `pid` and `started` as start does.
 
 What a computer does for a node on it, from its first start to its stop, is
 `node_home`'s, and each verb below only prints what that answered, so the command
