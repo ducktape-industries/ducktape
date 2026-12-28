@@ -151,6 +151,7 @@ fn parse_commands() {
             wait_for_done: false,
             deepen: None,
             shallows: Vec::new(),
+            without_blobs: false,
         })
     );
 
@@ -185,11 +186,23 @@ fn parse_commands() {
             "{refused}"
         );
     }
+    for (asked, without_blobs) in [
+        ("filter blob:none", true),
+        ("filter tree:0", true),
+        ("filter blob:limit=1024", false),
+        ("filter tree:2", false),
+    ] {
+        let filtered = parse_command(&request("fetch", &[asked]), Hash::Sha1);
+        let fetch = Fetch {
+            without_blobs,
+            ..Fetch::default()
+        };
+        assert_eq!(filtered, Ok(Some(Command::Fetch(fetch))), "{asked}");
+    }
     for (asked, option) in [
         ("deepen-since 1700000000", "deepen-since"),
         ("deepen-not refs/heads/main", "deepen-not"),
         ("deepen-relative", "deepen-relative"),
-        ("filter blob:none", "filter"),
         ("want-ref refs/heads/main", "want-ref"),
     ] {
         let refused = parse_command(&request("fetch", &[asked]), Hash::Sha1).unwrap_err();

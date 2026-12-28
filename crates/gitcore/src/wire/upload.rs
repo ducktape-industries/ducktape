@@ -45,6 +45,7 @@ pub struct Fetch {
     pub wait_for_done: bool,
     pub deepen: Option<u32>,
     pub shallows: Vec<Oid>,
+    pub without_blobs: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +164,10 @@ fn parse_fetch(args: &[&[u8]], hash: Hash) -> Result<Fetch> {
                     command.deepen = Some(depth_of(depth)?);
                     continue;
                 }
+                if let Some(filter) = other.strip_prefix(b"filter ") {
+                    command.without_blobs = leaves_out_every_blob(filter);
+                    continue;
+                }
                 return Err(refused_option(other));
             }
         }
@@ -175,10 +180,17 @@ fn refused_option(arg: &[u8]) -> Error {
         .take_while(|byte| *byte != b' ')
         .collect();
     match named.as_slice() {
-        b"deepen-since" | b"deepen-not" | b"deepen-relative" | b"filter" | b"want-ref"
-        | b"packfile-uris" => Error::FetchUnserved(String::from_utf8_lossy(&named).into_owned()),
+        b"deepen-since" | b"deepen-not" | b"deepen-relative" | b"want-ref" | b"packfile-uris" => {
+            Error::FetchUnserved(String::from_utf8_lossy(&named).into_owned())
+        }
         _ => Error::BadRequest,
     }
+}
+
+// `filter <spec>`: git takes more than its filter asks for, so a spec that keeps some blobs is
+// answered with all of them.
+fn leaves_out_every_blob(filter: &[u8]) -> bool {
+    matches!(filter, b"blob:none" | b"tree:0")
 }
 
 // `deepen <n>`: git takes no depth below 1.

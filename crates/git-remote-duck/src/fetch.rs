@@ -98,7 +98,7 @@ fn offered(hash: Hash) -> Vec<u8> {
         "version 2",
         &format!("agent={agent}"),
         "ls-refs=unborn",
-        "fetch=shallow wait-for-done",
+        "fetch=shallow wait-for-done filter",
         "server-option",
         &format!("object-format={}", hash.name()),
     ] {
@@ -244,7 +244,7 @@ mod tests {
             })
             .collect();
         let fetch = lines.iter().find_map(|line| line.strip_prefix("fetch="));
-        assert_eq!(fetch, Some("shallow wait-for-done"));
+        assert_eq!(fetch, Some("shallow wait-for-done filter"));
         let commands: Vec<&str> = ["ls-refs", "fetch"].to_vec();
         for command in commands {
             let mut request = Vec::new();

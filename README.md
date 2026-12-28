@@ -4715,6 +4715,11 @@ forge holds too, and what differs is sent. Only a reader that holds nothing of t
 commit's whole tree: 47 MB for the app's and 30 MB for programs' in December 2026, two to three seconds of a
 processor each.
 
+A fetch with `--filter=blob:none` is sent every commit and tree and only the files' contents git names by id,
+which it does as it checks files out. git marks a clone partial whether or not the filter was served, and from
+then on asks each object it misses by its id alone, naming nothing it holds: unserved, each of those brought a
+whole history. `tree:0` is answered like `blob:none`, and any other filter with everything.
+
 `POST /v1/blobs/ranges` takes a borsh list of `(BlobId, offset, length)` in
 blob-body bytes, not framed bytes. It applies the same readable/retained and
 fetching rules as whole-blob reads. The response is a little-endian u32 count,

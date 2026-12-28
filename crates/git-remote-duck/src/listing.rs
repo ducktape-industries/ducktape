@@ -52,7 +52,7 @@ where
         listing.into_listed(),
         ShallowInfo::default(),
         &BTreeSet::new(),
-        &command.haves,
+        command,
         &mut read,
     )
 }
@@ -97,7 +97,7 @@ where
         listing.into_listed(),
         boundary,
         &cut,
-        &command.haves,
+        command,
         &mut read,
     )
 }
@@ -178,7 +178,7 @@ fn with_trees<A, R>(
     mut listed: Vec<Listed>,
     mut boundary: ShallowInfo,
     cut: &BTreeSet<Oid>,
-    haves: &[Oid],
+    command: &Fetch,
     read: &mut R,
 ) -> Result<Fetched, Failure>
 where
@@ -220,7 +220,7 @@ where
         .collect();
     held(&mut commits, &outside, storage, read)?;
     let compared_with = match ids.iter().any(cut_here) {
-        true => tree_the_reader_holds(&mut commits, haves, storage, read)?,
+        true => tree_the_reader_holds(&mut commits, &command.haves, storage, read)?,
         false => None,
     };
     let mut trees = Trees::default();
@@ -253,7 +253,8 @@ where
             spool.keep(&level, *id)?;
         }
     }
-    listed.extend(trees.listed_by_path());
+    let in_trees = trees.listed_by_path().into_iter();
+    listed.extend(in_trees.filter(|item| !(command.without_blobs && item.kind == Kind::Blob)));
     boundary.shallow.extend(boundaries);
     Ok(Fetched {
         listed,
@@ -714,6 +715,37 @@ mod tests {
             );
         }
         assert!(reads > 0);
+    }
+
+    #[test]
+    fn a_fetch_without_blobs_lists_every_commit_and_tree_and_the_blobs_it_names() {
+        let mut store = MemoryObjects::new(Hash::Sha1);
+        let [root, left, _, merge] = history_of(&mut store);
+        let framed = framed_of(&store);
+        let read = |ids: &[BlobId]| Ok(ids.iter().map(|id| framed.get(id).cloned()).collect());
+        let is_blob = |id: &Oid| store.get(id).unwrap().unwrap().kind == Kind::Blob;
+        let blobs: Vec<Oid> = store.ids().filter(|id| is_blob(id)).copied().collect();
+        let cases = [
+            (vec![merge], vec![], None),
+            (vec![merge], vec![left], None),
+            (vec![merge], vec![root], Some(1)),
+            (vec![merge, blobs[0]], vec![], None),
+            (blobs.clone(), vec![], None),
+        ];
+        for (wants, haves, deepen) in cases {
+            let whole = fetch_of(&wants, &haves, deepen);
+            let without = Fetch {
+                without_blobs: true,
+                ..whole.clone()
+            };
+            let listed_for = |fetch: &Fetch| {
+                let fetched = listed("p", HashKind::Sha1, fetch, |r| answered(&store, r), read);
+                ids(&fetched.unwrap())
+            };
+            let mut expected = listed_for(&whole);
+            expected.retain(|id| wants.contains(id) || !is_blob(id));
+            assert_eq!(listed_for(&without), expected, "{whole:?}");
+        }
     }
 
     fn seeded(store: &MemoryObjects, tip: Oid) -> MemoryObjects {
