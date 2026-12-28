@@ -11,6 +11,7 @@ pub const READ_PROTOCOL: &str = "read_protocol";
 pub const TX_FIND: &str = "tx_find";
 pub const BLOBS_RANGES_ZSTD: &str = "blobs_ranges_zstd";
 pub const BLOBS_SIZES: &str = "blobs_sizes";
+pub const TELLS: &str = "tells";
 
 pub const SERVED: &[&str] = &[
     FLUSHED,
@@ -23,6 +24,7 @@ pub const SERVED: &[&str] = &[
     TX_FIND,
     BLOBS_RANGES_ZSTD,
     BLOBS_SIZES,
+    TELLS,
 ];
 
 pub fn served() -> Vec<String> {

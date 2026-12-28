@@ -20,6 +20,7 @@ use crate::wire::health::{
     Remembered, Spent, Tipped,
 };
 pub(crate) use crate::wire::health::{Health, Inside, Scheduled, Slow, Slowest, Step};
+use crate::wire::tells::{SlowBlocksAsk, SlowBlocksPage};
 use crate::wire::{Head, NODE_CONTRACT};
 use crate::work::{Frames, List, Wanted};
 use crate::{Context, Daemon, Error, Result};
@@ -110,6 +111,22 @@ fn halo_linked(linked: ::halo::Linked) -> HaloLinked {
 }
 
 impl<E: Context> Daemon<E> {
+    /// The slow blocks `/v1/health` names, as `/v1/tells/slow_blocks` tells them.
+    pub(crate) fn slow_blocks(&self, asked: &SlowBlocksAsk) -> Result<SlowBlocksPage> {
+        let view = self.view()?;
+        let remembered = self.slowed.remembered();
+        let page = SlowBlocksPage {
+            observed_at_ms: self.now(),
+            node_started_at_ms: self.started.at_ms,
+            node_started_at_height: self.started.height,
+            tip_height: view.tip().height,
+            block_time_ms: view.block_time.as_millis() as u64,
+            oldest_remembered: remembered.first().map(|kept| kept.slow.height),
+            ..SlowBlocksPage::default()
+        };
+        Ok(page.of(asked, remembered.iter().map(|kept| &kept.slow)))
+    }
+
     pub(crate) async fn health(&self, asked: Asked) -> Result<std::result::Result<Health, String>> {
         let view = self.view()?;
         let tip = read_tip(view.tip().height, self.history.span())?;

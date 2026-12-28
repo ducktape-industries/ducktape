@@ -5,6 +5,7 @@ pub mod follows;
 pub mod health;
 pub mod setup;
 pub mod storage;
+pub mod tells;
 pub mod traffic;
 
 pub use setup::{

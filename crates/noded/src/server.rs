@@ -39,11 +39,12 @@ use crate::spending::Spending;
 use crate::standing::{Watching, shared};
 use crate::turns::Asker;
 use crate::view::View;
+use crate::wire::tells::{self, Tell};
 use crate::wire::{
-    Admin, BlockAsk, Blocks, CORE_KIND, CatalogAsk, CatalogPage, ConsentAsk, Consented, CoreAsk,
-    CoreOffer, CoreSource, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk,
-    MissingPage, Network, PackPage, Page, PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES,
-    Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, Writes, route,
+    Admin, BlockAsk, Blocks, CORE_KIND, CatalogAsk, ConsentAsk, Consented, CoreAsk, CoreOffer,
+    CoreSource, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk, MissingPage, Page,
+    PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES, Submit, Submitted, TxAsk, TxFind,
+    TxFound, TxPage, TxRange, Writes, route,
 };
 use crate::{Context, Daemon};
 
@@ -300,6 +301,7 @@ fn answered_to_anyone<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::STATUS, get(status::<E>))
         .route(route::CAPABILITIES, get(capabilities))
         .route(route::NETWORK, get(network::<E>))
+        .route(tells::Network::ROUTE, post(network::<E>))
         .route(route::HALO_SELF, get(halo_self::<E>))
         .route(route::HALO_DOOR, get(halo_door::<E>))
         .route(route::LISTED, get(listed::<E>))
@@ -349,6 +351,10 @@ fn blob_reads<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::PACK, post(pack::<E>))
         .route(route::CORE, post(core_offered::<E>))
         .route(route::CORE_SOURCE, get(core_source::<E>))
+        .route(tells::Catalog::ROUTE, post(catalog::<E>))
+        .route(tells::Pack::ROUTE, post(pack::<E>))
+        .route(tells::Core::ROUTE, post(core_told::<E>))
+        .route(tells::CoreSource::ROUTE, post(core_source::<E>))
 }
 
 fn chain_reads<E: Context>() -> Router<Arc<Daemon<E>>> {
@@ -365,6 +371,9 @@ fn chain_reads<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::HEALTH, get(health::<E>))
         .route(route::TRAFFIC, post(traffic::<E>))
         .route(route::STORAGE, post(storage::<E>))
+        .route(tells::SlowBlocks::ROUTE, post(slow_blocks::<E>))
+        .route(tells::Traffic::ROUTE, post(traffic::<E>))
+        .route(tells::Storage::ROUTE, post(storage::<E>))
         .route(route::METRICS, get(metrics::<E>))
         .route(route::PIN, post(pin::<E>))
         .route(route::PIN_CLOSE, post(pin_close::<E>))
@@ -635,6 +644,27 @@ impl<S: Send + Sync, const MAX: usize> FromRequest<S> for Capped<MAX> {
     }
 }
 
+/// What a tell is asked, whichever route it is asked at. What follows the fields this node knows is a
+/// later client's, and is not read.
+struct Asked<T: Tell>(T::Ask);
+
+impl<S: Send + Sync, T: Tell> FromRequest<S> for Asked<T> {
+    type Rejection = Reply<()>;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Reply<()>> {
+        let Capped(body): Capped = Capped::from_request(request, state).await?;
+        match abi::open::read(&body) {
+            Some(asked) => Ok(Asked(asked)),
+            None => Err(Reply::Refused(Refusal::new(
+                reason::INVALID_INPUT,
+                format!("the body is no ask of what `{}` tells", T::NAME),
+            ))),
+        }
+    }
+}
+
+type Told<T> = Reply<<T as Tell>::Answer>;
+
 /// A body whole, and what its connection is counted for it.
 async fn arrived(
     caller: &Caller,
@@ -745,7 +775,7 @@ async fn access<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> String {
     ctx.access(crate::access::after(query.as_deref())).await
 }
 
-async fn network<E: Context>(ctx: Ctx<E>, pass: Pass) -> Reply<Network> {
+async fn network<E: Context>(ctx: Ctx<E>, pass: Pass) -> Told<tells::Network> {
     match ctx.asked_by(pass.asker).network().await {
         Ok(network) => Reply::Answered(network),
         Err(error) => failed(error),
@@ -1512,11 +1542,10 @@ async fn put<E: Context>(
     submit_staged(ctx, put.asker, put.frame, staged).await
 }
 
-async fn catalog<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<CatalogPage> {
-    let asked: CatalogAsk = match abi::decode(&body) {
-        Ok(asked) => asked,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
+async fn catalog<E: Context>(
+    ctx: Ctx<E>,
+    Asked(asked): Asked<tells::Catalog>,
+) -> Told<tells::Catalog> {
     match shelf_for(&ctx, &asked)
         .await
         .and_then(|shelf| shelf.page(&asked))
@@ -1526,11 +1555,7 @@ async fn catalog<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Catalog
     }
 }
 
-async fn pack<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<PackPage> {
-    let asked: CatalogAsk = match abi::decode(&body) {
-        Ok(asked) => asked,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
+async fn pack<E: Context>(ctx: Ctx<E>, Asked(asked): Asked<tells::Pack>) -> Told<tells::Pack> {
     match shelf_for(&ctx, &asked)
         .await
         .and_then(|shelf| shelf.pack(&asked))
@@ -1555,12 +1580,20 @@ async fn core_offered<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Co
         Ok(asked) => asked,
         Err(refusal) => return Reply::Refused(refusal),
     };
+    core(ctx, &asked.take).await
+}
+
+async fn core_told<E: Context>(ctx: Ctx<E>) -> Told<tells::Core> {
+    core(ctx, &[]).await
+}
+
+async fn core<E: Context>(ctx: Ctx<E>, take: &[BlobId]) -> Reply<CoreOffer> {
     let built = node_home::build_time();
     let held = |blobs| async {
         let held = held_each(&ctx, blobs).await.and_then(|held| Ok(held?));
         held.map_err(failed)
     };
-    match ctx.catalog().core(&asked.take, built, held).await {
+    match ctx.catalog().core(take, built, held).await {
         Ok(offered) => Reply::Answered(CoreOffer {
             node: ctx.identity().to_vec(),
             executes: host::protocol::CURRENT,
@@ -1571,7 +1604,7 @@ async fn core_offered<E: Context>(ctx: Ctx<E>, Capped(body): Capped) -> Reply<Co
     }
 }
 
-async fn core_source<E: Context>(ctx: Ctx<E>) -> Reply<CoreSource> {
+async fn core_source<E: Context>(ctx: Ctx<E>) -> Told<tells::CoreSource> {
     match ctx.catalog().core_source().await {
         Ok(source) => Reply::Answered(CoreSource {
             source: source.map(abi::open::Open::from),
@@ -2371,14 +2404,20 @@ async fn logs<E: Context>(ctx: Ctx<E>) -> Reply<Vec<String>> {
     Reply::Answered(ctx.logs())
 }
 
+async fn slow_blocks<E: Context>(
+    ctx: Ctx<E>,
+    Asked(ask): Asked<tells::SlowBlocks>,
+) -> Told<tells::SlowBlocks> {
+    match ctx.slow_blocks(ask).await {
+        Ok(page) => Reply::Answered(page),
+        Err(error) => failed(error),
+    }
+}
+
 async fn traffic<E: Context>(
     ctx: Ctx<E>,
-    Capped(body): Capped,
-) -> Reply<crate::wire::traffic::Page> {
-    let ask = match abi::decode(&body) {
-        Ok(ask) => ask,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
+    Asked(ask): Asked<tells::Traffic>,
+) -> Told<tells::Traffic> {
     match ctx.traffic(ask).await {
         Ok(Ok(page)) => Reply::Answered(page),
         Ok(Err(refusal)) => Reply::Refused(refusal),
@@ -2388,12 +2427,8 @@ async fn traffic<E: Context>(
 
 async fn storage<E: Context>(
     ctx: Ctx<E>,
-    Capped(body): Capped,
-) -> Reply<crate::wire::storage::Page> {
-    let ask = match abi::decode(&body) {
-        Ok(ask) => ask,
-        Err(refusal) => return Reply::Refused(refusal),
-    };
+    Asked(ask): Asked<tells::Storage>,
+) -> Told<tells::Storage> {
     match ctx.storage(ask).await {
         Ok(page) => Reply::Answered(page),
         Err(error) => failed(error),
@@ -3058,6 +3093,7 @@ mod tests {
             crate::wire::capabilities::TX_FIND,
             crate::wire::capabilities::BLOBS_RANGES_ZSTD,
             crate::wire::capabilities::BLOBS_SIZES,
+            crate::wire::capabilities::TELLS,
         ];
         assert_eq!(names, served.map(str::to_owned));
     }

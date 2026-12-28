@@ -449,6 +449,14 @@ impl<E: Context> Ctx<E> {
         self.daemon.logs.lines()
     }
 
+    pub(crate) async fn slow_blocks(
+        &self,
+        ask: crate::wire::tells::SlowBlocksAsk,
+    ) -> Result<crate::wire::tells::SlowBlocksPage> {
+        self.reading(|daemon| async move { daemon.slow_blocks(&ask) })
+            .await
+    }
+
     pub(crate) async fn health(
         &self,
         asked: crate::health::Asked,

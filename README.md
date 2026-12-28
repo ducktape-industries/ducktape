@@ -3846,8 +3846,8 @@ single programs from some of those the network answers; a network with none lets
 every one of them read as above.
 
 Anyone else is told only how to come in, on a closed network too: what a node says of
-itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`, `/v1/access`,
-`/v1/listed`, `/v1/heads`), what the kernel itself needs of a computer that joins
+itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`,
+`/v1/tells/network`, `/v1/access`, `/v1/listed`, `/v1/heads`), what the kernel itself needs of a computer that joins
 (`carrier::Read::for_anyone`: the members, the lanes, the coordinators, how its own
 key stands), the validators the state records for each epoch, where that computer's
 trust begins (`prove::scans_validators_alone`), what became of an op it holds the hash of (`/v1/tx/find`), and what a
@@ -4930,7 +4930,8 @@ it does not know, so a newer client never sends an older node a value it
 cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and
 `&flushed` on `/v1/watch`; `lane_call` is `/v1/lane/call`; `session_follows` is
 `Heads`, `Follow` and `Watch` on `/v1/session`; `tx_find` is `/v1/tx/find`; `blobs_ranges_zstd` is
-`/v1/blobs/ranges/zstd` and `blobs_sizes` is `/v1/blobs/sizes`. A node from before the route
+`/v1/blobs/ranges/zstd`, `blobs_sizes` is `/v1/blobs/sizes` and `tells` is the routes under `/v1/tells`.
+A node from before the route
 answers 404, which a client reads as no capabilities.
 
 `POST /v1/lane/call` takes a borsh `noded::wire::LaneCall` (`node`, `lane`, `meta`,
@@ -5468,6 +5469,25 @@ and on half of that stack in release.
 grouped by the question it answers; [`ops/README.md`](ops/README.md) covers
 the operator scripts. There is no docs site: the code and its comments are the
 record.
+
+### What a node tells by name
+
+`crates/node-wire/src/tells.rs` holds each fact a node tells its readers as a name, an ask and an
+answer: who is in the network and how far each is (`network`), the blocks it was slow to apply
+(`slow_blocks`), what it stores (`storage`), what it carried (`traffic`), the apps, blobs and core its
+release channel offers (`catalog`, `pack`, `core`) and where that core comes from (`core_source`).
+`POST /v1/tells/<name>` takes the borsh ask, empty where there is nothing to ask, and answers the
+borsh answer. Both are read as a value with nothing after it (`docs/growing-shapes.md`), so each may
+gain fields at its end. A name the node does not tell answers 404, and a node that tells by name
+names `tells` in `/v1/capabilities`.
+
+An app carries such an ask for a view that came from the network, reading neither the ask nor the
+answer. So whatever stands there tells every reader alike, and asks nothing of the node but the
+answer: `core` takes no binaries, as `/v1/core` does, and nothing there is the owner's alone. Who may
+read each is judged as for the route that tells the same (`/v1/network`, `/v1/catalog`, `/v1/pack`,
+`/v1/core`, `/v1/core/source`, `/v1/traffic`, `/v1/storage`), and `slow_blocks` as `/v1/health`, whose
+slow blocks it tells a page at a time. `wire::tells::route` gives a name's route, and none for a word
+that could lead anywhere else.
 
 ### Current traffic observations
 

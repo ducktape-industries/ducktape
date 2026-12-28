@@ -1,7 +1,8 @@
 // Source lint: every route the node's own router serves is in one of the lists that say who it
 // answers, but a founding's channel, which only its setup code opens. What answers anyone is named
 // here too, so it is widened on purpose; a handler judged by what its request names asks the judge, itself or in a
-// function of the server it hands the whole ask to.
+// function of the server it hands the whole ask to. Every tell has a route, which reads its ask alone,
+// so a client that carries one unread has the node do nothing but answer.
 
 const ANYONE: [(&str, &[&str]); 4] = [
     (
@@ -10,6 +11,7 @@ const ANYONE: [(&str, &[&str]); 4] = [
             "route::STATUS",
             "route::CAPABILITIES",
             "route::NETWORK",
+            "tells::Network::ROUTE",
             "route::HALO_SELF",
             "route::HALO_DOOR",
             "route::LISTED",
@@ -133,5 +135,37 @@ fn a_handler_judged_by_what_its_request_names_asks_the_judge() {
     for (path, handler) in handlers {
         let asks = asks_a_judge(body_of(handler), &functions);
         assert!(asks, "{path} is answered by {handler}, which asks no judge");
+    }
+}
+
+#[test]
+fn every_tell_has_a_route_and_its_handler_reads_nothing_but_the_ask() {
+    let source = server();
+    let functions = functions(&source);
+    let routes: Vec<(&str, &str)> = functions
+        .iter()
+        .flat_map(|(_, body)| routed(body))
+        .filter_map(|(path, handler)| {
+            let tell = path.strip_prefix("tells::")?.strip_suffix("::ROUTE")?;
+            Some((tell, handler))
+        })
+        .collect();
+    let mut standing: Vec<String> = routes.iter().map(|(tell, _)| tell.to_lowercase()).collect();
+    let mut named: Vec<String> = node_client::wire::tells::NAMES
+        .iter()
+        .map(|name| name.replace('_', ""))
+        .collect();
+    standing.sort();
+    named.sort();
+    assert_eq!(standing, named);
+    for (tell, handler) in routes {
+        let (_, body) = functions.iter().find(|(name, _)| *name == handler).unwrap();
+        let (signature, _) = body.split_once(" {").unwrap();
+        let reads = signature.contains("Capped") || signature.contains("Request");
+        assert!(!reads, "{handler} reads more than its ask");
+        assert!(
+            signature.ends_with(&format!("-> Told<tells::{tell}>")),
+            "{handler} is no handler of what {tell} tells: {signature}"
+        );
     }
 }
