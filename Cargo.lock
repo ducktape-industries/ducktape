@@ -6130,7 +6130,9 @@ dependencies = [
  "commonware-codec",
  "commonware-cryptography",
  "halo",
+ "keyscheme",
  "node-client",
+ "node-seal",
  "url",
 ]
 

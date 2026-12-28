@@ -1535,8 +1535,12 @@ pub mod role {
             /// The halo copies what arrives on stream `from` to each of `to`, and finishes them
             /// when it ends; `from` is read by no ask after.
             Pipe { from: StreamId, to: Vec<StreamId> } = 7,
-            /// Keeps the peers, each reached at `at` or by a punch, and the coordinators they
-            /// meet at, for the placement's life, in place of what its last Keep named.
+            /// Keeps the peers, computers of other networks, each reached at `at` or by a punch, and
+            /// the coordinators they meet at, for the placement's life, in place of what its last
+            /// Keep named. A placement that asks this, even naming nobody yet, is on a computer other
+            /// networks meet: for the placement's life that computer tells its address to whoever is
+            /// introduced to it or links in, known to its network or not. So a program asks it only on
+            /// a computer its network chose for that.
             Keep {
                 peers: Vec<KeptPeer>,
                 coordinators: Vec<Coordinator>,

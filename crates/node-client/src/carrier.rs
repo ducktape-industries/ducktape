@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use abi::carrier::{self, halo, valset};
+use abi::carrier::{self, halo, identity, valset};
 use abi::chain::Layer;
 use abi::kernel::validators::{Member, QueryPolicy};
 use abi::reason;
@@ -70,6 +70,21 @@ pub async fn listed(
         carrier::Answer::Halo(halo::Answer::Node(node)) => Ok(node.is_some()),
         _ => Err(Error::corrupt(
             "the halo role answered Node with another answer",
+        )),
+    }
+}
+
+pub async fn identity(
+    client: &Client,
+    key: &PrivateKey,
+    status: &Status,
+    read: identity::Read,
+) -> Result<identity::Answer> {
+    let answer = ask(client, key, status, carrier::Read::Identity(read)).await?;
+    match abi::decode(&answer).map_err(Error::Decode)? {
+        carrier::Answer::Identity(answer) => Ok(answer),
+        _ => Err(Error::corrupt(
+            "the identity role answered with another role's answer",
         )),
     }
 }

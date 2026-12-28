@@ -1,7 +1,8 @@
 //! The current member set halo seats and dials: each member's key, the halo address it
 //! registered on the chain if it has one, the HTTPS address it serves if any, and whether it votes;
 //! the peers, members of linked networks halo dials for lanes; the coordinators the network meets
-//! at and those a holder keeps for its peers; and the keys that linked in.
+//! at and those a holder keeps for its peers; the keys that linked in; and the holders that welcome
+//! strangers.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::RwLock;
@@ -46,6 +47,7 @@ pub struct Members {
     peers: RwLock<HashMap<PublicKey, Peered>>,
     held_coordinators: RwLock<HashMap<PublicKey, Peered>>,
     linked: RwLock<HashSet<PublicKey>>,
+    welcoming: RwLock<BTreeSet<u64>>,
     holders: AtomicU64,
 }
 
@@ -192,7 +194,22 @@ impl Members {
         changed
     }
 
+    fn welcoming(&self) -> std::sync::RwLockWriteGuard<'_, BTreeSet<u64>> {
+        self.welcoming
+            .write()
+            .expect("the seats lock is never poisoned")
+    }
+
+    pub fn welcome_strangers(&self, holder: u64) {
+        self.welcoming().insert(holder);
+    }
+
+    pub fn welcomes_strangers(&self) -> bool {
+        !self.welcoming().is_empty()
+    }
+
     pub fn let_go(&self, holder: u64) -> Vec<PublicKey> {
+        self.welcoming().remove(&holder);
         let mut gone = release_held(
             &mut self
                 .peers

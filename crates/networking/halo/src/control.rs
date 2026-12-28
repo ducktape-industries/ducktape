@@ -1,7 +1,8 @@
 //! What two linked keys say below the lanes: where each is reached, the same passed on for a key
 //! they do not share a link with (`reply` asks for one answer, `proof` is the asker's admission,
 //! opaque here) or word that it holds no link or turned the asker down; lane ids; where a link
-//! sees it.
+//! sees it; the proof a key gives the one it linked in to, empty where it has none and asks to be
+//! looked up again, so that one tells it where it is.
 
 use std::io;
 use std::net::SocketAddr;
@@ -60,6 +61,9 @@ pub(crate) enum Said {
     },
     Declined {
         from: Vec<u8>,
+    },
+    Proven {
+        proof: Vec<u8>,
     },
 }
 
@@ -191,6 +195,7 @@ mod tests {
             Said::Unlinked { to: vec![5; 32] },
             Said::Decline { to: vec![6; 32] },
             Said::Declined { from: vec![8; 32] },
+            Said::Proven { proof: vec![4; 8] },
         ];
         let mut wire = Vec::new();
         for one in &said {

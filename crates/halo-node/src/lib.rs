@@ -1,6 +1,7 @@
 //! The halo: a key with no node of its own that reaches the network through a member at the chain's
 //! present, checks what it is told against the chain, serves its computer's programs the node API, and
 //! runs the approved code placed on it, within the grants its computer accepts and its owner allows.
+mod admission;
 mod attached;
 mod cpus;
 mod join;
@@ -257,6 +258,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let joining = mesh::Mesh::join(
         context,
         key.clone(),
+        client.clone(),
         book,
         udp,
         halo_node.peers,

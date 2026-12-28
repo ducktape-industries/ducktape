@@ -26,6 +26,7 @@ use node_client::wire::{Head, Pushed, Status};
 use seating::{laned, roles_the_seating_reads, seated};
 use tokio::sync::{mpsc, watch};
 
+use crate::admission::Known;
 use crate::placed::untold;
 use crate::tunnel::{CARRYING, Tunnel, Way, ways};
 use crate::{Error, LightNode, Reach, Reaching, Registration, Result};
@@ -61,28 +62,12 @@ pub(crate) struct Mesh {
     introducing: FuturesUnordered<BoxFuture<'static, Introduction>>,
 }
 
-/// A halo node lets in every key a coordinator introduces, as it takes any key's direct link.
-pub(crate) struct Introduced;
-
-impl halo::Admission for Introduced {
-    fn admits(
-        &self,
-        _key: PublicKey,
-        _proof: Option<Vec<u8>>,
-    ) -> BoxFuture<'static, halo::Verdict> {
-        Box::pin(futures::future::ready(halo::Verdict::LetIn))
-    }
-
-    fn strangers(&self) -> bool {
-        true
-    }
-}
-
 impl Mesh {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn join<E: commonware_runtime::Metrics>(
         context: &E,
         key: PrivateKey,
+        client: Client,
         book: Book,
         udp: std::net::UdpSocket,
         peers: Vec<String>,
@@ -100,7 +85,7 @@ impl Mesh {
             door,
             queues: halo::Queues::default(),
             reach: halo::Https::shared(),
-            admission: Some(Arc::new(Introduced)),
+            admission: Some(Arc::new(Known::to(client, key.clone()))),
             connections,
             lanes: None,
         };
@@ -193,8 +178,11 @@ impl Mesh {
         let mut failed_rounds: u64 = 0;
         let mut following = Following::nothing();
         let mut introducing = std::mem::take(&mut self.introducing);
+        let naming = named_once_claimed(self.halo.clone(), registration.clone());
+        tokio::pin!(naming);
         loop {
             tokio::select! {
+                () = &mut naming => {}
                 () = self.round(
                     &client,
                     &mut heads,
@@ -770,6 +758,17 @@ async fn retried(
     if !claimed {
         std::future::pending::<()>().await;
     }
+}
+
+/// Has the keys this halo is linked with ask again whom it is once an account holds its key, for
+/// what they answered before that was that nobody does. It never ends.
+async fn named_once_claimed(halo: Arc<Halo>, mut registration: watch::Receiver<Registration>) {
+    let held = |now: &Registration| *now == Registration::Held;
+    let claimed = registration.wait_for(held).await.is_ok();
+    if claimed {
+        halo.names_itself();
+    }
+    std::future::pending().await
 }
 
 async fn next_round(

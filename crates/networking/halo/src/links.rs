@@ -487,13 +487,23 @@ fn replaced(held: &mut Vec<SocketAddr>, addrs: Vec<SocketAddr>) -> bool {
     fresh
 }
 
+/// As whom this node let in a key it keeps no link to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LetIn {
+    /// A key the admission knows, dialed wherever it says it is.
+    Known,
+    /// A key nobody here knows, dialed only where a coordinator saw it.
+    Stranger,
+}
+
 struct Peer {
     dialing: tokio::sync::Mutex<()>,
     links: Mutex<Vec<Link>>,
     links_ended: AtomicU64,
     changed: watch::Sender<()>,
     kept: AtomicBool,
-    judged: AtomicBool,
+    let_in: Mutex<Option<LetIn>>,
+    proven: watch::Sender<Option<Vec<u8>>>,
     told: watch::Sender<Told>,
     ended: watch::Sender<Option<Whereabouts>>,
     outbox: Mutex<Outbox>,
@@ -511,7 +521,8 @@ impl Default for Peer {
             links_ended: AtomicU64::new(0),
             changed: watch::channel(()).0,
             kept: AtomicBool::new(false),
-            judged: AtomicBool::new(false),
+            let_in: Mutex::default(),
+            proven: watch::channel(None).0,
             told: watch::channel(Told::default()).0,
             ended: watch::channel(None).0,
             outbox: Mutex::default(),
@@ -526,6 +537,23 @@ impl Default for Peer {
 impl Peer {
     fn held(&self) -> std::sync::MutexGuard<'_, Vec<Link>> {
         self.links.lock().expect("the links lock is never poisoned")
+    }
+
+    fn let_in(&self) -> Option<LetIn> {
+        *self
+            .let_in
+            .lock()
+            .expect("the let-in lock is never poisoned")
+    }
+
+    fn lets_in(&self, as_whom: LetIn) {
+        let mut let_in = self
+            .let_in
+            .lock()
+            .expect("the let-in lock is never poisoned");
+        if *let_in != Some(LetIn::Known) {
+            *let_in = Some(as_whom);
+        }
     }
 
     fn best(held: &[Link]) -> Option<&Link> {
@@ -933,6 +961,7 @@ pub struct Links {
     coordinator: bool,
     admission: Option<Arc<dyn Admission>>,
     proofs: Mutex<HashMap<PublicKey, Vec<u8>>>,
+    named: watch::Sender<u64>,
     forget: OnceLock<Forget>,
     connections: Arc<Connections>,
 }
@@ -1055,6 +1084,7 @@ impl Links {
             coordinator,
             admission,
             proofs: Mutex::default(),
+            named: watch::channel(0).0,
             forget: OnceLock::new(),
             connections,
         });
@@ -1078,7 +1108,12 @@ impl Links {
         drop(proofs);
         if let Some(peer) = self.known(key) {
             peer.changed.send_replace(());
+            peer.posted.send_replace(());
         }
+    }
+
+    pub fn names_itself(&self) {
+        self.named.send_modify(|times| *times += 1);
     }
 
     fn proof(&self, key: &PublicKey) -> Option<Vec<u8>> {
@@ -1614,7 +1649,10 @@ impl Links {
         }
         let told = whereabouts.told.clone();
         let kept = whereabouts.kept_at.is_some();
-        let known = kept || peer.judged.load(Ordering::Acquire);
+        if !self.shows_itself(kept, peer) {
+            return targets;
+        }
+        let known = kept || peer.let_in() == Some(LetIn::Known);
         let anchor = peer.arrived_from();
         let outside = self.outside();
         let said = told.said.into_iter().filter(|at| vouched(kept, anchor, at));
@@ -1775,13 +1813,14 @@ impl Links {
 
     fn introduce(&self, key: &PublicKey, peer: &Peer) {
         let peers = self.peers();
+        let kept = self.members.kept(key);
         let unfit = !self.members.dialable(key)
             || self.members.coordinating(key)
+            || !self.shows_itself(kept, peer)
             || peer.holds_a_direct_link_at_this_end();
         if unfit {
             return;
         }
-        let kept = self.members.kept(key);
         let unlinked = kept && !peer.stands() && self.members.https(key).is_none();
         let proof = self.proof(key);
         let carriers = match unlinked {
@@ -1850,6 +1889,11 @@ impl Links {
             Said::Decline { to } => self.decline(from, &to),
             Said::Declined { from: who } => self.told_unmet(from, &who, Unmet::Declined),
             Said::Seen { .. } => {}
+            Said::Proven { proof } => {
+                if let Some(peer) = self.known(from) {
+                    peer.proven.send_replace(Some(proof));
+                }
+            }
             Said::Lanes { lanes } => {
                 if let Some(peer) = self.known(from) {
                     peer.theirs.send_replace(Some(lanes.into_iter().collect()));
@@ -1949,8 +1993,8 @@ impl Links {
             true => self.members.dialable(&who),
             false => self.members.kept(from) && self.members.kept(&who),
         };
-        let judged = |peer: &Arc<Peer>| peer.judged.load(Ordering::Acquire);
-        let known = self.members.kept(&who) || peers.get(&who).is_some_and(judged);
+        let let_in = |peer: &Arc<Peer>| peer.let_in() == Some(LetIn::Known);
+        let known = self.members.kept(&who) || peers.get(&who).is_some_and(let_in);
         let asked = coordinated && !known && !place.is_empty();
         let Some(admission) = self.admission.clone().filter(|_| asked) else {
             if vouches {
@@ -1966,35 +2010,40 @@ impl Links {
             let Some(links) = links.upgrade() else {
                 return;
             };
-            let mut peers = links.peers();
-            let linked = links.members.dialable(&who);
-            match verdict {
-                Verdict::Admitted => {
-                    let judged = &peers.entry(who.clone()).or_default().judged;
-                    judged.store(true, Ordering::Release);
-                    links.admitted(peers, &from, who, place, reply);
+            match (links.let_in_by(verdict), verdict) {
+                (Some(as_whom), _) => {
+                    links.admitted(links.peers(), &from, who, as_whom, place, reply);
                 }
-                Verdict::LetIn => links.admitted(peers, &from, who, place, reply),
-                Verdict::Refused | Verdict::Unread if linked => {
-                    links.take(peers, &from, who, place, reply);
-                }
-                Verdict::Refused => {
-                    drop(peers);
-                    links.declined(&from, link, &who);
-                }
-                Verdict::Unread => {}
+                (None, Verdict::Refused) => links.declined(&from, link, &who),
+                (None, _) => {}
             }
         });
     }
 
+    fn let_in_by(&self, verdict: Verdict) -> Option<LetIn> {
+        match verdict {
+            Verdict::Admitted => Some(LetIn::Known),
+            Verdict::Refused | Verdict::Unread => {
+                self.members.welcomes_strangers().then_some(LetIn::Stranger)
+            }
+        }
+    }
+
+    /// Whether this node lets `peer` learn where it is, by a word or by a dial that comes from there.
+    fn shows_itself(&self, kept: bool, peer: &Peer) -> bool {
+        kept || self.admission.is_none() || peer.let_in().is_some()
+    }
+
     fn admitted(
         self: &Arc<Self>,
-        peers: Peers<'_>,
+        mut peers: Peers<'_>,
         from: &PublicKey,
         who: PublicKey,
+        as_whom: LetIn,
         place: Place,
         reply: bool,
     ) {
+        peers.entry(who.clone()).or_default().lets_in(as_whom);
         self.members.link(&who);
         self.take(peers, from, who.clone(), place, reply);
         self.tend(&who);
@@ -2034,7 +2083,7 @@ impl Links {
         }
         let carrier = peers.entry(from.clone()).or_default().clone();
         let told = self.told_through(from, carrier.live().as_ref());
-        let answers = reply && !told.is_empty();
+        let answers = reply && !told.is_empty() && self.shows_itself(!called, &introduced);
         if answers {
             let mut carriers = self.carriers();
             carriers.hold(&who, from);
@@ -2217,6 +2266,10 @@ impl Links {
                 piped.released_once_its_link_is_drained().await;
             }
         });
+        if let Some(admission) = self.admission.clone().filter(|_| called) {
+            let (links, linked) = (Arc::downgrade(self), connection.clone());
+            home.runs(judging(links, key.clone(), peer.clone(), admission, linked));
+        }
         let links = Arc::downgrade(self);
         home.runs(telling(links, key.clone(), connection, path, spoken));
         let unlearned = path == Path::Relayed && self.unlearned();
@@ -2866,6 +2919,39 @@ fn id_told(lanes: &HashMap<String, LaneId>, name: &str) -> Option<LaneId> {
     lanes.get(name).copied().or_else(by_name)
 }
 
+/// Asks whom a key that linked in is, and again with each proof it says, until the admission knows
+/// it or the link ends. Until it is let in, its link carries what it opens and no word of where this
+/// node is.
+async fn judging(
+    links: Weak<Links>,
+    key: PublicKey,
+    peer: Arc<Peer>,
+    admission: Arc<dyn Admission>,
+    connection: quinn::Connection,
+) {
+    let mut proven = peer.proven.subscribe();
+    while peer.let_in() != Some(LetIn::Known) {
+        let proof = proven.borrow_and_update().clone();
+        let verdict = admission.admits(key.clone(), proof).await;
+        let Some(strong) = links.upgrade() else {
+            return;
+        };
+        if let Some(as_whom) = strong.let_in_by(verdict) {
+            peer.lets_in(as_whom);
+            peer.changed.send_replace(());
+            peer.posted.send_replace(());
+        }
+        drop(strong);
+        if verdict == Verdict::Admitted {
+            return;
+        }
+        tokio::select! {
+            _ = proven.changed() => {}
+            _ = connection.closed() => return,
+        }
+    }
+}
+
 async fn telling(
     links: Weak<Links>,
     key: PublicKey,
@@ -2878,6 +2964,7 @@ async fn telling(
     };
     let mut mine = strong.mine.subscribe();
     let mut ours = strong.lanes.subscribe();
+    let mut named = strong.named.subscribe();
     let Some(peer) = strong.known(&key) else {
         return;
     };
@@ -2900,6 +2987,7 @@ async fn telling(
     }
     let mut said_mine: Vec<SocketAddr> = Vec::new();
     let mut said_lanes: Vec<(String, LaneId)> = Vec::new();
+    let mut said_proof: (u64, Option<Vec<u8>>) = (0, None);
     let mut words = Spoken::default();
     loop {
         let lanes = ours.borrow_and_update().clone();
@@ -2913,7 +3001,23 @@ async fn telling(
             }
             said_lanes = lanes;
         }
-        let current = mine.borrow_and_update().clone();
+        let Some(strong) = links.upgrade() else {
+            return;
+        };
+        let shown = strong.shows_itself(strong.members.kept(&key), &peer);
+        let proof = (*named.borrow_and_update(), strong.proof(&key));
+        drop(strong);
+        if proof != said_proof {
+            let said = Said::Proven {
+                proof: proof.1.clone().unwrap_or_default(),
+            };
+            if control::write(&mut send, &said).await.is_err() {
+                return;
+            }
+            said_proof = proof;
+        }
+        let reached = mine.borrow_and_update().clone();
+        let current = if shown { reached } else { Vec::new() };
         if current != said_mine {
             let said = Said::Mine {
                 addrs: control::written(&current),
@@ -2933,6 +3037,7 @@ async fn telling(
             mine.changed().boxed(),
             posted.changed().boxed(),
             ours.changed().boxed(),
+            named.changed().boxed(),
         ]);
         let closed = connection.closed();
         futures::pin_mut!(closed);
@@ -5312,8 +5417,12 @@ mod tests {
             key: PublicKey,
             proof: Option<Vec<u8>>,
         ) -> futures::future::BoxFuture<'static, Verdict> {
+            let verdict = match proof.as_deref() {
+                Some(b"standing") => Verdict::Admitted,
+                _ => Verdict::Refused,
+            };
             let _ = self.0.send((key, proof));
-            futures::future::ready(Verdict::Refused).boxed()
+            futures::future::ready(verdict).boxed()
         }
 
         fn strangers(&self) -> bool {
@@ -5438,6 +5547,105 @@ mod tests {
         });
     }
 
+    /// The device of seed 2, which reaches `node` at its web address alone.
+    fn by_the_web(context: &runtime::Context, node: &Arc<Links>) -> Arc<Links> {
+        let reach = Waiting {
+            there: node.clone(),
+            passes: watch::channel(true).1,
+            open: Mutex::default(),
+        };
+        let device = reaching(context, 2, Vec::new(), Arc::new(reach));
+        holding(&device, &PrivateKey::from_seed(1).public_key(), Vec::new());
+        device
+    }
+
+    #[test]
+    fn a_key_that_links_in_is_told_where_this_node_is_only_once_it_proves_who_it_is() {
+        runtime::Runner::default().start(|context| async move {
+            let (asked, mut heard) = mpsc::unbounded_channel();
+            let node = admitting(&context.child("node"), Asked(asked, true));
+            let at: Vec<SocketAddr> = vec!["198.51.100.9:9100".parse().unwrap()];
+            node.mine.send_replace(at.clone());
+            node.lanes.send_replace(vec![("first".to_owned(), 1)]);
+            let (me, device) = (node.me.clone(), PrivateKey::from_seed(2).public_key());
+            let there = by_the_web(&context.child("there"), &node);
+            there.relay(&me, "wss://there").await.unwrap();
+            assert_eq!(heard.recv().await, Some((device.clone(), None)));
+            let mut lanes = there.peer(&me).theirs.subscribe();
+            for (name, id) in [("first", 1), ("second", 2)] {
+                node.lanes.send_replace(vec![(name.to_owned(), id)]);
+                let tells = |told: &Option<HashMap<String, LaneId>>| {
+                    let told = told.as_ref();
+                    told.is_some_and(|told| told.contains_key(name))
+                };
+                lanes.wait_for(tells).await.unwrap();
+            }
+            let mut told = there.peer(&me).told.subscribe();
+            assert!(
+                told.borrow().said.is_empty(),
+                "the lanes said last come after any address said first"
+            );
+            assert!(targets(&node, &device).await.is_empty());
+            there.names_itself();
+            let asked_again = Some((device.clone(), Some(Vec::new())));
+            assert_eq!(heard.recv().await, asked_again);
+            there.prove(&me, Some(b"standing".to_vec()));
+            let proven = Some(b"standing".to_vec());
+            assert_eq!(heard.recv().await, Some((device, proven)));
+            let told = told.wait_for(|told| !told.said.is_empty()).await;
+            assert_eq!(told.unwrap().said, at);
+        });
+    }
+
+    #[test]
+    fn a_linked_key_the_admission_turns_down_hears_no_address_through_a_coordinator() {
+        runtime::Runner::default().start(|context| async move {
+            let (coordinator, key, meeting) = coordinated(&context);
+            let (asked, _heard) = mpsc::unbounded_channel();
+            let node = admitting(&context.child("node"), Asked(asked, true));
+            let (me, device) = (node.me.clone(), PrivateKey::from_seed(2).public_key());
+            let there = by_the_web(&context.child("there"), &node);
+            there.relay(&me, "wss://there").await.unwrap();
+            node.linked(&device).await;
+            for (links, linking) in [(&node, &me), (&there, &device)] {
+                meeting(links);
+                links.linked(&key).await;
+                coordinator.linked(linking).await;
+            }
+            let ask = Said::IntroduceProven {
+                to: me.as_ref().to_vec(),
+                addrs: vec!["192.168.0.7:9100".to_owned()],
+                reply: true,
+                proof: b"used".to_vec(),
+            };
+            assert_eq!(say(&coordinator, &device, ask), None);
+            let mut told = there.peer(&me).told.subscribe();
+            let declined = |told: &Told| told.unmet.values().any(|step| *step == Unmet::Declined);
+            told.wait_for(declined).await.unwrap();
+            assert!(node.peer(&key).said().is_empty());
+            assert!(targets(&node, &device).await.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_key_the_admission_does_not_know_is_let_in_only_while_a_holder_welcomes_strangers() {
+        runtime::Runner::default().start(|context| async move {
+            let (asked, _heard) = mpsc::unbounded_channel();
+            let node = admitting(&context, Asked(asked, true));
+            let unknown = || node.let_in_by(Verdict::Refused);
+            let (relaying, other) = (node.members.holder(), node.members.holder());
+            assert_eq!(unknown(), None);
+            node.members.welcome_strangers(relaying);
+            node.members.welcome_strangers(other);
+            assert_eq!(unknown(), Some(LetIn::Stranger));
+            assert_eq!(node.let_in_by(Verdict::Admitted), Some(LetIn::Known));
+            node.members.let_go(other);
+            assert_eq!(unknown(), Some(LetIn::Stranger));
+            node.members.let_go(relaying);
+            assert_eq!(unknown(), None, "its holders are gone");
+        });
+    }
+
     #[test]
     fn an_admitted_key_is_dialed_and_answered_and_let_go_once_taken_back() {
         runtime::Runner::default().start(|context| async move {
@@ -5454,6 +5662,7 @@ mod tests {
                 node.peers(),
                 &coordinator,
                 device.clone(),
+                LetIn::Known,
                 at.clone().into(),
                 true,
             );
@@ -5562,6 +5771,7 @@ mod tests {
                 node.take(node.peers(), &coordinator, device.clone(), place, true);
             };
             node.members.link(&device);
+            node.peer(&device).lets_in(LetIn::Known);
             asks();
             let mut link = Spoken::default();
             assert_eq!(link.fresh(node.peer(&coordinator).said()).len(), 1);
@@ -5803,6 +6013,7 @@ mod tests {
             here.peers(),
             &coordinator,
             there.me.clone(),
+            LetIn::Known,
             nobody.into(),
             true,
         );

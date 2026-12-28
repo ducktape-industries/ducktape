@@ -63,6 +63,8 @@ pub struct Config {
     pub lanes: Option<Vec<Lane>>,
 }
 
+/// Whom this node knows: asked of a key it keeps no link to, with the proof it gave if any, as a
+/// coordinator introduces it and as it links in. Only a key let in is told where this node is.
 pub trait Admission: Send + Sync {
     fn admits(
         &self,
@@ -77,8 +79,6 @@ pub trait Admission: Send + Sync {
 pub enum Verdict {
     /// The host knows the key, so it is dialed wherever it says it is.
     Admitted,
-    /// The host takes any key and knows nothing of this one, dialed only where a coordinator saw it.
-    LetIn,
     Refused,
     Unread,
 }
@@ -109,6 +109,12 @@ impl Peers {
     ) {
         let changed = self.members.hold(self.holder, peers, coordinators);
         self.links.seated(changed);
+    }
+
+    /// Until this holder is dropped, a key the admission does not know is let in all the same, and
+    /// dialed only where a coordinator saw it.
+    pub fn welcome_strangers(&self) {
+        self.members.welcome_strangers(self.holder);
     }
 }
 
@@ -248,6 +254,11 @@ impl Halo {
 
     pub fn prove(&self, key: &PublicKey, proof: Option<Vec<u8>>) {
         self.links.prove(key, proof);
+    }
+
+    /// Has each key this one is linked with ask again whom it is, as once an account holds it.
+    pub fn names_itself(&self) {
+        self.links.names_itself();
     }
 
     pub fn peering(&self) -> Peering {

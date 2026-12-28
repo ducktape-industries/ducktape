@@ -1,7 +1,9 @@
 //! Who halo seats: the members, validators and halo-cleared keys the chain names, and the lanes and
-//! coordinators the halo program lists, read through a node's client. A client that seats nobody
+//! coordinators the halo program lists, read through a node's client; and whom identity knows of the
+//! keys it seats nowhere (`introduced`). A client that seats nobody
 //! links `node-client` alone, so nothing of halo's transport comes with it.
 pub mod endpoint;
+pub mod introduced;
 
 use abi::carrier::{self, valset};
 use abi::kernel::validators::Member;

@@ -2184,8 +2184,15 @@ key asked for. A node links to every listed coordinator and dials a key one intr
 its admission takes it: a key an account holds, a halo key an account key signed for over this
 node (`node_seal::reach::Proof::Account`, since a device's account key may be ML-DSA or SLH-DSA and a halo
 key is Ed25519), or a device a standing identity invite vouches for (before founding, a key
-proven with the setup code). That gate decides whom an introduction reveals this node's address
-to. A key it turns down is told that much and no address. A key that already knows the address
+proven with the setup code). That gate (`halo::Admission`) decides whom this node's address is
+revealed to, by whichever road a key comes: one that links in at the node's web address, knowing no
+other, is put to it too, with the proof it says over that link (`Proven`), and until it is let in it
+is told no address, is dialed nowhere and is asked for at no coordinator, while its link carries its
+lanes as ever. A computer an account comes to hold later says so over the links it has (an empty
+`Proven`), and is asked about again. A build from before `Proven` says none there, and stays on that
+link until a coordinator introduces it. A key it turns down is told that much and no address. A halo node asks the same of
+identity, in the same order, through the node it goes through (`seating::introduced`), and one that
+reads no answer lets nobody in. A key that already knows the address
 links in as any unseated key links to a network's node
 (`halo::Admission::strangers`: once founded the node takes such links, as halo nodes and joining
 residents need; before founding it takes none), and over the lane it gets what the node's own door
@@ -2922,10 +2929,12 @@ every such lane shares, and its name follows that byte. Each end of a link tells
 the other one enabled lane for each number, so one of the lanes that share 255
 stands for them all. A node told one calls a lane it was not told by its name, and
 the far end refuses the stream (`no_lane`) if it serves no such lane; a node told
-none takes a lane it was not told as not served. It takes
-the address any linked key tells it and tells every linked key its own, dials
-a key it does not keep only while that key holds a link and only at the IP
-the key's WebSocket came from, or where a coordinator introduced it, and forgets
+none takes a lane it was not told as not served. It tells
+its own address to a key it keeps and to one its admission let in, and to no
+other, and dials no other either, since a dial shows where it comes from. It
+takes the address such a key tells it, dials one it does not keep only while
+that key holds a link and only at the IP the key's WebSocket came from, or
+where a coordinator introduced it, and forgets
 an unseated key once its last connection has ended and no ask of it is open. An
 ask of such a key is over when a direct link from an address it named comes up,
 or when the dial to those addresses ends with nothing, and one said again once
@@ -2942,7 +2951,7 @@ key and UDP host:port, and a sequence that only grows), which the validators'
 vote changes. A node keeps a link to each over UDP, offering the ALPN
 `ducktape-coordinator` alone, so the coordinator's `Seen` tells it the public
 address and port its NAT gives it. It asks each coordinator for an introduction
-to every key it keeps or that linked in to it and holds no direct link to,
+to every key it keeps, or that linked in and was let in, and holds no direct link to,
 relayed or not, and asks again on each new link to a coordinator, so whichever
 end reaches the coordinator later finds the other there. A
 coordinator (`halo coordinate`: the same binary under its workspace's key,
@@ -2959,9 +2968,9 @@ dialed, and a node is the side that dials), and the `ws://` or `wss://` address 
 at on its chain, if it has one. So a computer that comes to a network by an invite, knowing no address of it,
 reaches a node behind a proxy or a NAT no packet opens over that node's web address, as its members do. An older
 build passes over a web address it is told, and an older coordinator passes none on. A node dials the addresses a coordinator
-introduces for any key it would let link (one it keeps, or one linked in), so
-two nodes behind NATs or a tunnel each send to the other and both NATs open. Where it takes
-any key, knowing nothing of this one, it dials only the address the coordinator saw and private
+introduces for a key it keeps or let in, so
+two nodes behind NATs or a tunnel each send to the other and both NATs open. Where a program on it welcomes
+strangers and it knows nothing of this one, it dials only the address the coordinator saw and private
 ones, so no stranger has it send packets to somebody else's, and it calls the web address of a key only
 where it keeps that key (the seat's own first, else what the key tells);
 an introduced private address written beside a public one it dials only when
@@ -3000,10 +3009,11 @@ list different coordinators meet at the one a link names, and a peer kept with n
 address is reached by the punch, or at the web address it tells.
 A node whose halo program does not answer `Coordinators` keeps the coordinators
 it has.
-A halo node (`halo`) admits every key a coordinator introduces, the way it
-takes any key's direct link, so a linked network's relay that knows only its key
-meets it at a coordinator the first time; a founded node keeps its own admission
-above. A node whose admission turns an introduced key down says so to the coordinator
+A computer that other networks' computers meet has to take one it has never heard of, since a
+relay of a network not linked yet knows only its key and comes the first time by a coordinator.
+So for the life of a placement that said a Keep, even one naming nobody yet, its halo lets in a key
+the admission does not know all the same, and so tells it where that computer is; no other halo
+does. crosspond says Keep on the halos its network named for it (`Halos`) and nowhere else. A node whose admission turns an introduced key down says so to the coordinator
 (`Decline`), which tells it on each link that key asked for the node over (`Declined`),
 so the asker's `sought` ends naming it. It says so only of a key its chain answered for: one
 it could not read its chain for, as while it stops or has no room for the ask, it leaves
@@ -4559,9 +4569,10 @@ it waits, the first to come first.
   from its reads, as many at once, so one the pool is slow to take holds up none of them.
   What the pool has taken is shared by the same lines (above), a relayed frame by the line of
   whoever signed it, and what the node says itself by its own.
-- A device a coordinator introduces is looked up in the turns of the account that vouches for
-  it, else in its own. Where there is no room it is not dialed, just as one nobody vouches for
-  is not, and is introduced again when it next links to a coordinator. A live client's
+- A device a coordinator introduces, or one with no seat that links in, is looked up in the turns
+  of the account that vouches for it, else in its own. Where there is no room it is neither told
+  this node's address nor dialed, just as one nobody vouches for is not, and is asked about again
+  when it next links to a coordinator or to this node. A live client's
   handshake is checked and looked up in its key's turns as well, and so is each word a halo
   link says of the live tracks and each session it carries here for a linked network's user.
   Those wait however little room there is: whoever said one says nothing more until it is

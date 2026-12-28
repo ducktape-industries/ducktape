@@ -796,6 +796,7 @@ impl Reaching for Through {
 
     fn keep(&self, peers: Vec<Seat>, coordinators: Vec<Seat>) {
         self.kept.hold(peers, coordinators);
+        self.kept.welcome_strangers();
     }
 }
 

@@ -348,6 +348,34 @@ async fn a_keep_hands_the_halo_its_peers_with_or_without_an_address_and_their_co
     );
 }
 
+#[test]
+fn a_placement_that_keeps_other_networks_relays_has_its_halo_welcome_strangers_while_it_lives() {
+    use commonware_runtime::Runner as _;
+    commonware_runtime::tokio::Runner::default().start(|context| async move {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let config = halo::Config {
+            egress_bytes_per_sec: None,
+            udp: udp.into(),
+            door: None,
+            queues: halo::Queues::default(),
+            reach: halo::Https::shared(),
+            admission: None,
+            connections: Arc::default(),
+            lanes: None,
+        };
+        let halo = halo::Halo::start(&context, PrivateKey::from_seed(1), config).unwrap();
+        let welcomes = || halo.members().welcomes_strangers();
+        let placed = super::peer_through(&halo.peering());
+        let opened = PrivateKey::from_seed(2).public_key();
+        placed.peer(opened, "127.0.0.1:1".to_owned());
+        assert!(!welcomes(), "a peer a stream is opened to is no network");
+        placed.keep(Vec::new(), Vec::new());
+        assert!(welcomes(), "a network linked with none yet is met too");
+        drop(placed);
+        assert!(!welcomes());
+    });
+}
+
 #[tokio::test]
 async fn one_send_carries_the_whole_batch_to_every_peer_named() {
     let net = net(3);

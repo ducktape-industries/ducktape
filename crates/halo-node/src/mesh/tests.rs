@@ -474,17 +474,37 @@ async fn a_round_the_network_refused_an_unclaimed_computer_is_tried_again_once_i
     retried.await;
 }
 
-#[tokio::test]
-async fn a_halo_node_admits_every_key_a_coordinator_introduces_as_it_takes_any_direct_link() {
-    use commonware_cryptography::Signer as _;
-    use halo::Admission as _;
-    let stranger = commonware_cryptography::ed25519::PrivateKey::from_seed(7).public_key();
-    let admission = super::Introduced;
-    assert!(admission.strangers());
-    let let_in = halo::Verdict::LetIn;
-    assert_eq!(admission.admits(stranger.clone(), None).await, let_in);
-    let proof = Some(b"any proof".to_vec());
-    assert_eq!(admission.admits(stranger, proof).await, let_in);
+struct Asked(mpsc::UnboundedSender<Option<Vec<u8>>>);
+
+impl halo::Admission for Asked {
+    fn admits(&self, _: PublicKey, proof: Option<Vec<u8>>) -> BoxFuture<'static, halo::Verdict> {
+        let _ = self.0.send(proof);
+        futures::future::ready(halo::Verdict::Refused).boxed()
+    }
+
+    fn strangers(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_halo_claimed_while_it_is_linked_is_asked_about_again() {
+    runtime::Runner::default().start(|context| async move {
+        let (asked, mut asks) = mpsc::unbounded_channel();
+        let udp = bound();
+        let at = udp.local_addr().unwrap().to_string();
+        let admission = Some(Arc::new(Asked(asked)) as Arc<dyn halo::Admission>);
+        let _member = admitting(&context.child("member"), 1, udp, admission);
+        let halo = Arc::new(node(&context.child("halo"), 2, bound()));
+        halo.peer([seat(1, Some(&at), None)]);
+        assert_eq!(asks.recv().await, Some(None));
+        let (claiming, registration) = watch::channel(Registration::Asked);
+        let mut naming = std::pin::pin!(named_once_claimed(halo.clone(), registration));
+        assert!(futures::poll!(naming.as_mut()).is_pending());
+        claiming.send_replace(Registration::Held);
+        assert!(futures::poll!(naming.as_mut()).is_pending());
+        assert_eq!(asks.recv().await, Some(Some(Vec::new())));
+    });
 }
 
 #[test]
@@ -594,13 +614,22 @@ fn bound() -> std::net::UdpSocket {
 }
 
 fn node(context: &runtime::Context, seed: u64, udp: std::net::UdpSocket) -> Halo {
+    admitting(context, seed, udp, None)
+}
+
+fn admitting(
+    context: &runtime::Context,
+    seed: u64,
+    udp: std::net::UdpSocket,
+    admission: Option<Arc<dyn halo::Admission>>,
+) -> Halo {
     let config = halo::Config {
         egress_bytes_per_sec: None,
         udp: udp.into(),
         door: None,
         queues: halo::Queues::default(),
         reach: halo::Https::shared(),
-        admission: Some(Arc::new(Introduced)),
+        admission,
         connections: Arc::default(),
         lanes: None,
     };
@@ -666,6 +695,7 @@ async fn goes_past_the_peer_that_answers_first(
     let joined = Mesh::join(
         &halo,
         PrivateKey::from_seed(3),
+        client.clone(),
         Book::open(dir.path()),
         bound(),
         peers.to_vec(),
@@ -725,6 +755,7 @@ fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
         let joined = Mesh::join(
             &halo,
             PrivateKey::from_seed(3),
+            client.clone(),
             book,
             halo_at,
             peers,
