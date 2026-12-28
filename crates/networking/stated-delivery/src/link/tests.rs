@@ -20,7 +20,7 @@ struct Bench {
 fn bench(burst: u64) -> Bench {
     let peer = PrivateKey::from_seed(1).public_key();
     let declared = Declared::default();
-    let (stated, fates) = Stated::new(CHANNEL, burst);
+    let (stated, mut fates) = Stated::new(CHANNEL, burst);
     let (router, handed) = mpsc::unbounded_channel();
     let (lane, hearing) = Lane::new(
         peer.clone(),
@@ -29,6 +29,11 @@ fn bench(burst: u64) -> Bench {
         BTreeMap::from([(CHANNEL, stated.clone())]),
         handed,
     );
+    let linked = Fate::Linked {
+        peer: peer.clone(),
+        link: LINK,
+    };
+    assert_eq!(fates.try_recv().unwrap(), linked);
     Bench {
         peer,
         declared,

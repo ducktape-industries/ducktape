@@ -2,7 +2,7 @@ use crate::p2p::{score::Score, wire};
 use ahash::{AHashMap, AHashSet};
 use commonware_actor::{Feedback, Unreliable};
 use commonware_cryptography::PublicKey;
-use commonware_p2p::{Fate, Recipients, Sender, utils::codec::WrappedSender};
+use commonware_p2p::{Fate, Recipients, Sender, Way, utils::codec::WrappedSender};
 use commonware_runtime::{
     Clock, Metrics,
     telemetry::metrics::{
@@ -178,8 +178,9 @@ pub struct Config<P: PublicKey> {
 /// sampling uses those weights with probability `4 / (r + 4)` and is uniform otherwise. When a
 /// send fails or the selected peer is rate-limited, the fetcher tries another eligible peer until
 /// the request is sent or every eligible peer has been tried. It does so too when as many stated
-/// requests wait at the selected peer as may at once. Later retries can pick the same peer
-/// again. Local send failures and rate limits do not change scores or advance the retry count.
+/// requests wait at the selected peer as may at once, or when no link carries a request to it. Later
+/// retries can pick the same peer again. Local send failures and rate limits do not change scores or
+/// advance the retry count.
 ///
 /// # Targets
 ///
@@ -215,7 +216,8 @@ where
     active: PrioritySet<ID, SystemTime>,
     /// Request data for active requests (ID -> request details)
     requests: AHashMap<ID, ActiveRequest<P, Key>>,
-    /// The active requests sent stated, which wait for an answer or a fate and have no deadline.
+    /// The active requests by the link each went on, whose end loses it. One sent stated waits for
+    /// an answer or a fate and has no deadline.
     asked: Asked<P, ID>,
 
     // Config
@@ -379,7 +381,8 @@ where
     /// If no send succeeds, waits for the earliest peer rate-limit expiry, or
     /// `retry_delay` after failed sends. An earlier pending deadline wakes the
     /// queue sooner. With no eligible peers or future deadlines, waits for an
-    /// external change, which an answer is to a peer that had no room for more.
+    /// external change, which an answer is to a peer that had no room for more and
+    /// a link to one that had none.
     pub fn fetch<NetS: Sender<PublicKey = P>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
@@ -415,31 +418,35 @@ where
             self.requests_created.inc(Status::Success);
 
             // If sending fails, try another eligible peer until one accepts the request. Peers
-            // whose link states what happens to a request go first, in selection order.
+            // whose link states what happens to a request go first, in selection order. One no link
+            // leads to is passed over, since a request to it would wait for an answer nobody owes.
             let mut selection = candidates.select(&mut self.participants.weights);
             let mut unstated = VecDeque::new();
-            let mut all_full = true;
+            let mut nobody_takes = true;
             loop {
-                let (peer, stated) = match selection.next(&mut self.context, retries) {
+                let (peer, way) = match selection.next(&mut self.context, retries) {
                     Some(index) => {
                         let peer = self.participants.peers[index].0.clone();
-                        let room = sender.asks(&peer);
-                        if room == 0 {
-                            unstated.push_back(peer);
-                            continue;
+                        match sender.way(&peer) {
+                            Way::NoLink => continue,
+                            Way::Stated { asks } if self.asked.unanswered(&peer) >= asks => {
+                                continue;
+                            }
+                            way @ Way::Stated { .. } => (peer, way),
+                            way @ (Way::Plain(_) | Way::Unsaid) => {
+                                unstated.push_back((peer, way));
+                                continue;
+                            }
                         }
-                        if self.asked.unanswered(&peer) >= room {
-                            continue;
-                        }
-                        (peer, true)
                     }
                     None => match unstated.pop_front() {
-                        Some(peer) => (peer, false),
+                        Some(next) => next,
                         None => break,
                     },
                 };
+                let stated = matches!(way, Way::Stated { .. });
 
-                all_full = false;
+                nobody_takes = false;
 
                 // Check rate limit (consumes a token if not rate-limited). A stated request is
                 // paced by how many wait at the peer.
@@ -483,7 +490,7 @@ where
                         // Success, so move from pending to active
                         self.requests_sent.inc(Status::Success);
                         let now = self.context.current();
-                        sent = Some((key.clone(), id, peer, now));
+                        sent = Some((key.clone(), id, peer, way, now));
                         break;
                     }
                     feedback @ (Unreliable::Rejected | Unreliable::Outcome(Feedback::Closed)) => {
@@ -498,19 +505,22 @@ where
                 break;
             }
 
-            // A key without targets may be asked of every peer, so once each of them is full no
-            // other key can go either. The next answer wakes the queue, and so does the next loss,
-            // whose key comes back to it.
-            if all_full && !self.targets.contains_key(key) {
+            // A key without targets may be asked of every peer, so once each of them is full or has
+            // no link no other key can go either. The next answer wakes the queue, and so do the
+            // next link and the next loss, whose key comes back to it.
+            if nobody_takes && !self.targets.contains_key(key) {
                 break;
             }
         }
 
         // Restore the pending queue before moving a successful request to active tracking.
         self.pending = pending;
-        if let Some((key, id, peer, start)) = sent {
+        if let Some((key, id, peer, way, start)) = sent {
             assert!(self.pending.remove(&key));
-            if !self.asked.holds(id) {
+            if let Way::Plain(link) = way {
+                self.asked.sent_plain(id, link);
+            }
+            if !matches!(way, Way::Stated { .. }) {
                 let deadline = start
                     .checked_add(self.fetch_timeout.get())
                     .expect("time overflowed");
@@ -614,6 +624,7 @@ where
     pub fn pop_active(&mut self) -> Option<Key> {
         // Pop the next deadline
         let (id, _) = self.active.pop()?;
+        self.asked.forget(id);
 
         // Remove the expired request and charge its peer for failing to serve it.
         let req = self.requests.remove(&id)?;
@@ -645,10 +656,10 @@ where
             _ => return None,
         };
         self.active.remove(&id);
-        if self.asked.holds(id) {
-            self.asked.forget(id);
+        if self.asked.takes_room(id) {
             self.waiter = None;
         }
+        self.asked.forget(id);
         let elapsed = self
             .context
             .current()
@@ -675,10 +686,14 @@ where
         Some(key)
     }
 
-    /// Takes what the network says of a stated send and returns the keys whose request it lost.
+    /// Takes what the network says of a send or a link and returns the keys whose request it lost.
+    /// A link that comes up wakes what waited for a peer to take it.
     ///
     /// A peer that was reached is charged as [`Self::pop_missing`] charges it.
     pub fn on_fate(&mut self, fate: &Fate<P>) -> Vec<(Key, Lost)> {
+        if matches!(fate, Fate::Linked { .. }) {
+            self.waiter = None;
+        }
         let mut lost = Vec::new();
         for (id, how) in self.asked.told(fate) {
             let Some((key, elapsed)) = self.pop_response(id, fate.peer()) else {

@@ -1,6 +1,6 @@
 //! A link's stated lane and its two ends: what the router hands it to send, what the peer and this
-//! side's readers answer, and the credit the peer may spend. When the link ends, what still waits in
-//! it is refused and every stated channel hears that the link ended, after all it was told was queued.
+//! side's readers answer, and the credit the peer may spend. Every stated channel hears that the link is
+//! up, and last that it ended, once what still waited in it is refused.
 #[cfg(test)]
 mod tests;
 
@@ -142,6 +142,9 @@ impl<P: PublicKey, M> Lane<P, M> {
         stated: BTreeMap<Channel, Stated<P>>,
         handed: mpsc::UnboundedReceiver<Handed<M>>,
     ) -> (Self, Hearing) {
+        for stated in stated.values() {
+            stated.linked(peer.clone(), link);
+        }
         let allowed = stated.keys().map(|channel| (*channel, AtomicU64::new(0)));
         let allowance = Allowance(Arc::new(allowed.collect()));
         let ledger = Ledger::new(peer.clone(), link, stated.values().map(Stated::burst));
@@ -218,7 +221,7 @@ impl<P: PublicKey, M> Lane<P, M> {
                 }
                 Step::Open(channel) => {
                     if let Some(stated) = self.stated.get(&channel) {
-                        stated.open(self.peer.clone(), self.link);
+                        stated.open(&self.peer, self.link);
                     }
                 }
                 Step::End => return Err(Broken::HeldBack),

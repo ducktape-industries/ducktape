@@ -42,11 +42,12 @@ frames above, the credit of a link and a requester's book. The vendored `commonw
 
 A channel states what happens to its messages when it is registered with
 `lookup::Network::register_stated`. `send_stated` then answers a token for one message to one
-member, and `recv_stated` on the same channel hears, beside the messages, what became of each
-token:
+member, and `recv_stated` on the same channel hears, beside the messages, each link and what became
+of each token:
 
 | Fate | What it says |
 | --- | --- |
+| linked | a link to the member is up. It carries what is sent to the member on this channel, plain until the member gives credit for it |
 | queued | the message is on the link it names, in its turn. It reaches the member unless that link ends |
 | refused | the message is not with the member: no link carried it, the member has no reader for it or its reader no room for what it says (a relayed frame, `noded::relay`), or this node's network closed |
 | ended | the link it names is gone, and with it whatever was queued there and not answered |
@@ -65,13 +66,17 @@ token:
   sender that the member has read as many more of them, the oldest first. One that was refused was
   read and not kept, whichever of the two is heard first. By both `noded` `relay.rs` knows which of
   the other validators hold a frame it handed them.
-- **A fetch.** The resolver asks the members whose link states its channel first. That request has
-  no deadline. It is asked again at once when it was refused or its link ended, and after the
-  usual pause when the member has no reader for it. A request over a link that does not state the
-  channel keeps the published crate's deadline.
+- **A fetch.** `Sender::way` says how a request goes to a member now. The resolver asks nothing of a
+  member no link leads to, since nobody would take the request and its answer would be waited for all
+  the same. What it could ask nobody goes out as the next link comes up, as a node's first requests do
+  when it starts with no link yet. It asks the members whose link states its channel first. That
+  request has no deadline. It is asked again at once when it was refused or its link ended, and after
+  the usual pause when the member has no reader for it. A request over a link that does not state the
+  channel is asked again at once when that link ends too, and keeps the published crate's deadline,
+  since nothing else is told of it.
 - **How many fetches.** A node that was away wants more than a link takes, and a link that more than
   a burst waits on for credit ends. So a node leaves at most half a burst of requests unanswered with
-  one member (`Stated::asks`) and asks the others for the rest. The other half is what it answers
+  one member (`Way::Stated`) and asks the others for the rest. The other half is what it answers
   that member in. How fast it is served follows from how fast it is answered, and the channel's quota
   has no part in it.
 - **A channel only newer builds have.** Credit for a channel a node did not register is read and

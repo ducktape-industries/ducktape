@@ -226,6 +226,7 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
             Fate::Ended { peer, link } => self.ended(&peer, link),
             Fate::Refused { peer, token, .. } => self.refused(&peer, token),
             Fate::Queued { peer, token, link } => self.queued(&peer, token, link),
+            Fate::Linked { .. } => {}
         }
     }
 
@@ -239,7 +240,7 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
                 }
             }
             Fate::Ended { peer, link } => self.ended(&peer, link),
-            Fate::Refused { .. } | Fate::Queued { .. } => {}
+            Fate::Linked { .. } | Fate::Refused { .. } | Fate::Queued { .. } => {}
         }
     }
 

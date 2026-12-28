@@ -1,6 +1,6 @@
-//! The mux and the resolver over a channel whose links the test plays: a stated send's fate is all
-//! they go by.
-use std::collections::HashSet;
+//! The mux and the resolver over a channel whose links the test plays: a stated send's fate, and the
+//! links that come up and end, are all they go by.
+use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use commonware_p2p::utils::StaticProvider;
 use commonware_p2p::utils::mux::Muxer;
 use commonware_p2p::{
     BlockedSubscription, Blocker, Channel, CheckedSender, Delivery, Fate, Heard, LimitedSender,
-    Message, Receiver, Recipients, Refusal, Token,
+    Link, Message, Receiver, Recipients, Refusal, Token, Way,
 };
 use commonware_resolver::Resolver as _;
 use commonware_resolver::p2p::mocks::{Consumer, Key, Producer};
@@ -48,7 +48,7 @@ struct Sent {
 struct Links {
     sent: mpsc::UnboundedSender<Sent>,
     tokens: Arc<AtomicU64>,
-    stating: Arc<Mutex<HashSet<PublicKey>>>,
+    ways: Arc<Mutex<HashMap<PublicKey, Way>>>,
     resting: Option<SystemTime>,
 }
 
@@ -58,18 +58,23 @@ impl Links {
         let links = Links {
             sent,
             tokens: Arc::default(),
-            stating: Arc::default(),
+            ways: Arc::default(),
             resting: None,
         };
         (links, written)
     }
 
+    fn link(&self, peer: &PublicKey, link: Link) {
+        self.ways.lock().insert(peer.clone(), Way::Plain(link));
+    }
+
     fn state(&self, peer: &PublicKey) {
-        self.stating.lock().insert(peer.clone());
+        let stated = Way::Stated { asks: ASKS };
+        self.ways.lock().insert(peer.clone(), stated);
     }
 
     fn end(&self, peer: &PublicKey) {
-        self.stating.lock().remove(peer);
+        self.ways.lock().remove(peer);
     }
 }
 
@@ -126,14 +131,12 @@ impl LimitedSender for Links {
     }
 
     fn states(&self, peer: &PublicKey) -> bool {
-        self.stating.lock().contains(peer)
+        matches!(self.way(peer), Way::Stated { .. })
     }
 
-    fn asks(&self, peer: &PublicKey) -> usize {
-        match self.states(peer) {
-            true => ASKS,
-            false => 0,
-        }
+    fn way(&self, peer: &PublicKey) -> Way {
+        let way = self.ways.lock().get(peer).copied();
+        way.unwrap_or(Way::NoLink)
     }
 }
 
@@ -178,9 +181,10 @@ fn a_subchannel_states_its_sends_hears_every_fate_and_refuses_what_none_takes() 
         let _running = muxer.start();
         let (mut asking, mut seven) = handle.register(7).await.unwrap();
 
-        assert!(!asking.states(&peer));
+        assert_eq!(asking.way(&peer), Way::NoLink);
         links.state(&peer);
         assert!(asking.states(&peer));
+        assert_eq!(asking.way(&peer), Way::Stated { asks: ASKS });
         let token = asking.send_stated(peer.clone(), IoBuf::from(b"ask"), false);
         let asked = sent.recv().await.unwrap();
         assert_eq!((asked.token, asked.bytes), (token.ok(), muxed(7, b"ask")));
@@ -275,6 +279,7 @@ fn a_request_keeps_its_room_until_it_is_answered() {
         let (owed, mut answers) = mpsc::unbounded_channel();
         let config = resolving(me, members, Answers(owed));
         let (engine, mut resolver) = Engine::new(context.child("resolver"), config);
+        links.link(&one, 3);
         let _running = engine.start((links, Script(script)));
         resolver.fetch(Key(7));
         let request = sent.recv().await.unwrap().bytes;
@@ -328,6 +333,44 @@ fn stated_fetches_spend_no_quota_and_an_answer_makes_room_for_the_next() {
 }
 
 #[test]
+fn a_fetch_nobody_could_take_goes_out_as_a_link_comes_up() {
+    deterministic::Runner::default().start(|context| async move {
+        let (me, one, two) = (key(0), key(1), key(2));
+        let members = Set::from_iter_dedup([me.clone(), one.clone(), two.clone()]);
+        let (links, mut sent) = Links::new();
+        let (heard, script) = mpsc::unbounded_channel();
+        let config = resolving(me, members, Producer::<Key, Vec<u8>>::default());
+        let (engine, mut resolver) = Engine::new(context.child("resolver"), config);
+        let _running = engine.start((links.clone(), Script(script)));
+        let tell = |fate| heard.send(Heard::Fate(fate)).unwrap();
+
+        resolver.fetch(Key(7));
+        context.sleep(TIMEOUT * 10).await;
+        assert!(sent.try_recv().is_err(), "asked with nobody to take it");
+
+        let up = context.current();
+        links.link(&one, 3);
+        let peer = one.clone();
+        tell(Fate::Linked { peer, link: 3 });
+        let asked = sent.recv().await.unwrap();
+        assert_eq!((asked.peer, asked.token), (one.clone(), None));
+        assert!(context.current().duration_since(up).unwrap() < RETRY);
+
+        links.end(&one);
+        tell(Fate::Ended { peer: one, link: 3 });
+        context.sleep(RETRY).await;
+        assert!(sent.try_recv().is_err(), "asked with nobody to take it");
+
+        let up = context.current();
+        links.link(&two, 4);
+        let peer = two.clone();
+        tell(Fate::Linked { peer, link: 4 });
+        assert_eq!(sent.recv().await.unwrap().peer, two);
+        assert!(context.current().duration_since(up).unwrap() < RETRY);
+    });
+}
+
+#[test]
 fn a_stated_fetch_is_asked_again_on_its_fate_and_never_on_time() {
     deterministic::Runner::default().start(|context| async move {
         let (me, one, two) = (key(0), key(1), key(2));
@@ -371,7 +414,7 @@ fn a_stated_fetch_is_asked_again_on_its_fate_and_never_on_time() {
         let asked = sent.recv().await.unwrap();
         assert!(context.current().duration_since(refused).unwrap() >= RETRY);
 
-        links.end(&one);
+        links.link(&one, 6);
         let refused = context.current();
         tell(Fate::Refused {
             peer: one,

@@ -113,8 +113,9 @@
 //! without changing scores or `r`. These temporary exclusions end when a send succeeds or every
 //! eligible peer has been tried.
 //!
-//! Tracking a peer does not guarantee a connection. Sends to disconnected peers may be accepted
-//! locally and time out before a retry is scheduled.
+//! Tracking a peer does not guarantee a connection. A peer whose network says that no link leads to it
+//! ([`NoLink`](commonware_p2p::Way::NoLink)) is passed over until one does. Where the network does not
+//! say, sends to disconnected peers may be accepted locally and time out before a retry is scheduled.
 //!
 //! ## Peer Scores
 //!

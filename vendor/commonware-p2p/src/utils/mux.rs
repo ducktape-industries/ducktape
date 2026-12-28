@@ -27,7 +27,7 @@
 
 use crate::{
     Channel, CheckedSender, Delivery, Fate, Heard, LimitedSender, Message, Receiver, Recipients,
-    Refusal, Sender, Token,
+    Refusal, Sender, Token, Way,
 };
 use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::{
@@ -309,8 +309,8 @@ impl<S: Sender> LimitedSender for SubSender<S> {
         self.inner.inner.states(peer)
     }
 
-    fn asks(&self, peer: &Self::PublicKey) -> usize {
-        self.inner.inner.asks(peer)
+    fn way(&self, peer: &Self::PublicKey) -> Way {
+        self.inner.inner.way(peer)
     }
 }
 

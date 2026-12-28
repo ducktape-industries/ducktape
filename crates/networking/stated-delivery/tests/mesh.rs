@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_cryptography::{ChaCha20Poly1305, Signer as _};
 use commonware_p2p::authenticated::lookup::{Config, Declared, Network, Oracle, Receiver, Sender};
@@ -11,18 +12,22 @@ use commonware_p2p::{
     Address, AddressableManager as _, CheckedSender as _, Delivery, Fate, Heard,
     LimitedSender as _, Receiver as _, Recipients, Refusal,
 };
+use commonware_resolver::Resolver as _;
+use commonware_resolver::p2p::mocks::{Consumer, Key, Producer};
+use commonware_resolver::p2p::{self as resolver, Engine};
 use commonware_runtime::deterministic::{Context, Runner};
 use commonware_runtime::{Clock as _, Handle, IoBuf, Quota, Runner as _, Supervisor as _};
 use commonware_stream::cups::{self, Cups};
 use commonware_stream::sake::{self, Sake};
 use commonware_utils::ordered::Map;
-use commonware_utils::{NZU32, NZUsize};
+use commonware_utils::{NZDuration, NZU32, NZUsize};
 use stated_delivery::Link;
 
 const CHANNEL: u64 = 0;
 const NEWER: u64 = 1;
 const VOTES: u64 = 2;
 const SETTLED: Duration = Duration::from_secs(10);
+const LONGER_THAN_A_LINK_TAKES: Duration = Duration::from_secs(60);
 
 struct Member {
     key: PublicKey,
@@ -94,7 +99,7 @@ impl Member {
         loop {
             match self.receiver.recv_stated().await.unwrap() {
                 Heard::Message((_, message), delivery) => return (message, delivery),
-                Heard::Fate(Fate::Ended { .. }) => {}
+                Heard::Fate(Fate::Linked { .. } | Fate::Ended { .. }) => {}
                 Heard::Fate(fate) => panic!("{fate:?} where a message was due"),
             }
         }
@@ -121,7 +126,7 @@ impl Member {
             commonware_macros::select! {
                 heard = self.receiver.recv_stated() => match heard.unwrap() {
                     Heard::Message(..) => read = true,
-                    Heard::Fate(Fate::Ended { .. }) => {}
+                    Heard::Fate(Fate::Linked { .. } | Fate::Ended { .. }) => {}
                     Heard::Fate(fate) => panic!("{fate:?} from a member that declared none"),
                 },
                 () = context.sleep_until(settled) => { return read; },
@@ -141,6 +146,52 @@ impl Member {
             context.sleep_until(limited).await;
         }
     }
+}
+
+fn resolving(
+    context: Context,
+    member: Member,
+    consumer: Consumer<Key, Bytes>,
+    producer: Producer<Key, Bytes>,
+) -> resolver::Mailbox<Key, PublicKey> {
+    let config = resolver::Config {
+        peer_provider: member.oracle.clone(),
+        blocker: member.oracle,
+        consumer,
+        producer,
+        mailbox_size: NZUsize!(8),
+        me: Some(member.key),
+        fetch_timeout: NZDuration!(LONGER_THAN_A_LINK_TAKES),
+        fetch_retry_delay: LONGER_THAN_A_LINK_TAKES,
+        priority_requests: false,
+        priority_responses: false,
+    };
+    let (engine, mailbox) = Engine::new(context, config);
+    engine.start((member.sender, member.receiver));
+    mailbox
+}
+
+#[test]
+fn what_a_member_asks_before_its_first_link_is_answered_as_that_comes_up() {
+    Runner::default().start(|context| async move {
+        let asks = member(context.child("asks"), 1, address(1));
+        let (consumer, mut answers) = Consumer::new();
+        let nothing = Producer::default();
+        let mut asking = resolving(context.child("asking"), asks, consumer, nothing);
+        asking.fetch(Key(7));
+        context.sleep(SETTLED).await;
+
+        let holds = member(context.child("holds"), 2, address(2));
+        let mut held = Producer::default();
+        held.insert(Key(7), Bytes::from_static(b"block"));
+        let _holding = resolving(context.child("holding"), holds, Consumer::dummy(), held);
+        commonware_macros::select! {
+            answer = answers.recv() => {
+                assert_eq!(answer.unwrap(), (Key(7), Bytes::from_static(b"block")));
+            },
+            () = context.sleep(SETTLED) => panic!("asked again on time and not as the link came up"),
+        }
+    });
 }
 
 #[test]

@@ -60,6 +60,20 @@ fn an_ended_link_loses_only_what_was_queued_on_it() {
 }
 
 #[test]
+fn an_ended_link_loses_the_plain_requests_it_carried_and_they_take_no_stated_ones_room() {
+    let mut asked = asked(&[(1, 0)]);
+    asked.sent_plain(2, 3);
+    asked.sent_plain(3, 4);
+    asked.sent_plain(4, 3);
+    assert!(asked.takes_room(1) && !asked.takes_room(2));
+    assert_eq!(asked.unanswered(&PEER), 1);
+    asked.forget(4);
+    assert_eq!(asked.told(&ended(3)), [(2, Lost::Cut)]);
+    assert!(asked.told(&ended(3)).is_empty());
+    assert_eq!(asked.told(&ended(4)), [(3, Lost::Cut)]);
+}
+
+#[test]
 fn a_request_counts_at_its_peer_until_it_is_answered_or_lost() {
     let mut asked = asked(&[(1, 0), (2, 1), (3, 2)]);
     asked.sent(4, 'q', 3);

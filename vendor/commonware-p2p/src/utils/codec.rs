@@ -2,6 +2,7 @@
 
 use crate::{
     Blocker, CheckedSender, Delivery, Fate, Heard, Receiver, Recipients, Refusal, Sender, Token,
+    Way,
 };
 use commonware_actor::{Feedback, Unreliable, mailbox};
 use commonware_codec::{Codec, Decode, Encode, Error};
@@ -91,9 +92,9 @@ impl<S: Sender, V: Encode> WrappedSender<S, V> {
         self.sender.send_stated(peer, encoded, priority)
     }
 
-    /// How many requests stated to `peer` may wait at once (see [`crate::LimitedSender::asks`]).
-    pub fn asks(&self, peer: &S::PublicKey) -> usize {
-        self.sender.asks(peer)
+    /// How a request goes to `peer` now (see [`crate::LimitedSender::way`]).
+    pub fn way(&self, peer: &S::PublicKey) -> Way {
+        self.sender.way(peer)
     }
 
     /// Check if a message can be sent to a set of recipients, returning a [CheckedWrappedSender]

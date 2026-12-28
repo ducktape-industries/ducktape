@@ -1,6 +1,6 @@
-//! The stated requests a requester waits on: each by its token until it is answered or lost, and by the
-//! link it was queued on, whose end loses it. None has a deadline. How many wait at each peer is counted
-//! here, for a requester leaves no more there than its channel has room for (`Stated::asks`).
+//! The requests a requester waits on, each by the link it went on, whose end loses it. A stated one has
+//! no deadline and counts at its peer, where a requester leaves no more than there is room for
+//! (`Way::Stated`). Of a plain one nothing but its link's end is told, so its requester keeps a deadline.
 #[cfg(test)]
 mod tests;
 
@@ -17,10 +17,15 @@ pub enum Lost {
     Cut,
 }
 
-struct Waiting<P> {
-    peer: P,
-    token: Token,
-    link: Option<Link>,
+enum Waiting<P> {
+    Stated {
+        peer: P,
+        token: Token,
+        link: Option<Link>,
+    },
+    Plain {
+        link: Link,
+    },
 }
 
 pub struct Asked<P, Id> {
@@ -46,28 +51,33 @@ impl<P: Clone + Hash + Eq, Id: Copy + Hash + Ord> Asked<P, Id> {
         *self.unanswered.entry(peer.clone()).or_default() += 1;
         self.ids.insert(token, id);
         let link = None;
-        self.waiting.insert(id, Waiting { peer, token, link });
+        self.waiting
+            .insert(id, Waiting::Stated { peer, token, link });
+    }
+
+    pub fn sent_plain(&mut self, id: Id, link: Link) {
+        self.waiting.insert(id, Waiting::Plain { link });
+        self.queued.entry(link).or_default().insert(id);
     }
 
     pub fn unanswered(&self, peer: &P) -> usize {
         self.unanswered.get(peer).copied().unwrap_or_default()
     }
 
-    pub fn holds(&self, id: Id) -> bool {
-        self.waiting.contains_key(&id)
+    pub fn takes_room(&self, id: Id) -> bool {
+        matches!(self.waiting.get(&id), Some(Waiting::Stated { .. }))
     }
 
     pub fn forget(&mut self, id: Id) {
-        let Some(Waiting { peer, token, link }) = self.waiting.remove(&id) else {
-            return;
-        };
-        self.ids.remove(&token);
-        if let Entry::Occupied(mut unanswered) = self.unanswered.entry(peer) {
-            *unanswered.get_mut() -= 1;
-            if *unanswered.get() == 0 {
-                unanswered.remove();
+        let link = match self.waiting.remove(&id) {
+            Some(Waiting::Stated { peer, token, link }) => {
+                self.ids.remove(&token);
+                self.answered(peer);
+                link
             }
-        }
+            Some(Waiting::Plain { link }) => Some(link),
+            None => None,
+        };
         let Some(link) = link else {
             return;
         };
@@ -75,6 +85,15 @@ impl<P: Clone + Hash + Eq, Id: Copy + Hash + Ord> Asked<P, Id> {
             ids.remove(&id);
             if ids.is_empty() {
                 self.queued.remove(&link);
+            }
+        }
+    }
+
+    fn answered(&mut self, peer: P) {
+        if let Entry::Occupied(mut unanswered) = self.unanswered.entry(peer) {
+            *unanswered.get_mut() -= 1;
+            if *unanswered.get() == 0 {
+                unanswered.remove();
             }
         }
     }
@@ -100,7 +119,7 @@ impl<P: Clone + Hash + Eq, Id: Copy + Hash + Ord> Asked<P, Id> {
                 let queued = self.queued.get(link).into_iter().flatten();
                 queued.map(|id| (*id, Lost::Cut)).collect()
             }
-            Fate::Credited { .. } => Vec::new(),
+            Fate::Linked { .. } | Fate::Credited { .. } => Vec::new(),
         };
         for (id, _) in &lost {
             self.forget(*id);
@@ -112,8 +131,8 @@ impl<P: Clone + Hash + Eq, Id: Copy + Hash + Ord> Asked<P, Id> {
         let Some(id) = self.ids.get(&token) else {
             return;
         };
-        if let Some(waiting) = self.waiting.get_mut(id) {
-            waiting.link = Some(link);
+        if let Some(Waiting::Stated { link: on, .. }) = self.waiting.get_mut(id) {
+            *on = Some(link);
         }
         self.queued.entry(link).or_default().insert(*id);
     }

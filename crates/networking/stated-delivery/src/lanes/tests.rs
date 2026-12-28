@@ -3,7 +3,7 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use futures::FutureExt as _;
 
 use super::*;
-use crate::Frame;
+use crate::{Frame, Way};
 
 const CHANNEL: Channel = 9;
 
@@ -47,22 +47,30 @@ fn a_message_no_link_took_is_told_to_its_channel() {
 fn a_link_that_ends_late_leaves_the_one_that_took_its_place() {
     let peer = PrivateKey::from_seed(1).public_key();
     let mut lanes = Lanes::<PublicKey>::default();
-    let (stated, _fates) = lanes.register(CHANNEL, 1);
+    let (stated, mut fates) = lanes.register(CHANNEL, 1);
+    let mut linked = || match fates.try_recv() {
+        Ok(Fate::Linked { link, .. }) => link,
+        told => panic!("{told:?} where a link came up"),
+    };
+    assert_eq!(stated.way(&peer), Way::NoLink);
     let credit = || Frame::Credit {
         channel: CHANNEL,
         amount: 1,
     };
-    let (_first, mut before, hearing) = lane(&lanes, &peer);
-    hearing.hear(credit()).unwrap();
+    let (_first, mut before, first) = lane(&lanes, &peer);
+    assert_eq!(stated.way(&peer), Way::Plain(linked()));
+    let (_second, mut after, second) = lane(&lanes, &peer);
+    let newer = Way::Plain(linked());
+    assert_eq!(stated.way(&peer), newer);
+    first.hear(credit()).unwrap();
     before.turned().now_or_never().unwrap().unwrap().unwrap();
-    let (_second, mut after, hearing) = lane(&lanes, &peer);
-    hearing.hear(credit()).unwrap();
-    after.turned().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(stated.way(&peer), newer);
 
     drop(before);
-    assert!(stated.states(&peer));
-    assert_eq!(stated.asks(&peer) as u64, stated.burst().1.div_ceil(2));
+    assert_eq!(stated.way(&peer), newer);
+    second.hear(credit()).unwrap();
+    after.turned().now_or_never().unwrap().unwrap().unwrap();
+    assert_eq!(stated.way(&peer), Way::Stated { asks: 1 });
     drop(after);
-    assert!(!stated.states(&peer));
-    assert_eq!(stated.asks(&peer), 0);
+    assert_eq!(stated.way(&peer), Way::NoLink);
 }

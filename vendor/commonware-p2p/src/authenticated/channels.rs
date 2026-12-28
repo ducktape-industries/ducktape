@@ -1,6 +1,6 @@
 use super::router::{Messenger, OwnedMessenger};
 use crate::{
-    Channel, Delivery, Fate, Heard, Message as NetworkMessage, Recipients, Refusal, Token,
+    Channel, Delivery, Fate, Heard, Message as NetworkMessage, Recipients, Refusal, Token, Way,
     utils::limited::{CheckedSender, LimitedSender},
 };
 use commonware_actor::{
@@ -161,10 +161,10 @@ where
             .is_some_and(|(stated, _)| stated.states(peer))
     }
 
-    fn asks(&self, peer: &Self::PublicKey) -> usize {
+    fn way(&self, peer: &Self::PublicKey) -> Way {
         self.stated
             .as_ref()
-            .map_or(0, |(stated, _)| stated.asks(peer))
+            .map_or(Way::Unsaid, |(stated, _)| stated.way(peer))
     }
 }
 

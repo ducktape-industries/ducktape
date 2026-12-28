@@ -1631,6 +1631,8 @@ clients' frames to the validators, are stated on a link whose peer declares
 it reads stated frames: the mesh tells each request's fate (it waits on the
 link, the peer refused it, or the link ended), and a request is asked again
 only when its fate says it will not be answered, never because time passed.
+Nothing is asked of a peer no link leads to: what a node wants before its
+first link, or while its links are cut, goes out as the next one comes up.
 Whether a node reads stated frames is that node's own fact, so each node
 declares it in its own member record (valset `Declare`, sent through
 `$carrier` signed by its node key) and reads every member's declaration
@@ -1640,7 +1642,7 @@ new nodes mix on one network with no switch height. Peers whose link is stated
 are asked first; a link that is not stated (a peer that has not declared)
 keeps the request timeout, which goes once no member is left undeclared. A
 stated link also tells its sender each time the peer has room for more, the
-first of these being the link's start. A
+first of these being where it begins to state. A
 node put back on a build that reads no stated frame loses each link once, and
 is then written none until the records are read again. The exchange is
 `crates/networking/stated-delivery`, which the vendored commonware p2p and

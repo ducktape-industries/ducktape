@@ -14,7 +14,7 @@ use std::fmt::{self, Debug};
 use link::Room;
 
 pub use asked::{Asked, Lost};
-pub use channel::Stated;
+pub use channel::{Stated, Way};
 pub use declared::{Activation, Declared};
 pub use frame::Frame;
 pub use lanes::Lanes;
@@ -35,6 +35,7 @@ pub enum Refusal {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fate<P> {
+    Linked { peer: P, link: Link },
     Queued { peer: P, token: Token, link: Link },
     Refused { peer: P, token: Token, why: Refusal },
     Ended { peer: P, link: Link },
@@ -44,7 +45,8 @@ pub enum Fate<P> {
 impl<P> Fate<P> {
     pub fn peer(&self) -> &P {
         match self {
-            Fate::Queued { peer, .. }
+            Fate::Linked { peer, .. }
+            | Fate::Queued { peer, .. }
             | Fate::Refused { peer, .. }
             | Fate::Ended { peer, .. }
             | Fate::Credited { peer, .. } => peer,

@@ -42,7 +42,7 @@ stability_scope!(BETA {
     /// Alias for identifying communication channels.
     pub type Channel = u64;
 
-    pub use stated_delivery::{Delivery, Fate, Link, Refusal, Token};
+    pub use stated_delivery::{Delivery, Fate, Link, Refusal, Token, Way};
 
     /// What a channel's receiver hears: a message, with its way back to a stated sender, or the
     /// fate of one of this channel's own stated sends.
@@ -156,7 +156,7 @@ stability_scope!(BETA {
         /// The peer's credit paces it, and the channel's rate limit has no part in it. A link that
         /// more than a burst waits on for credit ends, so a caller that has no end of messages sends
         /// by the credit [`Fate::Credited`] tells, or leaves no more requests unanswered than
-        /// [`Self::asks`].
+        /// [`Way::Stated`] says.
         ///
         /// With `priority` it goes ahead of every stated message that waits for the link without.
         fn send_stated(
@@ -173,10 +173,9 @@ stability_scope!(BETA {
             false
         }
 
-        /// How many requests stated to `peer` may wait for their answers at once, none where
-        /// [`Self::send_stated`] does not reach it.
-        fn asks(&self, _peer: &Self::PublicKey) -> usize {
-            0
+        /// How a request goes to `peer` on this channel now.
+        fn way(&self, _peer: &Self::PublicKey) -> Way {
+            Way::Unsaid
         }
     }
 
