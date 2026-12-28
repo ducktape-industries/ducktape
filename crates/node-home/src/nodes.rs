@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 
 use crate::service::{self, LOG, Registered};
-use crate::{Holder, Keeping, Phase, Record, Workspace};
+use crate::{Holder, Keeping, Phase, Record, Workspace, lifetime};
 
 /// A node whose workspace is on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub struct Node {
 pub enum Stands {
     /// It serves, as this process; none for a build from before nodes named theirs.
     Runs(Option<u32>),
-    /// A process keeps its workspace and does not serve yet.
+    /// A process keeps its workspace and does not serve yet, or the service manager runs one that has yet to take it.
     Starts,
     /// Nothing keeps its workspace; what the last one that did left there.
     Down(Option<Record>),
@@ -118,12 +118,16 @@ fn node(dir: &Path, kept: Option<&Registered>) -> Result<Node, String> {
         false => None,
     };
     let address = workspace.address().map_err(said)?;
+    let stands = match workspace.keeping().map_err(said)? {
+        Keeping::Free(_) if lifetime::is_on_its_way(&workspace) => Stands::Starts,
+        keeping => stands(keeping, address),
+    };
     Ok(Node {
         workspace: dir.to_owned(),
         keys: kept.and_then(|kept| kept.keys.clone()),
         network,
         address,
-        stands: stands(workspace.keeping().map_err(said)?, address),
+        stands,
         stays_stopped: workspace.stays_stopped(),
         service,
         program: workspace
@@ -254,5 +258,14 @@ mod tests {
         assert_eq!(record.end, Some(End::Asked));
         assert!(node.stays_stopped);
         assert_eq!(node.program, Some(own.join("ducktape")));
+        drop(workspace.hold(Holder::Start).unwrap());
+        workspace
+            .turn()
+            .unwrap()
+            .starts(std::process::id())
+            .unwrap();
+        let Stands::Down(Some(_)) = read().stands else {
+            panic!("no manager runs one, whatever process has the number of the last");
+        };
     }
 }

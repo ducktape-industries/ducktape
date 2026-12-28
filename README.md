@@ -801,9 +801,11 @@ another core or leaves for good, is an op like any other (valset's `CoreUpdate` 
 `ducktape start` has the workspace's node run. Where the service manager keeps the
 workspace, it is told to start the node and goes on keeping it, and a definition that
 names another program than the workspace's own `bin/ducktape` is first written over
-with that one. Any other node start runs in a session of its own, apart from whoever
-asked, so it goes on when the asker ends, until the computer restarts: one that has to
-come back by itself is one for `service install`. What start starts is the node's
+with that one. Such a node is handed no hold, so start and install answer before it has
+taken the workspace; until it does, `nodes` says that it starts and `watch` waits for the
+process the manager runs. Any other node start runs in a session of its own, apart from
+whoever asked, so it goes on when the asker ends, until the computer restarts: one that
+has to come back by itself is one for `service install`. What start starts is the node's
 keeper, `ducktape --workspace <workspace> run` on the program install would take. The
 keeper runs that same line as its child, the node, and runs it again for as long as
 that may mend it: when it ended `crashed` or `outdated` in `watch`'s words below, and
@@ -873,9 +875,9 @@ in the JSON it prints. The halo beside a node keeps a workspace within its own, 
 the same way, and a folder goes with the last of its files. The locks and the key go last, so nothing
 starts there while the rest goes and a removal that was cut short can be run again.
 
-`ducktape watch` waits until no process keeps the workspace, or until
-the pipe on its stdin closes, so it ends with whoever asked it. Watch and stop print how the
-node ended as one line of JSON: `ended` is `asked` when a signal or a shutdown
+`ducktape watch` waits until no process keeps the workspace and none that was started
+for it still comes to, or until the pipe on its stdin closes, so it ends with whoever
+asked it. Watch and stop print how the node ended as one line of JSON: `ended` is `asked` when a signal or a shutdown
 stopped it, `crashed` when a new start may mend what ended it (it went away
 after it began serving, lost what it serves on, or broke once its state had
 closed past the height it began at), and `failed` when it could not start or broke
@@ -1190,8 +1192,11 @@ node starting its halo, on a workspace another process holds is refused with
 `another process holds <workspace>/hold` before it writes anything. The holder
 writes `hold.toml` beside it, replaced whole at each write: who it is, its pid,
 whether it has begun serving and, when it ends on its own, how. `ducktape start`
-keeps the hold as `start` until the keeper it hands it to writes its own record, and
-a node under a keeper names that process too, as `keeper`.
+keeps the hold as `start` until the keeper it hands it to writes its own record. Once
+the service manager has answered, and before it runs a node, start and install write that
+record too and let the hold go, so nobody reads how the last node ended as the end of this
+one; where the manager then runs none, the record says why. A node under a keeper names
+that process too, as `keeper`.
 
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in

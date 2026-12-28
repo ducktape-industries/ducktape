@@ -113,31 +113,78 @@ pub fn stop(workspace: &Workspace) -> Result<Ended, String> {
     let id = service::service_id(&dir);
     let Some(turn) = workspace.turn_to_end().map_err(said)? else {
         service::stop(&id)?;
-        return watch(workspace);
+        return left(workspace);
     };
-    let ran = kept_by(workspace, &turn)?.is_some();
+    let ran = kept_by(workspace, &turn)?.is_some() || is_on_its_way(workspace);
     service::stop(&id)?;
     if let Some(record) = kept_by(workspace, &turn)? {
         ends(workspace, &record)?;
     }
-    let ended = watch(workspace)?;
+    stopped(workspace, ran)
+}
+
+/// Has the workspace of a node that was stopped stay down, and say that it was asked to where the node that `ran` there
+/// did not.
+fn stopped(workspace: &Workspace, ran: bool) -> Result<Ended, String> {
+    let record = workspace.let_go().map_err(said)?;
+    let left_unsaid = ran && record.is_none_or(|record| record.end.is_none());
+    if left_unsaid {
+        says(workspace, Some(End::Asked))?;
+    }
+    let ended = left(workspace)?;
     workspace.keep_stopped(true).map_err(said)?;
-    let left_unsaid = ran
-        && workspace
-            .written()
-            .map_err(said)?
-            .is_none_or(|record| record.end.is_none());
-    Ok(match left_unsaid {
-        true => Ended {
-            node: NodeEnded::Asked,
-            ..ended
-        },
-        false => ended,
+    Ok(ended)
+}
+
+/// Waits until no process keeps the workspace and none that the service manager runs for it is on its way there, and
+/// answers how its node ended.
+pub fn watch(workspace: &Workspace) -> Result<Ended, String> {
+    watched(workspace, || on_its_way(workspace))
+}
+
+fn watched(
+    workspace: &Workspace,
+    on_its_way: impl Fn() -> Result<Option<u32>, String>,
+) -> Result<Ended, String> {
+    loop {
+        let record = workspace.let_go().map_err(said)?;
+        let is_awaited = record.is_some_and(|record| record.awaits_its_node());
+        if !is_awaited {
+            return left(workspace);
+        }
+        let start_that_goes_now = workspace.turn_to_end().map_err(said)?;
+        let node = on_its_way()?;
+        drop(start_that_goes_now);
+        match node {
+            Some(pid) => service::exited(pid)?,
+            None => return left(workspace),
+        }
+    }
+}
+
+/// The process the service manager runs as the workspace's node where that has yet to take the workspace, which the
+/// manager does not hand it. A node that runs apart was handed it, so none of those is on its way.
+fn on_its_way(workspace: &Workspace) -> Result<Option<u32>, String> {
+    let record = workspace.written().map_err(said)?;
+    let is_awaited = record.is_some_and(|record| record.awaits_its_node());
+    let id = service::service_id(&service::workspace_dir(workspace.dir())?);
+    let is_the_managers = is_awaited && service::arguments(&id)?.is_some();
+    if !is_the_managers {
+        return Ok(None);
+    }
+    Ok(match service::standing(&id)? {
+        Standing::Running(pid) => Some(pid),
+        Standing::Absent | Standing::Stopped => None,
     })
 }
 
-/// Waits until no process keeps the workspace, and answers how its node ended.
-pub fn watch(workspace: &Workspace) -> Result<Ended, String> {
+/// Whether a node is on its way to the workspace, as far as the service manager answers whoever asks.
+pub(crate) fn is_on_its_way(workspace: &Workspace) -> bool {
+    on_its_way(workspace).is_ok_and(|node| node.is_some())
+}
+
+/// How the node that had the workspace last ended, once no process keeps it.
+fn left(workspace: &Workspace) -> Result<Ended, String> {
     let record = workspace.let_go().map_err(said)?;
     let dir = service::workspace_dir(workspace.dir())?;
     Ok(Ended {
@@ -164,12 +211,13 @@ pub fn install(workspace: &Workspace, program: &Path) -> Result<Running, service
         log: dir.join(LOG),
     };
     service::keep_private(&unit.log)?;
-    let ran_apart = Cell::new(false);
+    let (awaited, ran_apart) = (Awaited::of(workspace), Cell::new(false));
     let make_way = || {
         ran_apart.set(makes_way(workspace, &turn, None)?);
-        Ok(())
+        awaited.says_so()
     };
     if let Err(refused) = service::install(&unit, make_way) {
+        awaited.never_came(&refused)?;
         let down = match ran_apart.get() {
             true => service::uninstall(&unit.id)
                 .and_then(|()| started(workspace, &program, &turn, Found::Stays))
@@ -183,11 +231,16 @@ pub fn install(workspace: &Workspace, program: &Path) -> Result<Running, service
             None => refused,
         });
     }
+    if !awaited.said_so.get() {
+        awaited.says_so()?;
+    }
+    let pid = awaited.ran(service::run(&unit.id))?;
+    turn.starts(pid).map_err(said)?;
     Ok(Running {
         workspace: dir,
         address: unit.http,
         setup_code,
-        pid: service::run(&unit.id)?,
+        pid,
         started: !ran,
     })
 }
@@ -370,6 +423,54 @@ fn ends(workspace: &Workspace, record: &Record) -> Result<(), String> {
     workspace.let_go().map(drop).map_err(said)
 }
 
+/// Has the workspace say what a start or a stop knows and no node says: `end`, or, where there is none, that a node is
+/// awaited. One that is kept says what its keeper does.
+fn says(workspace: &Workspace, end: Option<End>) -> Result<(), String> {
+    let hold = match workspace.hold(Holder::Start) {
+        Err(Error::Held(_)) => return Ok(()),
+        hold => hold.map_err(said)?,
+    };
+    end.map_or(Ok(()), |end| hold.ended(end)).map_err(said)
+}
+
+/// The node that the service manager is asked to run in a workspace, which it hands to none.
+struct Awaited<'a> {
+    workspace: &'a Workspace,
+    said_so: Cell<bool>,
+}
+
+impl<'a> Awaited<'a> {
+    fn of(workspace: &'a Workspace) -> Self {
+        let said_so = Cell::new(false);
+        Self { workspace, said_so }
+    }
+
+    /// Has the workspace say that a node is awaited, in place of how the last one ended.
+    fn says_so(&self) -> Result<(), String> {
+        says(self.workspace, None)?;
+        self.said_so.set(true);
+        Ok(())
+    }
+
+    /// The process the manager ran; where it ran none, the workspace says why.
+    fn ran(&self, ran: Result<u32, String>) -> Result<u32, String> {
+        if let Err(why) = &ran {
+            self.never_came(why)?;
+        }
+        ran
+    }
+
+    fn never_came(&self, why: impl Display) -> Result<(), String> {
+        let record = self.workspace.written().map_err(said)?;
+        let is_awaited = record.is_some_and(|record| record.awaits_its_node());
+        let said = why.to_string();
+        match self.said_so.get() && is_awaited {
+            true => says(self.workspace, Some(End::Failed { said })),
+            false => Ok(()),
+        }
+    }
+}
+
 /// Has the service manager run the node anew, on the workspace's own program.
 fn served(
     workspace: &Workspace,
@@ -384,13 +485,15 @@ fn served(
     let setup_code = setup_code(workspace)?;
     let own = workspace.own_program().map(|own| own.display().to_string());
     let another = own.filter(|own| arguments.first() != Some(own));
-    let pid = match another {
-        None => {
-            if found == Found::MakesWay {
-                makes_way(workspace, turn, Some(&id))?;
-            }
-            service::start(&id)?
+    let awaited = Awaited::of(workspace);
+    let make_way = |service: Option<&str>| {
+        if found == Found::MakesWay {
+            makes_way(workspace, turn, service)?;
         }
+        awaited.says_so()
+    };
+    let ran = match another {
+        None => service::start(&id, || make_way(Some(&id))),
         Some(own) => {
             arguments[0] = own;
             let unit = Unit {
@@ -399,14 +502,12 @@ fn served(
                 http: address,
                 log: dir.join(LOG),
             };
-            let make_way = || match found {
-                Found::Stays => Ok(()),
-                Found::MakesWay => makes_way(workspace, turn, None).map(drop),
-            };
-            service::install(&unit, make_way).map_err(said)?;
-            service::run(&id)?
+            let installed = service::install(&unit, || make_way(None));
+            installed.map_err(said).and_then(|()| service::run(&id))
         }
     };
+    let pid = awaited.ran(ran)?;
+    turn.starts(pid).map_err(said)?;
     Ok(Running {
         workspace: dir,
         address,
@@ -569,6 +670,75 @@ mod tests {
         std::fs::remove_file(&own).unwrap();
         assert!(start(&workspace, Path::new("/bin/true")).is_ok());
         watch(&workspace).unwrap();
+    }
+
+    /// A workspace whose node was stopped, and awaits another.
+    fn awaiting() -> (tempfile::TempDir, Workspace) {
+        let (dir, workspace) = home("");
+        let node = workspace.hold(Holder::Run).unwrap();
+        node.ended(End::Asked).unwrap();
+        drop(node);
+        workspace.keep_stopped(true).unwrap();
+        Awaited::of(&workspace).says_so().unwrap();
+        assert!(!workspace.stays_stopped());
+        (dir, workspace)
+    }
+
+    #[test]
+    fn a_node_that_has_yet_to_take_its_workspace_is_watched_to_its_own_end() {
+        let (_dir, workspace) = awaiting();
+        let mut node = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let pid = node.id();
+        let on_its_way = || Ok(is_there(pid).then_some(pid));
+        let ended = std::thread::scope(|scope| {
+            let watches = scope.spawn(|| watched(&workspace, on_its_way).unwrap());
+            let hold = workspace.hold(Holder::Run).unwrap();
+            hold.serving().unwrap();
+            drop(hold);
+            drop(node.stdin.take());
+            node.wait().unwrap();
+            watches.join().unwrap()
+        });
+        assert_eq!(ended.node, NodeEnded::Crashed);
+    }
+
+    #[test]
+    fn a_node_that_never_took_its_workspace_ended_whatever_process_has_its_number_now() {
+        let (_dir, workspace) = awaiting();
+        let another_programs = std::process::id();
+        workspace.turn().unwrap().starts(another_programs).unwrap();
+        assert_eq!(on_its_way(&workspace), Ok(None));
+        let ended = watch(&workspace).unwrap();
+        assert!(matches!(ended.node, NodeEnded::Failed(_)), "{ended:?}");
+    }
+
+    #[test]
+    fn a_node_stopped_before_it_took_its_workspace_was_asked_to_whoever_hears_it() {
+        let (_dir, workspace) = awaiting();
+        assert_eq!(stopped(&workspace, true).unwrap().node, NodeEnded::Asked);
+        assert_eq!(watch(&workspace).unwrap().node, NodeEnded::Asked);
+        assert!(workspace.stays_stopped());
+    }
+
+    #[test]
+    fn a_node_the_manager_never_ran_ended_as_that_says_and_one_that_ran_as_it_said_itself() {
+        let (_dir, workspace) = awaiting();
+        let why = || "the manager runs no more".to_owned();
+        Awaited::of(&workspace).ran(Err(why())).unwrap_err();
+        let ended = watch(&workspace).unwrap().node;
+        assert_ne!(ended, NodeEnded::Failed(why()), "it was asked of nobody");
+        let awaited = Awaited::of(&workspace);
+        awaited.says_so().unwrap();
+        assert_eq!(awaited.ran(Err(why())), Err(why()));
+        let ended = watch(&workspace).unwrap().node;
+        assert_eq!(ended, NodeEnded::Failed(why()));
+        awaited.says_so().unwrap();
+        let node = workspace.hold(Holder::Run).unwrap();
+        let said = "the disk is full".to_owned();
+        node.ended(End::Failed { said: said.clone() }).unwrap();
+        drop(node);
+        awaited.ran(Err(why())).unwrap_err();
+        assert_eq!(watch(&workspace).unwrap().node, NodeEnded::Failed(said));
     }
 
     #[test]

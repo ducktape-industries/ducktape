@@ -145,6 +145,11 @@ impl Record {
         }
     }
 
+    /// Whether a start wrote it, and no node has taken the hold since.
+    pub(crate) fn awaits_its_node(&self) -> bool {
+        self.holder == Holder::Start && self.end.is_none()
+    }
+
     fn names(&self, process: &str) -> bool {
         let named = [Some(self.pid), self.keeper];
         process.parse().is_ok_and(|pid| named.contains(&Some(pid)))
@@ -193,13 +198,12 @@ impl NodeEnded {
     fn of_start(record: &Record) -> NodeEnded {
         match &record.end {
             Some(End::Failed { said }) => NodeEnded::Failed(said.clone()),
-            Some(End::Asked)
-            | Some(End::Lost { .. })
-            | Some(End::Outdated { .. })
-            | Some(End::Unknown)
-            | None => NodeEnded::Failed(
-                "the node ended before it took the workspace; its log says why".to_owned(),
-            ),
+            Some(End::Asked) => NodeEnded::Asked,
+            Some(End::Lost { .. }) | Some(End::Outdated { .. }) | Some(End::Unknown) | None => {
+                NodeEnded::Failed(
+                    "the node ended before it took the workspace; its log says why".to_owned(),
+                )
+            }
         }
     }
 }

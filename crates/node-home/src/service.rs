@@ -666,8 +666,14 @@ mod manager {
         kickstart(id, "-p")
     }
 
-    pub fn start(id: &str) -> Result<u32, String> {
-        if loaded(id) {
+    /// Runs the service anew, once launchd answered and `make_way` was done.
+    pub fn start(id: &str, make_way: impl FnOnce() -> Result<(), String>) -> Result<u32, String> {
+        let is_loaded = loaded(id);
+        if !is_loaded {
+            ran("launchctl", &["print", &domain()])?;
+        }
+        make_way()?;
+        if is_loaded {
             return kickstart(id, "-kp");
         }
         load(id)?;
@@ -919,11 +925,18 @@ mod manager {
             self.enabled(id).iter().any(|link| link.is_symlink())
         }
 
-        /// Has systemd do `what` to the service, saying where it does not answer that the node is that service's.
-        pub(super) fn told(&self, what: &str, id: &str) -> Result<(), String> {
+        /// Has systemd do `what` to the service once it answered and `make_way` was done, saying where it does not
+        /// answer that the node is that service's.
+        pub(super) fn told(
+            &self,
+            what: &str,
+            id: &str,
+            make_way: impl FnOnce() -> Result<(), String>,
+        ) -> Result<(), String> {
             let service = service(id);
             self.answers()
                 .map_err(|why| left_as_it_was(&service, &why))?;
+            make_way()?;
             (self.ask)(&[what, &service]).map(drop)
         }
 
@@ -1009,12 +1022,13 @@ mod manager {
     }
 
     pub fn run(id: &str) -> Result<u32, String> {
-        Systemd::here()?.told("start", id)?;
+        Systemd::here()?.told("start", id, || Ok(()))?;
         process(id)
     }
 
-    pub fn start(id: &str) -> Result<u32, String> {
-        Systemd::here()?.told("restart", id)?;
+    /// Runs the service anew, once systemd answered and `make_way` was done.
+    pub fn start(id: &str, make_way: impl FnOnce() -> Result<(), String>) -> Result<u32, String> {
+        Systemd::here()?.told("restart", id, make_way)?;
         process(id)
     }
 
@@ -1447,7 +1461,8 @@ mod tests {
         std::os::unix::fs::symlink(folder.join(&service), enabled.join(&service)).unwrap();
         assert_eq!(of(true), Some(unit.arguments.clone()));
         assert_eq!(of(false), None, "a copy on a computer with no systemd");
-        let unheard = silent(folder, true).told("restart", &unit.id).unwrap_err();
+        let unheard = silent(folder, true).told("restart", &unit.id, || panic!("it runs on"));
+        let unheard = unheard.unwrap_err();
         assert!(unheard.contains(&service), "{unheard}");
         assert!(unheard.contains("over ssh or at the desktop"), "{unheard}");
     }
