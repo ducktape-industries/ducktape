@@ -343,7 +343,7 @@ pub fn ended(workspace: &Workspace, else_why: String) -> Result<Settled, String>
     Ok(Settled::Ended(kept.unwrap_or(else_why)))
 }
 
-pub const ENDED: &str = "it stopped before the network listed it";
+const ENDED: &str = "it stopped before the network listed it";
 
 fn said(error: impl std::fmt::Display) -> String {
     error.to_string()

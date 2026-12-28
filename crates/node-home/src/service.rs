@@ -533,25 +533,14 @@ fn xml_unescaped(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// launchd names a process as soon as it has one, also while that is still becoming the program.
 #[cfg(any(target_os = "macos", test))]
 fn launchd_standing(printed: &str) -> Standing {
-    let value = |key: &str| {
-        let valued = |line: &str| {
-            Some(
-                line.trim()
-                    .strip_prefix(key)?
-                    .strip_prefix(" = ")?
-                    .to_owned(),
-            )
-        };
-        printed.lines().find_map(valued)
-    };
-    let running = value("state").as_deref() == Some("running");
-    let pid = value("pid").and_then(|pid| pid.parse::<u32>().ok());
-    match (running, pid) {
-        (true, Some(pid)) => Standing::Running(pid),
-        _ => Standing::Stopped,
-    }
+    let process = |line: &str| line.trim().strip_prefix("pid = ")?.parse().ok();
+    printed
+        .lines()
+        .find_map(process)
+        .map_or(Standing::Stopped, Standing::Running)
 }
 
 /// The process `launchctl kickstart -p` says it started or found running: the last number in what it prints.
@@ -1715,6 +1704,8 @@ mod tests {
     fn standing_reads_each_managers_own_words() {
         let running = "gui/501/industries.ducktape.node = {\n\tstate = running\n\tpid = 4242\n}";
         assert_eq!(launchd_standing(running), Standing::Running(4242));
+        let starting = "gui/501/industries.ducktape.node = {\n\tstate = xpcproxy\n\tpid = 4242\n}";
+        assert_eq!(launchd_standing(starting), Standing::Running(4242));
         assert_eq!(
             launchd_standing("x = {\n\tstate = not running\n}"),
             Standing::Stopped

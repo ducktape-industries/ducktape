@@ -2,8 +2,8 @@
 //! running, told to whoever sits at the terminal in sentences. Said again there, it starts the halo
 //! afresh; said on a computer the network does not list any more, it joins anew under a new key.
 use halo_node::Source;
-use halo_node::process::{self, Bootstrap, ENDED, Lent, Settled};
-use node_home::service::{self, Standing};
+use halo_node::process::{self, Bootstrap, Lent, Settled};
+use node_home::service;
 use node_home::{Settings, Workspace};
 
 use crate::{install, said};
@@ -70,12 +70,9 @@ fn kept_running(workspace: &Workspace, flags: &Settings) -> Result<Settled, Stri
     let http = started.map_err(|why| {
         format!("nothing on this computer keeps its halo running ({why}): `halo` runs it in this terminal")
     })?;
-    match service::standing(&id)? {
-        Standing::Running(pid) => {
-            let base = format!("http://{http}");
-            process::settled(workspace, base, workspace, pid)
-        }
-        Standing::Stopped | Standing::Absent => process::ended(workspace, ENDED.to_owned()),
+    match service::run(&id) {
+        Ok(pid) => process::settled(workspace, format!("http://{http}"), workspace, pid),
+        Err(why) => process::ended(workspace, why),
     }
 }
 
