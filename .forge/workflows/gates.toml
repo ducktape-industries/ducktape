@@ -9,16 +9,16 @@
 # (merge), since the whole line waits for it. tests builds through the rust toolchain's target-used and ends with its
 # sweep, so its cache line keeps only the units that build used (ops/README.md), and its test programs wait for no
 # disk to confirm a write (ops/unsynced.c) and run as each is built, eight at once, until one fails (ops/beside.py).
-# Where a change touches one, it runs the own tests of the commonware crates and of quinn-proto as core patches them
-# too: they are in vendor/, a workspace of its own whose crates no test of this one's reaches. That step leaves their
-# tests out by name and never picks them so: a renamed one runs. Left out are those commonware marks slow, which take
-# hours; the io_uring storage, which core does not build and the sandbox refuses; what is played out again with BLS
-# signatures, where core signs with ed25519, two thirds of the whole time; and the three that open sockets of their
-# own, which hang in the sandbox. One more runs by itself once the others have passed: it takes every file descriptor
-# from its own process for a moment, and a test beside it that opens a file then fails. The macOS clippy is lint.toml's,
-# which runs on a change's heads and on main, and in the merge line only where the head did not pass. The check that
-# every target compiles is compile.toml's, which runs on a change's heads and on main and never in the merge line, where
-# tests compiles the same targets.
+# Where a landing itself touches one, and not where one tested ahead of it does, it runs the own tests of the
+# commonware crates and of quinn-proto as core patches them too: they are in vendor/, a workspace of its own whose
+# crates no test of this one's reaches. That step leaves their tests out by name and never picks them so: a renamed one
+# runs. Left out are those commonware marks slow, which take hours; the io_uring storage, which core does not build and
+# the sandbox refuses; what is played out again with BLS signatures, where core signs with ed25519, two thirds of the
+# whole time; and the three that open sockets of their own, which hang in the sandbox. One more runs by itself once the
+# others have passed: it takes every file descriptor from its own process for a moment, and a test beside it that opens
+# a file then fails. The macOS clippy is lint.toml's, which runs on a change's heads and on main, and in the merge line
+# only where the head did not pass. The check that every target compiles is compile.toml's, which runs on a change's
+# heads and on main and never in the merge line, where tests compiles the same targets.
 name = "gates"
 
 [on]
@@ -49,7 +49,7 @@ steps = ["cc -shared -fPIC -o \"$TMPDIR/unsynced.so\" ops/unsynced.c", """
 target-used python3 ops/beside.py --preload "$TMPDIR/unsynced.so" 8 cargo test --workspace --locked --no-fail-fast
 """, """
 git config --global --add safe.directory '*'
-if git diff --quiet origin/main...HEAD -- vendor crates/networking/stated-delivery .forge/workflows/gates.toml; then
+if git diff --quiet HEAD^ HEAD -- vendor crates/networking/stated-delivery .forge/workflows/gates.toml; then
     echo 'no patched crate is touched'
 else
     mocks=commonware-consensus/mocks,commonware-p2p/mocks,commonware-resolver/mocks

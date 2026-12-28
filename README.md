@@ -5618,7 +5618,8 @@ they write is deleted with the run. cargo and rustc, which write the cache line,
 and so does a test you run yourself. Each program runs as soon as it is built, eight at once beside the
 build (`ops/beside.py`), each one's words whole but for a test that goes on for long, which is named while
 it does, so a test shares its machine with other programs' tests as well as with its own program's. The own
-tests of the crates patched in `vendor/` follow in the same job where a change touches one.
+tests of the crates patched in `vendor/` follow in the same job where a landing itself touches one: what a
+change tested ahead of it did to them, that one's own run answers for.
 `.forge/workflows/lint.toml` runs on each change opened or given a new head, so its author sees a red
 before asking to merge, and on each push to `main`. What passed on the head stands for the squash (`stands`,
 programs' `crates/app/forge-ci/README.md`), so the merge line runs it only where the head did not pass. Its `macos` runs
