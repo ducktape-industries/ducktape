@@ -133,9 +133,21 @@ seats one node. On the second computer, install the release as in step 1 of
 ducktape --workspace "$ROOT/node" run --join https://mynet.example.org --invite "$INVITE" --owner 1
 ```
 
-`1` is the founder's account. Then go on as that page's § 6 does: once `status`
-answers there, stop it, keep it running with `service install`, and claim it on
-the server. A computer you claimed can also take over the server's work.
+`1` is the founder's account. Once `status` answers there, stop it and keep it
+running with `ducktape --workspace "$ROOT/node" service install`. The halo
+program's `nodes` query then lists it as asking the founder, who claims it with
+the founder's wallet by the `key` that query answers for it. That is its halo's
+own key, not the one `status` shows:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit":20}}'
+ducktape --workspace "$ROOT/account" --node "$URL" op halo '{"claim":{"node":"<its key>"}}' --land
+```
+
+A computer you claimed can also take over the server's work. Claimed this way it
+runs nothing for your agents until you open it in the app's Nodes and turn on
+`Commands and files`; one added by the line of that page's § 6 does from the
+start.
 
 ### When the founder's device is lost
 

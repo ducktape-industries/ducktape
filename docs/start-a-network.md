@@ -79,7 +79,7 @@ ducktape-found --node "$URL" --workspace "$ROOT/account" --code-file "$ROOT/node
 
 When a run exits 1, read why with `grep '^ducktape-found:' "$ROOT/recovery-words"` and nothing else of that file. Once the key is made, tell the person to open the file, write the words down and delete it.
 
-The node then founds the network as its one validator and makes the founder's account. A new network holds no model account, so the founding asks for one before it makes the team: first which AI to work with, then the way to sign in to it, each a list to answer with `--choose`. It says what the team does with the account: agents answer with it, and run commands only in empty folders of their own, on the node's computer, and on one the founder adds later once they switch that on there.
+The node then founds the network as its one validator and makes the founder's account. A new network holds no model account, so the founding asks for one before it makes the team: first which AI to work with, then the way to sign in to it, each a list to answer with `--choose`. It says what the team does with the account: agents answer with it, and run commands only in empty folders of their own, on the node's computer and on each computer the founder adds later.
 
 - A person with no model account answers `later` (`--choose later`): the network opens with its rooms and no team, and they add a model account in the app's Models, then make agents in Agents, whenever they like. Then step 4 does not apply.
 - An API key is a secret: answer it by naming the environment variable that holds it (`--answer-env ANTHROPIC_API_KEY`); have the person set that variable, and never read the key into your context or a chat. A plan way prints a page the person opens; in a terminal `ducktape-found` takes back the address the browser returns to by itself, and otherwise the code the page shows, or the address the browser ended on, comes back with `--answer`.
@@ -178,31 +178,39 @@ ducktape --workspace "$ROOT/node" remove --ends-network
 
 ## 6. Add another computer
 
-A second computer joins with no address of its own and no port for anyone to open by hand: the network's coordinators, at known addresses, tell the two where the other is reached, and each opens a path through its own router to the other. The network stays one with a single validator: other computers follow it and work for it, and it runs while the first one does. On the first, print the text that reaches it and an invite for one node:
+A second computer joins with no address of its own and no port for anyone to open by hand: the network's coordinators, at known addresses, tell the two where the other is reached, and each opens a path through its own router to the other. The network stays one with a single validator: other computers follow it and work for it, and it runs while the first one does. On the first, print the line that makes a computer the founder's, and an invite for one node:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" invite-computer
+ducktape --workspace "$ROOT/node" invite
+```
+
+The line works once, and the first computer that runs it becomes the founder's, so hand it over privately. The invite seats one node and is good for 72 hours. In a terminal on the second computer, paste the line with the invite in quotes at its end:
+
+```sh
+curl -fsSL https://ducktape.industries/join | sh -s -- 'duck://#<LETTERS>' '<invite>'
+```
+
+It downloads the release, joins, copies the network and keeps the node running, and says in sentences what came of each. Where the release is there already, as after step 1, `ducktape join 'duck://#<LETTERS>' '<invite>'` does the same. Run the same line again where it was cut off, or to start the node afresh. From there the computer follows the chain, and the team runs commands on it as on the first one, if it has what that needs (below); the line says what is missing. Without the invite at its end the line adds the computer all the same, and it works for the network but keeps no copy of it.
+
+If it cannot reach the first computer it ends, naming for each coordinator what failed: the coordinator did not answer, it holds no link to the first computer, which may be off, the first computer turned this one away, or it introduced the two and no path opened. Inside one network, such as one home's, the first computer did not answer there: its firewall, or a Wi-Fi that keeps its devices apart, is the place to look. Between two networks, neither router let the other in. Some routers and offices never do; then one of the two needs a way in: IPv6 on both sides, the port `status` names on the first computer opened in its router, or an address the other can dial (README § Reach a node), such as an HTTPS tunnel. Once the two are linked it says how long the network may take to give it a seat, since a seat comes as an epoch begins.
+
+### Let another person in
+
+A person who has the app needs only the `duck://#` link that `access` prints: their app opens it at a press, or takes it in its Connect screen, and makes their account. The app copies the same kind of link for a device it invites, and shows it as a QR code. Whoever holds it may reach this node and make one account here, so hand it over privately. A person without the app joins with a computer of their own, which takes an invite for its node beside the link:
 
 ```sh
 ducktape --workspace "$ROOT/account" --node "$URL" access
 ducktape --workspace "$ROOT/node" invite
 ```
 
-The first prints one link that begins with `duck://#`. For a device it invites, the app copies the same kind of link and shows it as a QR code; it opens one at a press, or takes it in its Connect screen. Whoever holds it may reach this node and make one account here, so hand it over privately. The second prints an invite that seats one node, good for 72 hours. On the second computer, install the release as in step 1 and join once in the foreground, with `ACCESS` and `INVITE` set to the two:
+On their computer they install the release as in step 1 and join once in the foreground, with `ACCESS` and `INVITE` set to the two:
 
 ```sh
 ducktape --workspace "$ROOT/node" run --join "$ACCESS" --invite "$INVITE"
 ```
 
-If it cannot reach the first computer it ends, naming for each coordinator what failed: the coordinator did not answer, it holds no link to the first computer, which may be off, the first computer turned this one away, or it introduced the two and no path opened. Inside one network, such as one home's, the first computer did not answer there: its firewall, or a Wi-Fi that keeps its devices apart, is the place to look. Between two networks, neither router let the other in. Some routers and offices never do; then one of the two needs a way in: IPv6 on both sides, the port `status` names on the first computer opened in its router, or an address the other can dial (README § Reach a node), such as an HTTPS tunnel. A text whose invite already made an account opens nothing more: the first computer turns it away and the join ends saying so, so print a new one. Once the two are linked it says how long the network may take to give it a seat, since a seat comes as an epoch begins, then receives the network's state and says `This computer has joined`, the network and the block. From there it follows the chain. Stop it (Ctrl-C) and keep it running with `ducktape --workspace "$ROOT/node" service install`, which needs neither text again.
-
-For the second computer to work for the network too, not only follow it, its halo needs an owner: add `--owner N` to that first run, `N` the founder's account number (identity's `of_key` query answers it for the key `ducktape --workspace "$ROOT/account" wallet list` shows). The halo program's `nodes` query then lists it as asking the founder, who claims it once on the first computer, by the `key` that query answers for it. That is its halo's own key, not the one `status` shows:
-
-```sh
-ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit":20}}'
-ducktape --workspace "$ROOT/account" --node "$URL" op halo '{"claim":{"node":"<its key>"}}' --land
-```
-
-### Let another person in
-
-A person who has the app needs only the `duck://#` link: their app opens it at a press, or takes it in its Connect screen, and makes their account. A person without the app joins with a computer of their own, as above. Once `service install` runs it there, they make their account on that computer, with a wallet of their own, `URL` set to the `address` that command printed and `ACCESS` still the `duck://#` text it joined by, whose invite the account uses up:
+It ends as above where it cannot reach the first computer. A link whose invite already made an account opens nothing more: the first computer turns it away and the join ends saying so, so print a new one. Otherwise it receives the network's state and says `This computer has joined`, the network and the block. Stop it (Ctrl-C) and keep it running with `ducktape --workspace "$ROOT/node" service install`, which needs neither text again. Then they make their account on that computer, with a wallet of their own, `URL` set to the `address` that command printed and `ACCESS` still the `duck://#` text it joined by, whose invite the account uses up:
 
 ```sh
 ducktape --workspace "$ROOT/account" wallet new me
