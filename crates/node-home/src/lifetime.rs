@@ -650,9 +650,9 @@ mod tests {
     #[test]
     fn a_start_whose_usual_port_another_program_has_answers_where_the_node_is() {
         let (_dir, workspace) = home("#!/bin/sh\n");
-        let usual = start(&workspace, Path::new("/none")).unwrap().address;
-        watch(&workspace).unwrap();
-        let _another_programs = TcpListener::bind(usual).unwrap();
+        let another_programs = TcpListener::bind("127.0.0.1:0").unwrap();
+        let usual = another_programs.local_addr().unwrap();
+        workspace.keep_picked(&[("http", usual)]).unwrap();
         let running = start(&workspace, Path::new("/none")).unwrap();
         assert_ne!(running.address, usual);
         assert_eq!(workspace.http().unwrap(), running.address);

@@ -198,13 +198,18 @@ mod tests {
     fn a_node_whose_usual_ports_another_program_holds_serves_that_run_on_free_ones() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
+        let another_programs = (
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap(),
+        );
+        let usual = [
+            ("http", another_programs.0.local_addr().unwrap()),
+            ("halo", another_programs.1.local_addr().unwrap()),
+        ];
+        workspace.keep_picked(&usual).unwrap();
         let settled = || settle_sockets(&workspace, &Settings::default()).unwrap();
         let (http, halo) = settled();
         let kept = workspace.settings().unwrap();
-        let _another_programs = (
-            TcpListener::bind(http.at()).unwrap(),
-            UdpSocket::bind(halo.at()).unwrap(),
-        );
         assert_eq!(settled(), (http, halo));
         let http_now = http.tcp().unwrap().local_addr().unwrap();
         let halo_now = halo.udp().unwrap().local_addr().unwrap();

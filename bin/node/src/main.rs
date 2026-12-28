@@ -3293,9 +3293,9 @@ mod tests {
     fn every_command_names_a_node_that_is_not_running_and_what_starts_it() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = noded::Workspace::at(dir.path());
-        let bound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = bound.local_addr().unwrap();
-        drop(bound);
+        let answers_nobody = tokio::net::TcpSocket::new_v4().unwrap();
+        answers_nobody.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = answers_nobody.local_addr().unwrap();
         let client = node_client::Client::new(format!("http://{address}"));
         let runtime = super::client_runtime().unwrap();
         let keyless = || Err::<Arc<dyn keyscheme::Signer>, _>("no key".to_owned());

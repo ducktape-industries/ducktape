@@ -242,7 +242,11 @@ mod tests {
             .write_http(before_holds.local_addr().unwrap())
             .unwrap();
         assert_eq!(read().stands, Stands::Runs(None));
-        drop(before_holds);
+        let answers_nobody = tokio::net::TcpSocket::new_v4().unwrap();
+        answers_nobody.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        workspace
+            .write_http(answers_nobody.local_addr().unwrap())
+            .unwrap();
         assert_eq!(read().stands, Stands::Down(None));
         let hold = workspace.hold(Holder::Run).unwrap();
         assert_eq!(read().stands, Stands::Starts);

@@ -267,10 +267,9 @@ async fn a_validator_that_left_stays_until_the_epoch_that_waits_for_its_votes_cl
 
 #[tokio::test]
 async fn a_node_that_does_not_answer_goes_only_whatever_its_network_says() {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let at = closed.local_addr().unwrap();
-    drop(closed);
-    let home = home(at);
+    let answers_nobody = tokio::net::TcpSocket::new_v4().unwrap();
+    answers_nobody.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let home = home(answers_nobody.local_addr().unwrap());
     for over in [Over::Nothing, Over::ItsNetwork] {
         let refused = home.remove(over).await.unwrap_err();
         assert!(matches!(refused, Refused::Unasked(_)), "{refused}");
