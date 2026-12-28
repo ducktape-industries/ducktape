@@ -17,6 +17,7 @@ MESSAGES = "--message-format=json-render-diagnostics"
 STILL_RUNNING = b"has been running for over"
 CHOOSES_TARGETS = {"--lib", "--bins", "--bin", "--examples", "--example", "--tests", "--test", "--benches", "--bench", "--all-targets"}
 COMPILED, STOOD_BUILT, OVER = range(3)
+YIELDS = 10
 
 printing = threading.Lock()
 
@@ -136,6 +137,8 @@ class Beside:
                 self.held.append(message)
 
     def works(self):
+        """Linux keeps niceness a thread, and what a thread starts has its own: every program here yields to cargo and its compilers."""
+        os.nice(YIELDS)
         while built := self.programs.get()[2]:
             program, code, said = run(built, self.args, self.linked, self.toolchain, self.preload)
             self.ended.append((program, code, said))

@@ -347,6 +347,9 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   cargo would have it: the folders in the target folder that a build script says to link against (app's
   `libcef.so` lies in one), the target folder itself, the toolchain's, and what the call inherited. What
   else cargo would set, a test reads with `env!`. One this call compiled goes before one that stood built.
+  Every program is 10 nicer than cargo and its compilers, so it takes the processor time they leave: a test
+  program starts a thread for each processor of the machine, so eight of them hold hundreds, and the run ends
+  no sooner than its largest crates are compiled, each on a few threads.
   cargo compiles a program of a package's `tests/` with no regard to whether that package's binaries are
   built, which it may run (`CARGO_BIN_EXE_<name>`), so such a program waits until cargo has said each of them
   is built, or that the build is over: started before, it would run what the cache line kept of an earlier

@@ -99,6 +99,11 @@ with tempfile.TemporaryDirectory() as temp:
     assert code == 0 and f"loads from <{made}:{root}/target/debug:{root}/target/debug/deps:{toolchain}:/inherited>" in said, said
     print("a program loads the libraries cargo would have it load, those a build script left among them")
 
+    code, said = tested(root, 1, 'echo "built at $(nice)"\n' + program(root, "a/deps/yields", 'echo "tested at $(nice)"\n'))
+    built_at, tested_at = (int(said.split(at)[1].split()[0]) for at in ("built at ", "tested at "))
+    assert code == 0 and tested_at == min(built_at + 10, 19), said
+    print("a program yields the processor to cargo and its compilers")
+
     for chosen in ("--tests", "--test=one"):
         code, said = tested(root, 1, stands, "echo documented\n", options=[chosen, "--", "--lib"])
         assert code == 0 and "stood" in said and "documented" not in said, said
