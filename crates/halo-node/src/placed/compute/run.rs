@@ -490,7 +490,7 @@ async fn started(
     made.map_err(|why| format!("the run's tree was not made: {why}"))?;
     if bound {
         let (root, dir) = (asked.root.clone(), dir.to_path_buf());
-        backend::blocking(move || keep::imaged(&root, &dir)).await?;
+        backend::blocking(move || keep::image_kept(&root, &dir)).await?;
     }
     backend::placed(tree, &asked.steps.places, &asked.talk, stop).await?;
     let run = backend::Run {

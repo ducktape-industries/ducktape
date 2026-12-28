@@ -3324,7 +3324,7 @@ Linux so does its pid namespace, so nothing a step started outlives it, while
 on macOS a process that left the group is not swept (above) and can outlive
 its step. A step sees the tree at `/compute`, and at `/compute/<at>` each line it
 names, writable only where it says `writes`; a line it does not name is an
-empty folder there. Each name a step `lend`s is the halo's own program at
+empty folder there. Each name a step `lend`s is a link to the halo's own program at
 `/halo/lent/<name>`, first on the step's `PATH`, so a step runs the halo as
 `git-remote-duck` with no host install. The host refuses an ask with no step
 or a step with no `argv`, a path holding a `..` part, a line index the ask
@@ -3442,7 +3442,10 @@ copies itself into the placement's `images` once, so a halo that became a voted 
 shows that core though its process is the same; the copying is done by a child that
 first drops every descriptor it inherited, so no descriptor crosses between it
 and any other child the halo forks meanwhile and neither file is busy when it
-is run, and hard-linked into the run's folder, seen at `/halo/halo`) and the run's tree, dying with its keeper. The run sees its tree at
+is run, and hard-linked into the run's folder, seen at `/halo/image/halo`) and the run's tree, dying with its keeper. The
+libraries that program started with from its own folder, as the app does with `libcef.so`, are copied and seen
+beside it, since the dynamic linker looks for them there (`$ORIGIN`): so is it wherever the halo shows its
+program, to a run, to a confined file call and as the `ducktape` a command is lent. The run sees its tree at
 `/compute` whatever its folder on the host, so a Unix socket's path beneath
 them stays well inside the length a socket's name allows. Its `/proc` (of its own pid namespace)
 and `/dev` are its own, so a `read` path beneath either is never bound over

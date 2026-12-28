@@ -26,7 +26,7 @@ use tokio::net::unix::pipe;
 use crate::verb::NoVerb;
 
 use super::compute::Talk;
-use super::compute::keep::{self, Within};
+use super::compute::keep::{self, Image, Within};
 pub(crate) use left::{End, OfHalo, earlier, logged};
 
 pub const NAME: &str = "ducktape";
@@ -60,7 +60,7 @@ pub(crate) enum Carrying {
 
 pub(crate) struct Asking {
     at: PathBuf,
-    image: PathBuf,
+    image: Image,
 }
 
 /// One ask, by who answers it.
@@ -144,7 +144,7 @@ impl Asking {
     pub(crate) fn made(root: &Path, folder: &Path) -> Result<Asking, String> {
         let at = folder.join(FOLDER);
         let image = keep::image_kept(root, folder)?;
-        let linked = |name| std::os::unix::fs::symlink(&image, at.join(name));
+        let linked = |name| std::os::unix::fs::symlink(&image.program, at.join(name));
         let made = folder_made(&at).and_then(|()| LENT.into_iter().try_for_each(linked));
         made.map_err(|error| format!("the command's asks folder was not made: {error}"))?;
         Ok(Asking { at, image })
@@ -170,7 +170,7 @@ impl Asking {
     }
 
     pub(crate) fn opened(&self, mut within: Within) -> Within {
-        within.read.push(self.image.clone());
+        within.read.push(self.image.read.clone());
         within.write.push(self.at.clone());
         within
     }

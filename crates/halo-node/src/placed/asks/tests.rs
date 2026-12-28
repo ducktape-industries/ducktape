@@ -29,7 +29,7 @@ fn a_commands_asks_folder_is_in_its_kept_folder_and_opened_to_it_for_writing_the
     assert_eq!(within.write, vec![folder.join(FOLDER)]);
     for name in ["ducktape", "git-remote-duck"] {
         let shown = std::fs::read_link(folder.join(FOLDER).join(name)).unwrap();
-        assert_eq!(shown, asking.image);
+        assert_eq!(shown, asking.image.program);
     }
 }
 

@@ -1,6 +1,7 @@
 //! Each step of a run starts in bubblewrap under its keeper, which `halo enter` put in its runs'
 //! cgroup, in namespaces that see only the asked read paths, its tree, the lines the step names and
-//! its keeper's program at one path whatever the run; `halo confine` inside sets Landlock and seccomp.
+//! its keeper's program, with the libraries it starts with, at one path whatever the run; `halo confine`
+//! inside sets Landlock and seccomp.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,8 +31,6 @@ pub struct Net<'a> {
 }
 
 const HALO_SEEN: &str = "/halo";
-
-const HALO: &str = "halo";
 
 const LENT: &str = "lent";
 
@@ -162,8 +161,8 @@ fn ports(range: &str) -> Option<std::ops::RangeInclusive<u16>> {
     (low <= high).then_some(low..=high)
 }
 
-fn halo_seen() -> PathBuf {
-    Path::new(HALO_SEEN).join(HALO)
+pub fn image_seen() -> PathBuf {
+    Path::new(HALO_SEEN).join(super::keep::IMAGE)
 }
 
 pub fn lent_seen() -> PathBuf {
@@ -228,7 +227,7 @@ pub fn wrapped(
     args: &[String],
 ) -> Result<Command, String> {
     let shown = mounts.dir.join(super::keep::IMAGE);
-    let halo = halo_seen();
+    let halo = image_seen().join(super::keep::OWN);
     let mut command = bwrapped(bwrap, mounts.net.as_ref());
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
@@ -250,11 +249,11 @@ pub fn wrapped(
         command.arg("--ro-bind").arg(net.resolv).arg(&at);
         resolv_read = Some(at);
     }
-    command.arg("--ro-bind").arg(&shown).arg(&halo);
+    command.arg("--ro-bind").arg(&shown).arg(image_seen());
     for name in mounts.lent {
         command
-            .arg("--ro-bind")
-            .arg(&shown)
+            .arg("--symlink")
+            .arg(&halo)
             .arg(lent_seen().join(name));
     }
     command.arg("--ro-bind").arg(env).arg(env);
@@ -488,11 +487,14 @@ mod tests {
         assert_eq!(tail, ["/usr/bin/sh", "-c", "make"]);
         let confine = args.iter().position(|arg| arg == "confine").unwrap();
         assert_eq!(args[confine - 2], "--");
-        assert_eq!(args[confine - 1], "/halo/halo");
-        let shown =
-            (args.windows(3)).filter(|bind| bind[0] == "--ro-bind" && bind[1] == "/w/r-1/image");
-        let seen: Vec<&str> = shown.map(|bind| bind[2].as_str()).collect();
-        assert_eq!(seen, ["/halo/halo", "/halo/lent/git-remote-duck"]);
+        assert_eq!(args[confine - 1], "/halo/image/halo");
+        let three = |words: [&str; 3]| args.windows(3).any(|seen| seen == words);
+        assert!(
+            three(["--ro-bind", "/w/r-1/image", "/halo/image"]),
+            "{args:?}"
+        );
+        let lent = "/halo/lent/git-remote-duck";
+        assert!(three(["--symlink", "/halo/image/halo", lent]), "{args:?}");
     }
 
     #[test]

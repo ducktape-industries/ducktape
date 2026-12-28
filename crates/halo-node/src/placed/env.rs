@@ -20,7 +20,7 @@ use crate::attached::OwnApi;
 use crate::attached::way::{Network, Way};
 
 use super::asks::Asking;
-use super::compute::keep::{self, Within};
+use super::compute::keep::{self, Image, Within};
 use super::compute::ready::Readiness;
 use super::compute::{Sentence, System, Talk, backend, wrap};
 use super::secrets::SECRETS;
@@ -301,9 +301,9 @@ fn full_rules(folder_rules: &Rules, connect: Vec<u16>) -> Rules {
     }
 }
 
-fn answerer(rules: &Rules, exe: &Path) -> Rules {
+fn answerer(rules: &Rules, image: &Image) -> Rules {
     let mut rules = rules.clone();
-    rules.read.push(exe.to_owned());
+    rules.read.push(image.read.clone());
     rules.net = Net::default();
     rules
 }
@@ -312,7 +312,7 @@ pub(crate) fn file_child(
     dir: &Path,
     logs: &Path,
     scope: &Scope,
-    image: &Path,
+    image: &Image,
     verb: &str,
 ) -> Result<tokio::process::Command, Refusal> {
     let env = Env {
@@ -321,7 +321,7 @@ pub(crate) fn file_child(
     };
     let located = located(dir, logs, &env)?;
     let rules = answerer(&located.rules, image);
-    confined(&rules, &located.folder, image, &[verb]).map(tokio::process::Command::from)
+    confined(&rules, &located.folder, &image.program, &[verb]).map(tokio::process::Command::from)
 }
 
 fn unconfined(folder: &Path, program: &Path, args: &[String]) -> Command {
@@ -376,7 +376,7 @@ fn bubblewrapped(
     program: &str,
     args: &[String],
 ) -> Result<std::process::Command, String> {
-    keep::imaged(placement, inside.kept)?;
+    keep::image_kept(placement, inside.kept)?;
     let resolv = inside.kept.join(RESOLV);
     let net = match pasta {
         Some(pasta) => {

@@ -150,10 +150,13 @@ fn an_opened_path_that_is_not_there_opens_nothing_and_a_relative_one_is_refused(
 fn the_file_child_runs_under_the_folders_rules_with_its_program_read_and_no_network() {
     let (dir, logs) = (folder(), folder());
     let located = located_folder(dir.path(), logs.path(), Vec::new());
-    let exe = Path::new("/opt/halo/bin/halo");
-    let rules = answerer(&located.rules, exe);
+    let image = Image {
+        program: "/opt/halo/images/halo".into(),
+        read: "/opt/halo/images".into(),
+    };
+    let rules = answerer(&located.rules, &image);
     assert_eq!(rules.write, located.rules.write);
-    assert!(rules.read.contains(&exe.to_owned()));
+    assert!(rules.read.contains(&image.read));
     assert_eq!(rules.net, Net::default());
 }
 

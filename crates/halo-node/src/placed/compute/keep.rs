@@ -27,8 +27,7 @@ pub const VERB: &str = "keep";
 pub const IMAGE: &str = "image";
 #[cfg(target_os = "linux")]
 const IMAGES: &str = "images";
-#[cfg(target_os = "linux")]
-const OWN: &str = "halo";
+pub const OWN: &str = "halo";
 const LOCK: &str = "keeper.lock";
 const STOP: &str = "stop";
 const END: &str = "end";
@@ -45,6 +44,8 @@ const WRITE: &str = "--write";
 const PID: &str = "pid";
 const STEPS: &str = "steps";
 const SELF_IMAGE: &str = "/proc/self/exe";
+#[cfg(target_os = "linux")]
+const MAPS: &str = "/proc/self/maps";
 const LOCK_FD: RawFd = 3;
 const STOP_FD: RawFd = 4;
 const HANDED_ABOVE: RawFd = 10;
@@ -130,6 +131,13 @@ pub fn own_image() -> io::Result<PathBuf> {
 #[cfg(not(target_os = "linux"))]
 pub fn own_image() -> io::Result<PathBuf> {
     std::env::current_exe()
+}
+
+/// The halo's own program as what it confines is shown it, and what is read to start it: on Linux, its folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub program: PathBuf,
+    pub read: PathBuf,
 }
 
 pub fn handed(folder: &Path) -> io::Result<Handed> {
@@ -441,42 +449,73 @@ pub fn kept(
 }
 
 #[cfg(target_os = "linux")]
-pub fn imaged(root: &Path, tree: &Path) -> Result<(), String> {
-    let shown = tree.join(IMAGE);
-    let linked = removed_if_there(&shown)
-        .and_then(|()| running_image(root))
-        .and_then(|image| std::fs::hard_link(image, &shown));
-    linked.map_err(|error| format!("the halo's own program is not shown to the run: {error}"))
+pub fn image_kept(root: &Path, folder: &Path) -> Result<Image, String> {
+    let shown = image_shown(root)?;
+    let kept = folder.join(IMAGE);
+    super::backend::fresh(&kept)
+        .and_then(|()| linked_into(&shown.read, &kept).map_err(|error| error.to_string()))
+        .map_err(|error| format!("the halo's own program is not shown to the run: {error}"))?;
+    Ok(image_in(kept))
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn imaged(_: &Path, _: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub fn image_kept(root: &Path, folder: &Path) -> Result<PathBuf, String> {
-    imaged(root, folder)?;
-    Ok(folder.join(IMAGE))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn image_kept(root: &Path, _: &Path) -> Result<PathBuf, String> {
+pub fn image_kept(root: &Path, _: &Path) -> Result<Image, String> {
     image_shown(root)
 }
 
 #[cfg(target_os = "linux")]
-pub fn image_shown(root: &Path) -> Result<PathBuf, String> {
-    running_image(root).map_err(|error| format!("the halo's own program is not shown: {error}"))
+pub fn image_shown(root: &Path) -> Result<Image, String> {
+    let images = running_image(root)
+        .map_err(|error| format!("the halo's own program is not shown: {error}"))?;
+    Ok(image_in(images))
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn image_shown(_: &Path) -> Result<PathBuf, String> {
-    own_image().map_err(|error| format!("the halo's own program is not found: {error}"))
+pub fn image_shown(_: &Path) -> Result<Image, String> {
+    let program =
+        own_image().map_err(|error| format!("the halo's own program is not found: {error}"))?;
+    Ok(Image {
+        read: program.clone(),
+        program,
+    })
 }
 
-/// The copy of the program this halo runs, made once by each program: a halo that becomes a voted
-/// core stays the same process under the same id, and only what it holds in memory begins anew.
+#[cfg(target_os = "linux")]
+fn image_in(folder: PathBuf) -> Image {
+    Image {
+        program: folder.join(OWN),
+        read: folder,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linked_into(images: &Path, kept: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(images)? {
+        let entry = entry?;
+        std::fs::hard_link(entry.path(), kept.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn libraries_run_from_the_folder_of(
+    program: &Path,
+    maps: &[u8],
+) -> std::collections::BTreeSet<PathBuf> {
+    let mapped = maps.split(|byte| *byte == b'\n').filter_map(|line| {
+        let mut fields = line.splitn(6, |byte| *byte == b' ');
+        let runs = fields.nth(1)?.contains(&b'x');
+        let file = Path::new(OsStr::from_bytes(fields.nth(3)?.trim_ascii_start()));
+        runs.then_some(file)
+    });
+    mapped
+        .filter(|file| *file != program && file.parent() == program.parent())
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// The folder of the program this halo runs, copied once by each program with the libraries beside it: a halo that
+/// becomes a voted core stays the same process under the same id, and only what it holds in memory begins anew.
 #[cfg(target_os = "linux")]
 fn running_image(root: &Path) -> io::Result<PathBuf> {
     static MADE: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
@@ -487,17 +526,22 @@ fn running_image(root: &Path) -> io::Result<PathBuf> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if made.contains(&image) && image.exists() {
-        return Ok(image);
+        return Ok(images);
     }
     std::fs::create_dir_all(&images)?;
     for entry in std::fs::read_dir(&images)? {
         removed_if_there(&entry?.path())?;
     }
+    let program = std::env::current_exe()?;
+    for library in libraries_run_from_the_folder_of(&program, &std::fs::read(MAPS)?) {
+        let name = library.file_name().unwrap_or_default();
+        std::fs::copy(&library, images.join(name))?;
+    }
     let making = image.with_extension("new");
     written_apart(Path::new(SELF_IMAGE), &making)?;
     std::fs::rename(&making, &image)?;
-    made.insert(image.clone());
-    Ok(image)
+    made.insert(image);
+    Ok(images)
 }
 
 #[cfg(target_os = "linux")]
@@ -1189,10 +1233,10 @@ mod tests {
         std::fs::write(images.join("1-1"), "an earlier start's").unwrap();
         std::fs::hard_link(images.join("1-1"), trees[2].join(IMAGE)).unwrap();
         std::os::unix::fs::symlink(SELF_IMAGE, trees[0].join(IMAGE)).unwrap();
-        imaged(root.path(), &trees[0]).unwrap();
-        imaged(root.path(), &trees[1]).unwrap();
+        let kept = [&trees[0], &trees[1]].map(|tree| image_kept(root.path(), tree).unwrap());
+        assert_eq!(kept[0].read, trees[0].join(IMAGE));
         let shown =
-            [&trees[0], &trees[1]].map(|tree| std::fs::symlink_metadata(tree.join(IMAGE)).unwrap());
+            (kept.each_ref()).map(|image| std::fs::symlink_metadata(&image.program).unwrap());
         assert!(shown.iter().all(|meta| meta.file_type().is_file()));
         assert!(
             shown
@@ -1200,15 +1244,79 @@ mod tests {
                 .all(|meta| meta.permissions().mode() & 0o100 != 0)
         );
         assert_eq!(shown[0].ino(), shown[1].ino());
-        let kept: Vec<PathBuf> = (std::fs::read_dir(&images).unwrap())
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(kept, [images.join(OWN)]);
-        assert!(std::fs::read(trees[0].join(IMAGE)).unwrap() == std::fs::read(SELF_IMAGE).unwrap());
+        assert_eq!(files(&images), [OWN]);
+        assert_eq!(files(&kept[0].read), [OWN]);
+        assert!(std::fs::read(&kept[0].program).unwrap() == std::fs::read(SELF_IMAGE).unwrap());
         assert_eq!(
             std::fs::read_to_string(trees[2].join(IMAGE)).unwrap(),
             "an earlier start's"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn files(folder: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(folder).unwrap();
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_libraries_a_program_runs_from_its_folder_are_told_from_its_data_and_the_systems() {
+        let maps = b"5581-5592 r-xp 0009e000 08:02 131 /opt/app 2/ducktape-app\n\
+            7f1a-7f1b r--p 00000000 08:02 132 /opt/app 2/libcef.so\n\
+            7f1b-7f2c r-xp 0372e000 08:02 132                        /opt/app 2/libcef.so\n\
+            7f2c-7f2d r--p 00000000 08:02 133                        /opt/app 2/icudtl.dat\n\
+            7f2d-7f2e r-xp 00026000 08:02 77                         /usr/lib/libc.so.6\n\
+            7f2e-7f2f r-xp 00000000 00:00 0 \n\
+            7ffc-7ffd r-xp 00000000 00:00 0                          [vdso]\n";
+        let own = Path::new("/opt/app 2/ducktape-app");
+        let found: Vec<PathBuf> =
+            (libraries_run_from_the_folder_of(own, maps).into_iter()).collect();
+        assert_eq!(found, [Path::new("/opt/app 2/libcef.so")]);
+        assert!(libraries_run_from_the_folder_of(Path::new("/usr/bin/ducktape"), maps).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    const SHIPPED_AT: &str = "KEEP_TEST_SHIPPED_AT";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_halo_whose_program_starts_with_a_library_beside_it_shows_its_runs_both() {
+        const LIBRARY: &str = "libshipped.so";
+        let Some(root) = std::env::var_os(SHIPPED_AT).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap();
+            let shipped = root.path().join("shipped");
+            std::fs::create_dir(&shipped).unwrap();
+            let program = shipped.join("app");
+            written_apart(Path::new(SELF_IMAGE), &program).unwrap();
+            let maps = std::fs::read_to_string(MAPS).unwrap();
+            let libc = (maps.lines())
+                .find_map(|line| {
+                    Some(&line[line.find('/')?..]).filter(|at| at.contains("/libc.so"))
+                })
+                .unwrap();
+            std::fs::copy(libc, shipped.join(LIBRARY)).unwrap();
+            let ran = Command::new(&program)
+                .args(["--exact", "placed::compute::keep::tests::a_halo_whose_program_starts_with_a_library_beside_it_shows_its_runs_both"])
+                .env(SHIPPED_AT, root.path())
+                .env("LD_PRELOAD", shipped.join(LIBRARY))
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{ran:?}");
+            assert!(root.path().join("showed").exists(), "{ran:?}");
+            return;
+        };
+        let run = root.join("runs/1");
+        std::fs::create_dir_all(&run).unwrap();
+        let shown = image_kept(&root, &run).unwrap();
+        assert_eq!(files(&shown.read), [OWN, LIBRARY]);
+        let bytes = |at: &Path| std::fs::read(at).unwrap();
+        assert!(bytes(&shown.read.join(LIBRARY)) == bytes(&root.join("shipped").join(LIBRARY)));
+        std::fs::write(root.join("showed"), "").unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1236,9 +1344,9 @@ mod tests {
         };
         let (tree, next) = (root.join("runs/1"), root.join("next"));
         std::fs::create_dir_all(&tree).unwrap();
-        imaged(&root, &tree).unwrap();
+        let shown = image_kept(&root, &tree).unwrap();
         let size = |path: &Path| std::fs::metadata(path).unwrap().len();
-        assert_eq!(size(&tree.join(IMAGE)), size(Path::new(SELF_IMAGE)));
+        assert_eq!(size(&shown.program), size(Path::new(SELF_IMAGE)));
         if next.exists() {
             std::fs::write(root.join("became"), "").unwrap();
             return;

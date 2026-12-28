@@ -411,7 +411,13 @@ fn seen_lines(run: &Run<'_>, step: &Step, at: &Path) -> Result<Vec<Seen>, String
     lines.collect()
 }
 
-fn lent_bare(dir: &Path, number: usize, names: &[String]) -> Result<PathBuf, String> {
+/// The halo's own program under the names a step is lent: the folder they lie in and what it reads to start one.
+struct Lending {
+    names: PathBuf,
+    image: PathBuf,
+}
+
+fn lent_bare(dir: &Path, number: usize, names: &[String]) -> Result<Lending, String> {
     let lent = dir.join(LENT).join(number.to_string());
     std::fs::create_dir_all(&lent).sentence()?;
     let image = super::keep::own_image().sentence()?;
@@ -420,7 +426,10 @@ fn lent_bare(dir: &Path, number: usize, names: &[String]) -> Result<PathBuf, Str
         let _ = std::fs::remove_file(&at);
         std::os::unix::fs::symlink(&image, &at).sentence()?;
     }
-    Ok(lent)
+    Ok(Lending {
+        names: lent,
+        image: std::fs::canonicalize(image).sentence()?,
+    })
 }
 
 fn launch(
@@ -434,14 +443,17 @@ fn launch(
     let lines = seen_lines(run, step, &at)?;
     let lent = match (step.lend.is_empty(), wrapping) {
         (true, _) => None,
-        (false, Wrapping::Bubblewrap { .. }) => Some(wrap::lent_seen()),
+        (false, Wrapping::Bubblewrap { .. }) => Some(Lending {
+            names: wrap::lent_seen(),
+            image: wrap::image_seen(),
+        }),
         (false, Wrapping::Bare) => Some(lent_bare(run.dir, number, &step.lend)?),
     };
     let ruled: Vec<PathBuf> = match wrapping {
         Wrapping::Bubblewrap { .. } => (lines.iter()).map(|line| line.at.clone()).collect(),
         Wrapping::Bare => (lines.iter()).map(|line| line.from.clone()).collect(),
     };
-    let prepared = prepared(run, &at, step, &ruled, lent.as_deref())?;
+    let prepared = prepared(run, &at, step, &ruled, lent.as_ref())?;
     let Prepared {
         rules,
         program,
@@ -491,7 +503,7 @@ fn prepared(
     at: &Path,
     step: &Step,
     lines: &[PathBuf],
-    lent: Option<&Path>,
+    lent: Option<&Lending>,
 ) -> Result<Prepared, String> {
     let machine = run.machine;
     let cwd = match &step.workdir {
@@ -510,7 +522,8 @@ fn prepared(
     };
     let xcode = machine.xcode.as_ref();
     let bin = xcode.map(|xcode| xcode.bin.as_path());
-    let mut env = toolchained(toolchain.as_deref(), at, lent, bin)?;
+    let names = lent.map(|lent| lent.names.as_path());
+    let mut env = toolchained(toolchain.as_deref(), at, names, bin)?;
     let (program, args) = step.argv.split_first().ok_or("a step names no command")?;
     let tmp = at.join("tmp").into_os_string();
     env.push(("HOME".into(), tmp.clone()));
@@ -551,7 +564,7 @@ fn rules(
     run: &Run<'_>,
     at: &Path,
     lines: &[PathBuf],
-    lent: Option<&Path>,
+    lent: Option<&Lending>,
     toolchain: Option<&Path>,
 ) -> sandbox::Rules {
     let machine = run.machine;
@@ -561,9 +574,9 @@ fn rules(
     };
     read.extend(machine.opened.iter().cloned());
     read.extend(toolchain.map(Path::to_path_buf));
-    read.extend(lent.map(Path::to_path_buf));
-    let image = lent.and_then(|_| super::keep::own_image().ok());
-    read.extend(image.and_then(|image| std::fs::canonicalize(image).ok()));
+    if let Some(Lending { names, image }) = lent {
+        read.extend([names.clone(), image.clone()]);
+    }
     read.extend(READ_DEVICES.iter().map(PathBuf::from));
     let mut write = vec![at.to_path_buf()];
     write.extend(lines.iter().cloned());
