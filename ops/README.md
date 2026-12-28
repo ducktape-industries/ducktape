@@ -345,21 +345,23 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   the build and then, where the options choose no targets, for the documentation tests, as `cargo test` does.
   A program runs in its crate's folder with `ARGS` and `CARGO_MANIFEST_DIR`, and loads libraries from where
   cargo would have it: the folders in the target folder that a build script says to link against (app's
-  `libcef.so` lies in one), the target folder itself, the toolchain's, and what the call inherited. What
-  else cargo would set, a test reads with `env!`. One this call compiled goes before one that stood built.
-  Every program is 10 nicer than cargo and its compilers, so it takes the processor time they leave: a test
-  program starts a thread for each processor of the machine, so eight of them hold hundreds, and the run ends
-  no sooner than its largest crates are compiled, each on a few threads.
-  cargo compiles a program of a package's `tests/` with no regard to whether that package's binaries are
-  built, which it may run (`CARGO_BIN_EXE_<name>`), so such a program waits until cargo has said each of them
-  is built, or that the build is over: started before, it would run what the cache line kept of an earlier
-  build. A test that runs another package's binary, or an example, has nothing to wait by, and must not.
-  Once one fails cargo is stopped, and what is built by then still runs, so the reds that come together are
-  named together, and one in a crate not built yet is named the next time. A program's words come out whole
-  once cargo is over, and what libtest says of a test that goes on for long comes out as it says it, with the
-  program's name, so a test that never ends is named while the line waits. The run fails if cargo or any
-  program failed, and names them on its last lines. A job calls it as `target-used beside ...`, whose own
-  messages from cargo it passes on. `beside-test.py` drives it with a stand-in for cargo.
+  `libcef.so` lies in one), the target folder itself, the toolchain's, and what the call inherited. What else
+  cargo would set, a test reads with `env!`. One this call compiled goes before one that stood built. Every
+  program is 10 nicer than cargo and its compilers, so it takes the processor time they leave: a test program
+  starts a thread for each processor of the machine, so eight of them hold hundreds, and the run ends no
+  sooner than its largest crates are compiled, each on a few threads. cargo compiles a program of a package's
+  `tests/` with no regard to whether that package's binaries are built, which it may run
+  (`CARGO_BIN_EXE_<name>`), so such a program waits until cargo has said each of them is built, or that the
+  build is over: started before, it would run what the cache line kept of an earlier build. A test that runs
+  another package's binary, or an example, has nothing to wait by, and must not. Once one fails cargo is
+  stopped, and what is built by then still runs, so the reds that come together are named together, and one in
+  a crate not built yet is named the next time. A program's words come out whole once cargo is over, and what
+  libtest says of a test that goes on for long comes out as it says it, with the program's name, so a test
+  that never ends is named while the line waits. The run fails if cargo or any program failed, and names them
+  on its last lines. Before those it says what a run that got slow is looked at for first: how much cargo
+  compiled, with the five crates that were done last and when, and how much processor time the programs took,
+  with the ten that took the most. A job calls it as `target-used beside ...`, whose own messages from cargo
+  it passes on. `beside-test.py` drives it with a stand-in for cargo.
 
 ## Worktrees
 

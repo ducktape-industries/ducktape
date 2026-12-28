@@ -104,6 +104,15 @@ with tempfile.TemporaryDirectory() as temp:
     assert code == 0 and tested_at == min(built_at + 10, 19), said
     print("a program yields the processor to cargo and its compilers")
 
+    turns = "n=0; while [ $n -lt 1500000 ]; do n=$((n+1)); done\n"
+    code, said = tested(root, 2, program(root, "a/deps/light", "exit 0\n", fresh=True) + program(root, "b/deps/heavy", turns) + binary(root, "c", "last"))
+    compiled, spent = said.split("2 test programs")
+    assert code == 0 and "2 compiled" in compiled, said
+    assert [line.split(" s  ")[1] for line in compiled.splitlines()[-2:]] == ["heavy (its tests)", "last (bin)"], said
+    costs = [line.split() for line in spent.splitlines()[1:]]
+    assert [cost[2] for cost in costs] == [f"{root}/b/deps/heavy", f"{root}/a/deps/light"] and int(costs[0][0]) > 0, said
+    print("the run ends with what cargo compiled last and what the test programs spent, the costliest first")
+
     for chosen in ("--tests", "--test=one"):
         code, said = tested(root, 1, stands, "echo documented\n", options=[chosen, "--", "--lib"])
         assert code == 0 and "stood" in said and "documented" not in said, said

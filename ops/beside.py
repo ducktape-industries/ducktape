@@ -12,12 +12,14 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 MESSAGES = "--message-format=json-render-diagnostics"
 STILL_RUNNING = b"has been running for over"
 CHOOSES_TARGETS = {"--lib", "--bins", "--bin", "--examples", "--example", "--tests", "--test", "--benches", "--bench", "--all-targets"}
 COMPILED, STOOD_BUILT, OVER = range(3)
 YIELDS = 10
+COSTLIEST, LATEST = 10, 5
 
 printing = threading.Lock()
 
@@ -64,7 +66,9 @@ def run(built, args, linked, toolchain, preload):
         lines.append(line)
         if STILL_RUNNING in line:
             say(f"{program}: ".encode() + line)
-    return program, going.wait(), b"".join(lines)
+    _, status, used = os.wait4(going.pid, 0)
+    going.returncode = os.waitstatus_to_exitcode(status)
+    return program, going.returncode, b"".join(lines), used.ru_utime + used.ru_stime
 
 
 def is_test_program(message):
@@ -100,6 +104,7 @@ class Beside:
         self.programs, self.count = queue.PriorityQueue(), itertools.count()
         self.ended, self.fell, self.cargo = [], threading.Event(), None
         self.binaries, self.built, self.held, self.linked = None, set(), [], []
+        self.began, self.compiled = time.monotonic(), []
         libraries = [os.environ.get("RUSTC", "rustc"), "--print", "target-libdir"]
         self.toolchain = subprocess.run(libraries, check=True, capture_output=True, text=True).stdout.strip()
         self.at_once, self.preload = at_once, {"LD_PRELOAD": preload} if preload else {}
@@ -120,6 +125,9 @@ class Beside:
     def takes(self, message):
         """A program of a package's tests/ may run that package's binaries, which cargo builds in no order with it: it waits for them. What a program links against is said before it is."""
         self.linked += linked_by(message)
+        if message.get("reason") == "compiler-artifact" and not message["fresh"]:
+            what = "its tests" if message["profile"]["test"] else " ".join(message["target"]["kind"])
+            self.compiled.append((time.monotonic() - self.began, f"{message['target']['name']} ({what})"))
         if is_test_program(message):
             self.held.append(message)
         elif binary := binary_of(message):
@@ -140,8 +148,8 @@ class Beside:
         """Linux keeps niceness a thread, and what a thread starts has its own: every program here yields to cargo and its compilers."""
         os.nice(YIELDS)
         while built := self.programs.get()[2]:
-            program, code, said = run(built, self.args, self.linked, self.toolchain, self.preload)
-            self.ended.append((program, code, said))
+            program, code, said, spent = run(built, self.args, self.linked, self.toolchain, self.preload)
+            self.ended.append((program, code, said, spent))
             if code and not self.fell.is_set():
                 say(f"{program} failed: cargo is stopped, and what is built still runs\n".encode())
                 self.fell.set()
@@ -162,6 +170,11 @@ class Beside:
             self.lets_go(lambda held: True)
         return self.cargo.returncode
 
+    def tells(self, what, all_of_them, named):
+        print(f"{len(all_of_them)} {what}")
+        for seconds, name in named:
+            print(f"{seconds:8.0f} s  {name}")
+
     def goes(self):
         with concurrent.futures.ThreadPoolExecutor(self.at_once) as places:
             going = [places.submit(self.works) for _ in range(self.at_once)]
@@ -173,12 +186,14 @@ class Beside:
             is_stopped = self.fell.is_set() and code == -signal.SIGTERM
             for place in going:
                 place.result()
-        failed = [f"{program}: exit {code}" for program, code, _ in self.ended if code]
+        failed = [f"{program}: exit {code}" for program, code, _, _ in self.ended if code]
         if code and not is_stopped:
             failed.append(f"{' '.join(self.options)}: exit {code}")
-        for program, _, said in self.ended:
+        for program, _, said, _ in self.ended:
             say(f"     Running {program}\n".encode() + said)
-        print(f"{len(self.ended)} test programs, {self.at_once} at once")
+        self.tells("compiled, the last of them after", self.compiled, self.compiled[-LATEST:])
+        spent = sorted(((spent, program) for program, _, _, spent in self.ended), reverse=True)
+        self.tells(f"test programs, {self.at_once} at once, {sum(each for each, _ in spent):.0f} s of processor time, most of it", spent, spent[:COSTLIEST])
         if is_stopped:
             print("cargo was stopped as a program failed, so what it had not come to is not among these")
         for line in failed:
