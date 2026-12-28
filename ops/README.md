@@ -44,7 +44,7 @@ Each platform step builds `ducktape-found`, the founding CLI (app
 `web` check packs, and `git-remote-duck` alone from core, for a computer that only
 uses git. From the programs commit `founding` builds it takes `ducktape-sealed`,
 which reads and writes a person's encrypted conversations and folders from a
-terminal (`crates/sdk/ducktape-sealed`, in that repository's `command` profile).
+terminal (programs `crates/sdk/ducktape-sealed`, in its `command` profile).
 `ducktape get` puts that one beside `ducktape` because the signed release names it
 under `commands`: another command joins by a build here and its name in the app's
 `ops/signer/ducktape-mirror.sh`, and the node knows of neither.
@@ -106,8 +106,8 @@ each binary at `DUCKTAPE_PUBLISHED` by those names.
 node. It writes the binaries' urls, sha256s and sizes, and the blob a network keeps
 each node and halo as (`/v1/core`), into the
 `release.json` it publishes, puts that text under the release key in `release.signed.json`,
-which is all a node reads a pack from, and the download page
-(`https://dl.ducktape.industries/app/index.html`) lists it beside the app's channels.
+which is all a node reads a pack from, and from which the site's list of builds
+(`https://ducktape.industries/download/builds`, landing's `worker.js`) shows it beside the app's channels.
 
 The `docs` check looks up each screen word that `ducktape.industries/docs` names (landing `docs/labels.py`) in
 the programs and app this release publishes, since a release is when the screens people have change. Nothing
