@@ -1139,7 +1139,8 @@ async fn run(
         awaited: VecDeque::new(),
         tickets: 0,
     };
-    let held = placed.lanes.as_ref().map(Lanes::held);
+    let feeds = &placed.tenancy.feeds;
+    let held = placed.lanes.as_ref().map(|lanes| lanes.held(feeds));
     let streams = http::Streams::default();
     let mut fuel = None;
     let let_go = LetGo::default();

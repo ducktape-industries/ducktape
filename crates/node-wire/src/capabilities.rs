@@ -7,6 +7,7 @@ pub const LANE_CALL: &str = "lane_call";
 pub const FOLLOW: &str = "follow";
 pub const SESSION: &str = "session";
 pub const SESSION_FOLLOWS: &str = "session_follows";
+pub const SESSION_LANES: &str = "session_lanes";
 pub const READ_PROTOCOL: &str = "read_protocol";
 pub const TX_FIND: &str = "tx_find";
 pub const BLOBS_RANGES_ZSTD: &str = "blobs_ranges_zstd";
@@ -20,6 +21,7 @@ pub const SERVED: &[&str] = &[
     FOLLOW,
     SESSION,
     SESSION_FOLLOWS,
+    SESSION_LANES,
     READ_PROTOCOL,
     TX_FIND,
     BLOBS_RANGES_ZSTD,

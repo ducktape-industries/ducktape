@@ -106,6 +106,7 @@ pub(super) fn ended(ended: Ended) -> Error {
             let status = reqwest::StatusCode::from_u16(status);
             unanswered(status.unwrap_or(reqwest::StatusCode::BAD_GATEWAY), &body)
         }
+        Ended::Finished => Error::Unfollowed("the node ended the follow".to_owned()),
         Ended::Cut(why) | Ended::Lost(why) => Error::Unfollowed(why),
     }
 }

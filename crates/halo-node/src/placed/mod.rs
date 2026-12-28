@@ -25,6 +25,7 @@ pub use workdir::{FILE_CHILD, answer_confined};
 mod desktop;
 mod door;
 mod env;
+mod feeds;
 mod http;
 mod images;
 mod lacks;

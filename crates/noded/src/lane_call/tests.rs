@@ -7,7 +7,7 @@ use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::called;
+use super::{called, listened};
 use crate::wire::LaneCall;
 
 const ASKED: &str = "files/ask";
@@ -108,6 +108,33 @@ fn a_call_reaches_a_node_no_one_seats_over_the_link_it_dialed_and_comes_back_who
 }
 
 #[test]
+fn a_lane_listened_to_is_read_as_its_far_end_writes_until_it_finishes() {
+    runtime::Runner::default().start(|context| async move {
+        let (member, at) = started(&context.child("member"), 1);
+        let (speaker, spoken) = started(&context.child("speaker"), 2);
+        member.seat([at.clone(), spoken.clone()]);
+        speaker.seat([at, spoken.clone()]);
+        let lane = speaker.plane().streams_taking_relayed(ASKED, 8).unwrap();
+        let to = spoken.key.as_ref();
+        let listening = listened(&member, call(to, ASKED, b"abc"));
+        let (heard, inbound) = tokio::join!(listening, lane.accept());
+        let mut heard = heard.unwrap();
+        let mut speaking = inbound.unwrap().stream;
+        let mut asked = Vec::new();
+        speaking.read_to_end(&mut asked).await.unwrap();
+        assert_eq!(asked, b"abc");
+        for word in [b"one", b"two"] {
+            speaking.write_all(word).await.unwrap();
+            let mut told = [0; 3];
+            heard.read_exact(&mut told).await.unwrap();
+            assert_eq!(&told, word);
+        }
+        speaking.shutdown().await.unwrap();
+        assert_eq!(heard.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    });
+}
+
+#[test]
 fn a_call_to_a_key_this_node_neither_seats_nor_links_is_refused() {
     runtime::Runner::default().start(|context| async move {
         let (member, at) = started(&context.child("member"), 1);
@@ -121,5 +148,7 @@ fn a_call_to_a_key_this_node_neither_seats_nor_links_is_refused() {
             .await
             .unwrap_err();
         assert_eq!(unkeyed.reason, reason::INVALID_INPUT);
+        let unheard = listened(&member, call(stranger.as_ref(), ASKED, b"abc")).await;
+        assert_eq!(unheard.err().unwrap().reason, reason::WRONG_STATE);
     });
 }

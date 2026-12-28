@@ -36,7 +36,7 @@ use crate::ctx::{Ctx, Stopped};
 use crate::readers::{Pass, Read as Reading};
 use crate::snapshot::Parts;
 use crate::spending::Spending;
-use crate::standing::{Watching, shared};
+use crate::standing::{Watching, reads_still, shared};
 use crate::turns::Asker;
 use crate::view::View;
 use crate::wire::tells::{self, Tell};
@@ -421,6 +421,20 @@ impl<E: Context> Clone for Following<E> {
     }
 }
 
+impl<E: Context> Following<E> {
+    async fn entered(
+        &self,
+        caller: &Caller,
+        pass: Option<String>,
+    ) -> Result<(Ctx<E>, Vec<u8>), Response> {
+        let Following(daemon) = self;
+        let asker = daemon.turns.asked(0).over(caller.held());
+        let Pass { reader, asker } = Pass::checked(daemon, asker, pass).await?;
+        let ctx = Ctx::of(daemon, asker).map_err(|error| failed::<()>(error).into_response())?;
+        Ok((ctx, reader))
+    }
+}
+
 impl<E: Context> session::Followed for Following<E> {
     fn heads(&self, writing: Arc<Writing>) -> Newest {
         self.0.changes.newest_on(writing)
@@ -434,26 +448,41 @@ impl<E: Context> session::Followed for Following<E> {
             kept,
             asks,
         } = asked;
-        let daemon = self.0.clone();
-        let telling = async move {
-            let asker = daemon.turns.asked(0).over(caller.held());
-            let Pass { reader, asker } = match Pass::checked(&daemon, asker, pass).await {
-                Ok(pass) => pass,
-                Err(refused) => return session::refused(refused).await,
+        let following = self.clone();
+        session::telling(async move {
+            let (ctx, reader) = following.entered(&caller, pass).await?;
+            let watching = watched(ctx, writing, follow, reader).await?;
+            Ok(session::followed(caller.held(), |line| {
+                drop(kept);
+                shared(line, asks, watching)
+            }))
+        })
+    }
+
+    fn lane(&self, writing: Arc<Writing>, asked: session::Listened) -> session::Telling {
+        let session::Listened {
+            caller,
+            pass,
+            call,
+            kept,
+        } = asked;
+        let following = self.clone();
+        session::telling(async move {
+            let (ctx, reader) = following.entered(&caller, pass).await?;
+            let call = admitted(&ctx, reader.clone(), call, |_| Reading::Lane).await?;
+            let asker = ctx.asker().clone();
+            let stream = crate::lane_call::listened(&ctx.halo(), call)
+                .await
+                .map_err(|refusal| Reply::<()>::Refused(refusal).into_response())?;
+            drop(kept);
+            let Following(daemon) = following;
+            let newest = daemon.changes.newest_on(writing);
+            let reads = move || {
+                let (daemon, asker, reader) = (daemon.clone(), asker.clone(), reader.clone());
+                async move { reads_still(&daemon, &asker, reader, (), |()| Reading::Lane).await }
             };
-            let ctx = match Ctx::of(&daemon, asker) {
-                Ok(ctx) => ctx,
-                Err(error) => return session::refused(failed::<()>(error).into_response()).await,
-            };
-            match watched(ctx, writing, follow, reader).await {
-                Ok(watching) => session::followed(caller.held(), |line| {
-                    drop(kept);
-                    shared(line, asks, watching)
-                }),
-                Err(refused) => session::refused(refused).await,
-            }
-        };
-        futures::stream::once(telling).flatten().boxed()
+            Ok(session::listened(stream, newest, reads))
+        })
     }
 }
 
@@ -3093,6 +3122,7 @@ mod tests {
             crate::wire::capabilities::FOLLOW,
             crate::wire::capabilities::SESSION,
             crate::wire::capabilities::SESSION_FOLLOWS,
+            crate::wire::capabilities::SESSION_LANES,
             crate::wire::capabilities::READ_PROTOCOL,
             crate::wire::capabilities::TX_FIND,
             crate::wire::capabilities::BLOBS_RANGES_ZSTD,

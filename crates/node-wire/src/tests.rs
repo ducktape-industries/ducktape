@@ -566,6 +566,16 @@ fn a_sessions_asks_for_the_heads_and_a_follow_come_after_the_two_it_always_had()
     let watch = Watch::Drop { id: 5 };
     let watched = [4, 9, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0];
     assert_eq!(ask(SessionAsked::Watch { follow: 9, watch }), watched);
+    let call = LaneCall {
+        node: vec![8],
+        lane: "a".to_owned(),
+        meta: vec![7],
+        body: Vec::new(),
+    };
+    let called = [
+        5, 1, 0, 0, 0, 8, 1, 0, 0, 0, b'a', 1, 0, 0, 0, 7, 0, 0, 0, 0,
+    ];
+    assert_eq!(ask(SessionAsked::Lane(call)), called);
 }
 
 #[test]

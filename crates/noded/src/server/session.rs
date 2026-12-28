@@ -1,6 +1,7 @@
-//! A reader's session on one websocket: a route answers its ask under the ask's id, a pinned head and a
-//! follow stay until the session lets them go, and the newest heads go on as long as it does. It has as
-//! much open as one HTTP/2 connection may: past that the next ask waits, and a pin or a follow is refused.
+//! A reader's session on one websocket: a route answers its ask under the ask's id, a pinned head, a
+//! follow and a lane's stream stay until the session lets them go, and the newest heads go on as long as it
+//! does. It has as much open as one HTTP/2 connection may: past that the next ask waits, and what would
+//! stay is refused.
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +24,7 @@ use futures::channel::{mpsc as queue, oneshot};
 use futures::stream::{AbortHandle, BoxStream, SelectAll};
 use futures::{FutureExt as _, Sink, SinkExt as _, Stream, StreamExt as _, pin_mut};
 use http_body_util::BodyExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::{mpsc, watch};
 use tower::ServiceExt as _;
 
@@ -31,14 +33,15 @@ use crate::changes::{Newest, Writing};
 use crate::spending::Spending;
 use crate::standing::{Over, Shared};
 use crate::wire::{
-    Follow, Head, OUTCOMES_HEADER, READ_HEADER, SESSION_MESSAGE_BYTES, SessionAsk, SessionAsked,
-    SessionRoute, SessionTold, Told, Watch, route,
+    Follow, Head, LaneCall, OUTCOMES_HEADER, READ_HEADER, SESSION_MESSAGE_BYTES, SessionAsk,
+    SessionAsked, SessionRoute, SessionTold, Told, Watch, route,
 };
 
-/// What a session's follows are answered by.
+/// What a session's follows and lanes are answered by.
 pub(crate) trait Followed: Clone + Send + Sync + 'static {
     fn heads(&self, writing: Arc<Writing>) -> Newest;
     fn follow(&self, writing: Arc<Writing>, asked: Asked) -> Telling;
+    fn lane(&self, writing: Arc<Writing>, asked: Listened) -> Telling;
 }
 
 pub(crate) struct Asked {
@@ -50,9 +53,30 @@ pub(crate) struct Asked {
     pub(crate) asks: BoxStream<'static, Watch>,
 }
 
+pub(crate) struct Listened {
+    pub(crate) caller: Caller,
+    pub(crate) pass: Option<String>,
+    pub(crate) call: LaneCall,
+    /// What the ask holds, until the lane's stream took it.
+    pub(crate) kept: Kept,
+}
+
 pub(crate) type Telling = BoxStream<'static, Told>;
 
-pub(crate) async fn refused(response: Response) -> Telling {
+/// What `opening` tells once it stands, or the refusal it met.
+pub(crate) fn telling(
+    opening: impl Future<Output = Result<Telling, Response>> + Send + 'static,
+) -> Telling {
+    let telling = async move {
+        match opening.await {
+            Ok(telling) => telling,
+            Err(refusal) => refused(refusal).await,
+        }
+    };
+    futures::stream::once(telling).flatten().boxed()
+}
+
+async fn refused(response: Response) -> Telling {
     let status = response.status().as_u16();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
     let told = match body {
@@ -78,6 +102,44 @@ where
     opened.chain(told).boxed()
 }
 
+/// What a lane's far end writes, read only as its session takes it. At each head, `reads` judges the
+/// reader anew before any more is told, so a lane that says nothing ends with the right to hear it too.
+pub(crate) fn listened<Judging>(
+    stream: impl AsyncRead + Send + Unpin + 'static,
+    newest: Newest,
+    reads: impl FnMut() -> Judging + Send + 'static,
+) -> Telling
+where
+    Judging: Future<Output = Result<(), Over>> + Send + 'static,
+{
+    let opened = futures::stream::iter([Told::Status(StatusCode::OK.as_u16())]);
+    let hearing = Some((stream, newest, reads));
+    let told = futures::stream::unfold(hearing, |hearing| async move {
+        let (mut stream, mut newest, mut reads) = hearing?;
+        let mut piece = Vec::with_capacity(LANE_PIECE);
+        let read = loop {
+            let moved = tokio::select! {
+                biased;
+                moved = newest.head.changed() => moved,
+                read = stream.read_buf(&mut piece) => break read,
+            };
+            let judged = match moved {
+                Ok(()) => reads().await,
+                Err(_) => Err(Over::Stopped),
+            };
+            if let Err(over) = judged {
+                return Some((Told::Cut(why(over)), None));
+            }
+        };
+        Some(match read {
+            Ok(0) => (Told::Ended, None),
+            Ok(_) => (Told::Body(piece), Some((stream, newest, reads))),
+            Err(error) => (Told::Cut(error.to_string()), None),
+        })
+    });
+    opened.chain(told).boxed()
+}
+
 fn why(over: Over) -> String {
     match over {
         Over::Refused(refusal) => refusal.sentence,
@@ -88,6 +150,7 @@ fn why(over: Over) -> String {
 }
 
 const AT_ONCE: usize = 200;
+const LANE_PIECE: usize = 16 << 10;
 
 pub(crate) fn sessioned(
     routes: Router,
@@ -304,6 +367,10 @@ impl<F: Followed> Session<F> {
                 let kept = self.caller.held().keeps(bytes);
                 self.watch(id, follow, watch, kept);
             }
+            SessionAsked::Lane(call) => {
+                let kept = self.caller.held().keeps(bytes);
+                self.lane(id, pass, call, kept);
+            }
         }
     }
 
@@ -342,14 +409,6 @@ impl<F: Followed> Session<F> {
     }
 
     fn follow(&mut self, id: u64, pass: Option<String>, follow: Follow, kept: Kept) {
-        let unheard = self.heads.is_none();
-        if unheard {
-            return self.refuse(id, reason::WRONG_STATE, UNHEARD);
-        }
-        self.unfollow(id);
-        if self.full() {
-            return self.refuse(id, reason::CAPACITY, FULL);
-        }
         let (asks, waiting) = queue::unbounded::<Waiting>();
         let asked = Asked {
             caller: self.caller.clone(),
@@ -358,8 +417,37 @@ impl<F: Followed> Session<F> {
             kept,
             asks: waiting.map(|waiting| waiting.watch).boxed(),
         };
-        let telling = self.following.follow(self.writing.clone(), asked);
-        let (telling, letting_go) = futures::stream::abortable(telling);
+        let writing = self.writing.clone();
+        self.stand(id, asks, |following| following.follow(writing, asked));
+    }
+
+    fn lane(&mut self, id: u64, pass: Option<String>, call: LaneCall, kept: Kept) {
+        let (asks, _) = queue::unbounded::<Waiting>();
+        let asked = Listened {
+            caller: self.caller.clone(),
+            pass,
+            call,
+            kept,
+        };
+        let writing = self.writing.clone();
+        self.stand(id, asks, |following| following.lane(writing, asked));
+    }
+
+    fn stand(
+        &mut self,
+        id: u64,
+        asks: queue::UnboundedSender<Waiting>,
+        telling: impl FnOnce(&F) -> Telling,
+    ) {
+        let unheard = self.heads.is_none();
+        if unheard {
+            return self.refuse(id, reason::WRONG_STATE, UNHEARD);
+        }
+        self.unfollow(id);
+        if self.full() {
+            return self.refuse(id, reason::CAPACITY, FULL);
+        }
+        let (telling, letting_go) = futures::stream::abortable(telling(&self.following));
         let unfollowed = futures::stream::iter([Said::Unfollowed(id, letting_go.clone())]);
         let telling = saying(id, telling).chain(unfollowed);
         self.flying.push(Box::pin(telling));
@@ -435,8 +523,8 @@ async fn cut(heads: &mut Option<oneshot::Receiver<()>>) -> Result<(), oneshot::C
 
 const HEARD: &str = "a session is told the heads already, for as long as it lasts";
 const UNHEARD: &str =
-    "a quiet follow says nothing, so a session asks for the heads before it follows";
-const FULL: &str = "this session pins and follows as much as one may: let one go first";
+    "a quiet follow or lane says nothing, so a session asks for the heads before either";
+const FULL: &str = "this session keeps as much open as one may: let one go first";
 
 fn request(caller: &Caller, route: SessionRoute, pass: Option<String>, body: Vec<u8>) -> Request {
     let mut asked = Request::new(caller.waiting(body.into()));

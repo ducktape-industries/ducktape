@@ -3805,8 +3805,8 @@ for each piece of the route's answer as it comes, then `Ended`, or `Cut(why)`
 where the answer broke. Asks are answered as each is ready, in no order between
 them. One session has open what one HTTP/2 connection to the node may, 200
 streams, each a request of at most a submission's body and 16 KiB beside it: at
-200 asks unanswered the node reads no further ask until one of them ends, a pin
-or a follow asked while 200 heads and programs stand pinned and followed is
+200 asks unanswered the node reads no further ask until one of them ends, a pin,
+a follow or a lane asked while 200 of them stand together is
 refused `capacity`, and a longer message ends the session. The most a message
 holds is `wire::SESSION_MESSAGE_BYTES`, at the node and at a halo's own door
 alike. A client writes each ask with `wire::SessionAsk::message`, which refuses
@@ -3847,6 +3847,19 @@ which `node-client` and the app both link: one session for each node, open while
 anything reads it. A `Follow` too long for one message is refused there as a node
 refuses one, and a standing query too long is answered `Refused` on its follow,
 as a node answers one it does not let stand.
+
+`Lane(LaneCall { node, lane, meta, body })` is `/v1/lane/call` (below) for a far end that
+goes on writing: the node opens the stream, writes `body` and finishes, answers
+`Status(200)`, then a `Body` with what the far end wrote each time the session takes
+one, then `Ended` as the far end finishes or `Cut(why)` as the stream breaks. A
+refusal is the route's. It stands as a follow does, asked after `Heads`, let go by
+`Release(id)` and counted with the pins and the follows, and letting it go or ending
+the session closes the stream, which the far end sees. Its reader is judged again at each
+block, as a follow's is, and once no longer admitted is told `Cut(why)`, on a lane that says
+nothing too: the far end is told no client's key, so only this node can judge it. The node
+holds no more of it than the piece being told, so a client that reads slowly slows its own
+stream. A node that serves this names `session_lanes`; a session on one that does not ends at
+the ask, so a client looks first.
 
 `Ask::Signed(frame)` runs as
 `Origin::External` of its signer, while its anchor is one of the last
@@ -4999,8 +5012,9 @@ A client uses a capability only when its node names it and passes over a name
 it does not know, so a newer client never sends an older node a value it
 cannot decode. `flushed` is the flushed layer: `Layer::Flushed` in a query and
 `&flushed` on `/v1/watch`; `lane_call` is `/v1/lane/call`; `session_follows` is
-`Heads`, `Follow` and `Watch` on `/v1/session`; `tx_find` is `/v1/tx/find`; `blobs_ranges_zstd` is
-`/v1/blobs/ranges/zstd`, `blobs_sizes` is `/v1/blobs/sizes` and `tells` is the routes under `/v1/tells`.
+`Heads`, `Follow` and `Watch` on `/v1/session`, and `session_lanes` its `Lane`;
+`tx_find` is `/v1/tx/find`; `blobs_ranges_zstd` is `/v1/blobs/ranges/zstd`,
+`blobs_sizes` is `/v1/blobs/sizes` and `tells` is the routes under `/v1/tells`.
 A node from before the route
 answers 404, which a client reads as no capabilities.
 
@@ -5013,6 +5027,20 @@ the far end writes before it finishes, whole. Each way carries at most
 capped `Critical` `invalid_input`, and a key the node neither seats nor holds
 a link to `wrong_state`. The node keeps nothing of a call: who may call and
 what the answer holds are the far end's program's to say.
+
+A run writes only streams it was handed or opened, so what one run makes reaches the
+listeners other runs were handed through a feed (`crates/halo-node/src/placed/feeds.rs`):
+bytes a run says under a name of its program's choosing with `LaneAsk::Say`, which the
+halo keeps in memory from the first until that run ends, a block's bytes at most, and says
+nothing of to anyone unless a run lets a stream hear them. `LaneAsk::Hear { feed, stream }`
+does: the halo writes the feed on that stream from its first byte, waits on where no run
+says it yet, and finishes the stream as the feed ends, while the run that let it hear ends
+and leaves its place among the placement's arrivals. A listener that reads slowly holds
+back neither the run that says the feed nor another listener, and one that leaves is
+forgotten. A name is one run's from its first `Say` until that run ends (another's is
+refused `wrong_state`), and an ended feed is forgotten with its bytes, so a stream let
+hear it after waits for the next run to say it. Feeds and their listeners are the slot's,
+so a Set of its code ends neither.
 
 A halo answers plain HTTP for a lane at `/v1/lane/<lane>/http/<path>`, its door: any
 method, headers and body, from any HTTP client. The door stands at the halo's own HTTP address, and

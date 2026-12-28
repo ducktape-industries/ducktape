@@ -336,6 +336,26 @@ impl<E: Context> From<Watch> for Next<E> {
     }
 }
 
+/// Judges anew, by the newest state, whoever was let read what goes on after its answer.
+pub(crate) async fn reads_still<E: Context, T: Send + 'static>(
+    daemon: &Daemon<E>,
+    asker: &Asker,
+    reader: Vec<u8>,
+    asked: T,
+    read: impl for<'a> FnOnce(&'a T) -> Read<'a> + Send + 'static,
+) -> Result<(), Over> {
+    let Ok(newest) = daemon.newest() else {
+        return Err(Over::Stopped);
+    };
+    let judging = crate::readers::admit(asker, newest, reader, daemon.now(), asked, read);
+    match judging.await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(refusal)) => Err(Over::Refused(refusal)),
+        Err(crate::Error::Host(_)) => Err(Over::Stopped),
+        Err(_) => Err(Over::Ended),
+    }
+}
+
 impl<E: Context> Following<E, Alone> {
     async fn close(mut self, closing: CloseFrame, frames: SplitStream<Socket>) {
         let stopping = self.stopping;
@@ -459,22 +479,12 @@ impl<E: Context, L: Line> Following<E, L> {
     }
 
     async fn still_reads(&mut self) -> Result<(), Flow> {
-        let Ok(newest) = self.daemon.newest() else {
-            return Err(Flow::Over(Over::Stopped));
-        };
-        let time = self.daemon.now();
         let reader = self.follow.reader.clone();
         let program = self.follow.program.clone();
-        let asker = &self.asker;
-        let judging = crate::readers::admit(asker, newest, reader, time, program, |program| {
+        let judging = reads_still(&self.daemon, &self.asker, reader, program, |program| {
             Read::Program(program)
         });
-        match judging.await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(refusal)) => Err(Flow::Over(Over::Refused(refusal))),
-            Err(crate::Error::Host(_)) => Err(Flow::Over(Over::Stopped)),
-            Err(_) => Err(Flow::Over(Over::Ended)),
-        }
+        judging.await.map_err(Flow::Over)
     }
 
     /// The reader takes the seed as slowly as it likes, and all of it reads the state of one block.

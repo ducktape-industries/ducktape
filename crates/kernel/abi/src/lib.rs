@@ -1528,6 +1528,13 @@ pub mod role {
                 peers: Vec<KeptPeer>,
                 coordinators: Vec<Coordinator>,
             } = 9,
+            /// Adds bytes to the placement's feed named `feed`, which the first of them begins, no
+            /// other run may say and this run's end ends; at most a block's bytes in one feed.
+            Say { feed: Vec<u8>, bytes: Vec<u8> } = 10,
+            /// The halo writes a feed on a stream from its first byte, whether a run says it yet
+            /// or not, and finishes the stream as the feed ends; the run need not stay for it,
+            /// and the stream takes no write of a run after.
+            Hear { feed: Vec<u8>, stream: StreamId } = 11,
         }
 
         /// What an age file sealed to a halo's own key holds: the program it is for, the only one

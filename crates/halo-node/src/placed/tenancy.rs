@@ -14,12 +14,14 @@ use runtime::{Limits, Runtime};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::aside::aside;
+use super::feeds::Feeds;
 use super::follow::Follow;
 
 pub(crate) struct Tenancy {
     pub(crate) runtime: Runtime,
     pub(crate) compiled: super::query::Compiled,
     pub(crate) runs: Runs,
+    pub(crate) feeds: Feeds,
     allowed: Mutex<Allowed>,
     open: Mutex<BTreeMap<Option<Follow>, Open>>,
 }
@@ -73,6 +75,7 @@ impl Tenancy {
             runtime: Runtime::interruptible(unmetered),
             compiled: Default::default(),
             runs: Runs::default(),
+            feeds: Feeds::default(),
             allowed: Mutex::new(Allowed {
                 grants: grants.to_vec(),
                 targets: targets.to_vec(),
@@ -120,6 +123,7 @@ impl Tenancy {
     pub(crate) async fn end(&self) {
         self.runtime.interrupt();
         self.runs.end().await;
+        self.feeds.end().await;
     }
 
     fn allowed(&self) -> std::sync::MutexGuard<'_, Allowed> {

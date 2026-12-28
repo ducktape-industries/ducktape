@@ -1,6 +1,7 @@
-//! A client's half of the follows it keeps on one session (`/v1/session`): which of its asks stand, the heads
-//! that say its node is alive, and what each reader is owed, merged while that reader is slow, so no reader
-//! holds back another. It does no I/O: a client sends what `poll_ask` gives and tells it what it heard.
+//! A client's half of the follows and the lanes it keeps on one session (`/v1/session`): which of its asks
+//! stand, the heads that say its node is alive, and what each reader is owed, merged while that reader is
+//! slow, so no reader holds back another. It does no I/O: a client sends what `poll_ask` gives and tells it
+//! what it heard.
 #[cfg(test)]
 mod tests;
 
@@ -10,7 +11,9 @@ use std::task::{Context, Poll, Waker};
 
 use abi::Refusal;
 
-use crate::{Follow, Head, Outcome, Pushed, SessionAsk, SessionAsked, SessionTold, Told, Watch};
+use crate::{
+    Follow, Head, LaneCall, Outcome, Pushed, SessionAsk, SessionAsked, SessionTold, Told, Watch,
+};
 
 type Writes = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 type Answers = Vec<(u32, Outcome)>;
@@ -22,6 +25,8 @@ const REFUSED: u16 = 400;
 pub enum Ended {
     /// The follow was refused, as the route it stands for refuses a request.
     Refused { status: u16, body: Vec<u8> },
+    /// What it carried was all told: a lane's far end finished its stream.
+    Finished,
     /// The node ended this follow alone.
     Cut(String),
     /// The session ended, and every follow on it.
@@ -52,9 +57,14 @@ struct Hearing {
 
 struct Standing {
     stage: Stage,
-    owed: VecDeque<Pushed>,
+    owed: Owed,
     ended: Option<Ended>,
     reader: Option<Waker>,
+}
+
+enum Owed {
+    Pushes(VecDeque<Pushed>),
+    Bytes(Vec<u8>),
 }
 
 enum Stage {
@@ -63,10 +73,15 @@ enum Stage {
     Stands,
 }
 
-pub struct Following {
+struct Kept {
     follows: Follows,
     id: u64,
 }
+
+pub struct Following(Kept);
+
+/// What the far end of a lane writes on the stream its node opened there for this reader.
+pub struct Listening(Kept);
 
 pub struct Heads {
     follows: Follows,
@@ -82,6 +97,19 @@ pub struct Watching {
 impl Follows {
     /// Asks `follow` on this session, or `None` once the session is over.
     pub fn follow(&self, pass: Option<String>, follow: Follow) -> Option<Following> {
+        let owed = Owed::Pushes(VecDeque::new());
+        self.keep(pass, owed, SessionAsked::Follow(follow))
+            .map(Following)
+    }
+
+    /// Asks for a stream on a lane, or `None` once the session is over.
+    pub fn listen(&self, pass: Option<String>, call: LaneCall) -> Option<Listening> {
+        let owed = Owed::Bytes(Vec::new());
+        self.keep(pass, owed, SessionAsked::Lane(call))
+            .map(Listening)
+    }
+
+    fn keep(&self, pass: Option<String>, owed: Owed, asked: SessionAsked) -> Option<Kept> {
         let mut state = self.state();
         if state.over {
             return None;
@@ -90,13 +118,13 @@ impl Follows {
         let id = state.next_id();
         let standing = Standing {
             stage: Stage::Asked,
-            owed: VecDeque::new(),
+            owed,
             ended: None,
             reader: None,
         };
         state.follows.insert(id, standing);
-        state.ask(id, pass, SessionAsked::Follow(follow));
-        Some(Following {
+        state.ask(id, pass, asked);
+        Some(Kept {
             follows: self.clone(),
             id,
         })
@@ -184,7 +212,7 @@ impl State {
 
     fn refused(&mut self, ask: SessionAsk, refusal: Refusal) {
         match ask.asked {
-            SessionAsked::Follow(_) => {
+            SessionAsked::Follow(_) | SessionAsked::Lane(_) => {
                 self.follow_told(ask.id, Told::Status(REFUSED));
                 self.follow_told(ask.id, Told::Body(abi::encode(&refusal)));
                 self.follow_told(ask.id, Told::Ended);
@@ -210,7 +238,7 @@ impl State {
             outcome: Outcome::Refused(refusal),
         };
         if let Some(standing) = self.follows.get_mut(&follow) {
-            owe(&mut standing.owed, answer);
+            standing.owed.pushed(answer);
             woken(&mut standing.reader);
         }
         let dropping = self.next_id();
@@ -277,14 +305,13 @@ impl Standing {
                     body: std::mem::take(body),
                 });
             }
-            (Stage::Stands, Told::Body(pushed)) => match abi::decode::<Pushed>(&pushed) {
-                Ok(pushed) => owe(&mut self.owed, pushed),
-                Err(refusal) => self.ended = Some(Ended::Cut(refusal.sentence)),
-            },
-            (_, Told::Cut(why)) => self.ended = Some(Ended::Cut(why)),
-            (Stage::Stands, Told::Ended) => {
-                self.ended = Some(Ended::Cut("the node ended the follow".to_owned()));
+            (Stage::Stands, Told::Body(body)) => {
+                if let Err(refusal) = self.owed.told(body) {
+                    self.ended = Some(Ended::Cut(refusal.sentence));
+                }
             }
+            (_, Told::Cut(why)) => self.ended = Some(Ended::Cut(why)),
+            (Stage::Stands, Told::Ended) => self.ended = Some(Ended::Finished),
             (_, Told::Status(_) | Told::Body(_) | Told::Ended) => {
                 let why = "the node answered the follow out of order".to_owned();
                 self.ended = Some(Ended::Cut(why));
@@ -293,9 +320,38 @@ impl Standing {
     }
 }
 
-impl Following {
-    /// Waits until the node took the follow.
-    pub async fn opened(&self) -> Result<(), Ended> {
+impl Owed {
+    fn told(&mut self, body: Vec<u8>) -> Result<(), Refusal> {
+        match self {
+            Owed::Pushes(owed) => owe(owed, abi::decode(&body)?),
+            Owed::Bytes(owed) => owed.extend(body),
+        }
+        Ok(())
+    }
+
+    fn pushed(&mut self, pushed: Pushed) {
+        if let Owed::Pushes(owed) = self {
+            owe(owed, pushed);
+        }
+    }
+
+    fn push(&mut self) -> Option<Pushed> {
+        match self {
+            Owed::Pushes(owed) => owed.pop_front(),
+            Owed::Bytes(_) => None,
+        }
+    }
+
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        match self {
+            Owed::Bytes(owed) if !owed.is_empty() => Some(std::mem::take(owed)),
+            Owed::Bytes(_) | Owed::Pushes(_) => None,
+        }
+    }
+}
+
+impl Kept {
+    async fn opened(&self) -> Result<(), Ended> {
         std::future::poll_fn(|cx| {
             let mut state = self.follows.state();
             let Some(standing) = state.follows.get_mut(&self.id) else {
@@ -313,15 +369,18 @@ impl Following {
         .await
     }
 
-    /// What the follow is owed next, then why it ended, then `None`.
-    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Pushed, Ended>>> {
+    fn poll_next<Next>(
+        &mut self,
+        cx: &mut Context<'_>,
+        owed: fn(&mut Owed) -> Option<Next>,
+    ) -> Poll<Option<Result<Next, Ended>>> {
         let mut state = self.follows.state();
         let over = state.over;
         let Some(standing) = state.follows.get_mut(&self.id) else {
             return Poll::Ready(None);
         };
-        if let Some(pushed) = standing.owed.pop_front() {
-            return Poll::Ready(Some(Ok(pushed)));
+        if let Some(next) = owed(&mut standing.owed) {
+            return Poll::Ready(Some(Ok(next)));
         }
         if let Some(ended) = standing.ended.take() {
             state.release(self.id, over);
@@ -330,12 +389,36 @@ impl Following {
         standing.reader = Some(cx.waker().clone());
         Poll::Pending
     }
+}
+
+impl Following {
+    /// Waits until the node took the follow.
+    pub async fn opened(&self) -> Result<(), Ended> {
+        self.0.opened().await
+    }
+
+    /// What the follow is owed next, then why it ended, then `None`.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Pushed, Ended>>> {
+        self.0.poll_next(cx, Owed::push)
+    }
 
     pub fn watching(&self) -> Watching {
         Watching {
-            follows: self.follows.clone(),
-            id: self.id,
+            follows: self.0.follows.clone(),
+            id: self.0.id,
         }
+    }
+}
+
+impl Listening {
+    /// Waits until the node opened the stream.
+    pub async fn opened(&self) -> Result<(), Ended> {
+        self.0.opened().await
+    }
+
+    /// Every byte told since the last read, in pieces of no meaning, then why they ended, then `None`.
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Vec<u8>, Ended>>> {
+        self.0.poll_next(cx, Owed::bytes)
     }
 }
 
@@ -364,7 +447,7 @@ impl State {
     }
 }
 
-impl Drop for Following {
+impl Drop for Kept {
     fn drop(&mut self) {
         let mut state = self.follows.state();
         let over = state.over;

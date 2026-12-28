@@ -413,6 +413,7 @@ pub enum SessionAsked {
     Heads,
     Follow(Follow),
     Watch { follow: u64, watch: Watch },
+    Lane(LaneCall),
 }
 
 /// What a follow of one program carries, as `/v1/watch/<program>` reads it from its query.

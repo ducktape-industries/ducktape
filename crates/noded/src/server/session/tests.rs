@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -10,6 +10,7 @@ use futures::channel::mpsc;
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt as _;
 use node::{BLOCK_BYTES, Preconfirm};
+use tokio::io::{AsyncWriteExt as _, DuplexStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite;
 
@@ -30,6 +31,10 @@ impl Followed for Unfollowed {
 
     fn follow(&self, _: Arc<Writing>, _: super::Asked) -> Telling {
         unreachable!("no test here follows a program")
+    }
+
+    fn lane(&self, _: Arc<Writing>, _: Listened) -> Telling {
+        unreachable!("no test here listens on a lane")
     }
 }
 
@@ -226,14 +231,27 @@ async fn an_answer_the_socket_takes_no_more_of_stops_no_ask_being_read() {
     serving.await.unwrap();
 }
 
-#[derive(Clone, Default)]
-struct Still(Arc<Mutex<Vec<futures::channel::oneshot::Sender<()>>>>);
+/// A node with no block to tell, which cuts nothing.
+#[derive(Clone)]
+struct Still {
+    uncut: Arc<Mutex<Vec<futures::channel::oneshot::Sender<()>>>>,
+    head: watch::Sender<Option<Head>>,
+}
+
+impl Default for Still {
+    fn default() -> Still {
+        Still {
+            uncut: Arc::default(),
+            head: watch::channel(None).0,
+        }
+    }
+}
 
 impl Followed for Still {
     fn heads(&self, _: Arc<Writing>) -> Newest {
         let (uncut, cut) = futures::channel::oneshot::channel();
-        self.0.lock().unwrap().push(uncut);
-        let (_, head) = watch::channel(None);
+        self.uncut.lock().unwrap().push(uncut);
+        let head = self.head.subscribe();
         Newest { head, cut }
     }
 
@@ -246,6 +264,13 @@ impl Followed for Still {
             std::future::pending::<Told>().await
         };
         futures::stream::once(untaken).boxed()
+    }
+
+    fn lane(&self, writing: Arc<Writing>, asked: Listened) -> Telling {
+        match asked.call.lane.as_str() {
+            "said" => listened(&b"one two"[..], self.heads(writing), || async { Ok(()) }),
+            _ => futures::stream::pending().boxed(),
+        }
     }
 }
 
@@ -429,6 +454,58 @@ fn a_follow_that_ends_alone_leaves_its_room() {
     }
 }
 
+fn lane(id: u64, lane: &str) -> Asked {
+    let call = LaneCall {
+        node: Vec::new(),
+        lane: lane.to_owned(),
+        meta: Vec::new(),
+        body: Vec::new(),
+    };
+    asked(id, SessionAsked::Lane(call))
+}
+
+#[test]
+fn a_lane_is_told_as_its_far_end_writes_and_leaves_its_room_once_it_finished() {
+    let mut says = session_over(Router::new());
+    let refusal = abi::encode(&Refusal::new(reason::WRONG_STATE, UNHEARD));
+    let unheard = [Told::Status(400), Told::Body(refusal), Told::Ended];
+    assert_eq!(says(lane(1, "said")), unheard);
+    assert_eq!(says(asked(0, SessionAsked::Heads)), [Told::Status(200)]);
+    let words = Told::Body(b"one two".to_vec());
+    let whole = [Told::Status(200), words, Told::Ended];
+    for id in 1..=2 * AT_ONCE as u64 {
+        assert_eq!(says(lane(id, "said")), whole);
+    }
+}
+
+#[test]
+fn quiet_lanes_fill_a_session_and_one_let_go_leaves_room_for_the_next() {
+    let mut says = session_over(Router::new());
+    assert_eq!(says(asked(0, SessionAsked::Heads)), [Told::Status(200)]);
+    let last = AT_ONCE as u64;
+    for id in 1..=last {
+        assert!(says(lane(id, "quiet")).is_empty());
+    }
+    let refusal = abi::encode(&Refusal::new(reason::CAPACITY, FULL));
+    let full = [Told::Status(400), Told::Body(refusal), Told::Ended];
+    assert_eq!(says(lane(last + 1, "said")), full);
+    assert!(says(release(1)).is_empty());
+    assert_eq!(says(lane(last + 1, "said"))[0], Told::Status(200));
+}
+
+#[test]
+fn a_watch_sent_to_a_lane_is_let_go_and_the_next_ask_is_answered() {
+    let mut says = session_over(Router::new());
+    assert_eq!(says(asked(0, SessionAsked::Heads)), [Told::Status(200)]);
+    assert!(says(lane(1, "quiet")).is_empty());
+    for id in 2..2 * AT_ONCE as u64 {
+        let watch = Watch::Drop { id: 1 };
+        let sent = asked(id, SessionAsked::Watch { follow: 1, watch });
+        assert!(says(sent).is_empty());
+    }
+    assert_eq!(says(lane(2, "said"))[0], Told::Status(200));
+}
+
 async fn first_told(at: std::net::SocketAddr, message: Vec<u8>) -> Option<Told> {
     let url = format!("ws://{at}{}", route::SESSION);
     let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
@@ -498,12 +575,14 @@ async fn a_submit_too_long_is_refused_alone_and_its_session_answers_the_next() {
 type E = node::Steady<commonware_runtime::tokio::Context>;
 
 /// A node whose heads are its fan-out's, and whose follow of `loud` says each height its test tells it,
-/// of `spent` ends, and of any other program says nothing.
+/// of `spent` ends, and of any other program says nothing. A lane's far end is its test's.
 #[derive(Clone)]
 struct Node {
     changes: Changes<E>,
     loud: Arc<Mutex<Option<futures::channel::mpsc::UnboundedReceiver<Vec<u8>>>>>,
     followed: mpsc::UnboundedSender<oneshot::Receiver<()>>,
+    listened: mpsc::UnboundedSender<DuplexStream>,
+    outside: Arc<AtomicBool>,
 }
 
 impl Followed for Node {
@@ -523,7 +602,7 @@ impl Followed for Node {
         followed(asked.caller.held(), move |mut line| async move {
             let _left = left;
             if spent {
-                return Over::Refused(Refusal::new(reason::UNAUTHORIZED, "read no longer"));
+                return no_longer();
             }
             let mut loud = loud;
             while let Some(pushed) = match &mut loud {
@@ -535,6 +614,25 @@ impl Followed for Node {
             Over::Stopped
         })
     }
+
+    fn lane(&self, writing: Arc<Writing>, _: Listened) -> Telling {
+        let (stream, far) = tokio::io::duplex(LANE_PIECE);
+        let _ = self.listened.unbounded_send(far);
+        let outside = self.outside.clone();
+        listened(stream, self.changes.newest_on(writing), move || {
+            let outside = outside.load(Ordering::SeqCst);
+            async move {
+                match outside {
+                    false => Ok(()),
+                    true => Err(no_longer()),
+                }
+            }
+        })
+    }
+}
+
+fn no_longer() -> Over {
+    Over::Refused(Refusal::new(reason::UNAUTHORIZED, "read no longer"))
 }
 
 fn network(epoch_length: u64) -> consensus::Network {
@@ -577,6 +675,8 @@ struct Sessioned {
     asks: mpsc::UnboundedSender<Asked>,
     loud: mpsc::UnboundedSender<Vec<u8>>,
     follows: mpsc::UnboundedReceiver<oneshot::Receiver<()>>,
+    lanes: mpsc::UnboundedReceiver<DuplexStream>,
+    outside: Arc<AtomicBool>,
     serving: tokio::task::JoinHandle<()>,
 }
 
@@ -589,10 +689,14 @@ where
     tokio::spawn(fan(fanout));
     let (loud, louder) = mpsc::unbounded();
     let (followed, follows) = mpsc::unbounded();
+    let (listened, lanes) = mpsc::unbounded();
+    let outside = Arc::<AtomicBool>::default();
     let node = Node {
         changes: changes.clone(),
         loud: Arc::new(Mutex::new(Some(louder))),
         followed,
+        listened,
+        outside: outside.clone(),
     };
     let (asks, asking) = mpsc::unbounded();
     let serving = tokio::spawn(served(
@@ -607,6 +711,8 @@ where
         asks,
         loud,
         follows,
+        lanes,
+        outside,
         serving,
     }
 }
@@ -662,6 +768,45 @@ async fn a_follow_on_a_session_that_did_not_ask_for_the_heads_is_refused_and_one
     session.loud.unbounded_send(b"moved".to_vec()).unwrap();
     let moved = answer(&mut answers).await;
     assert_eq!((moved.id, moved.told), (3, Told::Body(b"moved".to_vec())));
+}
+
+#[tokio::test]
+async fn a_quiet_lane_whose_reader_may_read_no_more_is_cut_at_the_next_head_and_a_follow_stands() {
+    let (client, mut answers) = mpsc::unbounded();
+    let mut session = sessioned_on(client, 4);
+    let asks = [
+        asked(1, SessionAsked::Heads),
+        follow(2, "loud"),
+        lane(3, "quiet"),
+    ];
+    for ask in asks {
+        session.asks.unbounded_send(ask).unwrap();
+        assert_eq!(told(&mut answers).await, Told::Status(200));
+    }
+    let mut far = session.lanes.next().await.unwrap();
+    let mut both = async |height| {
+        session.changes.wrote(wrote(height));
+        let first = answer(&mut answers).await;
+        let second = answer(&mut answers).await;
+        let mut both = [(first.id, first.told), (second.id, second.told)];
+        both.sort_by_key(|(id, _)| *id);
+        both
+    };
+    let head = |height| (1, Told::Body(abi::encode(&head(height))));
+    far.write_all(b"said").await.unwrap();
+    let said = (3, Told::Body(b"said".to_vec()));
+    assert_eq!(both(1).await, [head(1), said]);
+    session.outside.store(true, Ordering::SeqCst);
+    let cut = (3, Told::Cut("read no longer".to_owned()));
+    assert_eq!(both(2).await, [head(2), cut]);
+    assert_eq!(
+        far.read(&mut [0; 1]).await.unwrap(),
+        0,
+        "its stream is let go"
+    );
+    session.loud.unbounded_send(b"moved".to_vec()).unwrap();
+    let moved = answer(&mut answers).await;
+    assert_eq!((moved.id, moved.told), (2, Told::Body(b"moved".to_vec())));
 }
 
 #[tokio::test]

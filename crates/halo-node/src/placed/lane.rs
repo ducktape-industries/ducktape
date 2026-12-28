@@ -16,7 +16,8 @@ use abi::role::halo::{Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, L
 use abi::{Refusal, reason};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
-use futures::future::Either;
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, Either, Shared as Common};
 use halo::{Class, Datagrams, Ends, Paced, Plane, Seat, Streams, Transport};
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, ReadHalf,
@@ -26,6 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use super::TARGET;
+use super::feeds::{Feeds, Saying};
 
 const LANE_BACKLOG: usize = 64;
 const PER_SENDER: usize = 256;
@@ -103,7 +105,8 @@ pub(crate) struct Arrival {
 pub(crate) struct Custody(Option<Box<dyn FnOnce() + Send>>);
 
 /// What an arrival's run lives for: a stream until it has ended, a batch for its placement.
-pub(crate) struct Life(Pin<Box<dyn Future<Output = ()> + Send>>);
+#[derive(Clone)]
+pub(crate) struct Life(Common<BoxFuture<'static, ()>>);
 
 /// A plain HTTP request at a lane's door: its head, the run's end of its stream, and its client's leaving.
 pub(crate) struct Knock {
@@ -152,17 +155,15 @@ pub(crate) enum Lived<T> {
 
 impl Life {
     fn stream(stream: &impl Ends) -> Life {
-        Life(Box::pin(stream.ended()))
+        Life(stream.ended().boxed().shared())
     }
 
     fn placement() -> Life {
-        Life(Box::pin(std::future::pending()))
+        Life(std::future::pending().boxed().shared())
     }
 
-    fn door(gone: oneshot::Receiver<()>) -> Life {
-        Life(Box::pin(async move {
-            let _ = gone.await;
-        }))
+    pub(super) fn door(gone: oneshot::Receiver<()>) -> Life {
+        Life(gone.map(drop).boxed().shared())
     }
 
     pub(crate) async fn lived<T>(self, run: impl Future<Output = T>) -> Lived<T> {
@@ -209,6 +210,7 @@ struct Shared<T: Transport> {
     bound: Mutex<HashMap<String, Bound<T>>>,
     readers: Mutex<HashMap<StreamId, Reader<T>>>,
     writers: Mutex<HashMap<StreamId, Writer<T>>>,
+    lives: Mutex<HashMap<StreamId, Life>>,
     routes: Mutex<HashMap<String, Vec<Route>>>,
     next: AtomicU64,
     arrivals: mpsc::UnboundedSender<Arrival>,
@@ -248,6 +250,7 @@ impl<T: Transport> Lanes<T> {
             bound: Mutex::default(),
             readers: Mutex::default(),
             writers: Mutex::default(),
+            lives: Mutex::default(),
             routes: Mutex::default(),
             next: AtomicU64::new(0),
             arrivals,
@@ -292,6 +295,7 @@ impl<T: Transport> Lanes<T> {
         self.shared.bound().clear();
         self.shared.readers().clear();
         self.shared.writers().clear();
+        self.shared.lives().clear();
         self.shared.routes().clear();
     }
 
@@ -330,10 +334,11 @@ impl<T: Transport> Lanes<T> {
         }
     }
 
-    pub(crate) fn held(&self) -> Held<'_, T> {
+    pub(crate) fn held(&self, feeds: &Feeds) -> Held<'_, T> {
         Held {
             lanes: self,
             streams: Mutex::default(),
+            saying: feeds.saying(),
         }
     }
 
@@ -353,7 +358,8 @@ impl<T: Transport> Lanes<T> {
             .open(&peer, Class::Client, meta)
             .await
             .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
-        Ok(self.shared.adopt(Duplex::Halo(Box::pin(opened))))
+        let life = Life::stream(&opened);
+        Ok(self.shared.adopt(Duplex::Halo(Box::pin(opened)), life))
     }
 
     async fn read(&self, stream: StreamId) -> Result<Vec<u8>, Refusal> {
@@ -473,6 +479,14 @@ impl<T: Transport> Lanes<T> {
         Ok(Vec::new())
     }
 
+    fn hear(&self, feeds: &Feeds, feed: Vec<u8>, stream: StreamId) -> Result<Vec<u8>, Refusal> {
+        let writer = self.shared.writers().remove(&stream);
+        let life = self.shared.lives().remove(&stream);
+        let (writer, life) = writer.zip(life).ok_or_else(|| unopened(stream))?;
+        feeds.tell(feed, writer, life);
+        Ok(Vec::new())
+    }
+
     fn bound(&self, lane: &str) -> Result<Bound<T>, Refusal> {
         self.shared.bound().get(lane).cloned().ok_or_else(|| {
             Refusal::new(
@@ -486,6 +500,7 @@ impl<T: Transport> Lanes<T> {
 pub(crate) struct Held<'a, T: Transport> {
     lanes: &'a Lanes<T>,
     streams: Mutex<Vec<StreamId>>,
+    saying: Saying,
 }
 
 impl<T: Transport> Drop for Held<'_, T> {
@@ -519,6 +534,11 @@ impl<T: Transport> Held<'_, T> {
                 peers,
                 coordinators,
             } => lanes.keep(&peers, &coordinators),
+            LaneAsk::Say { feed, bytes } => {
+                self.saying.say(feed, &bytes)?;
+                Ok(Vec::new())
+            }
+            LaneAsk::Hear { feed, stream } => lanes.hear(self.saying.feeds(), feed, stream),
         }
     }
 
@@ -564,6 +584,10 @@ impl<T: Transport> Shared<T> {
             .expect("the writers lock is never poisoned")
     }
 
+    fn lives(&self) -> MutexGuard<'_, HashMap<StreamId, Life>> {
+        self.lives.lock().expect("the lives lock is never poisoned")
+    }
+
     fn routes(&self) -> MutexGuard<'_, HashMap<String, Vec<Route>>> {
         self.routes
             .lock()
@@ -597,15 +621,17 @@ impl<T: Transport> Shared<T> {
     fn forget(&self, stream: StreamId) {
         self.readers().remove(&stream);
         self.writers().remove(&stream);
+        self.lives().remove(&stream);
     }
 
-    fn adopt(&self, stream: Duplex<T>) -> StreamId {
+    fn adopt(&self, stream: Duplex<T>, life: Life) -> StreamId {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (read, write) = tokio::io::split(stream);
         self.readers()
             .insert(id, Arc::new(tokio::sync::Mutex::new(read)));
         self.writers()
             .insert(id, Arc::new(tokio::sync::Mutex::new(write)));
+        self.lives().insert(id, life);
         id
     }
 
@@ -656,7 +682,7 @@ async fn accepting<T: Transport>(shared: Arc<Shared<T>>, lane: String, streams: 
         };
         let meta = inbound.meta;
         let life = Life::stream(&inbound.stream);
-        let stream = shared.adopt(Duplex::Halo(Box::pin(inbound.stream)));
+        let stream = shared.adopt(Duplex::Halo(Box::pin(inbound.stream)), life.clone());
         let custody = Custody::of(&shared, stream);
         let opened = Arrived::Opened { stream, from, meta };
         if !shared.hand(&lane, opened, life, custody, room) {
@@ -681,7 +707,7 @@ async fn knocked<T: Transport>(
             gone,
         } = knock;
         let life = Life::door(gone);
-        let stream = shared.adopt(Duplex::Door(stream));
+        let stream = shared.adopt(Duplex::Door(stream), life.clone());
         let custody = Custody::of(&shared, stream);
         let http = Arrived::Http { stream, asked };
         if !shared.hand(&lane, http, life, custody, room) {
