@@ -1,8 +1,12 @@
-"""What a network's programs cost joins the newest release, a day at a time, counted since the node's last answer
-and since its start where it started anew, and a program that comes to cost twice its cheapest is said once, by name,
-unless the whole node slowed."""
+"""What each kind of run and query costs a network joins the newest release, a day at a time, counted since the node's
+last answer and since its start where it started anew. A kind that comes to cost twice its cheapest is said once, by
+name, unless the whole node slowed. Kinds that came in other shares are no growth, whatever a program's mean does."""
 import importlib.util
+import json
 import pathlib
+import subprocess
+import sys
+import tempfile
 
 spec = importlib.util.spec_from_file_location("used", pathlib.Path(__file__).parent / "used.py")
 used = importlib.util.module_from_spec(spec)
@@ -12,12 +16,19 @@ DAY = 86_400_000
 WAITED = dict.fromkeys(used.WAITS, 0)
 
 
-def health(day, started, blocks, runs, queries):
-    ran = [WAITED | {"program": name, "runs": count, "own_us": us, "blobs_us": us} for name, (count, us) in runs.items()]
-    asked = [{"program": name, "queries": count, "fuel": fuel} for name, (count, fuel) in queries.items()]
+def of(kind):
+    program, call, name = kind.split()
+    return {"program": None if program == "gone" else program, "call": call, "name": name}
+
+
+def health(day, started, blocks, runs, queries, unjudged=()):
+    ran = [WAITED | of(kind) | {"runs": count, "own_us": us, "blobs_us": us} for kind, (count, us) in runs.items()]
+    row = lambda kind, by, way, count, fuel: of(kind) | {"by": by, "way": way, "queries": count, "fuel": fuel}
+    asked = [row(*kind.split(" by "), "once", *spent) for kind, spent in queries.items()]
     whole = {"total_us": blocks * 9_000, "executing_us": blocks * 5_000, "committing_us": blocks * 3_000}
-    answer = {"network": "pond", "build": {"started_ms": started}, "tip": {"time_ms": int(day * DAY)}, "queried": asked}
-    return answer | {"applied": whole | {"blocks": blocks, "programs": ran}}
+    answer = {"network": "pond", "build": {"started_ms": started}, "tip": {"time_ms": int(day * DAY)}}
+    answer["queries"] = asked + [row(*one) for one in unjudged]
+    return answer | {"applied": whole | {"blocks": blocks, "counted": {"runs": ran}}}
 
 
 def release(releases, *told):
@@ -26,36 +37,76 @@ def release(releases, *told):
     return used.table(day, before), said
 
 
-releases = [{"version": "measured before a node told this"}]
-cheap = {"disk": (1_000, 1_000_000), "git": (1_000, 500_000), "rare": (3, 9)}
-first, said = release(releases, 1, 5, 1_000, cheap, {"disk": (400, 800_000_000)})
+by_program = {"network": "pond", "day": "1970-01-01", "costs": {used.RUN: {"disk": 1}}}
+releases = [{"version": "measured before a node told this"}, {"version": "told by program", "used": by_program}]
+cheap = {"disk op put": (1_000, 1_000_000), "git op push": (1_000, 500_000)}
+cheap |= {"disk op rare": (3, 9), "gone op #1": (900, 9)}
+reads = {"disk query read by account": (400, 800_000_000)}
+unjudged = [("disk query read", by, "once", 900, 9) for by in ("program", "node")]
+unjudged += [("disk query read", "account", way, 900, 9) for way in ("standing", "rerun", "same")]
+unjudged += [("gone query #1", "account", "once", 900, 9)]
+first, said = release(releases, 1, 5, 1_000, cheap, reads, unjudged)
 assert said == [], said
 assert "pond, 1970-01-02, 1000 blocks: 9 ms a block, 5 ms of it executing and 3 ms committing" in first, first
-assert "| disk | 1.00 | 2 | 2 | 400 | 2 |" in first, first
-assert "| rare | 0.00 | 1.8e-05 |  | 0 |  |" in first, first
+assert "| disk op put | 1.00 | 2 | 2 |" in first, first
+assert "| disk op rare | 0.00 | 1.8e-05 |  |" in first, first
+assert "| disk query read by account | 400 | 2 |" in first, first
+assert "None" not in first, f"what no program ran is no kind of any: {first}"
+assert set(releases[-1]["kinds"]["spent"]["queries"]) == set(reads), "a client's queries for one answer are judged"
 
-dearer = {"disk": (3_000, 6_000_000), "git": (3_000, 1_500_000)}
-second, said = release(releases, 2, 5, 3_000, dearer, {"disk": (800, 1_600_000_000)})
-assert said == ["disk costs 2 → 5 ms a run"], said
-assert "| disk | 1.00 | 5 | 2 → 5 | 400 | 2 → 2 |" in second, second
-assert "| git | 1.00 | 1 | 1 → 1 | 0 |  |" in second, second
+dearer = {"disk op put": (3_000, 6_000_000), "git op push": (3_000, 1_500_000)}
+second, said = release(releases, 2, 5, 3_000, dearer, {"disk query read by account": (800, 1_600_000_000)})
+assert said == ["disk op put costs 2 → 5 ms a run"], said
+assert "| disk op put | 1.00 | 5 | 2 → 5 |" in second, second
+assert "| git op push | 1.00 | 1 | 1 → 1 |" in second, second
+assert "| disk query read by account | 400 | 2 → 2 |" in second, second
 
-still = {"disk": (4_000, 8_500_000), "git": (4_000, 2_000_000)}
-later, said = release(releases, 2.3, 5, 4_000, still, {"disk": (1_200, 5_600_000_000)})
-assert said == ["disk costs 2 → 6 million fuel a query"], f"a growth is said once, and queries by themselves: {said}"
-assert "3000 blocks" in later and "| disk | 1.00 | 5 | 2 → 5 | 800 | 2 → 6 |" in later, f"a day is whole: {later}"
-assert [one.get("used", {}).get("day") for one in releases] == [None, "1970-01-02", None, "1970-01-03"]
+still = {"disk op put": (4_000, 8_500_000), "git op push": (4_000, 2_000_000)}
+later, said = release(releases, 2.3, 5, 4_000, still, {"disk query read by account": (1_200, 5_600_000_000)})
+twice = "disk query read by account costs 2 → 6 million fuel a query"
+assert said == [twice], f"a growth is said once, and queries by themselves: {said}"
+assert "3000 blocks" in later and "| disk op put | 1.00 | 5 | 2 → 5 |" in later, f"a day is whole: {later}"
+assert "| disk query read by account | 800 | 2 → 6 |" in later, later
+assert [one.get("kinds", {}).get("day") for one in releases] == [None, None, "1970-01-02", None, "1970-01-03"]
+assert [name for name in ("told", "least") if name in releases[2]["kinds"]] == [], "only the newest day is counted from"
+assert releases[1]["used"] == by_program
 
-older = health(3, 5, 1, {"disk": (1_000, 2_000)}, {})
-del older["applied"]["programs"][0]["instances_us"]
-assert used.sums(older)["runs"] == {"disk": [1_000, 2_000, 2_000]}, "a node that tells no instances apart is read"
-
-anew = {"disk": (1_000, 2_500_000), "git": (1_000, 500_000), "young": (1_000, 500_000)}
+anew = {"disk op put": (1_000, 2_500_000), "git op push": (1_000, 500_000), "young op go": (1_000, 500_000)}
 latest, said = release(releases, 2.6, 7, 1_000, anew, {})
 assert said == [] and "4000 blocks" in latest, f"a node that started anew adds to its day: {latest}"
-assert "| young | 0.25 | 0.25 | 1 | 0 |  |" in latest, latest
+assert "| young op go | 0.25 | 0.25 | 1 |" in latest, latest
 
-_, said = release(releases, 4, 9, 1_000, {"disk": (1_000, 7_500_000), "git": (1_000, 1_500_000)}, {})
-assert len(said) == 1 and said[0].startswith("every program takes about 3.0 times"), said
-_, said = release(releases, 5, 9, 2_000, {"disk": (2_000, 15_000_000), "git": (2_000, 3_000_000)}, {})
+_, said = release(releases, 4, 9, 1_000, {"disk op put": (1_000, 7_500_000), "git op push": (1_000, 1_500_000)}, {})
+assert len(said) == 1 and said[0].startswith("every kind of run takes about 3.0 times"), said
+_, said = release(releases, 5, 9, 2_000, {"disk op put": (2_000, 15_000_000), "git op push": (2_000, 3_000_000)}, {})
 assert said == [], said
+
+
+def shares(started, light, heavy):
+    runs = {"disk op put": (light, light * 500), "disk query put": (heavy, heavy * 50_000)}
+    light_asked, heavy_asked = (light, light * 300_000), (heavy, heavy * 19_000_000)
+    asked = {"notes query page by account": light_asked, "notes query search by account": heavy_asked}
+    return 1_000, runs, asked | {"notes query page by stranger": heavy_asked}
+
+
+days = []
+_, said = release(days, 1, 1, *shares(1, 9_000, 300))
+assert said == [], said
+mixed, said = release(days, 2, 2, *shares(2, 300, 9_000))
+assert said == [], f"the same kinds in other shares are no growth: {said}"
+assert "| disk query put | 9.00 | 900 | 100 → 100 |" in mixed, mixed
+assert "| notes query search by account | 9000 | 19 → 19 |" in mixed, mixed
+blocks, runs, asked = shares(3, 9_000, 300)
+asked["notes query search by account"] = (300, 300 * 38_000_000)
+_, said = release(days, 3, 3, blocks, runs, asked)
+twice = "notes query search by account costs 19 → 38 million fuel a query"
+assert said == [twice], f"one kind that costs twice is a growth: {said}"
+
+older = health(1, 1, *shares(1, 9_000, 300))
+del older["queries"], older["applied"]["counted"]
+with tempfile.TemporaryDirectory() as folder:
+    told, listed = pathlib.Path(folder) / "told.json", pathlib.Path(folder) / "costs.json"
+    told.write_text(json.dumps(older)), listed.write_text("[{}]")
+    adds = [sys.executable, spec.origin, "added", told, listed]
+    ran = subprocess.run(adds, check=True, capture_output=True, text=True)
+    assert "from before" in ran.stdout and listed.read_text() == "[{}]", ran.stdout

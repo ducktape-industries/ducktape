@@ -77,8 +77,16 @@ class Told(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def founds(shown, ends):
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Told) as node, tempfile.TemporaryDirectory() as temp:
+class ToldByAnOlderNode(Told):
+    def do_GET(self):
+        if "?" in self.path:
+            self.send_error(400)
+        else:
+            super().do_GET()
+
+
+def founds(shown, ends, tells=Told):
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), tells) as node, tempfile.TemporaryDirectory() as temp:
         threading.Thread(target=node.serve_forever, daemon=True).start()
         root = pathlib.Path(temp)
         built = root / "needs" / "linux-x86_64"
@@ -156,7 +164,9 @@ source()
 assert packed == "the programs, the coordinators, the web app", packed
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
 finished, told = founds(ASKED, ends=0)
-assert (finished.returncode, told) == (0, "/v1/health\n"), (told, finished.stderr)
+assert (finished.returncode, told) == (0, "/v1/health?counted=runs,queries\n"), (told, finished.stderr)
+finished, told = founds(ASKED, ends=0, tells=ToldByAnOlderNode)
+assert (finished.returncode, told) == (0, "/v1/health\n"), f"an older node holds no release back: {finished.stderr}"
 for shown, ends in ((ASKED, 1), (ASKED, 3), (FAILED, 0), (STOPPED, 0)):
     unfinished, _ = founds(shown, ends)
     assert unfinished.returncode == 1, unfinished.stdout

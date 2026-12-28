@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """What a network in use spends on its programs, day after day: `told` prints what its node tells at `/v1/health` now,
 and `added` adds that, counted since the release before, to the newest release of the list `cost.py --releases` wrote,
-prints the day beside the last one, and ends 1 where a program costs twice what it did at its cheapest. ops/README.md
-§ What a network's programs cost."""
+prints the day beside the last one, and ends 1 where one kind of run or query costs twice what it did at its cheapest.
+ops/README.md § What a network's programs cost."""
 import argparse
 import json
 import statistics
 import sys
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,22 +15,38 @@ from pathlib import Path
 TWICE = 2
 ENOUGH = 200
 SHOWN = 15
+CLIENTS = ("account", "halo", "network", "stranger")
 WAITS = ("state_us", "blobs_us", "queries_us", "loading_us", "parking_us", "instances_us")
 RUN, QUERY = "ms a run", "million fuel a query"
 
 
 def told(node):
-    asked = urllib.request.Request(f"{node.rstrip('/')}/v1/health", headers={"user-agent": "ducktape-cost"})
-    return urllib.request.urlopen(asked).read().decode()
+    """A node from before it counted by kind refuses to be asked for that, and still tells what it has."""
+    health = f"{node.rstrip('/')}/v1/health"
+    headers = {"user-agent": "ducktape-cost"}
+    answer = lambda asked: urllib.request.urlopen(urllib.request.Request(asked, headers=headers)).read().decode()
+    try:
+        return answer(f"{health}?counted=runs,queries")
+    except urllib.error.HTTPError as refused:
+        if refused.code != 400:
+            raise
+        return answer(health)
+
+
+def kind(row):
+    return f"{row['program']} {row['call']} {row['name']}"
 
 
 def sums(health):
     applied = health["applied"]
-    waited = lambda ran: sum(ran.get(wait, 0) for wait in WAITS)
+    waited = lambda ran: sum(ran[wait] for wait in WAITS)
+    of_a_client = lambda asked: asked["by"] in CLIENTS and asked["way"] == "once"
+    runs = [ran for ran in applied["counted"]["runs"] if ran["program"]]
+    queries = [asked for asked in health["queries"] if asked["program"] and of_a_client(asked)]
     return {
         "blocks": {"all": [applied[name] for name in ("blocks", "total_us", "executing_us", "committing_us")]},
-        "runs": {ran["program"]: [ran["runs"], ran["own_us"], waited(ran)] for ran in applied["programs"]},
-        "queries": {asked["program"]: [asked["queries"], asked["fuel"]] for asked in health["queried"]},
+        "runs": {kind(ran): [ran["runs"], ran["own_us"], waited(ran)] for ran in runs},
+        "queries": {f"{kind(asked)} by {asked['by']}": [asked["queries"], asked["fuel"]] for asked in queries},
     }
 
 
@@ -42,64 +59,64 @@ def together(one, other, sign):
 
 
 def one_costs(spent):
-    runs = [(program, count, own + waited) for program, (count, own, waited) in spent["runs"].items()]
-    queries = [(program, count, fuel) for program, (count, fuel) in spent["queries"].items()]
-    one = lambda rows, unit: {program: spent / count / unit for program, count, spent in rows if count >= ENOUGH}
-    return {RUN: one(runs, 1e3), QUERY: one(queries, 1e6)}
+    one = lambda rows, unit: {of: sum(took) / count / unit for of, (count, *took) in rows.items() if count >= ENOUGH}
+    return {RUN: one(spent["runs"], 1e3), QUERY: one(spent["queries"], 1e6)}
 
 
 def grown(least, costs):
     kept, said = {}, []
     for what, now in costs.items():
         was = least.get(what, {})
-        times = {program: cost / was[program] for program, cost in now.items() if was.get(program)}
+        times = {of: cost / was[of] for of, cost in now.items() if was.get(of)}
         everywhere = statistics.median_low(times.values()) if what == RUN and times else 1
         if everywhere >= TWICE:
-            slowed = f"every program takes about {everywhere:.1f} times what it did at its cheapest"
+            slowed = f"every kind of run takes about {everywhere:.1f} times what it did at its cheapest"
             said.append(f"{slowed}: look at the node, not at one of them")
             kept[what] = was | now
             continue
-        over = {program: now[program] for program, more in times.items() if more >= TWICE * max(everywhere, 1)}
-        said += [f"{program} costs {was[program]:.3g} → {cost:.3g} {what}" for program, cost in over.items()]
-        kept[what] = was | {program: min(cost, was.get(program, cost)) for program, cost in now.items()} | over
+        over = {of: now[of] for of, more in times.items() if more >= TWICE * max(everywhere, 1)}
+        said += [f"{of} costs {was[of]:.3g} → {cost:.3g} {what}" for of, cost in over.items()]
+        kept[what] = was | {of: min(cost, was.get(of, cost)) for of, cost in now.items()} | over
     return kept, said
 
 
 def added(releases, health):
-    """What the network spent on the day of `health`, the last day before it, and what came to cost twice."""
+    """What the network spent on the day of `health`, the last day before it, and which kinds came to cost twice."""
     network, started = health["network"], health["build"]["started_ms"]
     day = datetime.fromtimestamp(health["tip"]["time_ms"] / 1000, timezone.utc).date().isoformat()
-    kept = [release for release in releases[:-1] if release.get("used", {}).get("network") == network]
-    last, now = kept[-1]["used"] if kept else None, sums(health)
+    kept = [release for release in releases[:-1] if release.get("kinds", {}).get("network") == network]
+    last, now = kept[-1]["kinds"] if kept else None, sums(health)
     spent = together(now, last["told"], -1) if last and last["started_ms"] == started else now
-    earlier = [release["used"] for release in kept if release["used"]["day"] != day]
+    earlier = [release["kinds"] for release in kept if release["kinds"]["day"] != day]
     if last and last["day"] == day:
         spent = together(spent, last["spent"], 1)
-        del kept[-1]["used"]
+        del kept[-1]["kinds"]
     costs = one_costs(spent)
     least, said = grown(last["least"] if last else {}, costs)
+    if last:
+        del last["told"], last["least"]
     used = {"network": network, "day": day, "started_ms": started, "told": now, "spent": spent, "costs": costs}
-    releases[-1]["used"] = used | {"least": least}
-    return releases[-1]["used"], earlier[-1] if earlier else None, said
+    releases[-1]["kinds"] = used | {"least": least}
+    return releases[-1]["kinds"], earlier[-1] if earlier else None, said
 
 
 def table(used, before):
     spent, costs = used["spent"], used["costs"]
     blocks, total, executing, committing = spent["blocks"]["all"]
-    a_block = lambda us: f"{us / max(blocks, 1) / 1e3:.3g} ms"
-    of_it = f"{a_block(executing)} of it executing and {a_block(committing)} committing"
-    lines = [f"{used['network']}, {used['day']}, {blocks} blocks: {a_block(total)} a block, {of_it}", ""]
-    lines += [f"| program | runs a block | ms a block | {RUN} | queries | {QUERY} |", "|---|---|---|---|---|---|"]
+    a_block = lambda us: f"{us / max(blocks, 1) / 1e3:.3g}"
+    of_it = f"{a_block(executing)} ms of it executing and {a_block(committing)} ms committing"
+    lines = [f"{used['network']}, {used['day']}, {blocks} blocks: {a_block(total)} ms a block, {of_it}", ""]
 
-    def cell(what, program):
-        now, was = (kept.get(what, {}).get(program) for kept in (costs, before["costs"] if before else {}))
+    def cell(what, of):
+        now, was = (kept.get(what, {}).get(of) for kept in (costs, before["costs"] if before else {}))
         return "" if now is None else f"{was:.3g} → {now:.3g}" if was else f"{now:.3g}"
 
-    whole = lambda program: sum(spent["runs"][program][1:])
-    for program in sorted(spent["runs"], key=whole, reverse=True)[:SHOWN]:
-        runs, asked = spent["runs"][program][0] / max(blocks, 1), spent["queries"].get(program, [0])[0]
-        cells = [f"{runs:.2f}", f"{whole(program) / max(blocks, 1) / 1e3:.3g}", cell(RUN, program), str(asked)]
-        lines.append(f"| {program} | " + " | ".join([*cells, cell(QUERY, program)]) + " |")
+    most = lambda rows: sorted(rows.items(), key=lambda row: sum(row[1][1:]), reverse=True)[:SHOWN]
+    lines += [f"| what ran | runs a block | ms a block | {RUN} |", "|---|---|---|---|"]
+    for of, (runs, *us) in most(spent["runs"]):
+        lines.append(f"| {of} | {runs / max(blocks, 1):.2f} | {a_block(sum(us))} | {cell(RUN, of)} |")
+    lines += ["", f"| what was asked | queries | {QUERY} |", "|---|---|---|"]
+    lines += [f"| {of} | {queries} | {cell(QUERY, of)} |" for of, (queries, _) in most(spent["queries"])]
     return "\n".join(lines)
 
 
@@ -115,8 +132,8 @@ def main():
         print(told(asked.node))
         return
     health = json.loads(asked.told.read_text())
-    if "applied" not in health:
-        print(f"{health['network']}'s node is from before it told what each program costs")
+    if "queries" not in health:
+        print(f"{health['network']}'s node is from before it told what each kind of run and query costs")
         return
     releases = json.loads(asked.releases.read_text())
     used, before, said = added(releases, health)
