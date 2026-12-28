@@ -10,9 +10,16 @@ runs for itself (its alarms, its signer, its hosts) lives with that network.
 `stable` at a core `main` commit, and a cut release is stable: nothing
 promotes it and nothing builds it again. A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
-§ Found a network). Forge pins the `main` commits of programs and app when the stable dispatch arrives. It reuses a going or passed run only for the same inputs. Any other dispatch waits for a started stable run to end, passed or not, and of those that wait the newest goes (`supersede = "waiting"`). The `founding` check builds the pinned programs checkout's
+§ Found a network). Forge pins the `main` commits of programs, app, tools and stable-codes, the list of released codes, when the stable dispatch arrives. It reuses a going or passed run only for the same inputs, so a list that moved starts a new one. Any other dispatch waits for a started stable run to end, passed or not, and of those that wait the newest goes (`supersede = "waiting"`). The `founding` check builds the pinned programs checkout's
 founding (`make -j"$(nproc)" wasm-founding`) in the step's own target folder, taking cargo's
-sources from `CARGO_HOME`, and waits for no other check. The `programs` check
+sources from `CARGO_HOME`. The founding holds the released codes that the pinned list names (`CODES`, stable-codes `codes.toml`, which
+tools `publish-stable.py` writes as it releases); a program the list lacks is the one just built. The
+`codes` check fetches them by their sha256 with the script `CARRIED` (tools `publish-stable.py carried`)
+from the node the run reaches, before anything is built, since that node drops a code once a newer one took its place. A code
+dropped by then fails the check, and the next dispatch takes the list as it stands. A network
+founded from released codes takes each later release over them by itself (programs `docs/development.md`,
+`RELEASED`). An op the founding sends therefore has to be released there before this release is
+dispatched: `founds` fails otherwise. The `programs` check
 builds nothing: it unpacks that founding, puts in it the file `COORDINATORS` names (tools
 `release/coordinators.toml`) as `coordinators.toml`, the coordinators a network founded
 from the pack starts with, and the checkout's `tools/release-pack.sh` packs that
@@ -68,8 +75,9 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built at the pinned programs commit, which only `programs` reads |
-| `programs` | a compute machine, building nothing | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, and the app commit and time its web app was built from, `page` and `page_time`) |
+| `codes` | a compute slot labelled `check`, for a minute, so it never waits behind a build | `codes.tar.gz`, each code the pinned `codes.toml` lists, which only `founding` reads |
+| `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built at the pinned programs commit with the released codes in it, which only `programs` reads |
+| `programs` | a compute machine, building nothing | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, the commit and time of the repository that lists the released codes, `codes` and `codes_time`: `CODES`, and the app commit and time its web app was built from, `page` and `page_time`) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` and app `ops/web/pack.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) and `git-remote-duck-linux-x86_64` (git's helper for `duck://` links alone, `crates/git-remote-duck`), and `ducktape-sealed-linux-x86_64` (programs `crates/sdk/ducktape-sealed`), each with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64`, `ducktape-found-linux-aarch64`, `git-remote-duck-linux-aarch64` and `ducktape-sealed-linux-aarch64`, each with its `.sha256` |
@@ -93,11 +101,11 @@ network their `Cargo.toml` names, builds programs and app from there, and no add
 `mirror` records what the binaries were built from, core (`commit`, `time`), where they come from (`source`:
 the repository its env `SOURCE` names, `source`'s copy of core, so that anyone's `ducktape core check` clones it, and the one `source.json` every platform left) and app
 (`app`, `app_time`), and what the pack was made from: programs (`programs`,
-`programs_time`), the networks it recommends and its coordinators (`anchors`, `anchors_time`) and the app its
-web app was built from (`page`, `page_time`). A release never mixes a stale input with a newer one.
+`programs_time`), the networks it recommends and its coordinators (`anchors`, `anchors_time`), the list of
+released codes it founds (`codes`, `codes_time`) and the app its web app was built from (`page`, `page_time`). A release never mixes a stale input with a newer one.
 An advance of either core or app replaces the platform binaries. An advance of programs,
-the repository that names those networks and coordinators or the page replaces the pack and `ducktape-sealed`, and
-uploads the web archive the pack holds beside it. Every web archive stays published by its sha256, so a network can vote
+the repository that names those networks and coordinators, the list of codes or the page replaces the pack and
+`ducktape-sealed`, and uploads the web archive the pack holds beside it. Every web archive stays published by its sha256, so a network can vote
 for an earlier one. `ducktape.industries/start` links
 each binary at `DUCKTAPE_PUBLISHED` by those names.
 

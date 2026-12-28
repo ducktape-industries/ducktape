@@ -1,4 +1,4 @@
-"""A release's `founding` step hands on what programs' checkout built, `programs` packs that with the web app and builds nothing, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which both what puts the release out and what counts it wait for, and `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files."""
+"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which both what puts the release out and what counts it wait for, and `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files."""
 import functools
 import http.server
 import json
@@ -31,8 +31,14 @@ STOPPED = "The founding stopped: refused\n  ducktape-found --node http://127.0.0
 MAKEFILE = """built = $(CARGO_TARGET_DIR)/wasm32-unknown-unknown/release
 wasm-founding:
 \tmkdir -p $(built)/founding
-\tcat $(ANCHORS) > $(built)/founding/founding.toml
+\tcat $(ANCHORS) $(RELEASED)/codes > $(built)/founding/founding.toml
 \ttar -C $(built) -czf $(built)/founding.tar.gz founding
+"""
+REACHED = "http://127.0.0.1:7"
+CARRIED = """import os, pathlib, sys
+asked, listed, folder = sys.argv[1:]
+pathlib.Path(folder).mkdir()
+pathlib.Path(folder, "codes").write_text(f"{asked} from {os.environ['DUCKTAPE_NODE']}: {pathlib.Path(listed).read_text()}")
 """
 PACK = """#!/bin/sh
 cat "$2/founding.toml" "$2/coordinators.toml" "$3" > "$1/programs-0.tar.zst"
@@ -45,8 +51,11 @@ def packs():
         root = pathlib.Path(temp)
         needs, work = root / "needs", root / "work"
         script, listed, web = work / "programs" / "tools", work / "tools" / "release", needs / "web"
-        for folder in (script, listed, web):
+        released = work / "stable-codes"
+        for folder in (script, listed, web, released):
             folder.mkdir(parents=True)
+        (released / "codes.toml").write_text("the released codes, ")
+        (work / "tools" / "carried.py").write_text(CARRIED)
         (work / "programs" / "Makefile").write_text(MAKEFILE)
         (script / "release-pack.sh").write_text(PACK)
         (script / "release-pack.sh").chmod(0o755)
@@ -54,17 +63,25 @@ def packs():
         (listed / "coordinators.toml").write_text("the coordinators, ")
         for name, text in (("web.sha256", "0\n"), ("web-0.tar.zst", "the web app"), ("app.commit", "cd\n"), ("app.time", "7\n")):
             (web / name).write_text(text)
-        git = ["git", "-C", str(work / "tools"), "-c", "user.name=a", "-c", "user.email=a@b"]
-        for asked in (["init", "-q"], ["add", "."], ["commit", "-qm", "listed"]):
-            subprocess.run([*git, *asked], check=True)
+        dated = {**os.environ, "GIT_COMMITTER_DATE": "1792500000 +0000"}
+        for repository in (work / "tools", released):
+            git = ["git", "-C", str(repository), "-c", "user.name=a", "-c", "user.email=a@b"]
+            for asked in (["init", "-q"], ["add", "."], ["commit", "-qm", "listed"]):
+                subprocess.run([*git, *asked], env=dated, check=True)
+        commits = {
+            made: subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            for made, repository in (("anchors", work / "tools"), ("codes", released))
+        }
         env = {
             **os.environ, "NEEDS": str(needs), "WORK": str(work), "TMPDIR": temp,
             "ANCHORS": str(listed / "anchors.toml"), "COORDINATORS": str(listed / "coordinators.toml"),
+            "CARRIED": str(work / "tools" / "carried.py"), "CODES": str(released / "codes.toml"), "DUCKTAPE_NODE": REACHED,
         }
+        subprocess.run([SCRIPT, "codes", str(needs / "codes")], env=env, check=True)
         subprocess.run([SCRIPT, "founding", str(needs / "founding")], env=env, check=True, stdout=subprocess.DEVNULL)
         (work / "programs" / "Makefile").unlink()
         subprocess.run([SCRIPT, "programs", str(root / "out")], env=env, check=True)
-        return (root / "out" / "programs-0.tar.zst").read_text(), json.loads((root / "out" / "release.json").read_text())
+        return (root / "out" / "programs-0.tar.zst").read_text(), json.loads((root / "out" / "release.json").read_text()), commits
 
 
 class Told(http.server.BaseHTTPRequestHandler):
@@ -159,10 +176,11 @@ def source():
             server.shutdown()
 
 
-packed, record = packs()
+packed, record, commits = packs()
 source()
-assert packed == "the programs, the coordinators, the web app", packed
+assert packed == f"the programs, carried from {REACHED}: the released codes, the coordinators, the web app", packed
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
+assert {made: record[made] for made in commits} == commits and record["codes_time"] == 1792500000, record
 finished, told = founds(ASKED, ends=0)
 assert (finished.returncode, told) == (0, "/v1/health?counted=runs,queries\n"), (told, finished.stderr)
 finished, told = founds(ASKED, ends=0, tells=ToldByAnOlderNode)
