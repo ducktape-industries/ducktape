@@ -400,17 +400,20 @@ fn taken(
     Ok((entry, kept.len(), into.to_owned()))
 }
 
+fn is_lent(called: &Path, asks: &Path) -> bool {
+    [Path::new(NAME), asks.join(NAME).as_path()].contains(&called)
+}
+
 pub(crate) fn ducktape(_: NoVerb) -> Option<ExitCode> {
-    let at = std::env::var_os(ENV)?;
-    let called = std::env::args_os().next()?;
-    let name = Path::new(&called).file_name()?.to_str()?;
-    if name != NAME {
+    let at = PathBuf::from(std::env::var_os(ENV)?);
+    let called = PathBuf::from(std::env::args_os().next()?);
+    if !is_lent(&called, &at) {
         return None;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let answered = match args.split_first() {
         Some((verb, of)) if verb == SEAL => sealed(of, io::stdin().lock()),
-        _ => told(Path::new(&at), &args),
+        _ => told(&at, &args),
     };
     match answered {
         Ok(answer) => {

@@ -29,7 +29,9 @@ exec "$0" keep "$1" answer -- /bin/sh -c 'echo kept; exit 7'"#;
 #[test]
 fn the_ducktape_lent_to_a_command_answers_its_own_verbs() {
     let folder = tempfile::tempdir().unwrap();
-    let asked = Command::new(DUCKTAPE)
+    let lent = folder.path().join("ducktape");
+    std::os::unix::fs::symlink(DUCKTAPE, &lent).unwrap();
+    let asked = Command::new(lent)
         .arg("left")
         .env(WORKSPACE, folder.path())
         .output()

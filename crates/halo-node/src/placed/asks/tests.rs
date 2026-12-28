@@ -45,6 +45,23 @@ fn no_verb_lent_to_a_command_is_a_word_a_halo_starts_its_own_program_with() {
     assert!(lent.is_disjoint(&BTreeSet::from(crate::CHILD_VERBS)));
 }
 
+#[test]
+fn a_node_started_from_a_command_is_not_taken_for_the_ducktape_lent_to_it() {
+    let asks = Path::new("/ws/halo/kept/7/asks");
+    for lent in ["ducktape", "/ws/halo/kept/7/asks/ducktape"] {
+        assert!(is_lent(Path::new(lent), asks), "{lent}");
+    }
+    let nodes = [
+        "./ducktape-linux-x86_64",
+        "./ducktape",
+        "/ws/bin/ducktape",
+        "/ws/core/running/25e65a6d/ducktape",
+    ];
+    for node in nodes {
+        assert!(!is_lent(Path::new(node), asks), "{node}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_keeps_the_ducktape_it_was_lent_when_a_later_start_clears_its_halos_images() {

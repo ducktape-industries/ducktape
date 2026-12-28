@@ -3792,7 +3792,10 @@ program, which a confined command reads and runs but never writes: on Linux a li
 kept in the command's own folder, so a command that outlives its halo's update goes
 on with the one it was lent. That `ducktape` is not the command line of
 this repository but seven verbs, none of them a word the halo starts its own program with;
-its name and that env tell it from the command line. `call <program> <op>`, `query <program> <query>`
+it is the one in the folder that env names, called by its bare name or by that path. Any
+other file is the command line and the node, whatever its name, so an agent starts a
+node from such a command and the node stays one when it becomes a core.
+`call <program> <op>`, `query <program> <query>`
 and `blob put <kind> <path>` (which first copies its file in, read as the command itself reads it)
 are answered by the placed program. `seal <program> <node> [<for>]` nobody answers: it seals
 its stdin to that node right there, as the command line's does, so a value a command made
