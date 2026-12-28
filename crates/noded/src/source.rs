@@ -108,7 +108,9 @@ impl Source {
             tokio::select! {
                 Some((ask, held)) = asks.next() => {
                     match (held, ask.as_ref().and_then(Ask::unopened)) {
-                        (Err(error), Some(Unopened::Refused)) => refused = Some(error),
+                        (Err(error), Some(Unopened::NoNode | Unopened::Refused)) => {
+                            refused = Some(error);
+                        }
                         (Err(_), Some(Unopened::Unlinked)) => {}
                         (held, _) => return Ok((ask.map(|ask| ask.member().clone()), held?)),
                     }

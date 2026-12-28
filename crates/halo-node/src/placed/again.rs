@@ -1,6 +1,6 @@
 //! The new start that is asked of this computer on the network: one row of the halo role's program, the height it was
-//! last asked at. The halo hears it from every member it holds a link to, not from the one it goes through alone: that
-//! one is most often this computer's own node, and a node that no longer follows the chain is what a new start is for.
+//! last asked at. The halo hears it from every linked member that keeps a node, not from the one it goes through alone:
+//! that one is most often this computer's own, and a node that no longer follows the chain is what a new start is for.
 //! The member it goes through is believed, as in all the halo reads; what another tells counts once a closed epoch
 //! proves it, so no member can start other members' computers again by itself. What stood there before a run is met by
 //! it; a later height ends the run, for its process to start anew.
@@ -237,7 +237,8 @@ impl Follower {
         loop {
             let halo = program(&served).await?;
             let follow = || client.follow(&halo, &prefixes);
-            let stream = served_by(follow, &mut heads, "whether it is asked to start again").await;
+            let asking = "whether it is asked to start again";
+            let stream = served_by(member, follow, &mut heads, &mut word.way_in, asking).await;
             let stream = stream.ok()?;
             let holds = |told, by| holds(&served, &teller, &halo, &row, told, by);
             if let Some(at) = heard(stream, &met, &mut word, holds).await {
@@ -337,9 +338,14 @@ fn unread(at: u64, why: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
+    use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
     use futures::stream;
+    use halo::Class;
+    use halo_lane::LANE as HALO_LANE;
 
     use super::*;
 
@@ -500,6 +506,109 @@ mod tests {
         way_in.send_replace(WayIn::Through(Box::new(way(OTHER, 0))));
         assert_eq!(owed.await, Some(false), "it is the way in now");
         assert_eq!(*met.0.borrow(), Some(91));
+    }
+
+    fn halo(context: &runtime::Context, seed: u64) -> halo::Halo {
+        let lane = halo::Lane {
+            name: HALO_LANE.to_owned(),
+            id: 1,
+            cap: Class::Member,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        };
+        let config = halo::Config {
+            egress_bytes_per_sec: None,
+            udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+            door: None,
+            reach: halo::Https::shared(),
+            queues: halo::Queues::default(),
+            admission: None,
+            connections: Arc::default(),
+            lanes: Some(vec![lane]),
+        };
+        halo::Halo::start(context, PrivateKey::from_seed(seed), config).unwrap()
+    }
+
+    /// Asks a member until it serves, which it does the second time it is asked.
+    async fn served_when_asked_again(
+        member: &ToMember,
+        heads: &watch::Sender<u64>,
+        way_in: &watch::Sender<WayIn>,
+    ) {
+        let times = AtomicUsize::new(0);
+        let ask = || {
+            let is_first = times.fetch_add(1, Ordering::SeqCst) == 0;
+            let status = is_first.then(|| member.client.status());
+            async move {
+                match status {
+                    Some(status) => status.await.map(drop),
+                    None => Ok(()),
+                }
+            }
+        };
+        let (mut heads, mut way_in) = (heads.subscribe(), way_in.subscribe());
+        let served = served_by(member, ask, &mut heads, &mut way_in, "status").await;
+        served.unwrap();
+    }
+
+    #[test]
+    fn a_member_that_keeps_no_node_is_asked_at_no_head_but_once_the_way_in_moves() {
+        runtime::Runner::default().start(|context| async move {
+            let here = halo(&context.child("here"), 1);
+            let node = halo(&context.child("node"), 2);
+            let nodeless = halo(&context.child("nodeless"), 3);
+            let seated = |member: &halo::Halo| {
+                let at = format!("localhost:{}", member.udp().unwrap().port());
+                crate::mesh::seat_at(member.me().clone(), &at, true)
+            };
+            for member in [&node, &nodeless] {
+                member.seat([seated(&here)]);
+            }
+            here.seat([seated(&node), seated(&nodeless)]);
+            here.linked(node.me()).await;
+            here.linked(nodeless.me()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let over = |member: &halo::Halo, socket: &str| {
+                let plane = here.plane().clone();
+                ToMember::over(plane, member.me().clone(), &dir.path().join(socket)).unwrap()
+            };
+            let to_node = over(&node, "node.sock");
+            let to_nodeless = over(&nodeless, "nodeless.sock");
+            let taking = node.plane().streams(HALO_LANE, 4).unwrap();
+            let node_fails_each = async { while taking.accept().await.is_some() {} };
+            let newest = watch::Sender::new(0_u64);
+            let heads_go_on = async {
+                loop {
+                    newest.send_modify(|height| *height += 1);
+                    tokio::task::yield_now().await;
+                }
+            };
+            let way_in = watch::Sender::new(WayIn::Asking);
+            let asked = async {
+                served_when_asked_again(&to_node, &newest, &way_in).await;
+                let mut served = Box::pin(served_when_asked_again(&to_nodeless, &newest, &way_in));
+                let heads_after_it_answered = async {
+                    while !to_nodeless.keeps_no_node() {
+                        tokio::task::yield_now().await;
+                    }
+                    let mut heads = newest.subscribe();
+                    let then = *heads.borrow_and_update();
+                    heads.wait_for(|now| *now > then + 100).await.unwrap();
+                };
+                tokio::select! {
+                    () = &mut served => panic!("it was asked at a head"),
+                    () = heads_after_it_answered => {}
+                }
+                way_in.send_replace(WayIn::Through(Box::new(way(OWN, 0))));
+                served.await;
+            };
+            tokio::select! {
+                () = asked => {}
+                () = node_fails_each => {}
+                () = heads_go_on => {}
+            }
+        });
     }
 
     #[tokio::test]

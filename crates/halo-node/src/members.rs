@@ -50,7 +50,7 @@ impl EachLinked {
 
 impl Guide for EachLinked {
     async fn next(&mut self, before: Option<Unopened>) -> Option<PublicKey> {
-        self.refused |= before == Some(Unopened::Refused);
+        self.refused |= matches!(before, Some(Unopened::NoNode | Unopened::Refused));
         loop {
             if let Some(way) = self.untried.next() {
                 return Some(way.member);

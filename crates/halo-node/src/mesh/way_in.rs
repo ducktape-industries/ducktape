@@ -77,7 +77,9 @@ impl Passing {
     async fn moved_past(&mut self, before: Unopened) -> Option<()> {
         match before {
             Unopened::Unlinked => {}
-            Unopened::Refused => self.refused.take()?.send(self.at.clone()).ok()?,
+            Unopened::NoNode | Unopened::Refused => {
+                self.refused.take()?.send(self.at.clone()).ok()?;
+            }
         }
         self.way_in.changed().await.ok()
     }

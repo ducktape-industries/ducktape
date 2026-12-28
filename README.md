@@ -920,7 +920,9 @@ may ask, and keeps the height a computer was last asked at under `again/` and it
 key (`abi::role::halo::STARTS_AGAIN`), a row that computer's halo follows
 (`crates/halo-node/src/placed/again.rs`). It follows it at every member it holds a link
 to, not at the one it goes through alone: that one is most often the computer's own
-node, and a node that no longer hears its network is what a new start is for. The member
+node, and a node that no longer hears its network is what a new start is for. A member
+that keeps no node, as its halo answers, can tell none of it and is asked again only once
+the halo's way in moves. The member
 it goes through is believed at once, as in all the halo reads; what another tells counts
 once a closed epoch proves it, so no member can start other computers again by its word,
 and a computer whose own node is stuck starts again up to an epoch after it was asked.

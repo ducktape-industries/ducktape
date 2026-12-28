@@ -16,6 +16,8 @@ use tokio::task::AbortHandle;
 use super::run::Served;
 use super::{Registration, TARGET};
 use crate::mesh::vouched::{keyed, proven_roles};
+use crate::mesh::way_in::WayIn;
+use crate::tunnel::ToMember;
 
 #[cfg(test)]
 mod tests;
@@ -206,24 +208,39 @@ where
     until_served(post, heads, "submit", post_failed).await
 }
 
-/// As `asked`, of a member the halo need not hear: one that refuses may serve it at a later head, once it knows this
-/// computer.
+/// As `asked`, of a member the halo need not hear: one whose node refuses may serve it at a later head, once it knows
+/// this computer. One that keeps no node has no head to serve it at, so it is asked again only once the halo's way in
+/// moves: a node of before 17 December 2026 answers so too while it starts, and the way in moves to it once it tells
+/// a head.
 pub(super) async fn served_by<T, F, H>(
+    member: &ToMember,
     ask: impl Fn() -> F,
     heads: &mut watch::Receiver<H>,
+    way_in: &mut watch::Receiver<WayIn>,
     asking: &str,
 ) -> node_client::Result<T>
 where
     F: Future<Output = node_client::Result<T>>,
 {
-    until_served(ask, heads, asking, |_| Failed::NodeAway).await
+    let judged = |_: &node_client::Error| match member.keeps_no_node() {
+        true => Failed::Refused,
+        false => Failed::NodeAway,
+    };
+    loop {
+        way_in.borrow_and_update();
+        let served = until_served(&ask, heads, asking, judged).await;
+        let is_unserved = served.is_err() && member.keeps_no_node();
+        if !is_unserved || way_in.changed().await.is_err() {
+            return served;
+        }
+    }
 }
 
 async fn until_served<T, F, H>(
     ask: impl Fn() -> F,
     heads: &mut watch::Receiver<H>,
     asking: &str,
-    judged: fn(&node_client::Error) -> Failed,
+    judged: impl Fn(&node_client::Error) -> Failed,
 ) -> node_client::Result<T>
 where
     F: Future<Output = node_client::Result<T>>,

@@ -4,9 +4,10 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Halo, Linked, Links, Plane};
+use halo::{Class, Halo, Linked, Links, Plane, Refusal};
 use halo_lane::LANE as HALO_LANE;
 use node_client::Client;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -127,6 +128,7 @@ fn by_its_number(folder: &Path) -> std::io::Result<PathBuf> {
 pub(crate) struct ToMember {
     pub(crate) client: Client,
     socket: PathBuf,
+    no_node: Arc<AtomicBool>,
     _accepting: Accepting,
 }
 
@@ -138,12 +140,23 @@ impl ToMember {
     ) -> crate::Result<ToMember> {
         let tunnel = Tunnel::bind(socket, Class::Member)?;
         let client = tunnel.client()?;
-        let accepting = tunnel.serve(plane, Once(member))?;
+        let no_node = Arc::new(AtomicBool::new(false));
+        let guide = Once {
+            member,
+            no_node: no_node.clone(),
+        };
+        let accepting = tunnel.serve(plane, guide)?;
         Ok(ToMember {
             client,
             socket: socket.to_owned(),
+            no_node,
             _accepting: Accepting(accepting),
         })
+    }
+
+    /// Whether the member's halo answered the last request with that no node is there to take it.
+    pub(crate) fn keeps_no_node(&self) -> bool {
+        self.no_node.load(Ordering::Relaxed)
     }
 }
 
@@ -155,11 +168,16 @@ impl Drop for ToMember {
 
 /// Tries each connection at one member, once.
 #[derive(Clone)]
-struct Once(PublicKey);
+struct Once {
+    member: PublicKey,
+    no_node: Arc<AtomicBool>,
+}
 
 impl Guide for Once {
     async fn next(&mut self, before: Option<Unopened>) -> Option<PublicKey> {
-        before.is_none().then(|| self.0.clone())
+        let no_node = before == Some(Unopened::NoNode);
+        self.no_node.store(no_node, Ordering::Relaxed);
+        before.is_none().then(|| self.member.clone())
     }
 }
 
@@ -211,6 +229,8 @@ pub(crate) trait Guide: Clone + Send + 'static {
 pub enum Unopened {
     /// No link carried the ask to it.
     Unlinked,
+    /// Its halo answered that no node is there to take one.
+    NoNode,
     /// It answered and did not take it.
     Refused,
 }
@@ -219,6 +239,10 @@ impl Unopened {
     fn by(error: &halo::transport::Error) -> Unopened {
         match error {
             halo::transport::Error::Unreachable(_) => Unopened::Unlinked,
+            halo::transport::Error::Refused {
+                reason: Refusal::Unbound,
+                ..
+            } => Unopened::NoNode,
             _ => Unopened::Refused,
         }
     }
