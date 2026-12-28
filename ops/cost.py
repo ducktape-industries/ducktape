@@ -37,11 +37,14 @@ COLUMNS = {
     "peak_mb": "peak, MB",
     "start_cpu_s": "CPU to come up, s",
     "disk_kb_per_s": "written, KB a second",
+    "asked_kb_per_s": "asked to write, KB a second",
 }
+DISK = {"disk_kb_per_s": "written", "asked_kb_per_s": "asked"}
 OF_A_RELEASE = {
     "node, CPU %": lambda record: record["rows"]["node, founded"]["cpu_percent"],
     "node, MB": lambda record: record["rows"]["node, founded"]["own_mb"],
-    "node, GB written a day": lambda record: gb_a_day(record),
+    "node, GB written a day": lambda record: gb_a_day(record, "disk_kb_per_s"),
+    "node, GB asked to write a day": lambda record: gb_a_day(record, "asked_kb_per_s"),
     "halo, CPU %": lambda record: record["rows"]["that halo, started again"]["cpu_percent"],
     "halo, MB": lambda record: record["rows"]["that halo, started again"]["own_mb"],
     "a coordinator's link, bytes a second": lambda record: record["relay"]["bytes_a_second_a_link"],
@@ -66,14 +69,15 @@ def spent_on_linux(pid):
         except FileNotFoundError:
             continue
     clock = (of_it / "stat").read_text().rsplit(")", 1)[1].split()
-    written = re.search(r"^write_bytes: (\d+)", (of_it / "io").read_text(), re.M)[1]
+    disk = dict(line.split(": ") for line in (of_it / "io").read_text().splitlines())
     return {
         "cpu_s": (int(clock[11]) + int(clock[12])) / os.sysconf("SC_CLK_TCK"),
         "wakes": wakes,
         "own_mb": kilobytes("RssAnon"),
         "mapped_mb": kilobytes("RssFile"),
         "peak_mb": kilobytes("VmHWM"),
-        "written": int(written),
+        "written": int(disk["write_bytes"]),
+        "asked": int(disk["wchar"]),
     }
 
 
@@ -91,6 +95,7 @@ def spent_on_a_mac(pid):
         "own_mb": of[7] / MB,
         "peak_mb": of[28] / MB,
         "written": of[17],
+        "asked": of[27],
     }
 
 
@@ -243,8 +248,7 @@ def over(process, seconds):
     a_second = lambda name: (after[name] - before[name]) / took
     row = {"cpu_percent": 100 * a_second("cpu_s"), "wakes_per_s": a_second("wakes"), "start_cpu_s": before["cpu_s"]}
     row |= {name: after[name] for name in ("own_mb", "mapped_mb", "peak_mb") if name in after}
-    if "written" in after:
-        row["disk_kb_per_s"] = a_second("written") / 1024
+    row |= {name: a_second(of) / 1024 for name, of in DISK.items()}
     return {name: round(value, 3) for name, value in row.items()}
 
 
@@ -255,7 +259,7 @@ def measured(release, home, seconds, settle, links):
         coordinator, key, at, way = network.coordinator()
         node = network.found(key, at)
         time.sleep(settle)
-        node_from, node_wrote = time.time(), spent(node.pid)["written"]
+        node_from, node_before = time.time(), spent(node.pid)
         rows["node, founded"] = over(node, seconds)
 
         halo = network.halo("halo", "--join", network.url, "--owner", "1")
@@ -301,15 +305,22 @@ def measured(release, home, seconds, settle, links):
             "kb_of_memory_a_link": round((spent(coordinator.pid)["own_mb"] - own_before) * 1024 / made, 1),
             "bytes_a_link_made": round(made_with),
         }
-        wrote = (spent(node.pid)["written"] - node_wrote) / 1024
-        rows["node, founded"]["disk_kb_per_s"] = round(wrote / (time.time() - node_from), 3)
+        node_took, node_after = time.time() - node_from, spent(node.pid)
+        for name, of in DISK.items():
+            rows["node, founded"][name] = round((node_after[of] - node_before[of]) / 1024 / node_took, 3)
     finally:
         network.stop()
     return rows, relay, list(programs)
 
 
-def gb_a_day(record):
-    return record["rows"]["node, founded"]["disk_kb_per_s"] * 1024 * 86400 / 1e9
+def gb_a_day(record, name):
+    a_second = record["rows"]["node, founded"].get(name)
+    return a_second and a_second * 1024 * 86400 / 1e9
+
+
+def gb_told_a_day(name, *records):
+    counted = [gb_a_day(record, name) for record in records if record]
+    return [f"{gb:.1f}" for gb in counted if gb is not None]
 
 
 def table(record, against):
@@ -319,8 +330,8 @@ def table(record, against):
         was = against["rows"].get(what, {}) if against else {}
         cells = [f"{was[name]:g} → {row[name]:g}" if name in was else f"{row.get(name, '')}" for name in named]
         lines.append(f"| {what} | " + " | ".join(cells) + " |")
-    was = f"{gb_a_day(against):.1f} → " if against else ""
-    lines += ["", f"A node nobody uses writes {was}{gb_a_day(record):.1f} GB to its disk a day."]
+    asked, wrote = (" → ".join(gb_told_a_day(name, against, record)) for name in ("asked_kb_per_s", "disk_kb_per_s"))
+    lines += ["", f"A node nobody uses asks to write {asked} GB a day; its disk writes {wrote} GB."]
     lines += ["", "| a coordinator's link | |", "|---|---|"]
     for name, value in record["relay"].items():
         was = f"{against['relay'][name]:g} → " if against else ""
@@ -331,7 +342,8 @@ def table(record, against):
 def listed(releases):
     lines = ["| release | " + " | ".join(OF_A_RELEASE) + " | machine |", "|---" * (len(OF_A_RELEASE) + 2) + "|"]
     for record in releases:
-        cells = [f"{read(record):.4g}" for read in OF_A_RELEASE.values()]
+        read = [of(record) for of in OF_A_RELEASE.values()]
+        cells = ["" if value is None else f"{value:.4g}" for value in read]
         lines.append(f"| {record['version']} | " + " | ".join(cells) + f" | {record['machine']} |")
     return "\n".join(lines)
 

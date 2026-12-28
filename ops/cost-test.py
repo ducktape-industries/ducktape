@@ -1,6 +1,7 @@
-"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check kept it, whether or not that check passed, page by page. What a computer's owner lets each program do is read from halo's own answer."""
+"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check kept it, whether or not that check passed, page by page. What a process asked to write is told beside what its disk was charged for it. What a computer's owner lets each program do is read from halo's own answer."""
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -43,8 +44,8 @@ cost = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cost)
 
 
-def measured(version, machine, disk):
-    spent = {"cpu_percent": 1.5, "own_mb": 200, "disk_kb_per_s": disk}
+def measured(version, machine, disk, **asked):
+    spent = {"cpu_percent": 1.5, "own_mb": 200, "disk_kb_per_s": disk, **asked}
     relay = {"links": 8, "bytes_a_second_a_link": 43.2}
     rows = {"node, founded": spent, "that halo, started again": spent}
     return {"version": version, "machine": machine, "programs": ["compute"], "rows": rows, "relay": relay}
@@ -64,15 +65,18 @@ for holds in ("/kept/out/costs.json", "/failed/out/costs.json"):
     assert earlier(holds) == ["measured before"], holds
 
 before = [measured("1", "ours", 1400), measured("2", "another", 90)]
-kept, beside = cost.joined(before, measured("3", "ours", 250))
+kept, beside = cost.joined(before, measured("3", "ours", 250, asked_kb_per_s=12))
 assert [one["version"] for one in kept] == ["1", "2", "3"]
 assert beside["version"] == "1"
 assert cost.joined([], measured("1", "ours", 1400))[1] is None
 shown = cost.table(kept[-1], beside)
-assert "A node nobody uses writes 123.9 → 22.1 GB to its disk a day." in shown, shown
+assert "A node nobody uses asks to write 1.1 GB a day; its disk writes 123.9 → 22.1 GB." in shown, shown
+again = cost.table(measured("4", "ours", 250, asked_kb_per_s=24), kept[-1])
+assert "asks to write 1.1 → 2.1 GB a day; its disk writes 22.1 → 22.1 GB." in again, again
 rows = cost.listed(kept).splitlines()
 assert len(rows) == 5, rows
-assert rows[-1] == "| 3 | 1.5 | 200 | 22.12 | 1.5 | 200 | 43.2 | ours |", rows
+assert rows[-1] == "| 3 | 1.5 | 200 | 22.12 | 1.062 | 1.5 | 200 | 43.2 | ours |", rows
+assert rows[-3] == "| 1 | 1.5 | 200 | 123.9 |  | 1.5 | 200 | 43.2 | ours |", "a release measured before what it asked was counted"
 
 
 class Answered(cost.Network):
@@ -89,3 +93,9 @@ stands, idle = {"program": "o/egress", "stands": {"id": 3}}, {"program": "o/scre
 yes = {"asks": ["http"], "may": ["http"]}
 assert Answered([{**stands, **yes}, {**idle, **yes}]).placed_on("ab") == {"o/egress": ["http"]}
 assert Answered([stands, idle]).placed_on("ab") == {"o/egress": None}, "a halo from before it kept a yes for each program"
+
+with tempfile.NamedTemporaryFile() as kept:
+    before = cost.spent(os.getpid())
+    kept.write(bytes(3 * cost.MB))
+    kept.flush()
+    assert cost.spent(os.getpid())["asked"] - before["asked"] >= 3 * cost.MB

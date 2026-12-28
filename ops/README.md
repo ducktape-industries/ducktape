@@ -300,17 +300,23 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   numbers as JSON and `--against FILE` shows an earlier measurement beside them, so a heavier build is seen. Every
   halo runs as the one who runs the script and all of it goes when the script ends. Compare only runs on one machine
   with the same cores (`taskset -c 0-3 ops/cost.py stable`) and the same `--seconds`: the node's memory and its
-  founding grow with cores. What the node writes is counted over the whole run and not over `--seconds`, since it
-  swings more than twofold from one half minute to the next. A Mac answers with its own counts (`proc_pid_rusage`): what it calls the footprint
-  stands for own memory, and it tells no mapped files.
+  founding grow with cores. A Mac answers with its own counts (`proc_pid_rusage`): what it calls the footprint stands
+  for own memory, and it tells no mapped files.
+- What the node writes is told twice, both over the whole run and not over `--seconds`, since they swing more than
+  twofold from one half minute to the next. `asked to write` is the bytes the node handed over, so it is the release's
+  own. `written` is what the disk was charged to the node for, and it holds more: each sync has the filesystem write
+  its own log, and on btrfs a sync can commit the transaction that every process on that volume shares. One unused
+  node asked to write 11 MB in 15 minutes and was charged 711 MB, 392 of them in eight bursts in which it asked to
+  write almost nothing. So on a machine with neighbours a rise of `written` alone says nothing of the release: run
+  both releases side by side there before looking for a cause.
 - The stable release's `cost` check does this for every release: `release-ducktape.sh cost` measures the binaries and
   the pack that release built on four cores, with `cost.py --releases FILE`, where `FILE` is the JSON list of the
   releases measured before. This one joins the list, and the check's log shows one line a release (the node's CPU,
-  memory and the gigabytes it writes to its disk a day, a halo's CPU and memory, the bytes of a coordinator's link) and
-  then this release beside the last one measured on the same processor, cores and filesystem, since the three move the
-  numbers. `earlier-costs.py` finds the list: it asks the node the run reaches for the newest `cost` check of the
-  repository's `stable` dispatches that kept one, whether or not that check passed, and reads it. The workflow's
-  `COSTS_*` name the programs, the repository and the dispatch it asks about.
+  memory, the gigabytes its disk writes a day and those it asked to write, a halo's CPU and memory, the bytes of a
+  coordinator's link) and then this release beside the last one measured on the same processor, cores and filesystem,
+  since the three move the numbers. `earlier-costs.py` finds the list: it asks the node the run reaches for the newest
+  `cost` check of the repository's `stable` dispatches that kept one, whether or not that check passed, and reads it.
+  The workflow's `COSTS_*` name the programs, the repository and the dispatch it asks about.
 
 ## What a network's programs cost
 
