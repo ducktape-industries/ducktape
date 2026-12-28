@@ -798,18 +798,16 @@ fn changes<T: Send + Sync + 'static>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attempt {
     Linked,
-    Unreached,
     Told,
-    Refused,
+    Unlinked,
 }
 
 impl Attempt {
-    fn next(self, began: Instant, hears: bool) -> Next {
+    fn next(self, began: Instant) -> Next {
         match self {
             Attempt::Linked => Next::Wait,
-            Attempt::Refused if hears => Next::Wait,
             Attempt::Told => Next::Again,
-            Attempt::Unreached | Attempt::Refused => Next::Until(began + quic::IDLE),
+            Attempt::Unlinked => Next::Until(began + quic::IDLE),
         }
     }
 }
@@ -1399,14 +1397,6 @@ impl Links {
             .collect()
     }
 
-    fn hears(&self) -> bool {
-        self.peers
-            .lock()
-            .expect("the peers lock is never poisoned")
-            .values()
-            .any(|peer| peer.stands())
-    }
-
     fn carriers(&self) -> std::sync::MutexGuard<'_, Carriers> {
         self.carriers
             .lock()
@@ -1586,7 +1576,6 @@ impl Links {
             .collect();
         let mut https = self.members.https(to);
         let mut links = peer.changed.subscribe();
-        let mut unreached = false;
         loop {
             if let Some(https) = https.take_if(|_| !peer.stands()) {
                 attempts.push(async move { self.relay(to, &https).await }.boxed());
@@ -1596,19 +1585,14 @@ impl Links {
             futures::pin_mut!(heard, linked);
             let moved = futures::future::select(heard, linked);
             match futures::future::select(attempts.next(), moved).await {
-                Either::Left((None, _)) => break,
+                Either::Left((None, _)) => return Attempt::Unlinked,
                 Either::Left((Some(Ok(())), _)) => return Attempt::Linked,
                 Either::Left((Some(Err(error)), _)) => {
                     tracing::debug!(target: "ducktape::halo", peer = %to, %error, reason = "undialed", "one of halo's dials to a member failed");
-                    unreached |= error.unreached();
                 }
                 Either::Right((Either::Left(_), _)) => return Attempt::Told,
                 Either::Right((Either::Right(_), _)) => {}
             }
-        }
-        match unreached {
-            true => Attempt::Unreached,
-            false => Attempt::Refused,
         }
     }
 
@@ -2205,9 +2189,6 @@ impl Links {
         if unseen {
             self.relearn.notify_one();
         }
-        if !self.hears() {
-            self.stir();
-        }
     }
 
     fn unmet_where_asked(&self, key: &PublicKey, peer: &Peer, heard: &Told) {
@@ -2251,7 +2232,7 @@ impl Links {
             self.unmet_where_asked(key, &peer, &heard);
             peer.ended.send_replace(Some(heard));
             return match halo {
-                Some(_) => Attempt::Unreached.next(began, self.hears()),
+                Some(_) => Attempt::Unlinked.next(began),
                 None => Next::Wait,
             };
         }
@@ -2264,7 +2245,7 @@ impl Links {
                 Either::Right(((), _)) => Attempt::Linked,
             }
         };
-        let ended = matches!(attempt, Attempt::Unreached | Attempt::Refused);
+        let ended = attempt == Attempt::Unlinked;
         if ended {
             self.unmet_where_asked(key, &peer, &heard);
         }
@@ -2272,18 +2253,15 @@ impl Links {
         match attempt {
             Attempt::Linked => *tries = 0,
             Attempt::Told => {}
-            Attempt::Unreached => {
+            Attempt::Unlinked => {
                 *tries += 1;
                 let worth_a_line = *tries == 2 || tries.is_multiple_of(10);
                 if worth_a_line {
                     tracing::debug!(target: "ducktape::halo", peer = %key, at = ?halo, attempts = *tries, reason = "undialed", "halo did not reach a member; it dials again once QUIC's idle timeout has passed since this dial began");
                 }
             }
-            Attempt::Refused => {
-                tracing::debug!(target: "ducktape::halo", peer = %key, at = ?halo, reason = "refused", "the member refused halo's dials; it dials again when the member or its address moves, or once QUIC's idle timeout has passed while halo holds no link to hear that");
-            }
         }
-        attempt.next(began, self.hears())
+        attempt.next(began)
     }
 }
 
@@ -3108,17 +3086,25 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_dial_waits_only_for_a_change_the_halo_can_hear() {
-        runtime::Runner::default().start(|_| async move {
-            let began = Instant::now();
-            let paced = Next::Until(began + quic::IDLE);
-            for hears in [true, false] {
-                assert_eq!(Attempt::Unreached.next(began, hears), paced);
-                assert_eq!(Attempt::Linked.next(began, hears), Next::Wait);
-                assert_eq!(Attempt::Told.next(began, hears), Next::Again);
-            }
-            assert_eq!(Attempt::Refused.next(began, true), Next::Wait);
-            assert_eq!(Attempt::Refused.next(began, false), paced);
+    fn a_member_whose_halo_is_stopping_is_dialed_again_whoever_else_is_linked() {
+        runtime::Runner::default().start(|context| async move {
+            let [near, other, far] = [1, 2, 3].map(|seed| PrivateKey::from_seed(seed).public_key());
+            let standing = started(&context.child("standing"), 2, vec![seat(near.clone(), 1)]);
+            let stopping = started(&context.child("stopping"), 3, vec![seat(near, 1)]);
+            let [other_at, far_at] =
+                [&standing, &stopping].map(|links| links.udp().unwrap().port());
+            stopping.quic.close(HALO_STOPPED);
+            let seats = vec![seat(other.clone(), other_at), seat(far.clone(), far_at)];
+            let here = started(&context.child("here"), 1, seats);
+            let kept = async |key: &PublicKey| {
+                let mut changed = here.peer(key).changed.subscribe();
+                here.keep(key, &mut 0, &mut changed).await
+            };
+            assert_eq!(kept(&other).await, Next::Wait);
+            let next = kept(&far).await;
+            assert!(matches!(next, Next::Until(_)), "{next:?}");
+            assert_eq!(here.path(&other), Some(Path::Direct));
+            drop((standing, stopping));
         });
     }
 

@@ -2752,20 +2752,21 @@ said when a direct one takes a relayed one's place, and at an older far end that
 node had counted: another stands or is being dialed, so what was being opened over it goes on over
 that one, or waits for it to land. Halo says a reason whenever it closes a link for any other cause, and
 what was being opened over a link that ends so fails, unless another link to the member stands. A dial to a member that
-never answers ends when QUIC's idle timeout passes. A member the node does not
-reach, because nothing answers or a hop on the way answers for it (a reset, or
-the HTTPS relay's gateway answering an error while the member restarts), is
-dialed again once QUIC's idle timeout has passed since the dial began; a change
-of its seat or address, or a coordinator's introduction, dials it at once. This
-is the one thing halo does because time passed (the port a router opened is renewed on
-the clock too, as its lease is one; "The door" below): a member that comes back dials
-its members itself, but when a broken path between two running nodes heals,
-nothing says so to either of them (with no coordinator between them they hear of
-each other from no one, and a coordinator both still hold has nothing new to
-say), so only the next dial finds out. The member's own refusal waits until
-its seat or address changes while the node holds a link to some member, which
-is how it hears that change; with no link at all, a refusing member is dialed
-again on the same pace, and losing the last link wakes every member's dial.
+never answers ends when QUIC's idle timeout passes. A dial that brings no link,
+because nothing answers, a hop on the way answers for the member (a reset, or
+the HTTPS relay's gateway answering an error while the member restarts) or the
+member refuses it, is made again once QUIC's idle timeout has passed since it
+began; a change of the member's seat or address, or a coordinator's introduction,
+dials it at once. This is the one thing halo does because time passed (the port a
+router opened is renewed on the clock too, as its lease is one; "The door" below).
+A member that comes back dials its members itself, but no halo that is not one of
+them, and when a broken path between two running nodes heals, nothing says so to
+either of them (with no coordinator between them they hear of each other from no
+one, and a coordinator both still hold has nothing new to say), so only the next
+dial finds out. A refusal is no different: a halo that is stopping refuses every
+dial until its process is gone, and a member that does not know the node yet
+refuses it until it does. No other link says that either is over, so none is
+waited on, whoever else the node is linked to.
 When it starts, and whenever its own registered address changes, a node dials
 that address as a member would. If it does not reach itself, it logs a
 `halo_unreachable` warning with the address and the reason (`unresolved`, or
