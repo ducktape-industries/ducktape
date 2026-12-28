@@ -1,7 +1,8 @@
 //! The real medium: QUIC on UDP where a member's halo address, its own word or a coordinator says
-//! it is reached, else QUIC in a WebSocket on its HTTPS address; a dial stays in flight to each kept
-//! key with no direct link, and again once either end is elsewhere. A coordinator passes introductions
-//! on at the address it saw the asker at and those it names of its own.
+//! it is reached, else QUIC in a WebSocket on its HTTPS address, which the chain or its own
+//! introduction tells; a dial stays in flight to each kept key with no direct link, and again once
+//! either end is elsewhere. A coordinator passes introductions on at the address it saw the asker at
+//! and those it names of its own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -30,7 +31,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
-use crate::control::{self, Said};
+use crate::control::{self, Place, Said};
 use crate::door::Door;
 use crate::members::Members;
 use crate::quic::{self, Home, Quic, Udp, canonical, far, global};
@@ -261,7 +262,7 @@ impl Link {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Introduction {
-    addrs: Vec<SocketAddr>,
+    place: Place,
     reply: bool,
     proof: Option<Vec<u8>>,
 }
@@ -279,9 +280,9 @@ impl Outbox {
         let settled = self.settled.contains(to);
         let moved = match self.introduce.get(to) {
             Some(held) => {
-                settled || held.addrs != introduction.addrs || held.proof != introduction.proof
+                settled || held.place != introduction.place || held.proof != introduction.proof
             }
-            None => !introduction.addrs.is_empty(),
+            None => !introduction.place.is_empty(),
         };
         if moved {
             self.settled.remove(to);
@@ -302,7 +303,7 @@ impl Outbox {
         let introduce = self.introduce.iter().map(|(to, asked)| {
             let answered = self.answers.get(to).copied().unwrap_or(0);
             let to = to.as_ref().to_vec();
-            let (addrs, reply) = (control::written(&asked.addrs), asked.reply);
+            let (addrs, reply) = (asked.place.written(), asked.reply);
             let said = match asked.proof.clone() {
                 None => Said::Introduce { to, addrs, reply },
                 Some(proof) => Said::IntroduceProven {
@@ -316,7 +317,7 @@ impl Outbox {
         });
         let introduced = self.introduced.iter().map(|(from, passed)| {
             let from = from.as_ref().to_vec();
-            let (addrs, reply) = (control::written(&passed.addrs), passed.reply);
+            let (addrs, reply) = (passed.place.written(), passed.reply);
             let said = match passed.proof.clone() {
                 None => Said::Introduced { from, addrs, reply },
                 Some(proof) => Said::IntroducedProven {
@@ -331,12 +332,12 @@ impl Outbox {
         introduce.chain(introduced).collect()
     }
 
-    fn answer(&mut self, to: PublicKey, mine: Vec<SocketAddr>) {
+    fn answer(&mut self, to: PublicKey, mine: Place) {
         self.settled.remove(&to);
         *self.answers.entry(to.clone()).or_default() += 1;
         let asked = self.introduce.remove(&to).filter(|held| held.reply);
         let answer = Introduction {
-            addrs: mine,
+            place: mine,
             reply: asked.is_some(),
             proof: asked.and_then(|held| held.proof),
         };
@@ -409,7 +410,7 @@ impl Carriers {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Told {
     said: Vec<SocketAddr>,
-    introduced: HashMap<PublicKey, Vec<SocketAddr>>,
+    introduced: HashMap<PublicKey, Place>,
     introductions: u64,
     moves: u64,
     unmet: HashMap<PublicKey, Unmet>,
@@ -417,7 +418,7 @@ struct Told {
 
 impl Told {
     fn asked_from(&self, asked: &[SocketAddr]) -> bool {
-        self.introduced.values().any(|at| at == asked)
+        self.introduced.values().any(|at| at.udp == asked)
     }
 }
 
@@ -531,7 +532,7 @@ impl Peer {
     fn unasked(&self, over: impl Fn(&[SocketAddr]) -> bool) {
         self.tell(|told| {
             let held = told.introduced.len();
-            told.introduced.retain(|_, asked| !over(asked));
+            told.introduced.retain(|_, asked| !over(&asked.udp));
             told.introduced.len() < held
         });
     }
@@ -733,13 +734,13 @@ impl Peer {
         self.tell(|told| replaced(&mut told.said, addrs))
     }
 
-    fn introduced(&self, by: &PublicKey, addrs: Vec<SocketAddr>) -> bool {
+    fn introduced(&self, by: &PublicKey, at: Place) -> bool {
         self.tell(|told| {
-            if addrs.is_empty() {
+            if at.is_empty() {
                 return told.introduced.remove(by).is_some();
             }
             told.unmet.remove(by);
-            told.introduced.insert(by.clone(), addrs);
+            told.introduced.insert(by.clone(), at);
             told.introductions += 1;
             true
         })
@@ -1218,7 +1219,7 @@ impl Links {
                         .undialed(&carrier.told.borrow())
                         .then_some(Unmet::Unreached),
                     (Some(_), Some(at)) => peer.undialed(&told).then(|| Unmet::Undialed {
-                        inside: self.dials_inside(at),
+                        inside: self.dials_inside(&at.udp),
                     }),
                     (Some(_), None) => told.unmet.get(&coordinator).copied(),
                 };
@@ -1543,10 +1544,10 @@ impl Links {
         let anchor = peer.arrived_from();
         let outside = self.outside();
         let said = told.said.into_iter().filter(|at| vouched(kept, anchor, at));
-        let introduced = told.introduced.into_values().flat_map(|addrs| {
+        let introduced = told.introduced.into_values().flat_map(|at| {
             let addrs = match known {
-                true => addrs,
-                false => where_seen(addrs),
+                true => at.udp,
+                false => where_seen(at.udp),
             };
             beside(&outside, addrs)
         });
@@ -1557,6 +1558,19 @@ impl Links {
             }
         }
         targets
+    }
+
+    /// The web address a key is relayed at: its seat's, else what a key this node keeps says of itself
+    /// as it is introduced. No key it does not keep has it call an address of that key's choosing.
+    fn web(&self, key: &PublicKey, peer: &Peer) -> Option<String> {
+        if let Some(seated) = self.members.https(key) {
+            return Some(seated);
+        }
+        if !self.members.kept(key) {
+            return None;
+        }
+        let told = peer.told.borrow();
+        told.introduced.values().find_map(|at| at.web.clone())
     }
 
     /// This node's own dial to a halo it keeps a link to is that halo's from the start, never a stranger's.
@@ -1600,7 +1614,7 @@ impl Links {
                 .boxed()
             })
             .collect();
-        let mut https = self.members.https(to);
+        let mut https = self.web(to, peer);
         let mut links = peer.changed.subscribe();
         loop {
             if let Some(https) = https.take_if(|_| !peer.stands()) {
@@ -1712,10 +1726,10 @@ impl Links {
             let Some(connection) = carrying.live() else {
                 continue;
             };
-            let addrs = self.told_through(&carrier, Some(&connection));
+            let place = self.told_through(&carrier, Some(&connection));
             let introduction = Introduction {
-                reply: !addrs.is_empty(),
-                addrs,
+                reply: !place.is_empty(),
+                place,
                 proof: proof.clone(),
             };
             let mut carriers = self.carriers();
@@ -1724,19 +1738,16 @@ impl Links {
         }
     }
 
-    fn told_through(
-        &self,
-        carrier: &PublicKey,
-        connection: Option<&quinn::Connection>,
-    ) -> Vec<SocketAddr> {
-        let mut addrs = self.mine.borrow().clone();
+    fn told_through(&self, carrier: &PublicKey, connection: Option<&quinn::Connection>) -> Place {
+        let mut udp = self.mine.borrow().clone();
         let inside = connection
             .filter(|_| self.members.coordinating(carrier))
             .and_then(|connection| self.quic.inside(far(connection)));
         let inside =
-            inside.filter(|at| !public(at.ip()) && !at.ip().is_loopback() && !addrs.contains(at));
-        addrs.extend(inside);
-        addrs
+            inside.filter(|at| !public(at.ip()) && !at.ip().is_loopback() && !udp.contains(at));
+        udp.extend(inside);
+        let web = self.members.https(&self.me);
+        Place { udp, web }
     }
 
     fn heard(self: &Arc<Self>, from: &PublicKey, link: usize, said: Said) -> Option<Said> {
@@ -1793,11 +1804,15 @@ impl Links {
         let (connection, over, answers) = peers.get(from)?.over(link)?;
         let passed = to != self.me && self.members.dialable(&to);
         let carried = peers.get(&to).filter(|_| passed);
-        let addrs = match self.coordinator {
-            false => control::read_addrs(&addrs),
+        let named = Place::read(&addrs);
+        let place = match self.coordinator {
+            false => named,
             true if over == Path::Direct => {
-                let named = control::read_addrs(&addrs).into_iter().map(canonical);
-                passed_on(far(&connection), named.collect())
+                let udp = named.udp.into_iter().map(canonical).collect();
+                Place {
+                    udp: passed_on(far(&connection), udp),
+                    web: named.web,
+                }
             }
             true => return None,
         };
@@ -1810,7 +1825,7 @@ impl Links {
             return answer;
         };
         let introduction = Introduction {
-            addrs,
+            place,
             reply,
             proof,
         };
@@ -1866,7 +1881,7 @@ impl Links {
         if who == self.me {
             return;
         }
-        let addrs = control::read_addrs(&addrs);
+        let place = Place::read(&addrs);
         let coordinated = self.members.coordinating(from);
         let vouches = match coordinated {
             true => self.members.dialable(&who),
@@ -1874,10 +1889,10 @@ impl Links {
         };
         let judged = |peer: Arc<Peer>| peer.judged.load(Ordering::Acquire);
         let known = self.members.kept(&who) || self.known(&who).is_some_and(judged);
-        let asked = coordinated && !known && !addrs.is_empty();
+        let asked = coordinated && !known && !place.is_empty();
         let Some(admission) = self.admission.clone().filter(|_| asked) else {
             if vouches {
-                self.take(from, who, addrs, reply);
+                self.take(from, who, place, reply);
             }
             return;
         };
@@ -1892,11 +1907,11 @@ impl Links {
             match verdict {
                 Verdict::Admitted => {
                     links.peer(&who).judged.store(true, Ordering::Release);
-                    links.admitted(&from, who, addrs, reply);
+                    links.admitted(&from, who, place, reply);
                 }
-                Verdict::LetIn => links.admitted(&from, who, addrs, reply),
+                Verdict::LetIn => links.admitted(&from, who, place, reply),
                 Verdict::Refused | Verdict::Unread if linked => {
-                    links.take(&from, who, addrs, reply);
+                    links.take(&from, who, place, reply);
                 }
                 Verdict::Refused => links.declined(&from, link, &who),
                 Verdict::Unread => {}
@@ -1904,15 +1919,9 @@ impl Links {
         });
     }
 
-    fn admitted(
-        self: &Arc<Self>,
-        from: &PublicKey,
-        who: PublicKey,
-        addrs: Vec<SocketAddr>,
-        reply: bool,
-    ) {
+    fn admitted(self: &Arc<Self>, from: &PublicKey, who: PublicKey, place: Place, reply: bool) {
         self.members.link(&who);
-        self.take(from, who.clone(), addrs, reply);
+        self.take(from, who.clone(), place, reply);
         self.tend(&who);
     }
 
@@ -1924,21 +1933,21 @@ impl Links {
         }
     }
 
-    fn take(&self, from: &PublicKey, who: PublicKey, addrs: Vec<SocketAddr>, reply: bool) {
-        let withdrawn = addrs.is_empty();
+    fn take(&self, from: &PublicKey, who: PublicKey, place: Place, reply: bool) {
+        let withdrawn = place.is_empty();
         let introduced = self.peer(&who);
         let called = !self.members.kept(&who);
-        let came = called && !reply && introduced.comes_from(&addrs);
+        let came = called && !reply && introduced.comes_from(&place.udp);
         let dialed = match came {
-            true => Vec::new(),
-            false => addrs.clone(),
+            true => Place::default(),
+            false => place.clone(),
         };
         introduced.introduced(from, dialed);
-        let asks = reply && !withdrawn;
-        if introduced.asks_anew(from, asks.then(|| addrs.clone())) {
+        let asks = reply && !place.udp.is_empty();
+        if introduced.asks_anew(from, asks.then(|| place.udp.clone())) {
             introduced.left(|link| {
-                let elsewhere = !addrs.contains(&far(&link.connection));
-                elsewhere.then(|| Left::Far(addrs.clone()))
+                let elsewhere = !place.udp.contains(&far(&link.connection));
+                elsewhere.then(|| Left::Far(place.udp.clone()))
             });
         }
         let carrier = self.peer(from);
@@ -2255,7 +2264,7 @@ impl Links {
         let mut told = peer.told.subscribe();
         let heard = told.borrow().clone();
         let targets = self.targets(key, &peer).await;
-        let unaddressed = targets.is_empty() && self.members.https(key).is_none();
+        let unaddressed = targets.is_empty() && self.web(key, &peer).is_none();
         if unaddressed {
             self.unmet_where_asked(key, &peer, &heard);
             peer.ended.send_replace(Some(heard));
@@ -2953,7 +2962,7 @@ mod tests {
 
     fn asking(addrs: &[SocketAddr], reply: bool) -> Introduction {
         Introduction {
-            addrs: addrs.to_vec(),
+            place: addrs.to_vec().into(),
             reply,
             proof: None,
         }
@@ -4239,7 +4248,7 @@ mod tests {
         let mine: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
         let mut outbox = Outbox::default();
         let asked = Introduction {
-            addrs: mine.clone(),
+            place: mine.clone().into(),
             reply: true,
             proof: None,
         };
@@ -4382,12 +4391,13 @@ mod tests {
             node.direct(&phone_key).await;
             let peer = node.known(&phone_key).unwrap();
             let from = vec![phone.udp().unwrap()];
-            node.take(&coordinator, phone_key.clone(), from, false);
+            node.take(&coordinator, phone_key.clone(), from.into(), false);
             assert!(peer.told.borrow().introduced.is_empty());
-            let elsewhere = vec!["203.0.113.7:9100".parse().unwrap()];
-            node.take(&coordinator, phone_key.clone(), elsewhere, false);
+            let elsewhere: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
+            node.take(&coordinator, phone_key.clone(), elsewhere.into(), false);
             assert!(!peer.told.borrow().introduced.is_empty());
-            node.take(&coordinator, phone_key, vec![phone.udp().unwrap()], false);
+            let back = vec![phone.udp().unwrap()];
+            node.take(&coordinator, phone_key, back.into(), false);
             assert!(peer.told.borrow().introduced.is_empty());
         });
     }
@@ -4419,13 +4429,17 @@ mod tests {
             coordinator.linked(&asking).await;
             coordinator.linked(&asked).await;
             let inside: SocketAddr = "192.168.75.20:9100".parse().unwrap();
-            let written: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap(), inside];
+            let web = Some("wss://asker.example:443".to_owned());
+            let written = Place {
+                udp: vec!["203.0.113.7:9100".parse().unwrap(), inside],
+                web: web.clone(),
+            };
             say(
                 &coordinator,
                 &asking,
                 Said::Introduce {
                     to: asked.as_ref().to_vec(),
-                    addrs: control::written(&written),
+                    addrs: written.written(),
                     reply: true,
                 },
             );
@@ -4434,10 +4448,13 @@ mod tests {
             while carried.said().is_empty() {
                 posted.changed().await.unwrap();
             }
-            let seen = asker.udp().unwrap();
+            let seen = Place {
+                udp: vec![asker.udp().unwrap(), inside],
+                web,
+            };
             let passed = Said::Introduced {
                 from: asking.as_ref().to_vec(),
-                addrs: control::written(&[seen, inside]),
+                addrs: seen.written(),
                 reply: true,
             };
             assert_eq!(carried.said(), vec![(0, passed)]);
@@ -4446,14 +4463,14 @@ mod tests {
                 &asking,
                 Said::IntroduceProven {
                     to: asked.as_ref().to_vec(),
-                    addrs: control::written(&written),
+                    addrs: written.written(),
                     reply: true,
                     proof: b"proof".to_vec(),
                 },
             );
             let proven = Said::IntroducedProven {
                 from: asking.as_ref().to_vec(),
-                addrs: control::written(&[seen, inside]),
+                addrs: seen.written(),
                 reply: true,
                 proof: b"proof".to_vec(),
             };
@@ -4520,6 +4537,79 @@ mod tests {
     }
 
     #[test]
+    fn a_node_no_path_opens_to_is_reached_at_the_web_address_it_tells_as_it_is_introduced() {
+        runtime::Runner::default().start(|context| async move {
+            let (coordinator, _, meeting) = coordinated(&context);
+            let [asking, asked] = [1, 2].map(|seed| PrivateKey::from_seed(seed).public_key());
+            let seats = vec![proxied(2, "wss://asked.example"), unaddressed(&asking)];
+            let (relay, _relays) = mpsc::unbounded_channel();
+            let relays = Arc::new(Relay(relay));
+            let there = reaching(&context.child("asked"), 2, Vec::new(), relays);
+            there.seated(there.members.seat(seats));
+            let (_passing, passes) = watch::channel(true);
+            let reach = Arc::new(Waiting {
+                there: there.clone(),
+                passes,
+                open: Mutex::default(),
+            });
+            let asker = reaching(&context.child("asker"), 1, Vec::new(), reach);
+            let holder = asker.members.holder();
+            asker.peered(asker.members.peer(holder, [unaddressed(&asked)]));
+            meeting(&asker);
+            coordinator.linked(&asking).await;
+            meeting(&there);
+            assert_eq!(asker.sought(&asked).await, Ok(()));
+            assert_eq!(asker.path(&asked), Some(Path::Relayed));
+        });
+    }
+
+    #[test]
+    fn a_node_introduced_at_its_web_address_alone_keeps_the_link_it_has() {
+        runtime::Runner::default().start(|context| async move {
+            let [near, far, coordinator] =
+                [1, 2, 9].map(|seed| PrivateKey::from_seed(seed).public_key());
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let seats = vec![seat(far.clone(), there.udp().unwrap().port())];
+            let here = started(&context.child("here"), 1, seats);
+            let peer = here.peer(&far);
+            let mut changed = peer.changed.subscribe();
+            let next = here.keep(&far, &mut 0, &mut changed).await;
+            assert_eq!((next, peer.stands()), (Next::Wait, true));
+            let told = Place {
+                udp: Vec::new(),
+                web: Some("wss://there.example".to_owned()),
+            };
+            here.take(&coordinator, far, told, true);
+            assert!(peer.stands());
+        });
+    }
+
+    #[test]
+    fn a_web_address_is_called_for_a_key_this_node_keeps_and_never_for_a_stranger() {
+        runtime::Runner::default().start(|context| async move {
+            let node = started(&context, 1, Vec::new());
+            let [coordinator, key] = [3, 4].map(|seed| PrivateKey::from_seed(seed).public_key());
+            node.members.coordinate([seat(coordinator.clone(), 1)]);
+            assert!(node.members.link(&key));
+            let told = Place {
+                udp: vec!["203.0.113.7:9100".parse().unwrap()],
+                web: Some("wss://told.example".to_owned()),
+            };
+            node.take(&coordinator, key.clone(), told, false);
+            let peer = node.peer(&key);
+            assert_eq!(node.web(&key, &peer), None);
+            let holder = node.members.holder();
+            node.members.peer(holder, [unaddressed(&key)]);
+            assert_eq!(node.web(&key, &peer).as_deref(), Some("wss://told.example"));
+            node.members.seat([proxied(4, "wss://seated.example")]);
+            assert_eq!(
+                node.web(&key, &peer).as_deref(),
+                Some("wss://seated.example")
+            );
+        });
+    }
+
+    #[test]
     fn a_door_is_told_where_the_router_opened_it_else_where_a_person_would_have() {
         let at = |text: &str| -> SocketAddr { text.parse().unwrap() };
         let mut seeing = Seeing {
@@ -4572,14 +4662,14 @@ mod tests {
         };
         let mut outbox = Outbox::default();
         assert!(outbox.ask(&to, &asked));
-        outbox.answer(to.clone(), now.clone());
+        outbox.answer(to.clone(), now.clone().into());
         let still = Introduction {
-            addrs: now.clone(),
+            place: now.clone().into(),
             ..asked
         };
         assert_eq!(outbox.introduce.get(&to), Some(&still));
         assert!(outbox.settle(&to));
-        outbox.answer(to.clone(), now.clone());
+        outbox.answer(to.clone(), now.clone().into());
         assert_eq!(outbox.introduce.get(&to), Some(&asking(&now, false)));
     }
 
@@ -4620,7 +4710,7 @@ mod tests {
                     };
                     heard.push((to, reply));
                     if reply {
-                        end.outbox.answer(keys[from].clone(), at[to].clone());
+                        end.outbox.answer(keys[from].clone(), at[to].clone().into());
                     }
                 }
             }
@@ -4887,7 +4977,8 @@ mod tests {
                     seeing.saw(0, mine);
                 });
                 let at = ["203.0.113.7:9100", "192.168.0.7:9100"];
-                peer.introduced(&key, at.map(|at| at.parse().unwrap()).to_vec());
+                let at: Vec<SocketAddr> = at.map(|at| at.parse().unwrap()).to_vec();
+                peer.introduced(&key, at.into());
                 peer.ended.send_replace(Some(peer.told.borrow().clone()));
                 asker.sought(&asked).await.unwrap_err()
             };
@@ -4930,7 +5021,8 @@ mod tests {
         let peer = Peer::default();
         for step in [Unmet::Unlinked, Unmet::Declined] {
             peer.unmet(&coordinator, step);
-            peer.introduced(&coordinator, vec!["203.0.113.7:9100".parse().unwrap()]);
+            let at: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
+            peer.introduced(&coordinator, at.into());
             assert!(peer.told.borrow().unmet.is_empty());
         }
     }
@@ -4973,7 +5065,7 @@ mod tests {
         let key = PrivateKey::from_seed(3).public_key();
         let at: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
         let proven = Introduction {
-            addrs: at.clone(),
+            place: at.clone().into(),
             reply: true,
             proof: Some(b"proof".to_vec()),
         };
@@ -5081,7 +5173,7 @@ mod tests {
                 .send_replace(vec!["198.51.100.9:9100".parse().unwrap()]);
             let at: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
             assert!(!node.members.dialable(&device) && !node.welcomes(&device));
-            node.admitted(&coordinator, device.clone(), at.clone(), true);
+            node.admitted(&coordinator, device.clone(), at.clone().into(), true);
             assert!(node.members.dialable(&device) && node.welcomes(&device));
             assert_eq!(node.targets(&device, &node.peer(&device)).await, at);
             assert_eq!(
@@ -5113,14 +5205,14 @@ mod tests {
             let direct = || here.known(&far).unwrap().direct();
             let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let elsewhere = silent.local_addr().unwrap();
-            here.take(&coordinator, far.clone(), vec![at(&there)], true);
+            here.take(&coordinator, far.clone(), vec![at(&there)].into(), true);
             assert!(direct(), "it asks from where its link is");
             let answered = here.peer(&coordinator).said();
             assert_eq!(answered.len(), 1, "it asks since it holds no link");
-            here.take(&coordinator, far.clone(), vec![elsewhere], false);
+            here.take(&coordinator, far.clone(), vec![elsewhere].into(), false);
             assert!(direct(), "an answer is no ask");
             assert_eq!(here.peer(&coordinator).said(), answered);
-            here.take(&coordinator, far.clone(), vec![elsewhere], true);
+            here.take(&coordinator, far.clone(), vec![elsewhere].into(), true);
             assert!(!direct(), "it asks from elsewhere");
             here.strayed(&far).await;
             assert!(here.peer(&coordinator).said() != answered);
@@ -5233,8 +5325,8 @@ mod tests {
         on_a_clock_that_waits(|context| async move {
             let [node, asker, carrier, another] = linked_inside(&context).await;
             tokio::time::sleep(quic::IDLE / 2).await;
-            let elsewhere = vec!["203.0.113.9:9100".parse().unwrap()];
-            node.take(&carrier.me, asker.me.clone(), elsewhere, true);
+            let elsewhere: Vec<SocketAddr> = vec!["203.0.113.9:9100".parse().unwrap()];
+            node.take(&carrier.me, asker.me.clone(), elsewhere.into(), true);
             node.introduce(&asker.me, &node.peer(&asker.me));
             let asks = |carrier: &Links| {
                 let carrying = node.peer(&carrier.me);
@@ -5434,7 +5526,7 @@ mod tests {
             answers(&dead).await.unwrap();
             node.linked(&device).await;
             let back = started(&context.child("back"), 4, vec![seat(me.clone(), 1)]);
-            node.take(&coordinator, device.clone(), vec![at(&back)], true);
+            node.take(&coordinator, device.clone(), vec![at(&back)].into(), true);
             back.linked(&me).await;
             node.direct(&device).await;
             let live = node.known(&device).unwrap().live().unwrap();
@@ -5465,7 +5557,7 @@ mod tests {
             node.linked(&device).await;
             let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let asked = vec![silent.local_addr().unwrap()];
-            node.take(&coordinator, device.clone(), asked.clone(), true);
+            node.take(&coordinator, device.clone(), asked.clone().into(), true);
             dead.close(0u32.into(), b"");
             node.unlinked(&device).await;
             assert!(node.members.dialable(&device));
@@ -5622,7 +5714,7 @@ mod tests {
             say(&node, &member, told(&at));
             assert_eq!(
                 node.peer(&far).told.borrow().introduced.get(&member),
-                Some(&at)
+                Some(&at.clone().into())
             );
             say(&node, &member, told(&[]));
             assert!(node.peer(&far).told.borrow().introduced.is_empty());

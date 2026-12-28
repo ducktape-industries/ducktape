@@ -63,6 +63,44 @@ pub(crate) enum Said {
     },
 }
 
+/// Where a key says it is reached: the UDP addresses it is dialed at and the web address it is relayed at.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub(crate) udp: Vec<SocketAddr>,
+    pub(crate) web: Option<String>,
+}
+
+impl Place {
+    pub(crate) fn read(written: &[String]) -> Place {
+        Place {
+            udp: read_addrs(written),
+            web: written.iter().find(|at| relays(at)).cloned(),
+        }
+    }
+
+    pub(crate) fn written(&self) -> Vec<String> {
+        let mut text = written(&self.udp);
+        text.extend(self.web.clone());
+        text
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.udp.is_empty() && self.web.is_none()
+    }
+}
+
+impl From<Vec<SocketAddr>> for Place {
+    fn from(udp: Vec<SocketAddr>) -> Place {
+        Place { udp, web: None }
+    }
+}
+
+fn relays(at: &str) -> bool {
+    ["wss://", "ws://"]
+        .iter()
+        .any(|scheme| at.starts_with(scheme))
+}
+
 pub(crate) fn read_addrs(written: &[String]) -> Vec<SocketAddr> {
     written
         .iter()
@@ -224,5 +262,23 @@ mod tests {
             text.push(left_out.into());
         }
         assert_eq!(read_addrs(&text), addrs);
+    }
+
+    #[test]
+    fn a_web_address_reads_back_beside_the_udp_ones_and_a_build_that_knows_none_passes_over_it() {
+        let udp: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
+        let place = Place {
+            udp: udp.clone(),
+            web: Some("wss://node.example:443".into()),
+        };
+        assert_eq!(Place::read(&place.written()), place);
+        assert_eq!(read_addrs(&place.written()), udp);
+        let alone = Place {
+            udp: Vec::new(),
+            ..place
+        };
+        assert!(!alone.is_empty());
+        assert_eq!(Place::read(&alone.written()), alone);
+        assert!(Place::read(&["node.example".into()]).is_empty());
     }
 }

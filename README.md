@@ -2895,18 +2895,22 @@ end reaches the coordinator later finds the other there. A
 coordinator (`halo coordinate`: the same binary under its workspace's key,
 joining no network) takes any key's link, passes an ask on with the address it
 saw the link the ask came over at in place of the written one, keeping beside it only the
-written private addresses, one other port at that same address and one IPv6 address of the
-internet's, and carries no traffic. One key may hold several links, one for each
+written private addresses, one other port at that same address, one IPv6 address of the
+internet's and the asker's web address, and carries no traffic. One key may hold several links, one for each
 network its device reaches, so an ask never takes another link's address. It lets go of a link
 whose far end moves to another address, and the key links again and learns where it is seen now. A node writes to a
 coordinator, beside the addresses it is reached at, the inside address its link
 to that coordinator leaves from, as its host's routing picks it toward the
 coordinator (QUIC names a link's local address only to the side that was
-dialed, and a node is the side that dials). A node dials the addresses a coordinator
+dialed, and a node is the side that dials), and the `ws://` or `wss://` address it is registered
+at on its chain, if it has one. So a computer that comes to a network by an invite, knowing no address of it,
+reaches a node behind a proxy or a NAT no packet opens over that node's web address, as its members do. An older
+build passes over a web address it is told, and an older coordinator passes none on. A node dials the addresses a coordinator
 introduces for any key it would let link (one it keeps, or one linked in), so
 two nodes behind NATs or a tunnel each send to the other and both NATs open. Where it takes
 any key, knowing nothing of this one, it dials only the address the coordinator saw and private
-ones, so no stranger has it send packets to somebody else's;
+ones, so no stranger has it send packets to somebody else's, and it calls the web address of a key only
+where it keeps that key (the seat's own first, else what the key tells);
 an introduced private address written beside a public one it dials only when
 that public address shares an IP a direct link has seen it leave from (any
 port), for then both sit behind one NAT, which need not carry a packet back to
@@ -2940,7 +2944,7 @@ at, held for the placement's life and replaced whole by its next Keep. A node li
 each held coordinator as to its own network's, asks it for introductions to the keys
 it keeps and takes its introductions as a listed coordinator's, so two networks that
 list different coordinators meet at the one a link names, and a peer kept with no
-address is reached by the punch alone.
+address is reached by the punch, or at the web address it tells.
 A node whose halo program does not answer `Coordinators` keeps the coordinators
 it has.
 A halo node (`halo`) admits every key a coordinator introduces, the way it

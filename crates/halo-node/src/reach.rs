@@ -365,7 +365,8 @@ fn unreached(coordinators: &[Seat], unmet: &[(PublicKey, Unmet)], shown: Option<
                 Unmet::Unlinked => "holds no link to the node, which may be off or away",
                 Unmet::Declined => turned_away(shown),
                 Unmet::Undialed { inside: true } => {
-                    "introduced the two inside one network, where the node did not answer this computer"
+                    "introduced the two inside one network, where the node did not answer this computer: \
+                     its firewall, or a Wi-Fi that keeps its devices apart, may stand between them"
                 }
                 Unmet::Undialed { inside: false } => {
                     "introduced the two, but neither could open a path to the other"
