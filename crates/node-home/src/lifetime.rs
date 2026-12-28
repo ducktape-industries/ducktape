@@ -192,6 +192,25 @@ pub fn uninstall(workspace: &Workspace) -> Result<(), String> {
     service::uninstall(&service::service_id(&dir))
 }
 
+/// Ends the workspace's node for good, the service manager's as well as one that runs apart, and keeps the workspace, and
+/// that of the halo beside it, so that neither starts there again while what this answers lasts.
+pub(crate) fn ended_for_good(workspace: &Workspace) -> Result<(Turn, Vec<Hold>), String> {
+    let turn = workspace.turn().map_err(said)?;
+    let dir = service::workspace_dir(workspace.dir())?;
+    service::uninstall(&service::service_id(&dir))?;
+    if let Some(record) = kept_by(workspace, &turn)? {
+        ends(workspace, &record)?;
+    }
+    let halo = workspace.halo();
+    let beside = halo.dir().is_dir().then_some(&halo);
+    let mut holds = Vec::new();
+    for home in [Some(workspace), beside].into_iter().flatten() {
+        holds.push(home.hold(Holder::Remove).map_err(said)?);
+        home.keep_stopped(true).map_err(said)?;
+    }
+    Ok((turn, holds))
+}
+
 /// Gives the workspace the channel's release for its node's next start ([`release::Release::place`]), which is
 /// [`start_anew`] where it was placed now. None where its node serves: that one takes another program only as its
 /// network votes for it. One that whoever keeps it starts again and again without it ever serving is given it. A
@@ -305,7 +324,7 @@ fn kept_by(workspace: &Workspace, turn: &Turn) -> Result<Option<Record>, String>
                 continue;
             }
             Holder::Start => turn.started().map_err(said)?,
-            Holder::Join | Holder::Unknown => None,
+            Holder::Join | Holder::Remove | Holder::Unknown => None,
         };
         let pid = started.ok_or_else(|| {
             let holder = holder.name();

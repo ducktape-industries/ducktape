@@ -1,6 +1,8 @@
 //! A running node's program spoken to through the interface its live code carries: the code found by
 //! the program's id or the name it was renamed to, its `ducktape.schema` section fetched once and
 //! kept by code id, and a query signed, sent and its reply read as JSON.
+pub mod computer;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +16,8 @@ pub use node_client::Section;
 use node_client::wire::{Served, Status};
 use serde_json::{Value, json};
 
-const SCHEMAS: &str = "schemas";
+/// The folder it keeps the interfaces it read in, in the one it is given.
+pub const SCHEMAS: &str = "schemas";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

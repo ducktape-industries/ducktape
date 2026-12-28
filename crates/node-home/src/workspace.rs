@@ -11,23 +11,11 @@ use serde::Deserialize;
 use stored::Stored;
 
 use crate::config::{LightSettings, Settings, cpu_list};
+use crate::names::{
+    ANCHOR, COORDINATORS, COORDINATORS_LISTED as LISTED, DESCRIPTOR, FOUNDING, HALO, HALO_NODE,
+    HTTP, IDENTITY, KNOWN_NETWORK, NODE, OWNER, PROGRAMS, RUNTIME, SETUP_CODE, SOURCE,
+};
 use crate::{CpuList, Error, On as _, Place, Result, whole};
-
-const IDENTITY: &str = "identity.key";
-const SETUP_CODE: &str = "setup-code";
-const DESCRIPTOR: &str = "network";
-const ANCHOR: &str = "anchor";
-const HTTP: &str = "http";
-const SOURCE: &str = "source";
-pub const RUNTIME: &str = "runtime";
-const HALO_NODE: &str = "halo-node.toml";
-const OWNER: &str = "owner";
-const NODE: &str = "node.toml";
-const COORDINATORS: &str = "coordinators.toml";
-const LISTED: &str = "coordinators";
-const FOUNDING: &str = "open-founding";
-const KNOWN_NETWORK: &str = "known-network";
-const PROGRAMS: &str = "bin";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HaloOwner {
@@ -123,8 +111,6 @@ impl Descriptor {
             .map_err(|refused| Error::NetworkName(refused.sentence))
     }
 }
-
-const HALO: &str = "halo";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct HaloNode {
@@ -266,6 +252,15 @@ impl Workspace {
 
     pub fn halo(&self) -> Workspace {
         Workspace::at(self.dir.join(HALO)).node_keys_in(self.keys.join(HALO))
+    }
+
+    /// The key of the halo beside this workspace's node, which its computer acts with too. None where it runs none.
+    pub fn halo_beside(&self) -> Result<Option<ed25519::PrivateKey>> {
+        match self.halo().identity() {
+            Ok(key) => Ok(Some(key)),
+            Err(Error::NoKey(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn halo_identity(&self, rng: impl CryptoRng) -> Result<ed25519::PrivateKey> {

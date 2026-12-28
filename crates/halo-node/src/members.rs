@@ -15,7 +15,7 @@ use tokio::task::AbortHandle;
 use crate::mesh::ways_linked;
 use crate::tunnel::{Guide, Tunnel, Unopened, Way};
 
-pub const SOCKET: &str = "members.sock";
+pub const SOCKET: &str = node_home::names::MEMBERS;
 
 pub struct Members {
     socket: PathBuf,

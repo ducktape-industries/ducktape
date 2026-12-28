@@ -5,7 +5,7 @@ use std::path::Path;
 use abi::BlobId;
 use runtime::{Code, Fault, Runtime, Side};
 
-const FOLDER: &str = "images";
+const FOLDER: &str = node_home::names::IMAGES;
 
 pub(crate) fn load(
     runtime: &Runtime,

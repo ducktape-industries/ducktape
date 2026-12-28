@@ -77,10 +77,11 @@ use telling::{Telling, Untaken};
 use tenancy::{Tenancy, Work};
 
 pub(crate) const TARGET: &str = "ducktape::placed";
-const FOLDERS: &str = "placed";
-/// Where the computer's operator sets a name of a placement's folder elsewhere: no code of one writes here.
+const FOLDERS: &str = node_home::names::PLACED;
+/// Where the computer's operator sets a name of a placement's folder elsewhere: no code of one writes here, so it is
+/// none of `node_home::names` and stays where the halo is taken off its computer.
 const OUTSIDE: &str = "outside";
-const LOGS: &str = "process-logs";
+const LOGS: &str = node_home::names::PROCESS_LOGS;
 const UNDISPLAYED: &str = "this computer's halo was handed no display";
 
 pub(crate) struct NodeApi {

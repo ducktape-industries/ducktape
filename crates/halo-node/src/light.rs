@@ -17,7 +17,7 @@ use node_client::wire::MOST_LISTED;
 use node_home::{LightSettings, Workspace};
 
 const TARGET: &str = "ducktape::light";
-const KEPT: &str = "light.trust";
+const KEPT: &str = node_home::names::LIGHT_TRUST;
 
 pub struct LightNode {
     trust: Mutex<Trust>,

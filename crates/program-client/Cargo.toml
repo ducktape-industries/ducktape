@@ -9,6 +9,7 @@ abi = { workspace = true }
 blob = { workspace = true }
 borsh-json = { workspace = true }
 chain-frame = { workspace = true }
+commonware-cryptography = { workspace = true }
 keyscheme = { workspace = true }
 node-client = { workspace = true }
 serde_json = { workspace = true }
@@ -16,6 +17,7 @@ thiserror = { workspace = true }
 wasmparser = { workspace = true }
 
 [dev-dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+borsh = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["net"] }

@@ -3,9 +3,9 @@
 #[cfg(test)]
 mod tests;
 
-use abi::carrier::{self, valset};
+use abi::carrier::{self, halo, valset};
 use abi::chain::Layer;
-use abi::kernel::validators::QueryPolicy;
+use abi::kernel::validators::{Member, QueryPolicy};
 use abi::reason;
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::ed25519::PrivateKey;
@@ -44,6 +44,32 @@ pub async fn validators(
         valset::Answer::Validators(validators) => Ok(validators),
         _ => Err(Error::corrupt(
             "the validators program answered Validators with another answer",
+        )),
+    }
+}
+
+pub async fn members(client: &Client, key: &PrivateKey, status: &Status) -> Result<Vec<Member>> {
+    match valset(client, key, status, valset::Read::Members).await? {
+        valset::Answer::Members(members) => Ok(members),
+        _ => Err(Error::corrupt(
+            "the validators program answered Members with another answer",
+        )),
+    }
+}
+
+/// Whether the network's halo program lists `node` among its computers.
+pub async fn listed(
+    client: &Client,
+    key: &PrivateKey,
+    status: &Status,
+    node: Vec<u8>,
+) -> Result<bool> {
+    let read = carrier::Read::Halo(halo::Read::Node { key: node });
+    let answer = ask(client, key, status, read).await?;
+    match abi::decode(&answer).map_err(Error::Decode)? {
+        carrier::Answer::Halo(halo::Answer::Node(node)) => Ok(node.is_some()),
+        _ => Err(Error::corrupt(
+            "the halo role answered Node with another answer",
         )),
     }
 }

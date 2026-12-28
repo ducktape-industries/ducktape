@@ -44,6 +44,7 @@ http-body = "1"
 http-body-util = "0.1"
 host = { workspace = true }
 node = { workspace = true }
+program-client = { workspace = true }
 quinn = { workspace = true }
 rand_core = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

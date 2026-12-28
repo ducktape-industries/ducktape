@@ -192,7 +192,8 @@ impl<E: Context> Seat<E> {
         let Turn { code, row, .. } = turn;
         let (_, session::Setting { version, .. }) = setting(&daemon, &session.program)?;
         let place = abi::hex(&super::decide::place(&session, &[]));
-        let dir = daemon.dir.join("sessions").join(place);
+        let sessions = daemon.dir.join(node_home::names::SESSIONS);
+        let dir = sessions.join(place);
         let body = blob_body(&daemon, &code)
             .await
             .map_err(failed(unled::CODE_MISSING))?;

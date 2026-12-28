@@ -305,9 +305,16 @@ impl Status {
     }
 
     pub fn epoch_of_the_tip(&self) -> u64 {
-        self.height
-            .checked_div(self.epoch_length)
-            .unwrap_or_default()
+        self.epoch_of(self.height)
+    }
+
+    /// The epoch the block after the tip is of.
+    pub fn epoch_after_the_tip(&self) -> u64 {
+        self.epoch_of(self.height + 1)
+    }
+
+    fn epoch_of(&self, height: u64) -> u64 {
+        height.checked_div(self.epoch_length).unwrap_or_default()
     }
 }
 

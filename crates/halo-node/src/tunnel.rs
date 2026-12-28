@@ -15,9 +15,9 @@ use tokio::task::AbortHandle;
 
 use crate::mesh::TARGET;
 
-pub const MEMBER: &str = "halo-member.sock";
-pub const ATTACHED: &str = "halo-attached.sock";
-pub(crate) const CARRYING: &str = "halo-carrying.sock";
+pub const MEMBER: &str = node_home::names::HALO_MEMBER;
+pub const ATTACHED: &str = node_home::names::HALO_ATTACHED;
+pub(crate) const CARRYING: &str = node_home::names::HALO_CARRYING;
 
 pub struct Tunnel {
     listener: std::os::unix::net::UnixListener,

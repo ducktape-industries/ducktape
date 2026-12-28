@@ -1,11 +1,12 @@
-//! `ducktape start`, `stop`, `watch`, `nodes` and `get`, said as JSON: what this computer does for a node that no frame
-//! reaches while it is down, each done by `node_home` for whoever asks.
+//! `ducktape start`, `stop`, `watch`, `remove`, `nodes` and `get`, said as JSON: what this computer does for a node that
+//! no frame reaches, each done by `node_home` for whoever asks.
 use std::fmt::Display;
 use std::path::Path;
 
 use node_home::lifetime::{self, Ended, Running};
 use node_home::nodes::{self, Node, Stands, Unread};
 use node_home::release::{Channel, Placed};
+use node_home::removal::{self, Over};
 use node_home::{NodeEnded, Record, Workspace};
 use serde_json::json;
 
@@ -33,6 +34,28 @@ pub fn stop(workspace: &Workspace) -> Result<(), String> {
 pub fn watch(workspace: &Workspace) -> Result<(), String> {
     ends_with_its_asker()?;
     println!("{}", said_ended(&lifetime::watch(workspace)?));
+    Ok(())
+}
+
+pub fn remove(workspace: &Workspace, ends_network: bool, anyway: bool) -> Result<(), String> {
+    let over = match (anyway, ends_network) {
+        (true, _) => Over::Anything,
+        (false, true) => Over::ItsNetwork,
+        (false, false) => Over::Nothing,
+    };
+    let mut waits = false;
+    let removing = removal::remove(workspace, over, || {
+        if !std::mem::replace(&mut waits, true) {
+            eprintln!("the open epoch still needs this node's votes; waiting for its close");
+        }
+    });
+    let removed = super::client_runtime()?.block_on(removing).map_err(said)?;
+    let left = removed.left.iter().map(|path| path.display().to_string());
+    let removed = json!({
+        "workspace": removed.workspace.display().to_string(),
+        "left": left.collect::<Vec<_>>(),
+    });
+    println!("{removed}");
     Ok(())
 }
 

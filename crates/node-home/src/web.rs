@@ -377,7 +377,7 @@ fn left_behind(dir: &Path, kept: Option<&str>) {
     }
 }
 
-fn is_web_folder(name: &str) -> bool {
+pub(crate) fn is_web_folder(name: &str) -> bool {
     let named_by_its_sum = name
         .strip_prefix(FOLDER_PREFIX)
         .and_then(|rest| rest.split(PART).next())

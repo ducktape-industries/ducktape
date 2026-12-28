@@ -20,7 +20,7 @@ mod offer;
 
 pub use offer::Framed;
 
-const FOLDER: &str = "apps";
+const FOLDER: &str = node_home::names::APPS;
 const CURRENT: &str = "current";
 const PART: &str = ".part";
 const PACK_PREFIX: &str = "programs-";

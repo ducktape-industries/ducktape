@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 
 use super::TARGET;
 
-const FOLDER: &str = "blobs-read";
+const FOLDER: &str = node_home::names::BLOBS_READ;
 const BLOCKS_KEPT_UNREAD: u64 = 1024;
 
 pub(crate) type Room = fn(&Path) -> io::Result<u64>;

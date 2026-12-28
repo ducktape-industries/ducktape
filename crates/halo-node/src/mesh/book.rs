@@ -16,7 +16,7 @@ use lanes::KeptLanes;
 
 mod lanes;
 
-pub(crate) const FILE: &str = "halo-peers.json";
+pub(crate) const FILE: &str = node_home::names::HALO_PEERS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Peer {

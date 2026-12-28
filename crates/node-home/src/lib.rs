@@ -1,5 +1,5 @@
 //! A node's home folder without the node: its keys, settings, logs and web app, and what a computer does for a node that
-//! is down, which no frame reaches: the release it is given, its start, its keeper and its stop.
+//! is down, which no frame reaches: the release it is given, its start, its keeper, its stop and its removal.
 //! noded and halo-node open a home through it.
 
 pub mod adopted;
@@ -11,10 +11,12 @@ mod hold;
 pub mod lifetime;
 mod logout;
 mod logs;
+pub mod names;
 pub mod nodes;
 mod open_files;
 pub mod out;
 pub mod release;
+pub mod removal;
 pub mod service;
 mod signal;
 mod sockets;
@@ -33,11 +35,12 @@ pub use cpus::CpuList;
 pub use hold::{End, Hold, Holder, Keeping, NodeEnded, Phase, Record, Turn};
 pub use logout::stops_at_logout;
 pub use logs::{Logs, RING};
+pub use names::RUNTIME;
 pub use open_files::raise_open_file_limit;
 pub use signal::{signalled, stop_asked, was_asked};
 pub use sockets::{Place, settle_sockets};
 pub use web::{Pairing, Placement, Web};
-pub use workspace::{Descriptor, HaloNode, HaloOwner, RUNTIME, Workspace, coordinators_in, invite};
+pub use workspace::{Descriptor, HaloNode, HaloOwner, Workspace, coordinators_in, invite};
 
 const PREFLIGHT_KEPT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 

@@ -12,13 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 
+use crate::names::{HOLD, HOLD_RECORD as RECORD, STARTS_AGAIN, STOPPED, TURN};
 use crate::{Error, On as _, Result, Workspace, service, whole};
-
-const HOLD: &str = "hold";
-const RECORD: &str = "hold.toml";
-const TURN: &str = "turn";
-const STOPPED: &str = "stopped-in-app";
-const STARTS_AGAIN: &str = "starts-again";
 
 /// Who keeps a workspace's hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +25,8 @@ pub enum Holder {
     Start,
     /// A halo joining a network.
     Join,
+    /// Whoever takes the workspace's node off this computer.
+    Remove,
     /// A holder this build does not know, as a build older or newer than this one named it.
     #[serde(other)]
     Unknown,
@@ -125,6 +122,7 @@ impl Holder {
             Holder::Run => "run",
             Holder::Start => "start",
             Holder::Join => "join",
+            Holder::Remove => "remove",
             Holder::Unknown => "a process of another build",
         }
     }
@@ -169,7 +167,7 @@ impl NodeEnded {
         match record.holder {
             Holder::Run => NodeEnded::of_node(record),
             Holder::Start => NodeEnded::of_start(record),
-            Holder::Join | Holder::Unknown => {
+            Holder::Join | Holder::Remove | Holder::Unknown => {
                 let holder = record.holder.name();
                 NodeEnded::Failed(format!("{holder} kept this workspace last"))
             }

@@ -22,7 +22,7 @@ use fluent31::{Compression, Options, SyncMode, WriteBatch};
 use crate::wire::Covers;
 use crate::{Error, Result};
 
-pub(crate) const DIR: &str = "history";
+pub(crate) const DIR: &str = node_home::names::HISTORY;
 
 const SUMMARY: &[u8] = b"s/";
 const ID: &[u8] = b"i/";

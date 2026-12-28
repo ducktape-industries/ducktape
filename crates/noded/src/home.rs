@@ -45,3 +45,21 @@ impl DescriptorChain for Descriptor {
         Duration::from_millis(in_force.map_or(self.block_time_ms, NonZeroU64::get))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The crates a home is not opened through name these themselves.
+    #[test]
+    fn what_a_node_stores_goes_with_it_as_it_is_taken_off_its_computer() {
+        let elsewhere = [
+            host::IMAGES_DIR,
+            host::protocol::Recovery::FILE,
+            program_client::SCHEMAS,
+        ];
+        for name in STORE_DIRS.into_iter().chain(elsewhere) {
+            assert!(node_home::removal::is_a_nodes(name), "{name}");
+        }
+    }
+}

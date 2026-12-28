@@ -10,7 +10,7 @@ use statesync::{Head, Place};
 
 use crate::{Client, Error, Result};
 
-const JOINING: &str = "joining";
+const JOINING: &str = node_home::names::JOINING;
 
 pub(crate) struct Placing {
     source: Client,

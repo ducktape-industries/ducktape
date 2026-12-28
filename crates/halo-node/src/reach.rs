@@ -18,7 +18,7 @@ use crate::mesh::{TARGET, joined_lanes};
 use crate::tunnel::{Accepting, Tunnel};
 use crate::{Error, Result};
 
-const SOCKET: &str = "halo-source.sock";
+const SOCKET: &str = node_home::names::HALO_SOURCE;
 const MEMBER: &str = "halo:";
 
 /// Has an account vouch for a halo's key to a node, which then lets that key in: asked with the

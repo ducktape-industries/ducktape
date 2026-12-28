@@ -17,6 +17,7 @@ ducklink = { workspace = true }
 ducktape-home = { workspace = true }
 ed25519-dalek = { workspace = true }
 flate2 = "1"
+futures = { workspace = true }
 hex = "0.4"
 libc = "0.2"
 node-client = { workspace = true }
@@ -44,6 +45,8 @@ url = "2"
 zstd = { workspace = true }
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+chain-frame = { workspace = true }
 commonware-runtime = { workspace = true }
 rustix = { workspace = true, features = ["stdio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }

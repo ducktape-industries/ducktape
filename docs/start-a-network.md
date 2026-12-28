@@ -149,6 +149,26 @@ Either leaves the node with the service manager if that keeps it, and changes no
 
 To stop the node, use `ducktape --workspace "$ROOT/node" stop`. It stays stopped until it is started, or until the next login if the service manager keeps it. Starting it again keeps the network; founding happens once.
 
+## Take a computer out, or end the network
+
+A computer leaves its network by one op, halo's `take_out`, which its own keys send, or the validators' vote, or its owner where the computer is no member and only lends itself: its seat, its slots and what each program keeps of it, a model login sealed to it among them, go together. It is for good: the computer joins again only under new keys. To take only a member's seat and have its computer go on lending, the validators vote `vote remove` instead. On the computer itself `leave` sends it, and `remove` then takes the node, its key and its copy of the chain off this computer, once the network no longer waits for its votes:
+
+```sh
+ducktape --workspace "$ROOT/node" leave
+ducktape --workspace "$ROOT/node" remove
+```
+
+A network's last computer can't leave it, so the network ends with it, for everyone and for good. Where it is linked to others, close those links first, so their side closes too: crosspond's `close_all`, by the validators' vote, closes them all, and its query `untold` lists each one the other network has not heard of yet. Whether to wait for one that doesn't answer is the person's to say. Ask them before the last line, since nothing brings the network back:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" encode --raw crosspond '"close_all"' |
+  ducktape --workspace "$ROOT/node" vote role crosspond
+ducktape --workspace "$ROOT/account" --node "$URL" query crosspond '{"untold":{"after":null,"limit":20}}'
+ducktape --workspace "$ROOT/node" remove --ends-network
+```
+
+`remove` deletes what a node writes and nothing else: it prints what it left under `left`, such as a folder you gave a placement in the halo's `outside`. The founder's wallet in `$ROOT/account` stays.
+
 ## 6. Add another computer
 
 A second computer joins with no address of its own and no port for anyone to open by hand: the network's coordinators, at known addresses, tell the two where the other is reached, and each opens a path through its own router to the other. The network stays one with a single validator: other computers follow it and work for it, and it runs while the first one does. On the first, print the text that reaches it and an invite for one node:

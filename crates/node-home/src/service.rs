@@ -11,7 +11,7 @@ use std::process::Command;
 
 use commonware_cryptography::{Hasher as _, Sha256};
 
-pub const LOG: &str = "service.log";
+pub const LOG: &str = crate::names::SERVICE_LOG;
 pub const UNSPLIT: &str = "unsplit";
 #[cfg(any(target_os = "macos", test))]
 const SOCKET: &str = "http";

@@ -205,7 +205,7 @@ pub async fn talk(
                 adopted["source"] = turns["source"].clone();
                 cores.push(adopted);
             }
-            let scratch = workspace.dir().join("core-check");
+            let scratch = workspace.dir().join(node_home::names::CORE_CHECK);
             let check = |core: &Value| {
                 let checked = checked(&scratch, core, toolchain.as_deref());
                 std::fs::remove_dir_all(&scratch).ok();

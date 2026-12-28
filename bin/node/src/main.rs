@@ -49,6 +49,7 @@ use noded::{
     LoadConfig, LoadSettings, Logs, NodeConfig, Pass, Place, Settings, Source, Upload, Workspace,
     runtime_config,
 };
+use program_client::computer::Speaker;
 use runtime::heap::Heap;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -380,6 +381,29 @@ enum Verb {
     Nodes,
     #[cfg(unix)]
     #[command(
+        about = "take this workspace's node off this computer: stop it, take it from the service \
+                 manager and delete what it wrote here, its key and its copy of the chain among \
+                 them. It waits while an open epoch of the network it left still needs its votes, \
+                 and refuses while the network counts on it: `ducktape leave` comes first. Prints \
+                 JSON: workspace, and left, the files there that are no node's"
+    )]
+    Remove {
+        #[arg(
+            long,
+            help = "go on though this node is its network's last validator, which ends the network \
+                    for everyone"
+        )]
+        ends_network: bool,
+        #[arg(
+            long,
+            conflicts_with = "ends_network",
+            help = "go on whatever the network says, and where the node does not run to ask it. A \
+                    network that counted on this node may stop"
+        )]
+        anyway: bool,
+    },
+    #[cfg(unix)]
+    #[command(
         about = "put the newest release's ducktape and ducktape-found in FOLDER, checked against \
                  the release key's signature, with git-remote-duck and git-duck, the names git runs \
                  ducktape by. A ducktape there that a signed file beside it names, of a release as \
@@ -436,7 +460,13 @@ enum Verb {
     },
     #[command(subcommand, about = "vote, as a validator, on a motion")]
     Vote(VoteVerb),
-    #[command(about = "take this node out of the network's members")]
+    #[command(
+        about = "take this computer out of its network for good, by its own keys: its seat, its \
+                 place on the halo list, its slots and what each program keeps of it. It joins again \
+                 only under new keys. The validators' vote does the same from any computer with the \
+                 halo program's take_out; a member that gives up its seat alone and goes on lending sends \
+                 valset's leave"
+    )]
     Leave,
     #[command(about = "register the host:port where members reach this node over halo")]
     Halo {
@@ -957,7 +987,10 @@ enum VoteVerb {
     Promote { key: String },
     #[command(about = "unseat a validator; it stays a resident")]
     Demote { key: String },
-    #[command(about = "take a member out of the network")]
+    #[command(
+        about = "take a member's seat; its halo stays listed and goes on lending, and the halo \
+                 program's take_out, by `vote role halo`, takes the whole computer out"
+    )]
     Remove { key: String },
     #[command(about = "let anyone enroll without an invite")]
     Open,
@@ -1418,6 +1451,11 @@ fn execute(cli: Cli) -> Result<(), String> {
         Verb::Stop => lifetime::stop(&workspace),
         #[cfg(unix)]
         Verb::Watch => lifetime::watch(&workspace),
+        #[cfg(unix)]
+        Verb::Remove {
+            ends_network,
+            anyway,
+        } => lifetime::remove(&workspace, ends_network, anyway),
         Verb::Founded => founded(&workspace),
         Verb::Fork(ForkVerb::New { from }) => {
             let log = workspace.settings().sentence()?.log;
@@ -1909,7 +1947,12 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         #[cfg(unix)]
         Verb::Service(_) => unreachable!("handled before the client is built"),
         #[cfg(unix)]
-        Verb::Start { .. } | Verb::Stop | Verb::Watch | Verb::Nodes | Verb::Get { .. } => {
+        Verb::Start { .. }
+        | Verb::Stop
+        | Verb::Watch
+        | Verb::Remove { .. }
+        | Verb::Nodes
+        | Verb::Get { .. } => {
             unreachable!("handled before the client is built")
         }
         Verb::Blob(BlobVerb::Get { id }) => match client.blob(blob_id(&id)?).await.sentence()? {
@@ -2048,8 +2091,18 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             Ok(())
         }
         Verb::Leave => {
-            let (height, _) = membership(workspace, client, serde_json::json!("leave")).await?;
-            println!("left at block {height}");
+            let node = workspace.identity().sentence()?;
+            let halo = workspace.halo_beside().sentence()?;
+            let keys: Vec<_> = [Some(&node), halo.as_ref()].into_iter().flatten().collect();
+            let speaker = Speaker {
+                dir: workspace.dir(),
+                client,
+                name: CLIENT,
+            };
+            match speaker.takes_out(&keys).await.sentence()? {
+                Some(height) => println!("left at block {height}"),
+                None => println!("this computer is not in the network"),
+            }
             Ok(())
         }
         Verb::Halo { halo } => register_halo(workspace, client, halo).await,

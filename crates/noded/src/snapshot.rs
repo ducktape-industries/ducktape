@@ -35,7 +35,7 @@ pub async fn fetch(client: &crate::Client, into: &Path) -> crate::Result<Head> {
     fetched(answer, into).await
 }
 
-pub(crate) const DIR: &str = "snapshots";
+pub(crate) const DIR: &str = node_home::names::SNAPSHOTS;
 pub(crate) const MANIFEST: &str = "manifest";
 pub(crate) const ANCHOR: &str = "anchor";
 pub(crate) const RUNTIME: &str = "runtime";

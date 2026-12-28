@@ -22,7 +22,7 @@ use crate::wire::MOST_LISTED;
 use crate::wire::activity::{Frame, Indexed, PageRequest, PageResponse, Query, Reply, Used};
 use crate::{Error, Result};
 
-pub(crate) const DIR: &str = "activity";
+pub(crate) const DIR: &str = node_home::names::ACTIVITY;
 pub(crate) const PROGRAM: &str = "ducktape-industries/activity";
 
 const FRAMES: &[u8] = b"f/";

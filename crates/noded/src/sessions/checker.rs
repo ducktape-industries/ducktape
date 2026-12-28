@@ -216,7 +216,7 @@ pub(super) async fn check<E: Context>(
     mut due: watch::Receiver<Due>,
 ) -> Due {
     let mut tips = daemon.tips.subscribe();
-    let checks = daemon.dir.join("checks");
+    let checks = daemon.dir.join(node_home::names::CHECKS);
     let place = abi::hex(&super::decide::place(&session, &[]));
     let mut checker = Checker {
         dir: checks.join(&place),

@@ -22,7 +22,7 @@ pub mod moves;
 
 use moves::{Step, Try};
 
-const FOLDER: &str = "core";
+const FOLDER: &str = crate::names::CORE;
 const PREVIOUS: &str = "previous";
 const RUNS_FROM: &str = "running";
 const PART: &str = ".part";

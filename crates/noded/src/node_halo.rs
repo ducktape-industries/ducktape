@@ -19,6 +19,8 @@ use tokio::sync::watch;
 
 use crate::{Context, Daemon, Error, Result};
 
+mod one_computer;
+
 const TARGET: &str = "ducktape::halo";
 const OFF: &str = "this node runs no halo of its own: node.toml says own_halo = false";
 const UNKEYED: &str = "this node keeps no halo key";
@@ -182,7 +184,7 @@ fn written(start: Start) -> Start {
 
 struct Ready {
     home: Workspace,
-    halo: Vec<u8>,
+    halo: PrivateKey,
     service: Service,
     hold: Hold,
     http: TcpListener,
@@ -252,7 +254,10 @@ async fn attempted<E: Context>(daemon: Arc<Daemon<E>>, kept: Arc<Kept>) -> NodeH
         Start::Serve { home, halo_node } => held(home, halo_node, &member),
     };
     let served = match readied {
-        Ok(ready) => apart(kept.cpus.clone(), served(daemon.clone(), ready)).await,
+        Ok(ready) => {
+            let serving = served(daemon.clone(), kept.node.clone(), ready);
+            apart(kept.cpus.clone(), serving).await
+        }
         Err(error) => Ok(Served::NotStarted(error)),
     };
     match served {
@@ -348,7 +353,7 @@ fn ready(
     http_at.missed("http", http.local_addr()?);
     udp_at.missed("halo", udp.local_addr()?);
     Ok(Ready {
-        halo: home.identity()?.public_key().as_ref().to_vec(),
+        halo: home.identity()?,
         home,
         service,
         hold,
@@ -366,7 +371,7 @@ async fn account_of<E: Context>(daemon: &Daemon<E>, owner: HaloOwner) -> Result<
     account.ok_or_else(|| Error::Setup("no account holds the halo owner's key".to_owned()))
 }
 
-async fn served<E: Context>(daemon: Arc<Daemon<E>>, ready: Ready) -> Served {
+async fn served<E: Context>(daemon: Arc<Daemon<E>>, node: String, ready: Ready) -> Served {
     let Ready {
         home,
         halo,
@@ -392,7 +397,14 @@ async fn served<E: Context>(daemon: Arc<Daemon<E>>, ready: Ready) -> Served {
         daemon.doors.clone(),
         std::future::pending(),
     );
-    followed(serving, registration, &halo, &daemon.node_halo).await
+    let paired = one_computer::paired(&daemon, node, &halo, registration.clone());
+    let key = halo.public_key();
+    let followed = followed(serving, registration, key.as_ref(), &daemon.node_halo);
+    tokio::pin!(followed);
+    tokio::select! {
+        served = &mut followed => served,
+        () = paired => followed.await,
+    }
 }
 
 async fn followed(

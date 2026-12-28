@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::Sentence as _;
 
-const TOOLS: &str = "tools";
+const TOOLS: &str = node_home::names::TOOLS;
 const UNTOLD: &[u8] = b"{}";
 const TOLD_BY: [&str; 2] = [borsh_json::SECTION, abi::section::tools::SECTION];
 

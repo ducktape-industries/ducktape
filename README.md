@@ -855,6 +855,21 @@ says why under `unread` and hides no other. `ducktape get FOLDER` puts the relea
 `ducktape` and `ducktape-found` in a folder with the names git runs `ducktape` by,
 checked and exchanged as `--renew` does.
 
+`ducktape remove` takes the workspace's node, or the halo of one that runs a halo alone, off this
+computer: it stops, the service manager lets it go, and what it wrote in the workspace is deleted,
+its key and its copy of the chain among it. That is this computer's alone to do, which no frame
+reaches; leaving the network is a frame, and comes first. Remove asks the node what its network
+counts it as (`node_home::removal::counted`): it refuses while the network has a seat for its key or
+lists its halo, and where the node does not run to answer, and waits for the close of an open epoch
+that still needs its votes, since the validators left cannot finish one without them. A network's
+last validator goes only with `--ends-network`, which ends the network for everyone, and `--anyway`
+goes on whatever the network says. Every name a node or a halo writes stands in
+`crates/node-home/src/names.rs`, where its writer takes it from; a file that is none of them stays,
+as a wallet in `keys/` or what an operator put in a halo's `outside/` does, and is named under `left`
+in the JSON it prints. The halo beside a node keeps a workspace within its own, which is taken apart
+the same way, and a folder goes with the last of its files. The locks and the key go last, so nothing
+starts there while the rest goes and a removal that was cut short can be run again.
+
 `ducktape watch` waits until no process keeps the workspace, or until
 the pipe on its stdin closes, so it ends with whoever asked it. Watch and stop print how the
 node ended as one line of JSON: `ended` is `asked` when a signal or a shutdown
@@ -1097,7 +1112,12 @@ that serves with the owner, peers and light trust it kept. The node reads from i
 state which account holds the founder's key, and not as the halo: that key is nobody's
 until its owner claims it, and a network founded with `queries = "closed"` answers such a
 key only what lets a computer join. With no owner to ask
-it registers nothing until `halo_owner` is set and the node starts again. On each start the node also
+it registers nothing until `halo_owner` is set and the node starts again. A computer that keeps the
+chain so acts with two keys, and only its own process holds both, so once the halo is listed each
+says to the halo program that the other is of its computer (`beside`), and whoever takes either out
+takes out both. They say it again only once the halo stands with the network otherwise or another halo
+program runs, which may take the word that this one did not
+(`crates/noded/src/node_halo/one_computer.rs`). On each start the node also
 hands its bound halo socket to that companion as a dial address for this run.
 A wildcard bind means loopback on the bound port, in the same address family.
 This works even when the validator has no public address. While that member is
@@ -1745,8 +1765,14 @@ with another network's builds), can't read that lineage, so
 candidate's, the candidate's is pushed there first. A role
 moves only with the program change that publishes the program declaring it,
 which only the validators' vote schedules. A motion passes when more than two thirds of
-the current validators vote for it. `ducktape leave` takes the node out; the last validator cannot
-leave. Each prints the block that carried it.
+the current validators vote for it. `ducktape leave` takes this computer out by its own keys, its
+node's and its halo's, with the halo program's `take_out`: its seat, its place on the list, its slots
+and what each program keeps of it go together. A halo program from before that op has each key give up
+its own part instead, with valset's `leave` and halo's. A key that went off the halo's list never comes
+back on it, so a computer that left joins again only under new keys. To give up the seat alone and go on
+lending, a member's own key sends valset's `leave`, or the validators vote it out (`ducktape vote
+remove`). The last validator cannot leave: its network ends as its node is removed (`ducktape remove
+--ends-network`). Each prints the block that carried it.
 
 A validator also votes through the account that manages a program account its
 node key sits on, from any of that manager's keys: the manager makes the
@@ -5322,7 +5348,7 @@ once.
 | Programs | the `programs` repository | The contracts a program compiles against (`crates/kernel/abi` here, which it takes by git at the core rev it pins, and the full program SDK, programs `crates/sdk/program`), the system programs (programs `crates/system/`: the boot set, `programs`, `valset`, `identity`, `blobs`, `awaits` and `halo`, whose suite founds this host over their bytes, and `scheduler`, `access`, `ownership` and `crosspond`) and the app programs |
 | Disk | `crates/disk/` | `disk`: how much room the disk has, and what a failed read says of the disk, for every store a node keeps: a database's errors, and the rows it lays again once damaged (feature `table`), and the errors of the logs under the commitments and the marshal (feature `logs`) |
 | Blobs | `crates/blob/` | `blob`: the framing a blob's id hashes and the blobs program's contract (wasm32, no features); the content-addressed store (feature `store`), of which a process has one for each directory: an open answers the one still open there, a hold keeps it open, and one still closing on another thread is waited for; and the service a node gathers, serves and receipts blobs with over halo (feature `node`) |
-| Readers | `crates/borsh-json/`, `crates/program-client/`, `crates/ducklink/`, `crates/gitcore/` | What anything outside a program reads one by: `borsh-json`, a program's ops, queries and replies as JSON by the schema its code carries; `program-client`, which reads what a live program's code says of itself from a node and speaks to it that way, so core links no program's crate; `ducklink`, the one grammar of `duck://`; `gitcore`, git's objects, packs, walks and merges |
+| Readers | `crates/borsh-json/`, `crates/program-client/`, `crates/ducklink/`, `crates/gitcore/` | What anything outside a program reads one by: `borsh-json`, a program's ops, queries and replies as JSON by the schema its code carries; `program-client`, which reads what a live program's code says of itself from a node and speaks to it that way, so core links no program's crate, a computer's own words to its network among them (`computer.rs`); `ducklink`, the one grammar of `duck://`; `gitcore`, git's objects, packs, walks and merges |
 | Network | `crates/networking/` | `halo`, the network between members off consensus: QUIC on UDP at each member's registered halo address, admission of current members by node key, lanes bound by name over the halo role's table, the egress pacer and its priority classes; `live-wire`, the messages a desktop client and a node speak to publish and subscribe to live tracks, which a client links on its own; `connections`, what every connection to the computer has it hold, and which is let go once that is more than it has left (its HTTP side is the feature `http`); `seating`, whom halo seats, read from the chain through a client; `routes`, the address this computer's packets leave from and each time that changes; `router-port`, the port a node asks its router for, renews and gives back; `stated-delivery`, a message on the mesh whose sender is told its fate ([docs/mesh-frames.md](docs/mesh-frames.md)) |
 | Wire | `crates/node-wire/` | Every route and message of `/v1` once, over `abi`, borsh and serde alone, so the node, its clients (`crates/node-client/`) and the app, in a browser too, link one copy; its tests hold the bytes |
 | Daemon | `crates/noded/`, `bin/node/` | The `/v1` HTTP and WebSocket surface, the lookup mesh, the workspace on disk, the client, and the `ducktape` binary |
