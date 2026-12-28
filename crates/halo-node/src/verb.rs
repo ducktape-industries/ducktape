@@ -1,9 +1,10 @@
 //! The verbs a halo runs its own program image with, answered before the program that hosts the
 //! halo reads its own command line: git's duck remote for a placed run, a run's keeper, a confined
-//! command, a cgroup's entry, a delegated scope's lead, the undoing of a service's cgroup split, a
-//! confined file call and a run's asks. The word a halo starts its program with says what a process
-//! is before its name and env do: a keeper's file may be named `ducktape`, as it is on a Mac, and it
-//! carries the env of the command it keeps, just as the `ducktape` lent to that command does.
+//! command, a cgroup's entry, a delegated scope's lead, the anchor of a scope lent to runs, the
+//! undoing of a service's cgroup split, a confined file call and a run's asks. The word a halo starts
+//! its program with says what a process is before its name and env do: a keeper's file may be named
+//! `ducktape`, as it is on a Mac, and it carries the env of the command it keeps, just as the
+//! `ducktape` lent to that command does.
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -57,12 +58,14 @@ struct Enter {
 const CONFINE: &str = "confine";
 const ENTER: &str = "enter";
 pub(crate) const LEAD: &str = "lead";
+pub(crate) const ANCHOR: &str = "anchor";
 
-pub const CHILD_VERBS: [&str; 6] = [
+pub const CHILD_VERBS: [&str; 7] = [
     crate::KEEP,
     CONFINE,
     ENTER,
     LEAD,
+    ANCHOR,
     UNSPLIT,
     crate::FILE_CHILD,
 ];
@@ -92,6 +95,8 @@ pub fn child_verb() -> Option<ExitCode> {
         ENTER => entered(Enter::parse_from(std::env::args_os().skip(1))),
         #[cfg(target_os = "linux")]
         LEAD => crate::lead(Lead::parse_from(std::env::args_os().skip(1)).command),
+        #[cfg(target_os = "linux")]
+        ANCHOR => crate::anchor(),
         #[cfg(target_os = "linux")]
         UNSPLIT => crate::unsplit_here(),
         crate::FILE_CHILD => crate::answer_confined(),

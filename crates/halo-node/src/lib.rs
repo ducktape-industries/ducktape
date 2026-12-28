@@ -36,8 +36,9 @@ pub const GONE: &str = "the network took this computer off its list, so nothing 
 /// The newest protocol version this halo's light node executes.
 pub const EXECUTES: u64 = host::protocol::CURRENT;
 pub use placed::{
-    Captured, Desktop, Doors, FILE_CHILD, KEEP, Registration, adopted_last, answer_confined,
-    confine, delegated, door_routes, enter, keep, lead, sealed_for, unsplit_here, value_given,
+    Captured, Desktop, Doors, FILE_CHILD, KEEP, Registration, adopted_last, anchor,
+    answer_confined, confine, delegated, door_routes, enter, keep, lead, sealed_for, unsplit_here,
+    value_given,
 };
 pub use tunnel::{Tunnel, Unopened, Way};
 pub use verb::{CHILD_VERBS, child_verb};

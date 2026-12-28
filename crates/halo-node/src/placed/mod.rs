@@ -13,7 +13,7 @@ mod state;
 
 pub use self::core::adopted_last;
 pub(crate) use asks::ducktape;
-pub use compute::cgroup::{delegated, enter, lead, unsplit_here};
+pub use compute::cgroup::{anchor, delegated, enter, lead, unsplit_here};
 pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::confine;

@@ -2038,11 +2038,11 @@ network or is away from it and why (a halo that is away goes on waiting for a
 member to go through), and its own log takes the halo's lines. Either
 way the run records how it ended in its workspace's hold. Whatever program hosts
 a halo answers first, through `halo_node::child_verb`, the verbs the halo starts
-its own program with (`keep`, `confine`, `enter`, `lead`, the confined file call, git's
+its own program with (`keep`, `confine`, `enter`, `lead`, `anchor`, the confined file call, git's
 duck remote, and a placed run's `ducktape` asks, told apart from the host's own
 `ducktape` by the asks folder the run's environment names), and `unsplit`, which its
 systemd service runs as a halo ends (below): the `halo` and
-`ducktape` binaries do, and so must any other host. A host that serves calls
+`ducktape` binaries do, and so must any other host. A host whose process is the halo's alone calls
 `halo_node::delegated` before it takes the sockets it was handed, so on Linux it
 runs in a cgroup delegated to it however it was started (below). Each release
 publishes it beside `ducktape` as `halo-<platform>` (ops/README.md § A ducktape
@@ -3341,7 +3341,7 @@ systemd turns those off by itself from version 260.2, but only in the service's 
 and the kernel keeps on there what `keepers` still hands down. Until the new halo splits the
 cgroup again, the keepers share the CPU by thread. A service written by hand needs the same
 four lines: `Delegate=yes`, `DelegateSubgroup=halo`, `KillMode=process` and that
-`ExecStopPost`. Started any other way (`ducktape start`, the app, a shell),
+`ExecStopPost`. Started any other way (`ducktape start`, a shell),
 a node's keeper, or a node or halo that serves without one, finds itself outside a `halo` leaf, and
 `halo_node::delegated` asks the user's systemd for a scope with its cgroup
 delegated (`systemd-run --user --scope --collect -p Delegate=yes`, tried once
@@ -3363,8 +3363,21 @@ command with a keeper has a cgroup of its own, so the kernel shares the CPU betw
 their threads: a run on one thread, such as the last link of a release, gets what a
 run on thirty gets, for all it can use of it. Where systemd hands the halo no cpu
 controller, the halo says so as it starts (`cpu_shared_by_thread`) and its runs share the CPU by
-thread. A halo
-that starts outside a `halo` leaf runs no confined work, and says so. A cgroup's protection is bounded by
+thread.
+
+A halo that starts outside a `halo` leaf is in a process that is not its own to move, such as the
+app's (`RunBy::Host`), where Chromium takes a scope for itself as it starts. It leaves that process
+where it is and asks the user's systemd for a scope for its runs alone, by the same `systemd-run`
+and `lead`, whose line is the halo's own program with `anchor`: a process that says which cgroup it
+is in and waits in the scope's `halo` leaf until its stdin closes, as it does when the process that
+asked ends. The halo makes `keepers` beside that leaf, and every run enters it as it would beside the
+halo's own. All halos of one process share one such scope, so their runs together weigh as much as
+the app beside them, and a halo that starts after its anchor has ended asks for another. Each halo
+sends one process through `halo enter` as it starts. Where the user's systemd lends no scope, or that
+process may not move into it, as from the session's scope a login over ssh is in, the halo runs no
+confined work, and says so.
+
+A cgroup's protection is bounded by
 every ancestor's `memory.min`, so `halo/memory.min` holds only where the host
 protects the unit too: a system unit with `MemoryMin=infinity` in a slice that
 also carries `MemoryMin=infinity` (every slice up to the root). There the
@@ -3372,8 +3385,7 @@ kernel never reclaims what the halo uses. A `--user` unit, as `halo service inst
 writes, or a scope of the user's systemd, sits under `user.slice` and `user@<uid>.service`, which only root
 protects: the halo still splits from its runs and the kernel still kills a run
 first, but reclaim under memory pressure reaches the halo as it reaches its
-runs. A computer that delegates the halo no cgroup runs no confined work, and
-says so. Every keeper, of a run or of a command a program starts,
+runs. Every keeper, of a run or of a command a program starts,
 starts under `halo enter`, which makes itself a cgroup in `keepers` named by its pid, moves
 into it and writes 1000, the
 kernel's highest, to its `oom_score_adj` before it execs the keeper, so the

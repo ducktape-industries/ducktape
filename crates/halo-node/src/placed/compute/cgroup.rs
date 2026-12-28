@@ -1,6 +1,8 @@
 //! The halo and its runs in sibling cgroups of one delegated to it, by its service or by a scope of
 //! the user's systemd: the halo's leaf keeps all it uses out of reclaim, each run's own leaf gives it
-//! an equal share of the CPU and goes first when memory runs out; and a run's `run_cpus`.
+//! an equal share of the CPU and goes first when memory runs out; and a run's `run_cpus`. A halo in a
+//! process that is another program's leaves it where it is: its runs get a scope of their own, whose
+//! `halo` leaf an anchor keeps.
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
@@ -10,8 +12,12 @@ use std::process::{Command, Stdio};
 
 use node_home::CpuList;
 use node_home::cpus::pin;
+use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::process::{Child, Command as Spawned};
+use tokio::sync::Mutex;
 
-use crate::verb::LEAD;
+use super::keep::{entering, own_image};
+use crate::verb::{ANCHOR, LEAD};
 
 const MOUNT: &str = "/sys/fs/cgroup";
 const OWN: &str = "/proc/self/cgroup";
@@ -109,9 +115,92 @@ pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
     Ok(keepers)
 }
 
-pub(crate) fn split_here() -> Result<PathBuf, String> {
+fn own_here() -> Result<PathBuf, String> {
     let listed = std::fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
-    split(Path::new(MOUNT), &own(&listed)?)
+    own(&listed)
+}
+
+/// A scope for the runs of a process that leads none. Its anchor sits in the `halo` leaf until this
+/// process drops it or ends, whatever cgroup this process is in or is moved to.
+struct Lent {
+    keepers: PathBuf,
+    anchor: Child,
+}
+
+static LENT: Mutex<Option<Lent>> = Mutex::const_new(None);
+
+async fn lend(mount: &Path, mut anchor: Spawned) -> Result<Lent, String> {
+    let unlent = |why: String| format!("no scope is lent to the halo's runs: {why}; {DELEGATE}");
+    let mut anchor = anchor
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| unlent(format!("{SYSTEMD_RUN} does not start: {error}")))?;
+    let mut leaf = String::new();
+    if let Some(says) = anchor.stdout.take() {
+        let said = BufReader::new(says).read_line(&mut leaf).await;
+        said.map_err(|error| unlent(error.to_string()))?;
+    }
+    if leaf.trim().is_empty() {
+        let ended = anchor.wait_with_output().await;
+        let ended = ended.map_err(|error| unlent(error.to_string()))?;
+        return Err(unlent(super::ready::last_said(&ended)));
+    }
+    let keepers = split(mount, Path::new(leaf.trim()))?;
+    Ok(Lent { keepers, anchor })
+}
+
+async fn keepers_beside(
+    mount: &Path,
+    own: &Path,
+    lent: &mut Option<Lent>,
+    anchor: Spawned,
+) -> Result<PathBuf, String> {
+    if in_halo_leaf(own) {
+        return split(mount, own);
+    }
+    if let Some(Lent { keepers, anchor }) = lent
+        && let Ok(None) = anchor.try_wait()
+    {
+        return Ok(keepers.clone());
+    }
+    Ok(lent.insert(lend(mount, anchor).await?).keepers.clone())
+}
+
+async fn takes_a_run(image: &Path, keepers: &Path) -> Result<(), String> {
+    let mut run = Command::new(image);
+    let runs = Runs {
+        keepers: Some(keepers.to_path_buf()),
+        cpus: None,
+    };
+    entering(&mut run, &runs);
+    run.arg(ANCHOR).stdin(Stdio::null());
+    let ran = Spawned::from(run).output().await;
+    let ran = ran.map_err(|error| format!("the halo's own program does not start: {error}"))?;
+    match ran.status.success() {
+        true => Ok(()),
+        false => Err(super::ready::last_said(&ran)),
+    }
+}
+
+pub(crate) async fn keepers_here() -> Result<PathBuf, String> {
+    let image = own_image()
+        .map_err(|error| format!("this program does not find its own image: {error}"))?;
+    let mut anchor = Spawned::new(SYSTEMD_RUN);
+    anchor.args(delegated_scope(&image, [ANCHOR.into()]));
+    let mut lent = LENT.lock().await;
+    let keepers = keepers_beside(Path::new(MOUNT), &own_here()?, &mut lent, anchor).await?;
+    takes_a_run(&image, &keepers).await?;
+    Ok(keepers)
+}
+
+/// Says the cgroup it is in, then keeps it until whoever started it closes its stdin.
+pub fn anchor() -> Result<(), String> {
+    println!("{}", own_here()?.display());
+    io::copy(&mut io::stdin().lock(), &mut io::sink())
+        .map(drop)
+        .map_err(|error| format!("the anchor does not hear when to end: {error}"))
 }
 
 fn handed_down_no_more(cgroup: &Path) -> Result<(), String> {
@@ -149,8 +238,7 @@ fn unsplit(mount: &Path, own: &Path) -> Result<(), String> {
 }
 
 pub fn unsplit_here() -> Result<(), String> {
-    let listed = std::fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
-    unsplit(Path::new(MOUNT), &own(&listed)?)
+    unsplit(Path::new(MOUNT), &own_here()?)
 }
 
 fn delegated_scope(image: &Path, line: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
@@ -182,10 +270,7 @@ pub fn delegated() -> Result<(), String> {
     if !linux {
         return Ok(());
     }
-    let Ok(listed) = std::fs::read_to_string(OWN) else {
-        return Ok(());
-    };
-    let Ok(own) = own(&listed) else {
+    let Ok(own) = own_here() else {
         return Ok(());
     };
     if in_halo_leaf(&own) {
@@ -212,8 +297,7 @@ fn led(mount: &Path, own: &Path) -> Result<PathBuf, String> {
 
 pub fn lead(command: Vec<OsString>) -> Result<(), String> {
     let (program, args) = command.split_first().ok_or("lead names no command")?;
-    let listed = std::fs::read_to_string(OWN).map_err(|error| format!("{OWN}: {error}"))?;
-    led(Path::new(MOUNT), &own(&listed)?)?;
+    led(Path::new(MOUNT), &own_here()?)?;
     let error = Command::new(program).args(args).exec();
     Err(format!(
         "{} does not start: {error}",
@@ -411,6 +495,51 @@ mod tests {
         assert!(in_halo_leaf(&leaf));
         let keepers = split(mount.path(), &leaf).unwrap();
         assert_eq!(keepers, at(mount.path(), scope).join(KEEPERS));
+    }
+
+    fn says(script: String) -> Spawned {
+        let mut anchor = Spawned::new("sh");
+        anchor.arg("-c").arg(script);
+        anchor
+    }
+
+    #[tokio::test]
+    async fn runs_beside_another_programs_process_get_a_scope_an_anchor_keeps_while_it_lives() {
+        let mount = tempfile::tempdir().unwrap();
+        let slice = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let app = format!("{slice}/app-org.chromium.Chromium-7684.scope");
+        let app = Path::new(&app);
+        let mut lent = None;
+        for scope in ["run-u7.scope", "run-u9.scope"] {
+            let leaf = format!("{slice}/{scope}/{HALO}");
+            std::fs::create_dir_all(at(mount.path(), Path::new(&leaf))).unwrap();
+            let runs = at(mount.path(), Path::new(slice)).join(scope).join(KEEPERS);
+            let anchor = says(format!("echo {leaf}; read _"));
+            let keepers = keepers_beside(mount.path(), app, &mut lent, anchor).await;
+            assert_eq!(keepers.unwrap(), runs);
+            let unasked = says("exit 1".to_owned());
+            let again = keepers_beside(mount.path(), app, &mut lent, unasked).await;
+            assert_eq!(
+                again.unwrap(),
+                runs,
+                "one scope for every halo of a process"
+            );
+            let anchor = &mut lent.as_mut().unwrap().anchor;
+            drop(anchor.stdin.take());
+            anchor.wait().await.unwrap();
+        }
+        assert!(!at(mount.path(), app).exists(), "the app stays as it is");
+    }
+
+    #[tokio::test]
+    async fn a_computer_whose_systemd_lends_no_scope_says_what_it_answered() {
+        let mount = tempfile::tempdir().unwrap();
+        let app = Path::new("/user.slice/user-1000.slice/session-3.scope");
+        let refuses = says("echo Failed to connect to user scope bus >&2; exit 1".to_owned());
+        let refused = keepers_beside(mount.path(), app, &mut None, refuses).await;
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("connect to user scope bus"), "{refused}");
+        assert!(refused.contains(DELEGATE), "{refused}");
     }
 
     #[test]

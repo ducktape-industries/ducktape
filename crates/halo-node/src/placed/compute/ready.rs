@@ -2,6 +2,7 @@
 //! kernel whose Landlock and seccomp confine a run, bwrap that gives a run its own /proc and the
 //! halo a cgroup apart from its runs', on macOS Seatbelt and any Xcode it finds; on both the folders its operator opens to every run.
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use super::{System, backend, wrap};
 
@@ -75,7 +76,7 @@ async fn bubblewrap() -> Result<Option<PathBuf>, String> {
     mounts_proc(&bwrap)
         .await
         .map_err(|why| format!("bwrap gives a run no /proc of its own: {why}"))?;
-    super::cgroup::split_here().map(Some)
+    super::cgroup::keepers_here().await.map(Some)
 }
 
 async fn xcode() -> Option<Xcode> {
@@ -136,12 +137,16 @@ fn absolute(said: String) -> Result<PathBuf, String> {
 async fn mounts_proc(bwrap: &Path) -> Result<(), String> {
     let mut probe = tokio::process::Command::from(wrap::proc_probe(bwrap));
     let ran = probe.output().await.map_err(|error| error.to_string())?;
-    if ran.status.success() {
-        return Ok(());
+    match ran.status.success() {
+        true => Ok(()),
+        false => Err(last_said(&ran)),
     }
+}
+
+pub(super) fn last_said(ran: &Output) -> String {
     let said = String::from_utf8_lossy(&ran.stderr);
     let line = said.lines().rev().find(|line| !line.trim().is_empty());
-    Err(line.map_or_else(|| ran.status.to_string(), str::to_owned))
+    line.map_or_else(|| ran.status.to_string(), str::to_owned)
 }
 
 pub fn verdict(found: Found) -> Readiness {
