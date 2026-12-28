@@ -397,6 +397,32 @@ fn a_network_that_is_not_closed_answers_any_key() {
 }
 
 #[test]
+fn a_key_is_outside_a_closed_network_until_an_answer_foresaw_its_account() {
+    founded_on(
+        declared_by_the_probe(QueryPolicy::Closed),
+        |mut founded| async move {
+            let newcomer = public(&PrivateKey::from_seed(9));
+            for own in [person(), founded.key.clone()].map(|key| public(&key)) {
+                let own = stands_outside(&newest(&founded), &own, TIME).await;
+                assert!(!own.unwrap());
+            }
+            let before = stands_outside(&newest(&founded), &newcomer, TIME).await;
+            assert!(before.unwrap());
+            let foreseeing = foreseeing(&mut founded, &newcomer).await;
+            let foreseen = stands_outside(&foreseeing, &newcomer, TIME).await;
+            assert!(!foreseen.unwrap());
+        },
+    );
+    for policy in [QueryPolicy::Signed, QueryPolicy::Open] {
+        founded_on(declared_by_the_probe(policy), |founded| async move {
+            let stranger = public(&PrivateKey::from_seed(9));
+            let outside = stands_outside(&newest(&founded), &stranger, TIME).await;
+            assert!(!outside.unwrap());
+        });
+    }
+}
+
+#[test]
 fn an_account_reads_from_the_answer_that_foresaw_it_and_is_kept_once_a_block_holds_it() {
     founded_on(
         declared_by_the_probe(QueryPolicy::Closed),

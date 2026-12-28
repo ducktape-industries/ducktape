@@ -101,7 +101,7 @@ impl<P> Held<P> {
     /// The member that handed it over, and nobody for one a client gave here.
     fn giver(&self) -> Option<&PublicKey> {
         match &self.source {
-            Source::Client => None,
+            Source::Client | Source::Outside => None,
             Source::Peer(member) => Some(member),
         }
     }
@@ -116,9 +116,19 @@ impl<P> Held<P> {
         &self.checked
     }
 
-    /// Whether whoever gave it still waits to hear its prediction, which it goes into no block before.
+    /// Whether it still waits for its prediction, which it goes into no block before.
     pub fn unpredicted(&self) -> bool {
-        self.preconfirm == Preconfirm::On && self.prediction.is_none()
+        self.is_predicted() && self.prediction.is_none()
+    }
+
+    /// Whether whoever gave it asked for its prediction, or it is held by it.
+    fn is_predicted(&self) -> bool {
+        self.preconfirm == Preconfirm::On || self.source == Source::Outside
+    }
+
+    /// Whether it leaves if its prediction refuses it: one from outside that never applied.
+    pub(crate) fn is_on_trial(&self) -> bool {
+        self.source == Source::Outside && self.prediction.is_none()
     }
 }
 
@@ -181,7 +191,7 @@ impl<P: Clone + Ord> Pool<P> {
     pub fn has_place(&self, from: &P, source: &Source, checked: &Checked) -> bool {
         let weight = self.weigh(checked.frame());
         let room = match source {
-            Source::Client => Some(&self.room),
+            Source::Client | Source::Outside => Some(&self.room),
             Source::Peer(member) => self.handed.get(member),
         };
         room.is_none_or(|room| room.has_place(from, weight))
@@ -263,15 +273,15 @@ impl<P: Clone + Ord> Pool<P> {
             .remove(&(held.submission().anchor.height, arrival));
         self.line.insert(place, *id);
         self.of.entry(held.from.clone()).or_default().insert(place);
-        let preconfirm = held.preconfirm;
+        let is_predicted = held.is_predicted();
         if let Some(held) = self.held.get_mut(id) {
             held.turn = Some(turn);
         }
-        match preconfirm {
-            Preconfirm::On => {
+        match is_predicted {
+            true => {
                 self.to_predict.insert(place);
             }
-            Preconfirm::Off => self.give(id),
+            false => self.give(id),
         }
     }
 
@@ -297,7 +307,7 @@ impl<P: Clone + Ord> Pool<P> {
         let Some(held) = self.held.get_mut(id) else {
             return;
         };
-        if held.source == Source::Client && held.given.is_none() {
+        if held.giver().is_none() && held.given.is_none() {
             held.given = Some(self.gifts);
             self.given.insert(self.gifts, *id);
             self.gifts += 1;
@@ -320,7 +330,7 @@ impl<P: Clone + Ord> Pool<P> {
             let Some(place) = held.place() else {
                 continue;
             };
-            if held.preconfirm == Preconfirm::Off {
+            if !held.is_predicted() {
                 continue;
             }
             self.to_predict.insert(place);

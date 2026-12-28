@@ -660,7 +660,7 @@ Each node keeps an activity index of its own, in `activity/` under its data
 directory, which no commitment covers and state sync never ships: each frame
 a block carried that acted as an account (its height, position, time, signer,
 target and whether it applied), newest first under that account, each
-account's count of frames per program, and the refusal of each frame that did
+account's count of frames per program, and the refusal of each such frame that did
 not apply. The host returns a
 block's records with its receipts (`host::Applied`'s `records`), and a thread
 of the node's own writes them after the block, so the index may lag the chain
@@ -3984,8 +3984,9 @@ program declares for anyone in its code's `ducktape.anyone` section
 whole key, which is how another network meets this one. The code of a program that
 declares something is itself served (`/v1/blobs` and the routes under it that read one) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
-lets its bearer join and read nothing before. `/v1/submit` takes what it always took,
-since a frame is judged by the programs. An upload is taken from whoever may read a blob,
+lets its bearer join and read nothing before. `/v1/submit` takes a frame of any key, since the
+programs judge it, and holds one from outside only once it would apply (Client commands). An
+upload is taken from whoever may read a blob,
 judged by the key that signed its put before a byte of it is on the disk. A lane this node would
 dial for its caller under its own key (`/v1/lane/call`) it dials for its own alone, and
 halo gives blobs to seated members alone (`ducktape/blobs`, capped `Critical`). The
@@ -4884,7 +4885,7 @@ may yet answer a read of it with not found.
 
 `submit` pools the frame and prints its id; the block that carries it
 decides its outcome. The node runs a frame before its block only when the
-submit asks with `--preconfirm`: the frame's writes then show in the
+submit asks with `--preconfirm`, or the frame is from outside (below): the frame's writes then show in the
 preconfirmed layer, the node runs it again after each block until a block
 carries it, and the receipt `submit` prints is that prediction, not a verdict.
 Over a new block the layer is shown once it holds again what it did. While parties take
@@ -4915,12 +4916,22 @@ one submit and prints it after `pooled <id>`, then waits for the same frame's
 block, so the frame is pooled once; a second `submit` would sign and pool a
 second frame. `op --land --preconfirm` answers the landed JSON with the
 prediction under `preconfirmed`.
-A frame predicted to fail is still relayed and waits for a block. `blob put`,
+A frame predicted to fail is still relayed and waits for a block, save one from outside. `blob put`,
 votes, `ducktape halo` and `ducktape clear-halo` never preconfirm. `ducktape logs`,
 `ducktape log-filter`, `ducktape metrics` and
 `ducktape shutdown` operate the node; the mutating ones are signed with the
 node's own identity key. Each verb's
 `--help` carries the rest.
+
+**A closed network carries nothing from outside that it would refuse.** A refused frame stands in
+its block like any other, and a network that answers its own alone keeps nothing for anyone else. So
+there a frame whose key is neither an account's nor a member computer's (`readers::is_outside`, by
+the judge of its reads) is predicted whether or not its submit asks, goes into no block and to no
+validator before, and leaves the pool where its prediction refuses it (`node::Source::Outside`). The
+submit is then answered with that refusal, as for a frame no block can carry, and the preconfirmed
+layer is as if the frame had never come. What lets a key in applies, and lands as ever: an invite, a
+request to join, a computer that lists itself. One that applied when it came stays, whatever a later
+block makes of it. What a member hands over is that member's, and not judged again.
 
 `/v1/health` answers JSON for an agent or a person asking whether
 the chain is slow and why, with no pass where the network answers anyone. It names the tip (height, time and age), the block

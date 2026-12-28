@@ -259,7 +259,7 @@ fn ends_the_invite(unlanded: &Unlanded) -> Option<String> {
     if unlanded.key_stopped() {
         return Some(GONE.to_owned());
     }
-    let Unlanded::Refused(refusal) = unlanded else {
+    let (Unlanded::Refused(refusal) | Unlanded::Unpooled(refusal)) = unlanded else {
         return None;
     };
     match refusal.reason.as_str() {

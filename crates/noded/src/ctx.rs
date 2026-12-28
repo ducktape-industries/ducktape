@@ -9,11 +9,11 @@ use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
-use node::{Preconfirm, Source, Taken};
+use node::{Checked, Preconfirm, Source, Taken};
 
 use crate::changes::{Subscription, Watched};
 use crate::query::VerifiedAsk;
-use crate::turns::Asker;
+use crate::turns::{Asker, Party};
 use crate::view::{Newest, View};
 use crate::wire::{
     BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk, TxFind,
@@ -64,6 +64,23 @@ fn told<T>(
         asker.recognised();
     }
     answer
+}
+
+/// What the pool is told a client's frame is. An account's own is never asked about.
+async fn source_of<E: Context>(
+    daemon: &Daemon<E>,
+    asker: &Asker,
+    checked: &Checked,
+) -> Result<Source> {
+    if let Party::Account(_) = asker.party().await? {
+        return Ok(Source::Client);
+    }
+    let signer = checked.submission().signer.clone();
+    let outside = crate::readers::is_outside(asker, daemon.newest()?, signer, daemon.now());
+    Ok(match outside.await? {
+        true => Source::Outside,
+        false => Source::Client,
+    })
 }
 
 impl<E: Context> Ctx<E> {
@@ -173,9 +190,10 @@ impl<E: Context> Ctx<E> {
                 checked.submission().anchor.height,
             )
             .await?;
+        let source = source_of(&self.daemon, &asker, &checked).await?;
         let daemon = self.daemon.clone();
         let taking =
-            move |from| async move { daemon.take(checked, from, Source::Client, preconfirm).await };
+            move |from| async move { daemon.take(checked, from, source, preconfirm).await };
         asker.submit(taking).await?
     }
 

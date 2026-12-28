@@ -500,10 +500,11 @@ async fn predict_one<E: Context>(based: &mut Based<E>) {
         );
     }
     let mut failed = None;
-    let receipt = predicted.map_err(|error| failed = Some(error)).ok();
+    let predicted = predicted.map_err(|error| failed = Some(error)).ok();
     for (taken, reply) in based.asking.remove(&id).into_iter().flatten() {
-        let answer = match &receipt {
-            Some(receipt) => Ok(Ok(taken.predicted(receipt.clone()))),
+        let answer = match &predicted {
+            Some(Ok(receipt)) => Ok(Ok(taken.predicted(receipt.clone()))),
+            Some(Err(refusal)) => Ok(Err(refusal.clone())),
             None => Err(failed.take().unwrap_or(node::Error::Unpredicted).into()),
         };
         based.predicted.push((reply, answer));
@@ -534,7 +535,7 @@ fn submitted<E: Context>(pool: &mut Pool<E>, submit: Submit) -> Flow {
     Flow::Pooling
 }
 
-/// Answers a submit, one to be preconfirmed once its frame is predicted.
+/// Answers a submit, one to be preconfirmed or from outside once its frame is predicted.
 fn take<E: Context>(based: &mut Based<E>, submit: Submit) {
     let Submit {
         checked,
@@ -545,8 +546,9 @@ fn take<E: Context>(based: &mut Based<E>, submit: Submit) {
         ..
     } = submit;
     let id = checked.id();
+    let hears_its_prediction = preconfirm == Preconfirm::On || source == Source::Outside;
     let taken = hold(based, checked, from, source, preconfirm);
-    let waits = preconfirm == Preconfirm::On && based.mempool.unpredicted(&id);
+    let waits = hears_its_prediction && based.mempool.unpredicted(&id);
     match taken {
         Ok(Ok(taken)) if waits => based.asking.entry(id).or_default().push((taken, reply)),
         taken => {
@@ -751,11 +753,20 @@ mod tests {
         frame: &Frame,
         preconfirm: Preconfirm,
     ) -> oneshot::Receiver<Answer> {
+        given_by(based, (from, Source::Client), frame, preconfirm)
+    }
+
+    fn given_by(
+        based: &mut Based<Context>,
+        (from, source): (Party, Source),
+        frame: &Frame,
+        preconfirm: Preconfirm,
+    ) -> oneshot::Receiver<Answer> {
         let (reply, answer) = oneshot::channel();
         let submit = Submit {
             checked: node::admissible(frame.encode(), NETWORK).unwrap(),
             from,
-            source: Source::Client,
+            source,
             preconfirm,
             is_to_be_named: false,
             reply,
@@ -1056,6 +1067,39 @@ mod tests {
                 waiting.try_recv(),
                 Ok(Ok(Ok(Taken::New(Some(_)))))
             ));
+        });
+    }
+
+    #[test]
+    fn a_frame_from_outside_is_answered_once_predicted_and_let_go_where_it_would_be_refused() {
+        founded(|founded| async move {
+            let fits = writing(&founded, b"a");
+            let refused = abi::encode(&vec![Step::Fail("no".to_owned())]);
+            let (key, anchor) = (&founded.key, founded.first.tip());
+            let refused = Frame::sign(key, NETWORK, anchor, None, "probe", refused);
+            let published = Arc::new(Current::new());
+            published.views.store(Some(founded.first.clone()));
+            let mut based = over(founded.first.clone(), founded.mempool, &published);
+            let given = |based: &mut Based<Context>, frame: &Frame| {
+                let from_outside = (Party::Strangers, Source::Outside);
+                given_by(based, from_outside, frame, Preconfirm::Off)
+            };
+            let mut answer = given(&mut based, &refused);
+            assert!(
+                answer.is_empty(),
+                "it waits for a prediction it did not ask for"
+            );
+            predict_one(&mut based).await;
+            let refusal = match answer.try_recv() {
+                Ok(Ok(Err(refusal))) => refusal,
+                other => panic!("the refused frame was taken: {other:?}"),
+            };
+            assert_eq!(refusal.reason, "probe");
+            assert!(based.mempool.is_empty());
+            let mut answer = given(&mut based, &fits);
+            predict_one(&mut based).await;
+            assert!(matches!(answer.try_recv(), Ok(Ok(Ok(Taken::New(Some(_)))))));
+            assert_eq!(based.mempool.len(), 1);
         });
     }
 

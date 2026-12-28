@@ -354,7 +354,7 @@ impl Asker {
 
     /// The line this ask waits in now. A key whose reading no longer stands is read again first, in the
     /// line it had.
-    async fn party(&self) -> Result<Party> {
+    pub(crate) async fn party(&self) -> Result<Party> {
         let Some(signer) = &self.signer else {
             return Ok(Party::Strangers);
         };

@@ -70,7 +70,7 @@ impl TestNode {
         let sequenced = self.node.apply(block).await?;
         self.mempool.rebase(self.node.snapshot()?)?;
         while let Some((_, predicted)) = self.mempool.predict_next().await {
-            predicted?;
+            predicted?.ok();
         }
         Ok(sequenced)
     }
@@ -575,6 +575,59 @@ fn a_rejected_frame_rides_the_block_and_never_runs_again() {
             .unwrap_err();
         assert_eq!(refusal.reason, reason::DUPLICATE);
         assert_eq!(node.pending(), 0);
+    });
+}
+
+#[test]
+fn a_frame_from_outside_that_would_be_refused_goes_into_no_block_and_leaves_nothing() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let (mut node, _) = found(context, dir.path()).await;
+        let stranger = key(7);
+        let failing = frame(&stranger, "probe", script(vec![Step::Fail("no".into())]));
+        let fits = frame(&stranger, "probe", script(vec![set(b"k", b"v")]));
+        let tip = node.tip().unwrap();
+        for _again in 0..2 {
+            let refusal = node
+                .submit(failing.clone(), Source::Outside, Preconfirm::Off)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(refusal.reason, "probe", "never as a duplicate of itself");
+            assert_eq!(node.pending(), 0);
+        }
+        assert!(node.build(tip, [], TIME + 1).frames.is_empty());
+
+        let taken = node.submit(fits.clone(), Source::Outside, Preconfirm::Off);
+        let receipt = new(taken.await.unwrap().unwrap());
+        assert!(matches!(receipt.outcome, Outcome::Applied { .. }));
+        let (block, applied) = seal(&mut node).await;
+        assert_eq!(block.frames, vec![fits]);
+        let landed = &applied.submissions[0].outcome;
+        assert!(matches!(landed, Outcome::Applied { .. }));
+        assert_eq!(node.pending(), 0);
+    });
+}
+
+#[test]
+fn a_frame_from_outside_waits_for_its_prediction_and_stays_once_it_applied() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let (mut node, _) = found(context, dir.path()).await;
+        let taken = |frame: &[u8]| node::admissible(frame.to_vec(), NETWORK).unwrap();
+        let fits = frame(&key(7), "probe", script(vec![set(b"k", b"v")]));
+        let (outside, off) = (Source::Outside, Preconfirm::Off);
+        let held = node.mempool.take(taken(&fits), SOMEBODY, outside, off);
+        assert_eq!(held.unwrap(), Ok(Taken::New(None)));
+        let tip = node.tip().unwrap();
+        assert!(node.build(tip, [], TIME + 1).frames.is_empty());
+        let given = |node: &TestNode| node.mempool.pool().given_by_clients(0).count();
+        assert_eq!(given(&node), 0, "no validator is handed it before");
+
+        let (_, predicted) = node.mempool.predict_next().await.unwrap();
+        assert!(predicted.unwrap().is_ok());
+        assert_eq!(given(&node), 1);
+        assert_eq!(node.build(tip, [], TIME + 1).frames, vec![fits]);
     });
 }
 
@@ -1491,7 +1544,8 @@ fn a_frame_to_be_preconfirmed_is_predicted_in_its_turn_and_lands_only_after() {
         for expected in [&crowd[0], &newcomer[0], &crowd[1]] {
             let (predicted, receipt) = node.mempool.predict_next().await.unwrap();
             assert_eq!(predicted, id(expected));
-            assert!(matches!(receipt.unwrap().outcome, Outcome::Applied { .. }));
+            let receipt = receipt.unwrap().unwrap();
+            assert!(matches!(receipt.outcome, Outcome::Applied { .. }));
         }
         let block = node.build(tip, std::iter::empty(), TIME + 1);
         let ready = [&crowd[..1], &newcomer[..], &crowd[1..2]].concat();

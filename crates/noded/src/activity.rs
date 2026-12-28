@@ -312,10 +312,12 @@ impl Writer {
     }
 }
 
+/// Why each frame of an account did not apply. A frame of a key on none is listed under nobody, so
+/// what refused it is not kept for good either.
 pub(crate) fn refused(records: &[Record], receipts: &[Receipt]) -> Vec<(u32, Refusal)> {
     records
         .iter()
-        .filter(|record| !record.applied)
+        .filter(|record| !record.applied && record.account.is_some())
         .filter_map(|record| {
             let receipt = receipts.get(record.position as usize)?;
             let Outcome::Rejected(refusal) = &receipt.outcome else {

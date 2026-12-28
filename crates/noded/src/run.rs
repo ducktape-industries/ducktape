@@ -637,7 +637,10 @@ async fn enrolling<E: Context>(
         carrier::PROGRAM,
         enroll.to_vec(),
     );
-    let (_, receipt) = source.land(&frame).await?;
+    let (_, receipt) = match source.land(&frame).await {
+        Err(node_client::Error::Refused(refusal)) => return Err(Error::Refused(refusal)),
+        landed => landed?,
+    };
     if let Outcome::Rejected(refusal) = receipt.outcome {
         return Err(Error::Refused(refusal));
     }

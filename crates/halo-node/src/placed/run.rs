@@ -1938,7 +1938,7 @@ fn applied(outcome: Outcome) -> Result<Vec<u8>, Refusal> {
 pub(crate) enum Unlanded {
     /// The network ran it and refused it, as its receipt says.
     Refused(Refusal),
-    /// The node took it to no block.
+    /// The node took it to no block, as one of a key the network does not know yet that it would refuse.
     Unpooled(Refusal),
     /// Whether it applied is unknown.
     Unknown(Refusal),

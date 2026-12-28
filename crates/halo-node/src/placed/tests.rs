@@ -74,17 +74,16 @@ fn an_unclaimed_halo_reads_its_own_row_at_each_head_only_while_no_follow_tells_o
 fn a_refused_invite_ends_the_halo_for_good_and_a_refusal_of_the_moment_does_not() {
     use abi::reason::{ANCHOR, INVALID_INPUT, NOT_FOUND, UNAUTHORIZED, WRONG_STATE};
     let said = |reason| abi::Refusal::new(reason, "said by the network");
-    let ends = |reason| ends_the_invite(&Unlanded::Refused(said(reason)));
-    assert_eq!(ends(NOT_FOUND).as_deref(), Some(crate::reach::SPENT));
-    assert_eq!(ends(UNAUTHORIZED).as_deref(), Some(GONE));
-    for reason in [WRONG_STATE, INVALID_INPUT] {
-        assert_eq!(ends(reason).as_deref(), Some("said by the network"));
+    for refused_by_a_block_or_by_the_node in [Unlanded::Refused, Unlanded::Unpooled] {
+        let ends = |reason| ends_the_invite(&refused_by_a_block_or_by_the_node(said(reason)));
+        assert_eq!(ends(NOT_FOUND).as_deref(), Some(crate::reach::SPENT));
+        assert_eq!(ends(UNAUTHORIZED).as_deref(), Some(GONE));
+        for reason in [WRONG_STATE, INVALID_INPUT] {
+            assert_eq!(ends(reason).as_deref(), Some("said by the network"));
+        }
+        assert_eq!(ends(ANCHOR), None);
     }
-    assert_eq!(ends(ANCHOR), None);
-    let unpooled = |reason| ends_the_invite(&Unlanded::Unpooled(said(reason)));
-    assert_eq!(unpooled(UNAUTHORIZED).as_deref(), Some(GONE));
     for reason in [NOT_FOUND, WRONG_STATE, INVALID_INPUT] {
-        assert_eq!(unpooled(reason), None);
         assert_eq!(ends_the_invite(&Unlanded::Unknown(said(reason))), None);
     }
 }

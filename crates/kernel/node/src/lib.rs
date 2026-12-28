@@ -28,7 +28,7 @@ pub use frame::{
     HOLD_NAMESPACE, QUERY_NAMESPACE, READ_NAMESPACE, Signing, verify, verify_egress_read,
     verify_forward, verify_hold, verify_query, verify_read,
 };
-pub use mempool::Mempool;
+pub use mempool::{Mempool, Predicted};
 pub use verified::Verified;
 
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +79,9 @@ pub struct Carried {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Client,
+    /// A client whose key is none of the network's own, on a network that answers its own alone. What
+    /// it gives is held only once its prediction applied: one that would be refused goes into no block.
+    Outside,
     /// The member that handed it over.
     Peer(PublicKey),
 }

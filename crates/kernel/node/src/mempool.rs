@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use abi::{Receipt, Refusal};
+use abi::{Outcome, Receipt, Refusal};
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
@@ -15,6 +15,9 @@ use crate::frame::{Checked, Frame};
 use crate::pool::{Before, Held, Order, Pool, Weights};
 use crate::verified::Verified;
 use crate::{Dates, Error, Preconfirm, Result, Source, Taken, admissible};
+
+/// What a held frame would do in the next block, or why one from outside is held no more.
+pub type Predicted = std::result::Result<Receipt, Refusal>;
 
 /// `P` is a party whose frames share its part of the room, whatever the node tells parties by.
 pub struct Mempool<E, P>
@@ -112,6 +115,7 @@ where
         while self.unpredicted(&id) {
             match self.predict_next().await {
                 Some((predicted, Err(error))) if predicted == id => return Err(error),
+                Some((predicted, Ok(Err(refusal)))) if predicted == id => return Ok(Err(refusal)),
                 _ => {}
             }
         }
@@ -207,14 +211,24 @@ where
     }
 
     /// Predicts the next frame that waits for it and says which that was. One that cannot be
-    /// predicted leaves, unless whoever gave it heard a prediction before.
-    pub async fn predict_next(&mut self) -> Option<(SubmissionId, Result<Receipt>)> {
+    /// predicted leaves, unless whoever gave it heard a prediction before. One from outside whose first
+    /// prediction refuses it leaves too, with why, and the layer is as if it had never come.
+    pub async fn predict_next(&mut self) -> Option<(SubmissionId, Result<Predicted>)> {
         let held = self.pool.next_to_predict(self.order())?;
-        let (id, submission, unpredicted) =
-            (held.id, held.submission().clone(), held.unpredicted());
+        let (id, submission) = (held.id, held.submission().clone());
+        let (unpredicted, is_on_trial) = (held.unpredicted(), held.is_on_trial());
+        let before = self.speculative.clone();
         let predicted = self.preconfirm(submission).await;
+        let predicted = predicted.map(|receipt| match receipt.outcome {
+            Outcome::Rejected(refusal) if is_on_trial => Err(refusal),
+            _ => Ok(receipt),
+        });
         match &predicted {
-            Ok(receipt) => self.pool.predict(&id, receipt.clone()),
+            Ok(Ok(receipt)) => self.pool.predict(&id, receipt.clone()),
+            Ok(Err(_)) => {
+                self.pool.remove(&[id]);
+                self.speculative = before;
+            }
             Err(_) if unpredicted => self.pool.remove(&[id]),
             Err(_) => self.pool.pass(&id),
         }

@@ -517,11 +517,12 @@ fn an_index_that_begins_from_a_seed_held_no_block() {
 }
 
 #[test]
-fn a_refused_frame_keeps_why_and_an_applied_one_keeps_nothing() {
+fn an_accounts_refused_frame_keeps_why_and_an_applied_one_keeps_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let records = vec![
         record(1, 0, 1, Some(1), "chat"),
         record(1, 1, 1, Some(1), "chat"),
+        record(1, 3, 2, None, "chat"),
     ];
     let refusal = Refusal::new(reason::UNAUTHORIZED, "not yours");
     let receipt = |outcome| Receipt {
@@ -533,9 +534,11 @@ fn a_refused_frame_keeps_why_and_an_applied_one_keeps_nothing() {
     let receipts = [
         receipt(Outcome::Applied { output: Vec::new() }),
         receipt(Outcome::Rejected(refusal.clone())),
+        receipt(Outcome::Applied { output: Vec::new() }),
+        receipt(Outcome::Rejected(refusal.clone())),
     ];
     let refused = refused(&records, &receipts);
-    assert_eq!(refused, [(1, refusal.clone())]);
+    assert_eq!(refused, [(1, refusal.clone())], "of no account, nothing");
     let index = fed(
         dir.path(),
         vec![Block {

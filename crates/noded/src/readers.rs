@@ -336,6 +336,33 @@ pub(crate) async fn unread<E: Context>(
     asker.offload(unread).await?.map_err(crate::Error::from)
 }
 
+/// Whether `key` is neither an account's nor a member's, on a network that answers its own alone. No
+/// key is where the network cannot say whom it answers: what a frame may do is the programs' to say.
+pub(crate) async fn is_outside<E: Context>(
+    asker: &Asker,
+    newest: Newest<E>,
+    key: Vec<u8>,
+    time: u64,
+) -> crate::Result<bool> {
+    if newest.read_by_everyone() {
+        return Ok(false);
+    }
+    let judging = move || {
+        let judging = stands_outside(&newest, &key, time);
+        tokio::runtime::Handle::current().block_on(judging)
+    };
+    asker.offload(judging).await?.map_err(crate::Error::from)
+}
+
+async fn stands_outside<E: Context>(
+    newest: &Newest<E>,
+    key: &[u8],
+    time: u64,
+) -> host::Result<bool> {
+    let judged = judged(newest, key, time).await?;
+    Ok(matches!(judged, Ok(Judged::Outside)))
+}
+
 fn asked_by_nobody<E: Context>(view: &View<E>) -> host::Result<Vec<ProgramId>> {
     let source = view.source();
     let mut unread = Vec::new();
