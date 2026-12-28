@@ -315,8 +315,8 @@ under `ops/`.
   addresses, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
   under `ops/`; `tests`: the workspace's tests, and the vendored crates' own where a change touches one) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
-  lands only when every job core's required statuses name passes), where what `lint.toml` passed on the change's
-  head stands for the squash; that squash is the
+  lands only when every job core's required statuses name passes), where what `lint.toml` says on the change's
+  head, passed or failed, stands for the squash; that squash is the
   commit `main` then holds, so a push to `main` runs only `lint.toml`, for what the merge alone broke, and
   `compile.toml`, which checks that every
   target compiles and passes clippy, tests included, and publishes nothing: the one release is the stable

@@ -17,8 +17,8 @@
 # whole time; and the three that open sockets of their own, which hang in the sandbox. One more runs by itself once the
 # others have passed: it takes every file descriptor from its own process for a moment, and a test beside it that opens
 # a file then fails. The macOS clippy is lint.toml's, which runs on a change's heads and on main, and in the merge line
-# only where the head did not pass. The check that every target compiles is compile.toml's, which runs on a change's
-# heads and on main and never in the merge line, where tests compiles the same targets.
+# only where the head's run said nothing. The check that every target compiles is compile.toml's, which runs on a
+# change's heads and on main and never in the merge line, where tests compiles the same targets.
 name = "gates"
 
 [on]
