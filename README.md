@@ -841,6 +841,32 @@ already runs there, and `renewed`. The `address` of one that already runs is the
 its run wrote in `http` as it bound it, one that waits for its founding too, or,
 before it has, the one `node.toml` keeps.
 
+On macOS a node that is kept so, by launchd or by `start`'s keeper, runs under a small app,
+`Ducktape node`, and so does a halo that `halo service install` keeps. macOS lets a program reach
+the devices on its computer's own network by who answers for it: the app that started it, as that
+app was then, or, for one launchd starts, the program itself, each build of it another one. Under
+neither would a node keep what its person once allowed: a new version of the app that started it
+cuts it off with nobody asked, and launchd's is asked about again at every core. So as it starts,
+the process `run` was started as turns into this app, with its pid and all it was handed, and the
+app runs the node as its child (`node_home::mac_app`). macOS then asks once, by that name, the first
+time a node there sends to such a device, and the answer holds for every node of the account,
+whatever core or app comes later. Whoever is at the Mac's screen answers: a Mac reached over ssh
+alone asks nobody until then, and its nodes are reached every other way meanwhile. The first node to
+start makes the app out of its own program, signed for this Mac alone, in `~/Library/Application
+Support/industries.ducktape.node`, and no later one exchanges it. It has an identifier and a UUID of
+the account's own, since macOS finds the answer that holds for a process by these: two accounts' apps
+made by one release would share one answer, while an app made anew for an account has the one given
+before. `ducktape remove` deletes it with the last of the account's nodes that `ducktape nodes` finds
+and the last halo launchd keeps. All it does is run what it is told, hand it each stop and end as it
+ends, and a node whose app is gone ends too. It runs nothing again: `start`'s keeper does, so where that
+runs the app, it stays the keeper the node's record names and a stop goes to, since a keeper that has
+heard of no stop starts the node anew. Under launchd the record names the app, which is the process
+launchd keeps. To the node `DUCKTAPE_KEEPER` names the app, which is what an earlier core that takes its
+place looks for, and `DUCKTAPE_APP_KEEPER` whoever keeps the app. Where the app can't be made, the node
+runs without it and its log says why
+(`app_unmade`). A node that `run` starts in a terminal is left as it is: macOS lets what a terminal
+or ssh runs reach those devices unasked.
+
 `ducktape start --renew` first puts the release channel's `ducktape` in the
 workspace's own `bin`, beside the `release.signed.json` that names it. One there that
 a signed file beside it names, of a release as new or newer, stays; any other is
@@ -1222,7 +1248,7 @@ keeps the hold as `start` until the keeper it hands it to writes its own record.
 the service manager has answered, and before it runs a node, start and install write that
 record too and let the hold go, so nobody reads how the last node ended as the end of this
 one; where the manager then runs none, the record says why. A node under a keeper names
-that process too, as `keeper`.
+that process too, as `keeper`; one that launchd runs on a Mac names the app it runs under.
 
 Or found it from the app: `ducktape run` on a workspace that founded and
 joined no network, with no `--join`, sets the node up first. It keeps in
@@ -2057,7 +2083,7 @@ among them, and its own log takes the halo's lines. Either
 way the run records how it ended in its workspace's hold. Whatever program hosts
 a halo answers first, through `halo_node::child_verb`, the verbs the halo starts
 its own program with (`keep`, `confine`, `enter`, `lead`, `anchor`, the confined file call, git's
-duck remote, and a placed run's `ducktape` asks, told apart from the host's own
+duck remote, the `answer-for` of a Mac's app (`node_home::mac_app`), and a placed run's `ducktape` asks, told apart from the host's own
 `ducktape` by the asks folder the run's environment names), and `unsplit`, which its
 systemd service runs as a halo ends (below): the `halo` and
 `ducktape` binaries do, and so must any other host. A host whose process is the halo's alone calls
@@ -2865,7 +2891,11 @@ any IPv4 address others see the node at.
 router is itself behind another one) or `Refused { why }`; or nothing, on a node with no door. It
 names no address, since whoever reads the node's status reads it too. With `?settled` it answers once
 the router has. `ducktape status` prints it in words, and the log says `router_port_open` (at which
-address), `router_port_behind` or `router_port_refused`.
+address), `router_port_behind` or `router_port_refused`. It answers besides whether the node's
+system keeps it from the devices on its computer's own network (`kept_from_beside`), as macOS does
+until its person allows it. The node finds that out as it is asked, by a byte to all of them that a
+device which is merely away doesn't refuse, since a person may change it at any time and macOS tells
+no program. `ducktape status` says it on a line of its own, `beside`.
 
 Any other halo a computer runs, a node's before its founding, a halo node's or one that joins, has
 a door for IPv6 and asks no router for a port.

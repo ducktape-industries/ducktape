@@ -949,6 +949,9 @@ pub struct HaloStands {
 pub struct HaloDoor {
     pub port: u16,
     pub router: abi::open::Open<OnRouter>,
+    /// The system of the node's computer keeps it from the devices on that computer's own network, as macOS does until
+    /// a person allows it.
+    pub kept_from_beside: abi::open::Later<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

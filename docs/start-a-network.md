@@ -52,6 +52,8 @@ Start the node on its empty workspace, kept running by the user's service manage
 ducktape --workspace "$ROOT/node" service install
 ```
 
+On a Mac, macOS then asks once whether `Ducktape node` may find devices on the local network. Have the person allow it at that Mac's screen: until then their other devices at home reach this node only by way of the internet. If they said no, or nobody was at the screen, `status` says so on its `beside` line, and System Settings, Privacy & Security, Local Network is where they allow it later.
+
 Where no user service manager answers, such as a container with no user session, start it apart from your shell instead:
 
 ```sh

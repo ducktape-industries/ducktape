@@ -16,7 +16,9 @@ echo $$ >> "$2/ran"
 ran=$(($(wc -l < "$2/ran")))
 says() {
   printf 'holder = "run"\npid = %s\nphase = "serving"\n' $$ > "$1/hold.toml"
-  [ -z "$DUCKTAPE_KEEPER" ] || echo "keeper = $DUCKTAPE_KEEPER" >> "$1/hold.toml"
+  over_the_app=${DUCKTAPE_APP_KEEPER#*:}
+  keeper=${over_the_app:-$DUCKTAPE_KEEPER}
+  [ -z "$keeper" ] || echo "keeper = $keeper" >> "$1/hold.toml"
   [ -z "$2" ] || printf '[end]\nas = "%s"\nsaid = "%s"\n' "$2" "$3" >> "$1/hold.toml"
 }
 "#;
@@ -42,6 +44,29 @@ wait
 "#;
 const WORKED: BlobId = BlobId::Sha256([1; 32]);
 const VOTED: BlobId = BlobId::Sha256([2; 32]);
+
+/// Serves as one that goes at a stop without a word, as a node does while another core takes its place.
+const GOES: &str = r#"
+says "$2"
+echo serves 3>&- 4>&- > "$2/serves"
+exec sleep 1000 3>&- 4>&-
+"#;
+
+/// The script `node` as the child of the app that a Mac's node turns into as it starts: elsewhere its process turns into
+/// that here.
+fn under_the_app(node: &str) -> String {
+    format!(
+        r#"case "$DUCKTAPE_ANSWERED_BY" in
+"$$":*) ;;
+*)
+  unset DUCKTAPE_CORE
+  export DUCKTAPE_ANSWERED_BY=$$
+  exec "{DUCKTAPE}" answer-for "{DUCKTAPE}" "$@"
+  ;;
+esac
+{node}"#
+    )
+}
 
 struct Home {
     dir: tempfile::TempDir,
@@ -189,6 +214,19 @@ fn a_stop_ends_the_node_and_its_keeper_and_frees_its_address() {
     assert!(!home.workspace.stays_stopped());
     home.serves();
     lifetime::stop(&home.workspace).unwrap();
+}
+
+#[test]
+fn a_node_that_goes_at_a_stop_without_a_word_is_not_run_again() {
+    for node in [GOES.to_owned(), under_the_app(GOES)] {
+        let home = home(&node);
+        home.start();
+        home.serves();
+        let ran = home.ran();
+        let ended = lifetime::stop(&home.workspace).unwrap();
+        assert_eq!(ended.node, NodeEnded::Asked, "{}", home.log());
+        assert_eq!(home.ran(), ran, "{}", home.log());
+    }
 }
 
 #[test]

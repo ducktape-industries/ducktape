@@ -67,7 +67,7 @@ pub enum End {
 pub struct Record {
     pub holder: Holder,
     pub pid: u32,
-    /// The process that runs a node again once it is gone, where one does.
+    /// The process that runs a node again once it is gone, where one does, else the app the node runs under, if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeper: Option<u32>,
     pub phase: Phase,
@@ -224,8 +224,12 @@ impl Workspace {
         let path = self.dir().join(HOLD);
         let file = self.lock_file(HOLD)?;
         let taken = taken_alone(&file).map_err(|errno| Error::io(path.display(), errno.into()))?;
+        let keeper = match holder {
+            Holder::Run => service::keeper(),
+            Holder::Start | Holder::Join | Holder::Remove | Holder::Unknown => None,
+        };
         match taken {
-            true => self.kept(Lock::of(file), holder, None),
+            true => self.kept(Lock::of(file), holder, keeper),
             false => Err(Error::Held(path)),
         }
     }

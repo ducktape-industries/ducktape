@@ -179,6 +179,8 @@ fn taken_off(workspace: &Workspace) -> Result<Removed, Refused> {
         left.extend(keys.into_iter().filter(|key| key.exists()));
     }
     left.sort();
+    #[cfg(target_os = "macos")]
+    crate::mac_app::goes_with_the_last().map_err(Refused::Failed)?;
     Ok(Removed {
         workspace: dir.to_owned(),
         left,

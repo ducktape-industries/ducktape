@@ -2,7 +2,7 @@
 //! --user elsewhere) or started apart by `ducktape start`, either way handed its HTTP socket, and
 //! by start its hold, so it answers from the moment it starts: the node's and the halo's.
 //! `run` has the manager run it where it does not, `start` anew where nothing keeps its workspace.
-use std::ffi::CStr;
+use std::ffi::{CStr, OsString};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use commonware_cryptography::{Hasher as _, Sha256};
+
+use crate::adopted;
 
 pub const LOG: &str = crate::names::SERVICE_LOG;
 pub const UNSPLIT: &str = "unsplit";
@@ -57,6 +59,9 @@ pub struct Registered {
 pub use manager::{
     arguments, exited, install, name, registered, run, standing, start, stop, uninstall,
 };
+
+#[cfg(target_os = "macos")]
+pub(crate) use manager::keeps_any;
 
 /// The address the service manager keeps for the process in `workspace`, which install told whoever
 /// asked: that process serves there or not at all, handed the socket or not.
@@ -137,6 +142,10 @@ fn arguments_in(
 
 const KEEPER: &str = "DUCKTAPE_KEEPER";
 const KEEPER_C: &CStr = c"DUCKTAPE_KEEPER";
+/// Names who keeps the app a node runs under, left to that app. `KEEPER` names the app itself to such a node, since an
+/// earlier core that takes its place takes nothing but its parent for its keeper.
+const APP_KEEPER: &str = "DUCKTAPE_APP_KEEPER";
+const HANDED_TO: &str = "LISTEN_PID";
 const FIRST_HANDED: RawFd = 3;
 const FIRST_SPARE: RawFd = 10;
 const HANDED_HOLD: &str = "hold";
@@ -158,38 +167,83 @@ pub fn hands_a_hold() -> bool {
     listened_here().is_some_and(|listened| listened.hold.is_some())
 }
 
+/// Whether this process was handed anything.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_handed() -> bool {
+    listened_here().is_some()
+}
+
+/// Has the socket launchd listens on for this process stand where one that was handed to it does, so that whatever takes
+/// this process's place has it too: launchd hands it to this process alone.
+#[cfg(target_os = "macos")]
+pub(crate) fn takes_launchds_socket() -> Result<(), String> {
+    let Some(http) = listened_here().map_or_else(manager::launchd_http, |_| None) else {
+        return Ok(());
+    };
+    let spare = rustix::io::fcntl_dupfd_cloexec(&http, FIRST_SPARE).map_err(said)?;
+    drop(http);
+    placed(&spare, FIRST_HANDED).map_err(said)?;
+    let own = std::process::id().to_string();
+    for (name, value) in [(HANDED_TO, own.as_str()), ("LISTEN_FDS", "1")] {
+        // SAFETY: this process runs one thread
+        unsafe { std::env::set_var(name, value) };
+    }
+    Ok(())
+}
+
+/// Closes all this process was handed, which from now on is its child's alone: a socket that one closes is closed.
+pub(crate) fn lets_go_of_what_it_was_handed() -> std::io::Result<()> {
+    let open = std::fs::read_dir("/dev/fd")?;
+    let open = open.map(|entry| Ok(entry?.file_name().to_str().and_then(|fd| fd.parse().ok())));
+    let open: Vec<Option<RawFd>> = open.collect::<std::io::Result<_>>()?;
+    for fd in open.into_iter().flatten().filter(|fd| *fd >= FIRST_HANDED) {
+        // SAFETY: nothing in this process holds a descriptor it opened itself
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
+/// What the env says once the process `app`, which was handed this workspace, has the child `next` in its place: the app
+/// is that one's keeper, and whoever kept `app` keeps the app.
+pub(crate) fn taken_over(
+    app: u32,
+    next: u32,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, OsString)> {
+    let handed = env(HANDED_TO).is_some_and(|to| to == app.to_string().as_str());
+    let handed = handed.then(|| (HANDED_TO, next.to_string().into()));
+    let named = OsString::from(app.to_string());
+    let above = env(KEEPER).filter(|keeper| *keeper != named);
+    let above = above.map(|keeper| (APP_KEEPER, adopted::leaving(app, keeper)));
+    let kept = [(KEEPER, named)].into_iter().chain(above);
+    handed.into_iter().chain(kept).collect()
+}
+
 fn listened_here() -> Option<Listened> {
     listened(|name| std::env::var(name).ok(), std::process::id())
 }
 
 pub fn handed() -> Result<Handed, String> {
-    let handed = match listened_here() {
-        Some(listened) => {
-            // SAFETY: whoever LISTEN_PID names this process for handed it these descriptors
-            let http = unsafe { TcpListener::from_raw_fd(FIRST_HANDED) };
-            // SAFETY: as above, for the descriptor LISTEN_FDNAMES names the hold
-            let hold = listened.hold.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-            Handed {
-                http: Some(http),
-                hold,
-            }
-        }
-        None => Handed {
-            http: manager::launchd_http(),
+    let Some(listened) = listened_here() else {
+        return Ok(Handed {
+            http: None,
             hold: None,
-        },
+        });
     };
-    if let Some(http) = &handed.http {
-        rustix::io::fcntl_setfd(http, rustix::io::FdFlags::CLOEXEC).map_err(said)?;
-        #[cfg(target_os = "macos")]
-        manager::leave_port_to_any_user(http).map_err(said)?;
-    }
-    Ok(handed)
+    // SAFETY: whoever LISTEN_PID names this process for handed it these descriptors
+    let http = unsafe { TcpListener::from_raw_fd(FIRST_HANDED) };
+    // SAFETY: as above, for the descriptor LISTEN_FDNAMES names the hold
+    let hold = listened.hold.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    rustix::io::fcntl_setfd(&http, rustix::io::FdFlags::CLOEXEC).map_err(said)?;
+    #[cfg(target_os = "macos")]
+    manager::leave_port_to_any_user(&http).map_err(said)?;
+    let http = Some(http);
+    Ok(Handed { http, hold })
 }
 
 fn listened(env: impl Fn(&str) -> Option<String>, pid: u32) -> Option<Listened> {
     let number = |name: &str| env(name)?.parse::<u32>().ok();
-    let for_this_process = number("LISTEN_PID") == Some(pid);
+    let for_this_process = number(HANDED_TO) == Some(pid);
     let count = number("LISTEN_FDS").unwrap_or(0);
     let handed = for_this_process && count > 0;
     if !handed {
@@ -232,13 +286,22 @@ pub(crate) fn kept_by_this(command: &mut Command) {
     }
 }
 
-/// The process that keeps this node, while it is there to: one named to it that is still its parent.
+/// The process that keeps this node, while it is there to: one named to it that is still its parent. Where that is the
+/// app it runs under, it is who keeps the app, if anyone but a service manager does: that one runs the node again, so it
+/// has to hear of each stop, which the app would hand to the node alone.
 pub(crate) fn keeper() -> Option<u32> {
-    let named = std::env::var(KEEPER).ok()?.parse().ok();
-    parent().filter(|parent| Some(*parent) == named)
+    keeper_of(parent()?, |name| std::env::var_os(name))
 }
 
-fn parent() -> Option<u32> {
+fn keeper_of(parent: u32, env: impl Fn(&str) -> Option<OsString>) -> Option<u32> {
+    let number = |said: OsString| -> Option<u32> { said.to_str()?.parse().ok() };
+    let named = env(KEEPER).and_then(number);
+    let named = named.filter(|named| *named == parent)?;
+    let above = env(APP_KEEPER).and_then(|above| adopted::left_to(parent, &above));
+    Some(above.and_then(number).unwrap_or(named))
+}
+
+pub(crate) fn parent() -> Option<u32> {
     let parent = rustix::process::getppid()?;
     Some(parent.as_raw_nonzero().get().unsigned_abs())
 }
@@ -258,7 +321,7 @@ pub fn hand_on(command: &mut Command, http: &TcpListener, hold: OwnedFd) -> Resu
     let http = rustix::io::fcntl_dupfd_cloexec(http, FIRST_SPARE).map_err(said)?;
     let hold = rustix::io::fcntl_dupfd_cloexec(&hold, FIRST_SPARE).map_err(said)?;
     command
-        .env("LISTEN_PID", std::process::id().to_string())
+        .env(HANDED_TO, std::process::id().to_string())
         .env("LISTEN_FDS", "2")
         .env("LISTEN_FDNAMES", HANDED_NAMES);
     // SAFETY: the closure runs right before exec and calls only dup2, on descriptors made before it
@@ -353,7 +416,7 @@ pub(crate) fn ran(program: &str, arguments: &[&str]) -> Result<String, String> {
     }
 }
 
-fn home() -> Result<PathBuf, String> {
+pub(crate) fn home() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
     home.map(PathBuf::from)
         .ok_or_else(|| "the service manager's folder is under $HOME, which is not set".to_owned())
@@ -597,6 +660,7 @@ fn systemd_standing(shown: &str) -> Standing {
 
 #[cfg(target_os = "macos")]
 mod manager {
+    use std::io::ErrorKind;
     use std::net::{SocketAddr, TcpListener};
     use std::path::PathBuf;
 
@@ -620,6 +684,18 @@ mod manager {
 
     pub fn registered() -> Result<Vec<Registered>, String> {
         super::registered_in(&folder()?, LAUNCHD_FILES, launchd_arguments)
+    }
+
+    /// Whether launchd keeps any node or halo of this account.
+    pub fn keeps_any() -> Result<bool, String> {
+        let folder = folder()?;
+        let entries = match std::fs::read_dir(&folder) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            read => read.map_err(|error| super::unread(&folder, error))?,
+        };
+        let (before, _) = LAUNCHD_FILES;
+        let mut names = entries.flatten().map(|entry| entry.file_name());
+        Ok(names.any(|name| name.to_string_lossy().starts_with(before)))
     }
 
     pub fn arguments(id: &str) -> Result<Option<Vec<String>>, String> {
@@ -882,7 +958,7 @@ mod manager {
 
 #[cfg(not(target_os = "macos"))]
 mod manager {
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::SocketAddr;
     use std::path::PathBuf;
 
     use super::{
@@ -1130,10 +1206,6 @@ mod manager {
         ];
         Ok(super::systemd_standing(&systemctl(&asked)?))
     }
-
-    pub fn launchd_http() -> Option<TcpListener> {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -1162,6 +1234,27 @@ mod tests {
         assert_eq!(past_the_count, Some(Listened { hold: None }));
         assert_eq!(listened(env("41", "2", Some("http:hold")), 40), None);
         assert_eq!(listened(env("40", "0", None), 40), None);
+    }
+
+    #[test]
+    fn a_node_is_kept_by_what_runs_it_again_over_its_app_too() {
+        let keeper = |parent, named: &str, above: Option<&str>| {
+            keeper_of(parent, |name| match name {
+                KEEPER => Some(named.into()),
+                APP_KEEPER => above.map(OsString::from),
+                _ => None,
+            })
+        };
+        assert_eq!(keeper_of(9, |_| None), None);
+        assert_eq!(keeper(9, "9", None), Some(9));
+        assert_eq!(keeper(1, "9", None), None, "it is gone");
+        assert_eq!(
+            keeper(40, "40", None),
+            Some(40),
+            "a service manager keeps the app"
+        );
+        assert_eq!(keeper(40, "40", Some("40:9")), Some(9));
+        assert_eq!(keeper(41, "41", Some("40:9")), Some(41), "it is inherited");
     }
 
     const TURN: &str = "NODE_HOME_TEST_TURN";

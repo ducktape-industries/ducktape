@@ -176,6 +176,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
     let workspace = Workspace::at(dir);
     let serves = cli.verb.is_none();
     if serves {
+        node_home::mac_app::answered_for()?;
         adopted::become_at_start(&workspace, Role::Halo, halo_node::EXECUTES)?;
         halo_node::delegated()?;
     }

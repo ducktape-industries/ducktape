@@ -70,6 +70,14 @@ impl Logs {
             .with(Ring { ring })
             .try_init()
             .map_err(|error| error.to_string())?;
+        if let Some(why) = crate::mac_app::UNANSWERED.get() {
+            tracing::warn!(
+                target: "ducktape::node",
+                event = "app_unmade",
+                why,
+                "macOS asks whether this build may reach the devices beside it, and asks again of the next one"
+            );
+        }
         Ok(logs)
     }
 

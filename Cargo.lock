@@ -4528,6 +4528,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "router-port",
+ "routes",
  "runtime",
  "rustix",
  "rustls",

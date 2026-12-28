@@ -1,6 +1,6 @@
 //! What this computer's routes say: the address its packets to a place leave from, whether it still has
-//! one, whether one is the internet's own, and each time the system says any of it changed, as when a
-//! phone goes from Wi-Fi to LTE.
+//! one, whether one is the internet's own, whether the system lets this process reach the devices beside
+//! it, and each time the system says any of it changed, as when a phone goes from Wi-Fi to LTE.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -18,6 +18,9 @@ pub const ELSEWHERE: [SocketAddr; 2] = [
         9,
     ),
 ];
+
+/// Every device on this computer's own networks that listens for others there.
+const BESIDE: (Ipv4Addr, u16) = (Ipv4Addr::new(239, 255, 255, 250), 9);
 
 pub type Moves = Pin<Box<dyn Stream<Item = ()> + Send>>;
 
@@ -38,6 +41,18 @@ pub fn leaves(bound: IpAddr, toward: SocketAddr) -> Option<IpAddr> {
 pub fn holds(ip: IpAddr) -> bool {
     let bound = UdpSocket::bind((ip, 0));
     !bound.is_err_and(|error| error.kind() == io::ErrorKind::AddrNotAvailable)
+}
+
+/// Whether the system keeps this process from every device on this computer's own networks but the router, as macOS does
+/// until a person allows it. It breaks the connected socket that sends there then, which no device that is away does.
+pub fn kept_from_beside() -> bool {
+    let sends = || {
+        let from = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        from.connect(BESIDE)?;
+        from.send(&[0])
+    };
+    cfg!(target_os = "macos")
+        && sends().is_err_and(|error: io::Error| error.kind() == io::ErrorKind::BrokenPipe)
 }
 
 pub fn public(ip: IpAddr) -> bool {

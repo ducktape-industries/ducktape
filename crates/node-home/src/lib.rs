@@ -11,6 +11,7 @@ mod hold;
 pub mod lifetime;
 mod logout;
 mod logs;
+pub mod mac_app;
 pub mod names;
 pub mod nodes;
 mod open_files;

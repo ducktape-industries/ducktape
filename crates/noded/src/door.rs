@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use abi::open::Later;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use router_port::{Nonce, RouterPort, Standing};
@@ -76,6 +77,7 @@ impl Told {
         HaloDoor {
             port: self.port,
             router: router.into(),
+            kept_from_beside: Later(routes::kept_from_beside()),
         }
     }
 }

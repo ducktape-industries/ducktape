@@ -360,7 +360,7 @@ fn kept(workspace: &Workspace, http: &TcpListener, hold: &Hold) -> Result<(), St
 }
 
 /// Waits until the child has ended, and leaves it to be read, so that its pid is no other process's meanwhile.
-fn ended(child: &Child) -> rustix::io::Result<()> {
+pub(crate) fn ended(child: &Child) -> rustix::io::Result<()> {
     let pid = Pid::from_child(child);
     let left = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), left)).map(drop)
@@ -434,7 +434,7 @@ fn makes_way(workspace: &Workspace, turn: &Turn, service: Option<&str>) -> Resul
         return Ok(false);
     };
     let is_the_services = match service {
-        Some(id) => service::standing(id)? == Standing::Running(record.pid),
+        Some(id) => service::standing(id)? == Standing::Running(record.process()),
         None => false,
     };
     if is_the_services {

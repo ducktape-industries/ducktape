@@ -1149,6 +1149,9 @@ impl ProtocolVote {
     }
 }
 
+const KEPT_FROM_BESIDE: &str = "macOS keeps the node from the other devices on its own network: allow it on the \
+                                node's Mac, in System Settings, Privacy & Security, Local Network";
+
 fn entrance(door: &HaloDoor) -> String {
     let port = door.port;
     let Some(router) = door.router.read() else {
@@ -1480,6 +1483,8 @@ fn execute(cli: Cli) -> Result<(), String> {
                 halo_node::delegated()?;
                 return node_home::lifetime::keep(&workspace);
             }
+            #[cfg(unix)]
+            node_home::mac_app::answered_for()?;
             adopted::become_at_start(&workspace, Role::Node, host::protocol::CURRENT)?;
             halo_node::delegated()?;
             let handed = handed_sockets()?;
@@ -1822,6 +1827,9 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             println!("contract  {}", status.contract);
             if let Ok(Some(door)) = client.halo_door().await {
                 println!("door      {}", entrance(&door));
+                if door.kept_from_beside.0 {
+                    println!("beside    {KEPT_FROM_BESIDE}");
+                }
             }
             let roles: Vec<String> = status
                 .roles

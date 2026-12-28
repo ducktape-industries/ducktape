@@ -370,19 +370,33 @@ fn blob_read(named: &OsStr) -> Option<BlobId> {
     abi::decode(&hex::decode(named.as_bytes()).ok()?).ok()
 }
 
+/// What the env says once all that `before` was left is left to `next`, its child.
+pub(crate) fn taken_over(
+    before: u32,
+    next: u32,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(&'static str, OsString)> {
+    let taken = |variable: &'static str| {
+        let what = left_to(before, &env(variable)?)?;
+        Some((variable, leaving(next, what)))
+    };
+    let left = [RUNNING, STARTED_WITH, ASKED_AT];
+    left.into_iter().filter_map(taken).collect()
+}
+
 fn left_to_this_process(variable: &str) -> Option<OsString> {
     left_to(std::process::id(), &std::env::var_os(variable)?)
 }
 
 /// What one program leaves the next that takes its place in `process`: what that one starts inherits it, and is not
 /// told by it.
-fn leaving(process: u32, what: impl AsRef<OsStr>) -> OsString {
+pub(crate) fn leaving(process: u32, what: impl AsRef<OsStr>) -> OsString {
     let mut left = OsString::from(format!("{process}:"));
     left.push(what);
     left
 }
 
-fn left_to(process: u32, left: &OsStr) -> Option<OsString> {
+pub(crate) fn left_to(process: u32, left: &OsStr) -> Option<OsString> {
     let left = left.as_bytes();
     let colon = left.iter().position(|byte| *byte == b':')?;
     let for_this_process = std::str::from_utf8(&left[..colon]).ok()?.parse() == Ok(process);
