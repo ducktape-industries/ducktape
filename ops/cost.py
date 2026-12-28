@@ -19,6 +19,8 @@ import threading
 import time
 from pathlib import Path
 
+import founding
+
 PUBLISHED = "https://dl.ducktape.industries/ducktape"
 MB = 1024 * 1024
 UDP_AND_IP = 28
@@ -203,12 +205,9 @@ class Network:
             self.told(process, r"()")
             time.sleep(0.1)
         asks = [self.release / "ducktape-found", "--node", self.url, "--workspace", self.home / "account"]
-        asks = [str(part) for part in [*asks, "--code-file", code]]
-        asked = subprocess.run([*asks, "--found", "cost", "--user", "cost"], capture_output=True, text=True, env=ENV)
-        question = re.search(r"--at (\S+) --choose ", asked.stdout)
-        if not question:
-            sys.exit(f"the founding asked nothing: {asked.stderr[-1500:]}{process.log.read_text()[-3000:]}")
-        said(*asks, "--at", question[1], "--choose", "later", stdin=subprocess.DEVNULL)
+        ended = founding.founded("cost", [str(part) for part in [*asks, "--code-file", code]], ENV)
+        if ended:
+            sys.exit(f"the founding ended {ended}: {process.log.read_text()[-3000:]}")
         said(self.release / "ducktape", "--workspace", node, "halo", f"{self.ip}:{halo}")
         return process
 
@@ -221,8 +220,10 @@ class Network:
         return said(*account, verb, program, json.dumps(asked), *more)
 
     def placed_on(self, key):
-        page = {"placements": {"node": key, "after": None, "limit": 100}}
-        return re.findall(r'"program":\s*"([^"]+)"', self.account("query", "halo", page))
+        """Each program placed on `key`, with what the computer's owner lets it do there: None where its halo keeps no yes for each program, but one list for them all (`allowed_on`)."""
+        page = {"does": {"node": key, "after": None, "limit": 100}}
+        does = json.loads(self.account("query", "halo", page))["does"]["programs"]
+        return {row["program"]: row.get("may") for row in does if row["stands"]}
 
     def allowed_on(self, key):
         return json.loads(self.account("query", "halo", {"hosting": {"key": key}}))["hosting"]["allowed"]
@@ -266,9 +267,13 @@ def measured(release, home, seconds, settle, links):
 
         programs = network.placed_on(theirs)
         network.account("op", "halo", {"claim": {"node": mine}}, "--land")
-        allowing = {"change_allowed": {"node": mine, "add": network.allowed_on(theirs), "remove": []}}
-        network.account("op", "halo", allowing, "--land")
-        for program in programs:
+        if None in programs.values():
+            allowing = {"change_allowed": {"node": mine, "add": network.allowed_on(theirs), "remove": []}}
+            network.account("op", "halo", allowing, "--land")
+        for program, may in programs.items():
+            if may:
+                allowing = {"allow_program": {"node": mine, "program": program, "add": may, "remove": []}}
+                network.account("op", "halo", allowing, "--land")
             place = {"place_on": {"folder": None, "node": mine, "program": program}}
             network.account("op", "halo", place, "--land")
         time.sleep(settle)
@@ -300,7 +305,7 @@ def measured(release, home, seconds, settle, links):
         rows["node, founded"]["disk_kb_per_s"] = round(wrote / (time.time() - node_from), 3)
     finally:
         network.stop()
-    return rows, relay, programs
+    return rows, relay, list(programs)
 
 
 def gb_a_day(record):

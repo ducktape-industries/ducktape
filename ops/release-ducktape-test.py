@@ -18,14 +18,27 @@ if [ "$3" = start ]; then echo '{"address": "http://127.0.0.1:1"}'; fi
 FOUND = """#!/bin/sh
 echo "$2" >> "$TMPDIR/asked"
 cat "$(dirname "$0")/programs/founding.toml" > "$TMPDIR/pack"
-if [ "$7 $9 ${{10}}" = "--at --choose later" ]; then
-  if [ "$8" = 7.3 ]; then exit {ends}; fi
-  exit 1
-fi
-echo "{shown}"
-exit 3
+shift 6
+case "$*" in
+{answers}
+esac
+echo "nothing asked for $*"
+exit 1
 """
-ASKED = "  ducktape-found --node http://127.0.0.1:1 --at 7.3 --choose <id>"
+NAMED = "--found check --user check"
+APPS = """The founding asks: Let these apps do this on your computer?
+  Choose what you allow.
+  all  All of these 
+  o/models  Models: use the internet 
+  o/egress  Egress: use the internet 
+  later  None of these yet 
+Answer with:
+  ducktape-found --node http://127.0.0.1:1 --at {at} --choose <id>[,<id>...]"""
+AI = """The founding asks: Which AI will you work with?
+  claude  Claude  (chosen)
+  later  Choose later 
+Answer with:
+  ducktape-found --node http://127.0.0.1:1 --at 7.5 --choose <id>"""
 FAILED = "The founding stopped: refused\n  ducktape-found --node http://127.0.0.1:1 --restart"
 STOPPED = "The founding stopped: refused\n  ducktape-found --node http://127.0.0.1:1 --at 7.3 --open-desk"
 MAKEFILE = """built = $(CARGO_TARGET_DIR)/wasm32-unknown-unknown/release
@@ -102,7 +115,7 @@ class ToldByAnOlderNode(Told):
             super().do_GET()
 
 
-def founds(shown, ends, tells=Told):
+def founds(answers, tells=Told):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), tells) as node, tempfile.TemporaryDirectory() as temp:
         threading.Thread(target=node.serve_forever, daemon=True).start()
         root = pathlib.Path(temp)
@@ -110,8 +123,9 @@ def founds(shown, ends, tells=Told):
         packed = root / "needs" / "programs"
         built.mkdir(parents=True)
         packed.mkdir()
+        cases = "\n".join(f'"{told}") cat <<"SAID"\n{said}\nSAID\nexit {ends} ;;' for told, (said, ends) in answers.items())
         (built / "ducktape-linux-x86_64").write_text(NODE)
-        (built / "ducktape-found-linux-x86_64").write_text(FOUND.format(shown=shown, ends=ends))
+        (built / "ducktape-found-linux-x86_64").write_text(FOUND.format(answers=cases))
         (root / "founding.toml").write_text("this release")
         tar = subprocess.run(
             ["tar", "-C", temp, "-cf", "-", "./founding.toml"], check=True, stdout=subprocess.PIPE
@@ -123,7 +137,7 @@ def founds(shown, ends, tells=Told):
         ran = subprocess.run(
             [SCRIPT, "founds", str(root / "out")], env=env, capture_output=True, text=True
         )
-        assert (root / "asked").read_text() == "http://127.0.0.1:1\n" * 2, ran.stderr
+        assert (root / "asked").read_text() == "http://127.0.0.1:1\n" * len(answers), ran.stderr
         assert (root / "pack").read_text() == "this release", ran.stderr
         assert (root / "node").read_text() == "start\nstop\n", ran.stderr
         node.shutdown()
@@ -181,14 +195,21 @@ source()
 assert packed == f"the programs, carried from {REACHED}: the released codes, the coordinators, the web app", packed
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
 assert {made: record[made] for made in commits} == commits and record["codes_time"] == 1792500000, record
-finished, told = founds(ASKED, ends=0)
+asked = {NAMED: (APPS.format(at="7.3"), 3), "--at 7.3 --choose all": (AI, 3)}
+done = {**asked, "--at 7.5 --choose later": ("The network is made.", 0)}
+finished, told = founds(done)
 assert (finished.returncode, told) == (0, "/v1/health?counted=runs,queries\n"), (told, finished.stderr)
-finished, told = founds(ASKED, ends=0, tells=ToldByAnOlderNode)
+finished, told = founds(done, tells=ToldByAnOlderNode)
 assert (finished.returncode, told) == (0, "/v1/health\n"), f"an older node holds no release back: {finished.stderr}"
-for shown, ends in ((ASKED, 1), (ASKED, 3), (FAILED, 0), (STOPPED, 0)):
-    unfinished, _ = founds(shown, ends)
+finished, _ = founds({NAMED: (AI, 3), "--at 7.5 --choose later": ("The network is made.", 0)})
+assert finished.returncode == 0, f"a founding that asks only for the AI is answered too: {finished.stderr}"
+again = {NAMED: (APPS.format(at="7.3"), 3), "--at 7.3 --choose all": (APPS.format(at="7.5"), 3)}
+stopped = {**asked, "--at 7.5 --choose later": ("The founding stopped: refused", 1)}
+for ends_short in (again, stopped, {NAMED: (FAILED, 3)}, {NAMED: (STOPPED, 3)}):
+    unfinished, _ = founds(ends_short)
     assert unfinished.returncode == 1, unfinished.stdout
     assert "nobody could found a network with this release" in unfinished.stderr
+    assert list(ends_short.values())[-1][0] in unfinished.stderr, "what the founding said last is told"
 workflow = SCRIPT.parent.parent / ".forge" / "workflows" / "release-ducktape-stable.toml"
 needs = {job["id"]: job.get("needs", []) for job in tomllib.loads(workflow.read_text())["jobs"]}
 early = "a node that takes the release starts its sums anew, so what it told is kept before the release is out"

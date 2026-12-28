@@ -106,10 +106,8 @@ if [[ "$what" == founds ]]; then
   address=$("${node[@]}" start | python3 -c 'import json, sys; print(json.load(sys.stdin)["address"])')
   found=("$scratch/ducktape-found" --node "$address" --workspace "$scratch/account" --code-file "$scratch/node/setup-code")
   export DUCKTAPE_PASSWORD=the-check-throws-this-away
-  "${found[@]}" --found check --user check </dev/null | tee "$scratch/asked" || true
-  at=$(sed -n 's/.* --at \([^ ]*\) --choose .*/\1/p' "$scratch/asked")
   ended=0
-  "${found[@]}" --at "$at" --choose later </dev/null || ended=$?
+  "$repo/ops/founding.py" check "${found[@]}" || ended=$?
   "${node[@]}" stop
   if [[ "$ended" != 0 ]]; then
     echo "ducktape-found of this release ended $ended on this release's own node and programs, where 0 says the founding is done: nobody could found a network with this release" >&2

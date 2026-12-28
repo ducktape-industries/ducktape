@@ -1,4 +1,4 @@
-"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check kept it, whether or not that check passed, page by page."""
+"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check kept it, whether or not that check passed, page by page. What a computer's owner lets each program do is read from halo's own answer."""
 import importlib.util
 import json
 import pathlib
@@ -73,3 +73,19 @@ assert "A node nobody uses writes 123.9 → 22.1 GB to its disk a day." in shown
 rows = cost.listed(kept).splitlines()
 assert len(rows) == 5, rows
 assert rows[-1] == "| 3 | 1.5 | 200 | 22.12 | 1.5 | 200 | 43.2 | ours |", rows
+
+
+class Answered(cost.Network):
+    """A network whose halo says of each program on a computer what `programs` holds, in the shape `Does` answers."""
+
+    def __init__(self, programs):
+        self.programs = programs
+
+    def account(self, *asked):
+        return json.dumps({"does": {"height": 7, "next": None, "programs": self.programs}})
+
+
+stands, idle = {"program": "o/egress", "stands": {"id": 3}}, {"program": "o/screen", "stands": None}
+yes = {"asks": ["http"], "may": ["http"]}
+assert Answered([{**stands, **yes}, {**idle, **yes}]).placed_on("ab") == {"o/egress": ["http"]}
+assert Answered([stands, idle]).placed_on("ab") == {"o/egress": None}, "a halo from before it kept a yes for each program"
