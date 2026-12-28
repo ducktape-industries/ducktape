@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::process::Command;
 
-use crate::{Backend, Refused, Rules};
+use crate::{Backend, Pids, Refused, Rules};
 
 #[derive(Clone)]
 pub enum Confined {}
@@ -13,7 +13,7 @@ pub fn backend() -> Result<Backend, Refused> {
 }
 
 impl Rules {
-    pub fn confined(&self) -> Result<Confined, Refused> {
+    pub fn confined(&self, _: Pids) -> Result<Confined, Refused> {
         Err(Refused::Unsupported)
     }
 }

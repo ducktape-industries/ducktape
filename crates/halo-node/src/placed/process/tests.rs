@@ -7,10 +7,9 @@ use super::*;
 use crate::placed::blobs::{Blobs, no_room};
 
 fn ready() -> Readiness {
-    Readiness::Ready {
-        xcode: None,
-        runs: None,
-        opened: Vec::new(),
+    Readiness {
+        runs: Ok(Ready::default()),
+        shells: Ok(()),
     }
 }
 
@@ -99,7 +98,10 @@ fn a_command_runs_on_the_run_cpus_though_its_halo_is_kept_off_them_and_confines_
     use node_home::cpus::{pin, usable};
     let first = usable().unwrap()[0];
     let runs = CpuList::of(vec![first]);
-    let unconfined = Readiness::Refused("bwrap is not on this computer's PATH".to_owned());
+    let unconfined = Readiness {
+        runs: Err("bwrap is not on this computer's PATH".to_owned()),
+        shells: Ok(()),
+    };
     let processes = Processes::new(unconfined, Some(runs.clone()));
     let kept = Runs {
         keepers: None,
@@ -117,7 +119,8 @@ fn a_command_runs_on_the_run_cpus_though_its_halo_is_kept_off_them_and_confines_
     let answer = std::thread::scope(|scope| {
         let halo = scope.spawn(|| {
             pin(&runs.others().unwrap()).unwrap();
-            let halo = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+            let mut halo = tokio::runtime::Builder::new_multi_thread();
+            let halo = halo.enable_all().build().unwrap();
             let told = Told::default();
             let asked = ProcessAsk::Run { argv };
             halo.block_on(async { processes.asked(slot, talk(), asked, &told).await })

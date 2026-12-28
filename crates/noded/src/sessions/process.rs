@@ -41,7 +41,7 @@ impl Process {
             net: sandbox::Net::default(),
         };
         let confined = rules
-            .confined()
+            .confined(sandbox::Pids::Shared)
             .map_err(|refused| Error::Session(refused.to_string()))?;
         let mut command = tokio::process::Command::from(confined.command(&exe));
         command

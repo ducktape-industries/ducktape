@@ -242,8 +242,9 @@ It says which key asks before it signs, and the new device shows the same key un
 
 A node on any of the platforms above keeps the network. Running builds and an agent's confined work on it also needs:
 
-- Linux 6.12 or later, whose kernel confines a run, or macOS.
-- On Linux, `bwrap` on `PATH` (the `bubblewrap` package), which gives each run its own `/proc`. Whether to install it is the computer owner's choice.
+- Linux 6.7 or later, whose kernel confines a run, or macOS. An agent's confined commands take Linux 6.12 or later.
+- On Linux, `bwrap` on `PATH` (the `bubblewrap` package), which gives each run its own `/proc`, and before Linux 6.12 `pasta` (the `passt` package), which gives it its own network. Whether to install them is the computer owner's choice.
+- Where AppArmor keeps programs from making namespaces, as Ubuntu does from 24.04 on, a profile for each of the two that allows it `userns`, which the computer's owner loads.
 - On Linux, systemd running the user's services, which hands the node a cgroup for its runs.
 
 A computer without one of these takes no such work: placing compute there is refused with the reason its own node told, before any build is sent to it. The disk may be any. On one that shares no copies between files, such as ext4 (Ubuntu's default), each build copies its cache in full, so it takes longer and needs that much more room than on btrfs or XFS.

@@ -1,7 +1,7 @@
 //! Each step of a run starts in bubblewrap under its keeper, which `halo enter` put in its runs'
 //! cgroup, in namespaces that see only the asked read paths, its tree, the lines the step names and
 //! its keeper's program, with the libraries it starts with, at one path whatever the run; `halo confine`
-//! inside sets Landlock and seccomp.
+//! inside sets Landlock and seccomp, told which of those namespaces are its own.
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,12 +34,13 @@ const HALO_SEEN: &str = "/halo";
 
 const LENT: &str = "lent";
 
-const UNSHARED: [&str; 10] = [
+const UNSHARED: [&str; 11] = [
     "--unshare-user",
     "--unshare-pid",
     "--unshare-ipc",
     "--unshare-uts",
     "--unshare-cgroup-try",
+    "--new-session",
     "--die-with-parent",
     "--proc",
     "/proc",
@@ -63,6 +64,21 @@ const PASTA: [&str; 13] = [
     "none",
 ];
 
+/// What pasta otherwise takes from the computer's own network, which may not be up as its halo starts.
+const AN_OUTSIDE_ON_LOOPBACK: [&str; 11] = [
+    "-4",
+    "-i",
+    "lo",
+    "-I",
+    "run0",
+    "-a",
+    "192.168.0.2",
+    "-g",
+    "192.168.0.1",
+    "-M",
+    "02:00:00:00:00:01",
+];
+
 const PROC: &str = "/proc";
 
 const RESOLV: &str = "/etc/resolv.conf";
@@ -75,6 +91,18 @@ pub fn proc_probe(bwrap: &Path) -> Command {
         .args(["--ro-bind", "/", "/"])
         .args(UNSHARED)
         .arg("true");
+    command
+}
+
+pub fn net_probe(pasta: &Path, bwrap: &Path) -> Command {
+    let mut command = Command::new(pasta);
+    command
+        .args(PASTA)
+        .args(["-T", "none"])
+        .args(AN_OUTSIDE_ON_LOOPBACK)
+        .arg("--");
+    let inside = proc_probe(bwrap);
+    command.arg(inside.get_program()).args(inside.get_args());
     command
 }
 
@@ -262,7 +290,7 @@ pub fn wrapped(
         command.arg("--bind").arg(&line.from).arg(&line.at);
     }
     command.arg("--chdir").arg(cwd).arg("--").arg(&halo);
-    command.arg("confine");
+    command.args(["confine", "--own-pids"]);
     let read = rules
         .read
         .iter()
@@ -316,25 +344,40 @@ fn resolv_at(read: &[PathBuf], linked: Option<PathBuf>) -> PathBuf {
     }
 }
 
-pub fn inner<A: AsRef<OsStr>>(
+pub fn inner(rules: &sandbox::Rules, program: &Path, args: &[String]) -> Result<Command, String> {
+    ruled(rules, sandbox::Pids::Shared, program, args)
+}
+
+fn ruled<A: AsRef<OsStr>>(
     rules: &sandbox::Rules,
+    pids: sandbox::Pids,
     program: &Path,
     args: &[A],
 ) -> Result<Command, String> {
     let confined = rules
-        .confined()
+        .confined(pids)
         .map_err(|refused| format!("the run is not started unconfined: {refused}"))?;
     let mut command = confined.command(program);
     command.args(args);
     Ok(command)
 }
 
+/// Which namespaces are a confined command's own, as the wrapper that made them tells `halo confine`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::Args)]
+pub struct Namespaces {
+    #[arg(long)]
+    pub own_pids: bool,
+    #[arg(long)]
+    pub listen: bool,
+    #[arg(long)]
+    pub own_net: bool,
+}
+
 pub fn confine(
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
     connect: Vec<u16>,
-    listen: bool,
-    own_net: bool,
+    namespaces: Namespaces,
     env: PathBuf,
     command: Vec<OsString>,
 ) -> Result<(), String> {
@@ -344,6 +387,15 @@ pub fn confine(
     if let Some(said) = no_unix(sandbox::backend()) {
         eprintln!("{said}");
     }
+    let Namespaces {
+        own_pids,
+        listen,
+        own_net,
+    } = namespaces;
+    let pids = match own_pids {
+        true => sandbox::Pids::Own,
+        false => sandbox::Pids::Shared,
+    };
     let net = match (own_net, listen) {
         (true, _) => sandbox::Net::Own,
         (false, true) => sandbox::Net::Ports {
@@ -358,7 +410,7 @@ pub fn confine(
         },
     };
     let rules = sandbox::Rules { read, write, net };
-    let mut confined = inner(&rules, Path::new(program), args)?;
+    let mut confined = ruled(&rules, pids, Path::new(program), args)?;
     let error = confined.env_clear().envs(env).exec();
     Err(format!(
         "{} does not start: {error}",
@@ -460,7 +512,12 @@ mod tests {
         assert_eq!(command.get_current_dir(), Some(Path::new("/")));
         assert_eq!(command.get_envs().count(), 0);
         let args = texts(&command);
-        for unshared in ["--unshare-user", "--unshare-pid", "--die-with-parent"] {
+        for unshared in [
+            "--unshare-user",
+            "--unshare-pid",
+            "--new-session",
+            "--die-with-parent",
+        ] {
             assert!(args.iter().any(|arg| arg == unshared), "{args:?}");
         }
         assert_eq!(after(&args, "--ro-bind-try"), ["/usr"]);
@@ -488,6 +545,7 @@ mod tests {
         let confine = args.iter().position(|arg| arg == "confine").unwrap();
         assert_eq!(args[confine - 2], "--");
         assert_eq!(args[confine - 1], "/halo/image/halo");
+        assert_eq!(args[confine + 1], "--own-pids");
         let three = |words: [&str; 3]| args.windows(3).any(|seen| seen == words);
         assert!(
             three(["--ro-bind", "/w/r-1/image", "/halo/image"]),
@@ -623,6 +681,19 @@ mod tests {
         assert_eq!(resolv[1], "/w/r-1/resolv.conf");
         assert!(after(&args, "--read").contains(&"/etc/resolv.conf"));
         assert!(args.iter().any(|arg| arg == "--listen"));
+    }
+
+    #[test]
+    fn the_network_probe_starts_bwrap_as_a_run_does_and_asks_nothing_of_the_computers_network() {
+        let (pasta, bwrap) = (Path::new("/usr/bin/pasta"), Path::new("/opt/bwrap"));
+        let command = net_probe(pasta, bwrap);
+        assert_eq!(command.get_program(), pasta);
+        let args = texts(&command);
+        assert_eq!(args[..PASTA.len()], PASTA);
+        assert_eq!(after(&args, "-i"), ["lo"]);
+        let split = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(args[split + 1], "/opt/bwrap");
+        assert_eq!(args[split + 2..], texts(&proc_probe(bwrap)));
     }
 
     #[test]

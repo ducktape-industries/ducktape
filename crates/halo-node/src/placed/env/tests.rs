@@ -189,17 +189,29 @@ fn a_shell_runs_in_its_folder_with_only_the_kept_env_or_is_refused_where_nothing
 #[test]
 fn a_computer_that_cannot_confine_fully_refuses_a_full_env_saying_why_and_never_confines_less() {
     let why = "bwrap gives a run no /proc of its own";
-    let refused = wrapper(&Readiness::Refused(why.into()), None, None).unwrap_err();
-    assert_eq!(refused.reason, reason::WRONG_STATE);
-    assert!(refused.sentence.contains(why), "{refused}");
+    let runs_none = Readiness {
+        runs: Err(why.into()),
+        shells: Ok(()),
+    };
+    let runs_alone = Readiness {
+        runs: Ok(Ready::default()),
+        shells: Err(why.into()),
+    };
+    for ready in [runs_none, runs_alone] {
+        let refused = wrapper(&ready, None, None).unwrap_err();
+        assert_eq!(refused.reason, reason::WRONG_STATE);
+        assert!(refused.sentence.contains(why), "{refused}");
+    }
 }
 
 #[test]
 fn a_full_env_on_linux_needs_bwrap_and_the_runs_cgroup_and_on_a_mac_seatbelt_alone() {
-    let ready = |runs: Option<PathBuf>| Readiness::Ready {
-        xcode: None,
-        runs,
-        opened: Vec::new(),
+    let ready = |keepers: Option<PathBuf>| Readiness {
+        runs: Ok(Ready {
+            keepers,
+            ..Ready::default()
+        }),
+        shells: Ok(()),
     };
     let bwrap = Some(PathBuf::from("/usr/bin/bwrap"));
     let runs = Some(PathBuf::from("/sys/fs/cgroup/halo/keepers"));
@@ -332,7 +344,10 @@ async fn a_command_is_told_its_network_and_lent_its_computers_reads_unless_that_
         (StatusCode::BAD_REQUEST, is_older, &own),
         (StatusCode::BAD_REQUEST, traps, &lent),
     ];
-    let ready = Readiness::Refused("no cgroup".into());
+    let ready = Readiness {
+        runs: Err("no cgroup".into()),
+        shells: Ok(()),
+    };
     for (status, answer, way) in answers {
         let (client, _) = super::super::query::tests::node(status, answer).await;
         let talk = Talk {

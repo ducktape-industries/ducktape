@@ -1,6 +1,6 @@
 //! Confinement for a run: its command takes on rules (the folders it may read and write, its
 //! network as `Net` says, Unix sockets of its own alone, no signal outside it) before it runs, by
-//! Landlock and seccomp at `FLOOR`, or Seatbelt on macOS.
+//! Landlock and seccomp from `FLOOR`, below `SCOPES_FROM` beside namespaces of its own, or Seatbelt.
 #[cfg(not(any(
     all(
         target_os = "linux",
@@ -38,7 +38,9 @@ pub use landlock::{Confined, backend};
 #[cfg(target_os = "macos")]
 pub use macos::{Confined, backend};
 
-pub const FLOOR: u32 = 6;
+pub const FLOOR: u32 = 4;
+pub const DEVICES_FROM: u32 = 5;
+pub const SCOPES_FROM: u32 = 6;
 pub const UNIX_FROM: u32 = 9;
 pub const UDP_FROM: u32 = 10;
 
@@ -110,6 +112,15 @@ impl Default for Net {
     }
 }
 
+/// Whose process ids a confined command can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pids {
+    /// The computer's: only Landlock's scope keeps its signals off the other processes.
+    Shared,
+    /// Those of a PID namespace of its own.
+    Own,
+}
+
 /// What confines a run on this system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -135,6 +146,13 @@ impl Backend {
             Backend::Seatbelt => false,
         }
     }
+
+    pub fn scoped(self) -> Result<(), Refused> {
+        match self {
+            Backend::Landlock { abi } if abi < SCOPES_FROM => Err(Refused::Unscoped { found: abi }),
+            Backend::Landlock { .. } | Backend::Seatbelt => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -142,9 +160,13 @@ pub enum Refused {
     #[error("this kernel offers no Landlock ({0})")]
     Absent(std::io::Error),
     #[error(
-        "this kernel's Landlock is ABI {found}, below ABI {FLOOR} (Linux 6.12), the first that keeps a run from signalling processes outside it"
+        "this kernel's Landlock is ABI {found}, below ABI {FLOOR} (Linux 6.7), the first that keeps a run to the TCP ports it is given"
     )]
     BelowFloor { found: u32 },
+    #[error(
+        "this kernel's Landlock is ABI {found}, below ABI {SCOPES_FROM} (Linux 6.12), the first that keeps a command with no namespaces of its own from signalling the computer's other processes"
+    )]
+    Unscoped { found: u32 },
     #[error(
         "this kernel offers no seccomp filter ({0}), which keeps a run to the sockets its network allows"
     )]

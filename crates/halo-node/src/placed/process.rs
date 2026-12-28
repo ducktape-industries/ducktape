@@ -28,7 +28,7 @@ use super::compute::cache::{Cache, Lease, removed};
 use super::compute::cgroup::{self, Runs};
 use super::compute::decide::{Ending, last_line};
 use super::compute::keep::{self, Keeping, Kept, Within};
-use super::compute::ready::Readiness;
+use super::compute::ready::{Readiness, Ready};
 use super::compute::run::{self as confined_run, Asked, Found, Heard};
 use super::env::{self, Made};
 
@@ -699,10 +699,8 @@ impl Processes {
     }
 
     fn runs(&self) -> Runs {
-        let keepers = match &self.0.ready {
-            Readiness::Ready { runs, .. } => runs.clone(),
-            Readiness::Refused(_) | Readiness::Unconfining(_) => None,
-        };
+        let ready = self.0.ready.runs.as_ref().ok();
+        let keepers = ready.and_then(|ready| ready.keepers.clone());
         Runs {
             keepers,
             cpus: self.0.run_cpus.clone(),
@@ -996,14 +994,10 @@ impl Processes {
         talk: Talk,
         steps: Steps,
     ) -> Result<Started, Refusal> {
-        let (xcode, opened) = match &self.0.ready {
-            Readiness::Ready { xcode, opened, .. } => (xcode.clone(), opened.clone()),
-            Readiness::Refused(why) | Readiness::Unconfining(why) => {
-                return Err(failed(format!(
-                    "this computer runs no confined work: {why}"
-                )));
-            }
-        };
+        let ready = self.0.ready.runs.as_ref();
+        let Ready { xcode, opened, .. } = ready
+            .cloned()
+            .map_err(|why| failed(format!("this computer runs no confined work: {why}")))?;
         let root = dir.join(COMPUTE);
         super::compute::group::private_root(&root)
             .map_err(|error| failed(format!("the runs' folder is not private: {error}")))?;
@@ -1242,7 +1236,7 @@ impl Processes {
         if let Some(held) = self.held(service, name) {
             return Ok(Some(held));
         }
-        let Readiness::Ready { xcode, opened, .. } = &self.0.ready else {
+        let Ok(Ready { xcode, opened, .. }) = &self.0.ready.runs else {
             return Ok(None);
         };
         let root = dir.join(COMPUTE);

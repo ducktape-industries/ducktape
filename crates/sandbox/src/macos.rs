@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::process::Command;
 
-use crate::{Backend, Refused, Rules, seatbelt};
+use crate::{Backend, Pids, Refused, Rules, seatbelt};
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -18,7 +18,7 @@ pub fn backend() -> Result<Backend, Refused> {
 }
 
 impl Rules {
-    pub fn confined(&self) -> Result<Confined, Refused> {
+    pub fn confined(&self, _: Pids) -> Result<Confined, Refused> {
         backend()?;
         let profile = seatbelt::profile(self)?;
         Ok(Confined { profile })

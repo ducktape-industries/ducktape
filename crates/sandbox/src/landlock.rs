@@ -11,7 +11,9 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use crate::{Backend, FLOOR, Net, Refused, Rules};
+use crate::{
+    Backend, DEVICES_FROM, FLOOR, Net, Pids, Refused, Rules, SCOPES_FROM, UDP_FROM, UNIX_FROM,
+};
 
 const CREATE_RULESET_VERSION: libc::c_uint = 1;
 const NO_FLAGS: libc::c_uint = 0;
@@ -35,6 +37,7 @@ const CONNECT_TCP: u64 = 1 << 1;
 const BIND_UDP: u64 = 1 << 2;
 const CONNECT_SEND_UDP: u64 = 1 << 3;
 const NO_NET_RIGHT: u64 = 0;
+const NO_SCOPE: u64 = 0;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 const SCOPE_SIGNAL: u64 = 1 << 1;
 
@@ -107,8 +110,9 @@ pub fn backend() -> Result<Backend, Refused> {
 }
 
 impl Rules {
-    pub fn confined(&self) -> Result<Confined, Refused> {
-        let kernel = Kernel::at(abi()?);
+    pub fn confined(&self, pids: Pids) -> Result<Confined, Refused> {
+        let kernel = Kernel { abi: abi()? };
+        kernel.keeps_in(pids, &self.net)?;
         seccomp_offered()?;
         let (handled, filter) = handled_by(&self.net, kernel);
         // SAFETY: the attribute is a live RulesetAttr and the size given is its own.
@@ -125,7 +129,8 @@ impl Rules {
             beneath(&ruleset, path, READ_RIGHTS)?;
         }
         for path in &self.write {
-            beneath(&ruleset, path, EVERY_FS_RIGHT_THROUGH_ABI_6)?;
+            let rights = EVERY_FS_RIGHT_THROUGH_ABI_6 & handled.handled_access_fs;
+            beneath(&ruleset, path, rights)?;
         }
         for (port, rights) in reached(&self.net, handled.handled_access_net) {
             connectable(&ruleset, port, rights)?;
@@ -195,19 +200,40 @@ fn seccomp_offered() -> Result<(), Refused> {
     Ok(())
 }
 
-/// What this kernel's Landlock holds a run to beyond ABI 6.
-#[derive(Clone, Copy)]
+/// What this kernel's Landlock holds a run to beyond `FLOOR`.
+#[derive(Clone, Copy, Debug)]
 struct Kernel {
-    holds_udp: bool,
-    holds_unix: bool,
+    abi: u32,
 }
 
 impl Kernel {
-    fn at(abi: u32) -> Self {
-        Kernel {
-            holds_udp: abi >= crate::UDP_FROM,
-            holds_unix: abi >= crate::UNIX_FROM,
+    fn holds_devices(self) -> bool {
+        self.abi >= DEVICES_FROM
+    }
+
+    fn holds_scopes(self) -> bool {
+        self.abi >= SCOPES_FROM
+    }
+
+    fn holds_unix(self) -> bool {
+        self.abi >= UNIX_FROM
+    }
+
+    fn holds_udp(self) -> bool {
+        self.abi >= UDP_FROM
+    }
+
+    fn keeps_in(self, pids: Pids, net: &Net) -> Result<(), Refused> {
+        let own_net = match net {
+            Net::Ports { listen, .. } => *listen,
+            Net::Own => true,
+            Net::Host => false,
+        };
+        let namespaces_do = pids == Pids::Own && own_net;
+        if namespaces_do {
+            return Ok(());
         }
+        Backend::Landlock { abi: self.abi }.scoped()
     }
 }
 
@@ -231,10 +257,20 @@ enum Inet {
 }
 
 fn handled_fs(kernel: Kernel) -> u64 {
-    if kernel.holds_unix {
+    if kernel.holds_unix() {
         return EVERY_FS_RIGHT_THROUGH_ABI_6 | RESOLVE_UNIX;
     }
-    EVERY_FS_RIGHT_THROUGH_ABI_6
+    if kernel.holds_devices() {
+        return EVERY_FS_RIGHT_THROUGH_ABI_6;
+    }
+    EVERY_FS_RIGHT_THROUGH_ABI_6 & !IOCTL_DEV
+}
+
+fn scoped(kernel: Kernel) -> u64 {
+    if kernel.holds_scopes() {
+        return SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL;
+    }
+    NO_SCOPE
 }
 
 fn handled_by(net: &Net, kernel: Kernel) -> (RulesetAttr, Vec<libc::sock_filter>) {
@@ -242,13 +278,13 @@ fn handled_by(net: &Net, kernel: Kernel) -> (RulesetAttr, Vec<libc::sock_filter>
     let handled = RulesetAttr {
         handled_access_fs: handled_fs(kernel),
         handled_access_net,
-        scoped: SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
+        scoped: scoped(kernel),
     };
     (handled, filter)
 }
 
 fn network(net: &Net, kernel: Kernel) -> (u64, Vec<libc::sock_filter>) {
-    let unix = kernel.holds_unix;
+    let unix = kernel.holds_unix();
     match net {
         Net::Ports { listen: true, .. } => {
             let sockets = Sockets {
@@ -271,7 +307,7 @@ fn network(net: &Net, kernel: Kernel) -> (u64, Vec<libc::sock_filter>) {
 }
 
 fn hosts_network(kernel: Kernel) -> (u64, Vec<libc::sock_filter>) {
-    let (inet, udp_rights) = if kernel.holds_udp {
+    let (inet, udp_rights) = if kernel.holds_udp() {
         (Inet::StreamAndDatagram, BIND_UDP | CONNECT_SEND_UDP)
     } else {
         (Inet::Stream, NO_NET_RIGHT)
@@ -279,7 +315,7 @@ fn hosts_network(kernel: Kernel) -> (u64, Vec<libc::sock_filter>) {
     let sockets = Sockets {
         inet,
         listen: false,
-        unix: kernel.holds_unix,
+        unix: kernel.holds_unix(),
     };
     (BIND_TCP | CONNECT_TCP | udp_rights, filtered(sockets))
 }
@@ -520,30 +556,66 @@ fn refused(step: &'static str) -> Refused {
 
 #[cfg(test)]
 mod tests {
-    use crate::Net;
+    use crate::{Net, Pids, Refused};
 
     #[test]
-    fn each_abi_handles_the_rights_it_knows_and_scopes_signals_and_abstract_sockets() {
+    fn each_abi_handles_the_rights_and_scopes_it_knows_and_none_it_does_not() {
         let (allow, refuse) = (super::ALLOW, super::REFUSE_WITH_EPERM);
         let fs = super::EVERY_FS_RIGHT_THROUGH_ABI_6;
         let unix = super::RESOLVE_UNIX;
         let scoped = super::SCOPE_ABSTRACT_UNIX_SOCKET | super::SCOPE_SIGNAL;
         let socket = libc::SYS_socket as u32;
         let stream = [libc::AF_UNIX as u32, libc::SOCK_STREAM as u32, 0];
+        let before_devices = fs & !super::IOCTL_DEV;
+        let udp = super::BIND_UDP | super::CONNECT_SEND_UDP;
+        let tcp = super::BIND_TCP | super::CONNECT_TCP;
         let cases = [
-            (6, false, false, fs, refuse),
-            (9, true, false, fs | unix, allow),
-            (10, true, true, fs | unix, allow),
+            (4, before_devices, super::NO_SCOPE, tcp, refuse),
+            (5, fs, super::NO_SCOPE, tcp, refuse),
+            (6, fs, scoped, tcp, refuse),
+            (9, fs | unix, scoped, tcp, allow),
+            (10, fs | unix, scoped, tcp | udp, allow),
         ];
-        for (abi, holds_unix, holds_udp, handled_fs, unix_socket) in cases {
-            let kernel = super::Kernel::at(abi);
-            let held = (kernel.holds_unix, kernel.holds_udp);
-            assert_eq!(held, (holds_unix, holds_udp), "abi {abi}");
+        for (abi, handled_fs, scoped, handled_net, unix_socket) in cases {
+            let kernel = super::Kernel { abi };
             let (handled, filter) = super::handled_by(&Net::default(), kernel);
             assert_eq!(handled.handled_access_fs, handled_fs, "abi {abi}");
             assert_eq!(handled.scoped, scoped, "abi {abi}");
+            assert_eq!(handled.handled_access_net, handled_net, "abi {abi}");
             let admitted = decided(&filter, super::NATIVE_ARCH, socket, stream);
             assert_eq!(admitted, unix_socket, "abi {abi}");
+        }
+    }
+
+    #[test]
+    fn below_the_scopes_only_a_command_with_its_own_pids_and_network_is_confined() {
+        let ports = |listen| Net::Ports {
+            connect: vec![443],
+            peers: Vec::new(),
+            listen,
+        };
+        let nets = [
+            (ports(true), true),
+            (Net::Own, true),
+            (ports(false), false),
+            (Net::Host, false),
+        ];
+        for (net, is_its_own) in nets {
+            for pids in [Pids::Own, Pids::Shared] {
+                for abi in [4, 5] {
+                    let kept = super::Kernel { abi }.keeps_in(pids, &net);
+                    let apart = is_its_own && pids == Pids::Own;
+                    match kept {
+                        Ok(()) => assert!(apart, "abi {abi} {pids:?} {net:?}"),
+                        Err(refused) => {
+                            assert!(!apart, "abi {abi} {pids:?} {net:?}");
+                            assert!(matches!(refused, Refused::Unscoped { found } if found == abi));
+                        }
+                    }
+                }
+                let kept = super::Kernel { abi: 6 }.keeps_in(pids, &net);
+                assert!(kept.is_ok(), "{pids:?} {net:?}");
+            }
         }
     }
 
@@ -685,11 +757,8 @@ mod tests {
             libc::SOCK_DGRAM as u32,
             libc::IPPROTO_UDP as u32,
         ];
-        for holds_udp in [false, true] {
-            let kernel = super::Kernel {
-                holds_udp,
-                holds_unix: false,
-            };
+        for (abi, holds_udp) in [(4, false), (9, false), (10, true)] {
+            let kernel = super::Kernel { abi };
             let own = Net::Ports {
                 connect: vec![443],
                 peers: vec![40000],
@@ -729,11 +798,8 @@ mod tests {
     {
         let socket = libc::SYS_socket as u32;
         let stream = [libc::AF_UNIX as u32, libc::SOCK_STREAM as u32, 0];
-        for holds_unix in [false, true] {
-            let kernel = super::Kernel {
-                holds_udp: true,
-                holds_unix,
-            };
+        for (abi, holds_unix) in [(4, false), (8, false), (9, true), (10, true)] {
+            let kernel = super::Kernel { abi };
             let handled = super::handled_fs(kernel) & super::RESOLVE_UNIX;
             let expected = if holds_unix { super::RESOLVE_UNIX } else { 0 };
             assert_eq!(handled, expected);

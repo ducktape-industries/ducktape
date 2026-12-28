@@ -14,14 +14,14 @@ use std::process::{Command, Stdio};
 
 use abi::role::halo::{Env, Isolation, Opened, Scope};
 use abi::{Refusal, reason};
-use sandbox::{Net, Rules};
+use sandbox::{Net, Pids, Rules};
 
 use crate::attached::OwnApi;
 use crate::attached::way::{Network, Told, Way};
 
 use super::asks::Asking;
 use super::compute::keep::{self, Image, Within};
-use super::compute::ready::Readiness;
+use super::compute::ready::{Readiness, Ready};
 use super::compute::{Sentence, System, Talk, backend, wrap};
 use super::secrets::SECRETS;
 
@@ -254,15 +254,14 @@ fn wrapper(
     bwrap: Option<PathBuf>,
     pasta: Option<PathBuf>,
 ) -> Result<Wrapper, Refusal> {
-    let runs = match ready {
-        Readiness::Ready { runs, .. } => runs,
-        Readiness::Refused(why) | Readiness::Unconfining(why) => return Err(unconfinable(why)),
-    };
+    let confining = ready.shells.as_ref().and(ready.runs.as_ref());
+    let Ready { keepers, .. } = confining.map_err(|why| unconfinable(why))?;
     match System::THIS {
         System::Linux => {
             let bwrap =
                 bwrap.ok_or_else(|| unconfinable("bwrap is not on this computer's PATH"))?;
-            runs.as_ref()
+            keepers
+                .as_ref()
                 .ok_or_else(|| unconfinable("the halo made no cgroup for its runs to enter"))?;
             Ok(Wrapper::Bubblewrap { bwrap, pasta })
         }
@@ -343,7 +342,8 @@ fn confined<A: AsRef<OsStr>>(
     program: &Path,
     args: &[A],
 ) -> Result<Command, Refusal> {
-    let made = rules.confined().map(|confined| confined.command(program));
+    let confined = rules.confined(Pids::Shared);
+    let made = confined.map(|confined| confined.command(program));
     let mut command = commanded(made.map_err(|why| why.to_string()), folder, args)?;
     command.process_group(0);
     Ok(command)

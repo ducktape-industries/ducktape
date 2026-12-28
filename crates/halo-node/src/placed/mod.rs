@@ -16,7 +16,7 @@ pub(crate) use asks::ducktape;
 pub use compute::cgroup::{anchor, delegated, enter, lead, unsplit_here};
 pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
-pub use compute::wrap::confine;
+pub use compute::wrap::{Namespaces, confine};
 pub use desktop::{Captured, Desktop};
 pub use door::routes as door_routes;
 pub use lane::Doors;
@@ -1190,12 +1190,12 @@ fn grants_served(
 ) -> (Vec<Capability>, halo_op::Lacked) {
     let displayed = desktop.is_some();
     let none_of = |grant: &Capability| match grant {
-        Capability::Process => ready.refused(),
+        Capability::Process => ready.runs_none(),
         Capability::Screen | Capability::Input if !displayed => Some(UNDISPLAYED),
         _ => None,
     };
     let in_part = |grant: &Capability| match grant {
-        Capability::Shell => ready.unconfining(),
+        Capability::Shell => ready.confines_no_shell(),
         _ => None,
     };
     let lacked: halo_op::Lacked = (accepts.iter())
@@ -1786,10 +1786,20 @@ mod current_tests {
         );
     }
 
+    fn ready() -> compute::ready::Readiness {
+        compute::ready::Readiness {
+            runs: Ok(compute::ready::Ready::default()),
+            shells: Ok(()),
+        }
+    }
+
     #[test]
-    fn a_computer_that_confines_no_run_accepts_every_grant_but_process() {
+    fn a_computer_accepts_process_where_it_confines_runs_and_says_which_shells_it_does_not() {
         let all = vec![Capability::Process, Capability::Shell, Capability::Submit];
-        let refused = compute::ready::Readiness::Refused("no bwrap here".to_owned());
+        let refused = compute::ready::Readiness {
+            runs: Err("no bwrap here".to_owned()),
+            shells: Ok(()),
+        };
         assert_eq!(
             grants_served(all.clone(), &refused, &None),
             (
@@ -1797,7 +1807,10 @@ mod current_tests {
                 vec![(Capability::Process, "no bwrap here".to_owned())]
             )
         );
-        let unconfining = compute::ready::Readiness::Unconfining("an old kernel".to_owned());
+        let unconfining = compute::ready::Readiness {
+            runs: Err("an old kernel".to_owned()),
+            shells: Err("an old kernel".to_owned()),
+        };
         let why = |grant| (grant, "an old kernel".to_owned());
         assert_eq!(
             grants_served(all.clone(), &unconfining, &None),
@@ -1807,16 +1820,17 @@ mod current_tests {
             ),
             "a shell its owner lets reach everything still runs there"
         );
+        let runs_alone = compute::ready::Readiness {
+            runs: Ok(compute::ready::Ready::default()),
+            shells: Err("an old kernel".to_owned()),
+        };
         assert_eq!(
-            grants_served(
-                all.clone(),
-                &compute::ready::Readiness::Ready {
-                    xcode: None,
-                    runs: None,
-                    opened: Vec::new(),
-                },
-                &None
-            ),
+            grants_served(all.clone(), &runs_alone, &None),
+            (all.clone(), vec![why(Capability::Shell)]),
+            "a run its namespaces keep apart needs less of the kernel than a shell"
+        );
+        assert_eq!(
+            grants_served(all.clone(), &ready(), &None),
             (all, Vec::new())
         );
     }
@@ -1836,18 +1850,13 @@ mod current_tests {
     #[test]
     fn a_halo_handed_no_desktop_accepts_every_grant_but_screen_and_input() {
         let all = vec![Capability::Screen, Capability::Input, Capability::Shell];
-        let ready = compute::ready::Readiness::Ready {
-            xcode: None,
-            runs: None,
-            opened: Vec::new(),
-        };
         assert_eq!(
-            grants_served(all.clone(), &ready, &None).0,
+            grants_served(all.clone(), &ready(), &None).0,
             [Capability::Shell]
         );
         let shown: desktop::Shown = Some(Arc::new(Dark));
         assert_eq!(
-            grants_served(all.clone(), &ready, &shown),
+            grants_served(all.clone(), &ready(), &shown),
             (all, Vec::new())
         );
     }

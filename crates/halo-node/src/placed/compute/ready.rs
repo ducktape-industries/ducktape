@@ -1,13 +1,13 @@
-//! Whether this computer runs confined work, read once as its halo starts: on Linux a
-//! kernel whose Landlock and seccomp confine a run, bwrap that gives a run its own /proc and the
-//! halo a cgroup apart from its runs', on macOS Seatbelt and any Xcode it finds; on both the folders its operator opens to every run.
+//! Whether this computer runs confined work, read once as its halo starts: on Linux a kernel whose Landlock and
+//! seccomp confine a run, bwrap that gives it its own /proc, where Landlock has no scopes pasta that gives it its own
+//! network, and a cgroup apart from the halo's; on macOS Seatbelt and any Xcode; on both the folders its operator opens.
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 use super::{System, backend, wrap};
 
 pub struct Found {
-    pub kernel: Result<(), String>,
+    pub kernel: sandbox::Backend,
     pub confiner: Result<Option<PathBuf>, String>,
     pub xcode: Option<Xcode>,
     pub opened: Vec<PathBuf>,
@@ -20,31 +20,35 @@ pub struct Xcode {
     pub bin: PathBuf,
 }
 
-pub enum Readiness {
-    Ready {
-        xcode: Option<Xcode>,
-        runs: Option<PathBuf>,
-        opened: Vec<PathBuf>,
-    },
-    /// It confines a shell to a folder, and not a run of its own.
-    Refused(String),
-    /// It confines nothing.
-    Unconfining(String),
+/// What a computer confines, or why it does not: a run in namespaces of its own, and a shell among
+/// the computer's other processes, which asks more of the kernel.
+pub struct Readiness {
+    pub runs: Result<Ready, String>,
+    pub shells: Result<(), String>,
+}
+
+/// What a computer that confines runs has for each.
+#[derive(Clone, Debug, Default)]
+pub struct Ready {
+    pub xcode: Option<Xcode>,
+    pub keepers: Option<PathBuf>,
+    pub opened: Vec<PathBuf>,
 }
 
 impl Readiness {
-    pub fn refused(&self) -> Option<&str> {
-        match self {
-            Readiness::Ready { .. } => None,
-            Readiness::Refused(why) | Readiness::Unconfining(why) => Some(why),
+    fn of_none(why: String) -> Readiness {
+        Readiness {
+            runs: Err(why.clone()),
+            shells: Err(why),
         }
     }
 
-    pub fn unconfining(&self) -> Option<&str> {
-        match self {
-            Readiness::Ready { .. } | Readiness::Refused(_) => None,
-            Readiness::Unconfining(why) => Some(why),
-        }
+    pub fn runs_none(&self) -> Option<&str> {
+        self.runs.as_ref().err().map(String::as_str)
+    }
+
+    pub fn confines_no_shell(&self) -> Option<&str> {
+        self.shells.as_ref().err().map(String::as_str)
     }
 }
 
@@ -53,15 +57,24 @@ const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's fo
 
 const NO_BUBBLEWRAP: &str = "bubblewrap is not installed: install the package bubblewrap";
 
+const NO_PASTA: &str = "pasta is not installed: install the package passt, which gives each run a \
+                        network of its own, as a kernel older than Linux 6.12 needs";
+
+const NAMESPACES_BY_PROFILE: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+
 pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
-    let (confiner, xcode) = match System::THIS {
-        System::Linux => (bubblewrap().await, None),
-        System::Mac => (Ok(None), xcode().await),
-        System::Other => return Readiness::Unconfining(UNCONFINED.to_owned()),
+    let kernel = match System::THIS {
+        System::Linux | System::Mac => sandbox::backend().map_err(|refused| refused.to_string()),
+        System::Other => Err(UNCONFINED.to_owned()),
     };
-    let kernel = sandbox::backend()
-        .map(drop)
-        .map_err(|refused| refused.to_string());
+    let kernel = match kernel {
+        Ok(kernel) => kernel,
+        Err(why) => return Readiness::of_none(why),
+    };
+    let (confiner, xcode) = match System::THIS {
+        System::Linux => (bubblewrap(kernel).await, None),
+        System::Mac | System::Other => (Ok(None), xcode().await),
+    };
     let found = Found {
         kernel,
         confiner,
@@ -71,11 +84,17 @@ pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
     verdict(found)
 }
 
-async fn bubblewrap() -> Result<Option<PathBuf>, String> {
+async fn bubblewrap(kernel: sandbox::Backend) -> Result<Option<PathBuf>, String> {
     let bwrap = backend::on_path("bwrap").ok_or(NO_BUBBLEWRAP)?;
-    mounts_proc(&bwrap)
+    started(&bwrap, wrap::proc_probe(&bwrap))
         .await
         .map_err(|why| format!("bwrap gives a run no /proc of its own: {why}"))?;
+    if kernel.scoped().is_err() {
+        let pasta = backend::on_path("pasta").ok_or(NO_PASTA)?;
+        started(&pasta, wrap::net_probe(&pasta, &bwrap))
+            .await
+            .map_err(|why| format!("pasta gives a run no network of its own: {why}"))?;
+    }
     super::cgroup::keepers_here().await.map(Some)
 }
 
@@ -134,13 +153,39 @@ fn absolute(said: String) -> Result<PathBuf, String> {
     }
 }
 
-async fn mounts_proc(bwrap: &Path) -> Result<(), String> {
-    let mut probe = tokio::process::Command::from(wrap::proc_probe(bwrap));
-    let ran = probe.output().await.map_err(|error| error.to_string())?;
-    match ran.status.success() {
-        true => Ok(()),
-        false => Err(last_said(&ran)),
+/// Ends the probe's process group before it reads what the probe said: a pasta that fails leaves a child
+/// that holds its stderr for good.
+async fn started(program: &Path, mut probe: std::process::Command) -> Result<(), String> {
+    super::group::own_group(&mut probe);
+    let mut probe = tokio::process::Command::from(probe);
+    probe.stdin(Stdio::null()).stdout(Stdio::null());
+    let spawned = probe.stderr(Stdio::piped()).spawn();
+    let mut probed = spawned.map_err(|error| error.to_string())?;
+    let group = probed.id();
+    probed.wait().await.map_err(|error| error.to_string())?;
+    if let Some(group) = group {
+        let _ = super::group::kill_group(group);
     }
+    let ran = probed.wait_with_output().await;
+    let ran = ran.map_err(|error| error.to_string())?;
+    if ran.status.success() {
+        return Ok(());
+    }
+    let by_profile = std::fs::read_to_string(NAMESPACES_BY_PROFILE).unwrap_or_default();
+    Err(unprofiled(program, last_said(&ran), &by_profile))
+}
+
+/// Names the program as the file it is, which a profile attaches to whatever link led there.
+fn unprofiled(program: &Path, why: String, by_profile: &str) -> String {
+    if by_profile.trim() != "1" {
+        return why;
+    }
+    let file = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
+    format!(
+        "{why}. AppArmor here lets a program make namespaces only under a profile that allows it userns, \
+         so give {} one",
+        file.display()
+    )
 }
 
 pub(super) fn last_said(ran: &Output) -> String {
@@ -156,14 +201,13 @@ pub fn verdict(found: Found) -> Readiness {
         xcode,
         opened,
     } = found;
-    match (kernel, confiner) {
-        (Ok(()), Ok(runs)) => Readiness::Ready {
+    Readiness {
+        runs: confiner.map(|keepers| Ready {
             xcode,
-            runs,
+            keepers,
             opened,
-        },
-        (Ok(()), Err(why)) => Readiness::Refused(why),
-        (Err(why), _) => Readiness::Unconfining(why),
+        }),
+        shells: kernel.scoped().map_err(|refused| refused.to_string()),
     }
 }
 
@@ -173,7 +217,9 @@ mod tests {
 
     fn ready() -> Found {
         Found {
-            kernel: Ok(()),
+            kernel: sandbox::Backend::Landlock {
+                abi: sandbox::SCOPES_FROM,
+            },
             confiner: Ok(None),
             xcode: None,
             opened: Vec::new(),
@@ -182,58 +228,93 @@ mod tests {
 
     #[test]
     fn a_computer_missing_its_confiner_runs_none_and_names_why() {
-        let Readiness::Ready { xcode, runs, .. } = verdict(ready()) else {
-            panic!("a computer holding all a run needs is ready");
-        };
-        assert_eq!((xcode, runs), (None, None));
         let split = Found {
             confiner: Ok(Some(PathBuf::from("/c/keepers"))),
             ..ready()
         };
-        let Readiness::Ready { runs, .. } = verdict(split) else {
-            panic!("a computer whose halo split its cgroup is ready");
-        };
-        assert_eq!(runs, Some(PathBuf::from("/c/keepers")));
+        let Ready { xcode, keepers, .. } = verdict(split).runs.unwrap();
+        assert_eq!((xcode, keepers), (None, Some("/c/keepers".into())));
         let lacking = Found {
             confiner: Err(NO_BUBBLEWRAP.to_owned()),
             ..ready()
         };
         let refused = verdict(lacking);
-        let why = refused.refused().unwrap();
-        assert!(why.contains("install the package bubblewrap"), "{why}");
-        assert_eq!(refused.unconfining(), None, "a shell needs no bubblewrap");
-        let unconfined = Found {
-            kernel: Err("this macOS offers no /usr/bin/sandbox-exec".to_owned()),
-            ..ready()
+        assert_eq!(refused.runs_none(), Some(NO_BUBBLEWRAP));
+        assert_eq!(
+            refused.confines_no_shell(),
+            None,
+            "a shell needs no bubblewrap"
+        );
+        let below = sandbox::Refused::BelowFloor { found: 3 }.to_string();
+        let refused = Readiness::of_none(below.clone());
+        assert_eq!(refused.runs_none(), Some(below.as_str()));
+        assert_eq!(refused.confines_no_shell(), Some(below.as_str()));
+    }
+
+    #[test]
+    fn a_kernel_without_scopes_confines_the_runs_its_namespaces_keep_apart_and_no_shell() {
+        let on = |confiner| {
+            verdict(Found {
+                kernel: sandbox::Backend::Landlock {
+                    abi: sandbox::FLOOR,
+                },
+                confiner,
+                ..ready()
+            })
         };
-        let refused = verdict(unconfined);
-        let why = refused.refused().unwrap();
-        assert!(why.contains("sandbox-exec"), "{why}");
-        let old_kernel = Found {
-            kernel: Err(sandbox::Refused::BelowFloor { found: 4 }.to_string()),
-            ..ready()
-        };
-        let refused = verdict(old_kernel);
-        let why = refused.refused().unwrap();
+        let confining = on(Ok(None));
+        assert_eq!(confining.runs_none(), None);
+        let why = confining.confines_no_shell().unwrap();
         assert!(why.contains("Linux 6.12"), "{why}");
-        assert_eq!(refused.unconfining(), Some(why));
+        let lacking = on(Err(NO_PASTA.to_owned()));
+        assert_eq!(lacking.runs_none(), Some(NO_PASTA));
+        assert_eq!(lacking.confines_no_shell(), Some(why));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_probe_that_fails_and_leaves_a_child_is_refused_with_what_it_said() {
+        let mut probe = std::process::Command::new("sh");
+        probe.args(["-c", "sleep 86400 & echo 'no tap device' >&2; exit 1"]);
+        let why = started(Path::new("sh"), probe).await.unwrap_err();
+        assert!(why.starts_with("no tap device"), "{why}");
+    }
+
+    #[test]
+    fn a_program_apparmor_keeps_from_namespaces_is_named_only_where_it_does() {
+        let bwrap = Path::new("/none/bwrap");
+        let why = "bwrap: setting up uid map: Permission denied";
+        let told = |by_profile| unprofiled(bwrap, why.to_owned(), by_profile);
+        assert!(told("1\n").contains("userns, so give /none/bwrap one"));
+        assert!(told("1\n").starts_with(why));
+        assert_eq!(told("0\n"), why);
+        assert_eq!(told(""), why);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_reached_through_a_link_is_named_as_the_file_a_profile_attaches_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("bwrap");
+        std::fs::write(&file, b"").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let said = unprofiled(&link, "refused".to_owned(), "1");
+        assert!(
+            said.ends_with(&format!("so give {} one", file.display())),
+            "{said}"
+        );
     }
 
     #[test]
     fn a_ready_computer_hands_its_runs_the_folders_its_operator_opens() {
-        let Readiness::Ready { opened, .. } = verdict(ready()) else {
-            panic!("a computer holding all a run needs is ready");
-        };
-        assert_eq!(opened, Vec::<PathBuf>::new());
+        assert_eq!(verdict(ready()).runs.unwrap().opened, Vec::<PathBuf>::new());
         let folder = PathBuf::from("/private/var/folders/ab/cdef");
         let shared = Found {
             opened: vec![folder.clone()],
             ..ready()
         };
-        let Readiness::Ready { opened, .. } = verdict(shared) else {
-            panic!("a computer whose operator opens a folder is ready");
-        };
-        assert_eq!(opened, [folder]);
+        assert_eq!(verdict(shared).runs.unwrap().opened, [folder]);
     }
 
     #[test]
@@ -250,13 +331,11 @@ mod tests {
         };
         assert_eq!(found, Ok(xcode.clone()));
         let mac = Found {
+            kernel: sandbox::Backend::Seatbelt,
             xcode: Some(xcode.clone()),
             ..ready()
         };
-        let Readiness::Ready { xcode: kept, .. } = verdict(mac) else {
-            panic!("a mac that found its xcode is ready");
-        };
-        assert_eq!(kept, Some(xcode));
+        assert_eq!(verdict(mac).runs.unwrap().xcode, Some(xcode));
         let unselected = Err("xcode-select -p ended exit status: 2".to_owned());
         let why = xcode_of(unselected, said(&sdk), said(&bin)).unwrap_err();
         assert!(why.contains("xcode-select"), "{why}");

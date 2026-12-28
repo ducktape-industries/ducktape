@@ -3320,12 +3320,16 @@ turns a run's inputs into those places and steps (programs
 nothing and builds no path of compute's, and the host evicts no run. A halo
 reads once, as it starts, whether its computer runs confined work: either
 Seatbelt on macOS or, on Linux, a kernel that confines a run with Landlock and
-seccomp (Linux 6.12 or later), `bwrap` that gives a run its own `/proc`
-and a cgroup for runs apart from the halo's. Until those hold, it does not accept the
+seccomp (Linux 6.7 or later), `bwrap` that gives a run its own `/proc`, before
+Linux 6.12 `pasta` that gives it its own network, and a cgroup for runs apart from
+the halo's. From Linux 6.12 on Landlock's scopes keep a run's signals, and its reach
+for abstract Unix sockets, inside it; before, only processes and a network of its own
+do. Until those hold, it does not accept the
 `process` grant: it tells halo so and logs each that is missing, halo places no
 compute code on it, and it runs none placed before, so it is handed no run.
-A shell confined to its folders needs the kernel alone, not `bwrap`. On a computer
-whose kernel confines nothing the halo still accepts `shell`, for whoever its owner
+A shell confined to its folders needs the kernel alone, not `bwrap`, and
+one with those scopes, since it runs among the computer's other processes. On a computer
+whose kernel confines no shell the halo still accepts `shell`, for whoever its owner
 lets reach everything there, and tells halo why it does no more of it.
 
 Every run uses the operating system account that runs the halo. An operator
@@ -3488,8 +3492,9 @@ going keeps the CPUs it started on, and a CPU this computer does not let the hal
 stops the halo.
 
 Each run starts inside bubblewrap (`bwrap` found on the host's `PATH`), started
-from `/` with no environment at all: in user,
-pid, ipc and uts namespaces of its own and a mount namespace that binds only
+from `/` with no environment at all: in a session and in user,
+pid, ipc and uts namespaces of its own, so a signal to its process group or to every
+process ends nothing outside it, and a mount namespace that binds only
 the folders the run reads, the halo's running program (each program the halo runs as
 copies itself into the placement's `images` once, so a halo that became a voted core
 shows that core though its process is the same; the copying is done by a child that
@@ -3532,8 +3537,8 @@ added and none is asked first. A host whose resolver names no such upstream
 gives the run a `resolv.conf` with no
 nameserver, and the run's log begins by saying it resolves no name and why, so
 a lookup in it fails while the rest of the run goes on. Where AppArmor restricts unprivileged user namespaces, pasta needs a
-profile allowing `userns`, as bubblewrap's has. Without pasta a run shares the
-host's network and binds nothing.
+profile allowing `userns`, as bubblewrap does. Without pasta a run shares the
+host's network and binds nothing, and before Linux 6.12 none starts.
 
 A step's environment is only `TREE` (its tree's path), `TMPDIR` and `HOME`
 (both the tree's `tmp`), `RES_OPTIONS=use-vc`, `GIT_CONFIG_NOSYSTEM=1` and
@@ -3619,8 +3624,9 @@ execute only beneath the folders it reads,
 its own `/proc`, and `/dev/random` and `/dev/urandom`; connect only to the TCP
 ports `connect` lists and its node's, on any host, and bind or listen on none
 unless its network is its own (above); signal no process, and reach no abstract unix
-socket, outside its run; reach, where the kernel's Landlock answers ABI 9 or
-later, only the Unix sockets the run made itself; and make no socket but a
+socket, outside its run (before Linux 6.12 its namespaces alone hold it to these two);
+reach, where the kernel's Landlock answers ABI 9 or later, only the Unix sockets
+the run made itself; and make no socket but a
 stream TCP one, an unnamed `socketpair`, a Unix one from ABI 9, a UDP one in a
 network of its own, or on the host's network a UDP one where Landlock answers
 ABI 10 (Linux 7.2) or later, since a seccomp filter refuses raw and every other

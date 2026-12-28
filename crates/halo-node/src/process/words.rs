@@ -56,17 +56,18 @@ pub fn words(
         let told = |(grant, _): &&(String, String)| grant == lacked.as_str();
         stands.lacks.iter().find(told).map(|(_, why)| why)
     };
-    let cannot = match (why(Capability::Shell), why(Capability::Process)) {
-        (Some(why), _) => Some(("Commands and builds", why)),
-        (None, Some(why)) => Some(("Builds", why)),
-        (None, None) => None,
+    let (shell, builds) = (why(Capability::Shell), why(Capability::Process));
+    let cannot = match shell == builds {
+        true => vec![("Commands and builds", shell)],
+        false => vec![("Builds", builds), ("Commands kept to a folder", shell)],
     };
-    if let Some((what, why)) = cannot {
-        lines.extend([
-            String::new(),
-            format!("{what} cannot run here yet: {why}."),
-            "Once that is put right, run this line again.".to_owned(),
-        ]);
+    let told: Vec<String> = (cannot.into_iter())
+        .filter_map(|(what, why)| Some(format!("{what} cannot run here yet: {}.", why?)))
+        .collect();
+    if !told.is_empty() {
+        lines.push(String::new());
+        lines.extend(told);
+        lines.push("Once that is put right, run this line again.".to_owned());
     }
     lines
 }
@@ -183,6 +184,21 @@ mod tests {
             [
                 "",
                 "Commands and builds cannot run here yet: this kernel offers no Landlock.",
+                again,
+            ]
+        );
+        let pasta = "pasta is not installed";
+        let old = "this kernel's Landlock is ABI 4";
+        let shell = lack(Capability::Shell.as_str(), old);
+        let commands =
+            "Commands kept to a folder cannot run here yet: this kernel's Landlock is ABI 4.";
+        assert_eq!(told(vec![shell.clone()])[4..], ["", commands, again]);
+        assert_eq!(
+            told(vec![lack(Capability::Process.as_str(), pasta), shell])[4..],
+            [
+                "",
+                "Builds cannot run here yet: pasta is not installed.",
+                commands,
                 again,
             ]
         );

@@ -112,7 +112,7 @@ impl Within {
             write: self.write,
             net: sandbox::Net::Host,
         };
-        let confined = (rules.confined())
+        let confined = (rules.confined(sandbox::Pids::Shared))
             .map_err(|refused| format!("this computer confines no shell: {refused}"))?;
         Ok(confined.command(program))
     }

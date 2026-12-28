@@ -24,10 +24,8 @@ struct Confine {
     write: Vec<PathBuf>,
     #[arg(long)]
     connect: Vec<u16>,
-    #[arg(long)]
-    listen: bool,
-    #[arg(long)]
-    own_net: bool,
+    #[command(flatten)]
+    namespaces: crate::Namespaces,
     #[arg(long)]
     env: PathBuf,
     #[arg(last = true, required = true)]
@@ -123,12 +121,11 @@ fn confined(asked: Confine) -> Result<(), String> {
         read,
         write,
         connect,
-        listen,
-        own_net,
+        namespaces,
         env,
         command,
     } = asked;
-    crate::confine(read, write, connect, listen, own_net, env, command)
+    crate::confine(read, write, connect, namespaces, env, command)
 }
 
 #[cfg(target_os = "linux")]
@@ -212,6 +209,7 @@ mod tests {
             "/w/out",
             "--connect",
             "443",
+            "--own-pids",
             "--env",
             "/w/env",
             "--",
@@ -222,7 +220,12 @@ mod tests {
         let asked = Confine::parse_from(line);
         assert_eq!(asked.read, [PathBuf::from("/w/in")]);
         assert_eq!(asked.connect, [443]);
-        assert!(!asked.listen);
+        let own_pids_alone = crate::Namespaces {
+            own_pids: true,
+            listen: false,
+            own_net: false,
+        };
+        assert_eq!(asked.namespaces, own_pids_alone);
         assert_eq!(asked.command, ["/bin/sh", "-c", "true"].map(OsString::from));
     }
 }
