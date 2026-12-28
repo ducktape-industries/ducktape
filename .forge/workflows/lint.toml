@@ -1,13 +1,20 @@
-# macos is the clippy of what the macOS release builds
-# (node-bin and halo-bin, with every workspace crate under them), on the Mac check slot, the one place its
-# macOS-only code compiles: a Linux cross build has no macOS SDK for its dependencies' C. forge runs it on each
-# change opened or given a new head, where its author sees a red before asking to merge, and again in the merge
-# line on the change's squash, a required status. A newer head ends the older head's run. compile.toml has the
-# clippy of every target on Linux, and rustfmt.
+# macos is the clippy of what the macOS release builds (node-bin and halo-bin, with every workspace crate
+# under them), on the Mac check slot, the one place its macOS-only code compiles: a Linux cross build has no
+# macOS SDK for its dependencies' C. forge runs it on each change opened or given a new head, where its author
+# sees a red before asking to merge, a required status. What passed there stands for the change's squash
+# (`stands`, programs' crates/app/forge-ci/README.md), since of 49 squashes linted again in twelve hours none
+# was red, so the merge line runs it only where the head did not pass. A push to main runs it for what only a
+# merge breaks, one run at a time and then the newest that waited (`supersede`), with a change's checks and
+# not behind them (`awaited`). A newer head ends the older head's run. compile.toml has the clippy of every
+# target on Linux, and rustfmt.
 name = "lint"
 
 [on]
 change = ["opened", "updated"]
+push = ["main"]
+stands = true
+supersede = "waiting"
+awaited = true
 
 [[jobs]]
 id = "macos"

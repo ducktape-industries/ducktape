@@ -5616,8 +5616,9 @@ and so does a test you run yourself. Each program runs as soon as it is built, e
 build (`ops/beside.py`), each one's words whole but for a test that goes on for long, which is named while
 it does, so a test shares its machine with other programs' tests as well as with its own program's. The own
 tests of the crates patched in `vendor/` follow in the same job where a change touches one.
-`.forge/workflows/lint.toml` runs there too, and on each change opened or given a new head, so its
-author sees a red before asking to merge. Its `macos` runs
+`.forge/workflows/lint.toml` runs on each change opened or given a new head, so its author sees a red
+before asking to merge, and on each push to `main`. What passed on the head stands for the squash (`stands`,
+programs' `crates/app/forge-ci/README.md`), so the merge line runs it only where the head did not pass. Its `macos` runs
 clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with
 every workspace crate under them) on the compute slot labelled `mac-check`, the one place their
 macOS-only code compiles: a cross build from Linux has no macOS SDK for their dependencies' C.
