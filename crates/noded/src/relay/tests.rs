@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -64,7 +65,9 @@ type Sent = Vec<(PublicKey, Bytes)>;
 struct Scripted {
     /// Whether what it carries goes ahead of clients' operations, as the names do.
     ahead: bool,
+    linked: Arc<Mutex<HashSet<PublicKey>>>,
     stated: Arc<Mutex<HashSet<PublicKey>>>,
+    out_of_quota: Arc<AtomicBool>,
     sent: Arc<Mutex<Sent>>,
     /// The token of the frame handed last, the first one's being 1.
     tokens: Token,
@@ -84,13 +87,28 @@ impl Scripted {
         }
     }
 
+    fn links(&self, peer: &PublicKey, link: u64) -> Fate<PublicKey> {
+        self.linked.lock().unwrap().insert(peer.clone());
+        Fate::Linked {
+            peer: peer.clone(),
+            link,
+        }
+    }
+
+    fn cuts(&self, peer: &PublicKey, link: u64) -> Fate<PublicKey> {
+        self.linked.lock().unwrap().remove(peer);
+        ended(peer, link)
+    }
+
     fn take(&self) -> Sent {
         std::mem::take(&mut *self.sent.lock().unwrap())
     }
 }
 
+/// A plain send, which says the same whether or not a link leads to who it is for.
 struct Unpaced {
     to: Vec<PublicKey>,
+    linked: Arc<Mutex<HashSet<PublicKey>>>,
     sent: Arc<Mutex<Sent>>,
 }
 
@@ -103,10 +121,10 @@ impl CheckedSender for Unpaced {
 
     fn send(self, message: impl Into<IoBufs> + Send, _: bool) -> Unreliable<Feedback> {
         let bytes = Bytes::from(message.into().coalesce());
+        let linked = self.linked.lock().unwrap();
+        let reached = self.to.into_iter().filter(|peer| linked.contains(peer));
         let mut sent = self.sent.lock().unwrap();
-        for peer in self.to {
-            sent.push((peer, bytes.clone()));
-        }
+        sent.extend(reached.map(|peer| (peer, bytes.clone())));
         Unreliable::Outcome(Feedback::Ok)
     }
 }
@@ -116,11 +134,17 @@ impl LimitedSender for Scripted {
     type Checked<'a> = Unpaced;
 
     fn check(&mut self, recipients: Recipients<PublicKey>) -> Result<Unpaced, SystemTime> {
-        let Recipients::Some(to) = recipients else {
-            panic!("the relay names each validator");
+        let to = match recipients {
+            Recipients::One(peer) => vec![peer],
+            Recipients::Some(peers) => peers,
+            Recipients::All => panic!("the relay names each validator"),
         };
+        if self.out_of_quota.load(Ordering::Relaxed) {
+            return Err(SystemTime::UNIX_EPOCH);
+        }
         Ok(Unpaced {
             to,
+            linked: self.linked.clone(),
             sent: self.sent.clone(),
         })
     }
@@ -263,19 +287,86 @@ fn a_validator_seated_later_takes_the_frames_held_since_before() {
 }
 
 #[test]
-fn a_validator_whose_link_states_nothing_takes_each_frame_once_an_epoch() {
-    let validator = key(1);
+fn what_a_client_gave_with_no_link_up_goes_to_each_validator_as_its_first_link_comes_up() {
+    let (first, second) = (key(1), key(2));
     let sender = Scripted::default();
-    let mut relay = over(key(0), &sender, std::slice::from_ref(&validator));
+    let mut relay = over(key(0), &sender, &[first.clone(), second.clone()]);
     let given = frame(b"1");
     let pool = holding(&[&given]);
     relay.send(&pool, 0);
+    assert!(sender.take().is_empty());
+
+    relay.hear(sender.links(&first, 1));
+    relay.send_to(&first, &pool);
+    assert_eq!(sender.take(), to(&first, &[&given]));
     relay.send(&pool, 0);
+    assert!(sender.take().is_empty(), "the second has no link yet");
+
+    relay.hear(sender.links(&second, 2));
+    relay.send_to(&second, &pool);
+    assert_eq!(sender.take(), to(&second, &[&given]));
+}
+
+#[test]
+fn a_link_that_states_nothing_takes_each_frame_once_and_the_next_link_takes_all_again() {
+    let validator = key(1);
+    let sender = Scripted::default();
+    let mut relay = over(key(0), &sender, std::slice::from_ref(&validator));
+    let (first, second) = (frame(b"1"), frame(b"2"));
+    let mut pool = holding(&[&first]);
+    relay.hear(sender.links(&validator, 1));
+    relay.send(&pool, 0);
+    assert_eq!(sender.take(), to(&validator, &[&first]));
+    relay.seat(std::slice::from_ref(&validator));
+    admit(&mut pool, &second, Party::Strangers, Source::Client);
+    relay.send(&pool, 1);
+    assert_eq!(sender.take(), to(&validator, &[&second]));
+
+    relay.hear(sender.cuts(&validator, 1));
+    relay.hear(sender.links(&validator, 2));
+    relay.hear(ended(&validator, 1));
+    relay.send(&pool, 1);
+    assert_eq!(sender.take(), to(&validator, &[&first, &second]));
+    assert!(others_hold(&relay, &pool, &first), "it tells nothing");
+}
+
+#[test]
+fn a_link_that_begins_to_state_takes_again_what_it_carried_plain() {
+    let validator = key(1);
+    let sender = Scripted::stating(std::slice::from_ref(&validator));
+    let mut relay = over(key(0), &sender, std::slice::from_ref(&validator));
+    let given = frame(b"1");
+    let pool = holding(&[&given]);
+    relay.hear(sender.links(&validator, 1));
+    relay.send_to(&validator, &pool);
     assert_eq!(sender.take(), to(&validator, &[&given]));
 
-    relay.seat(std::slice::from_ref(&validator));
-    relay.send(&pool, 0);
+    relay.hear(credited(&validator, 1, 9));
+    relay.hear(sender.links(&validator, 1));
+    relay.send_to(&validator, &pool);
     assert_eq!(sender.take(), to(&validator, &[&given]));
+    assert!(!others_hold(&relay, &pool, &given));
+    relay.hear(queued(&validator, 1, 1));
+    relay.hear(credited(&validator, 1, 1));
+    assert!(others_hold(&relay, &pool, &given));
+}
+
+#[test]
+fn what_the_channel_had_no_room_for_goes_first_the_next_time() {
+    let validator = key(1);
+    let sender = Scripted::default();
+    let mut relay = over(key(0), &sender, std::slice::from_ref(&validator));
+    let (first, second) = (frame(b"1"), frame(b"2"));
+    let mut pool = holding(&[&first]);
+    sender.out_of_quota.store(true, Ordering::Relaxed);
+    relay.hear(sender.links(&validator, 1));
+    relay.send(&pool, 0);
+    assert!(sender.take().is_empty());
+
+    sender.out_of_quota.store(false, Ordering::Relaxed);
+    admit(&mut pool, &second, Party::Strangers, Source::Client);
+    relay.send(&pool, 0);
+    assert_eq!(sender.take(), to(&validator, &[&first, &second]));
 }
 
 #[test]

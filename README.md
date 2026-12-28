@@ -4159,8 +4159,9 @@ member without a vote lands like one submitted to a validator: it hands each
 frame a client gives it to the epoch's validators over the mesh, and nothing one
 took is sent again because blocks passed. For each validator the node's pool keeps
 which of its clients' frames that validator's link has taken
-(`noded` `relay.rs`): a link that starts takes every frame still held, as does
-a validator newly seated, and a link whose reader made room takes the next. A
+(`noded` `relay.rs`): a link that comes up takes every frame still held, those
+given while there was none among them, as does a validator newly seated, and a
+link whose reader made room takes the next. A
 validator reads the relayed frames as they come, puts those of each member in a
 line of its own, checks as many of a line beside each other as a line of its
 turns runs, and takes them in the order they came. The checks yield to a vote as
@@ -4172,9 +4173,11 @@ again after the next block, since blocks alone make room. A pool holds an operat
 in the bytes it first came in, and refuses a member that hands it over with another
 proof. A client could otherwise give each validator its own proof, and a leader would
 take a quorum to have bytes that only it has. A validator that has not yet applied the
-block a relayed frame is anchored to keeps the frame until it has. A
-validator whose link states nothing (its node has not declared it reads stated frames)
-is handed each frame once when it is taken and once more at each epoch. A block holds at
+block a relayed frame is anchored to keeps the frame until it has. A link carries
+frames plain until its validator has read that this node reads stated frames, so for a
+computer that just joined until the members' records are read again (above), and nothing
+tells what became of a plain frame. That link takes each once, and what is still held goes
+again as the link begins to state, or over the next link. A block holds at
 most 16 MiB of frames (`node::BLOCK_BYTES`); a frame no block can carry is refused.
 
 A validator that builds a block also has to know which of the frames others handed it a

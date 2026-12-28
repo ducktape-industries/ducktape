@@ -1,13 +1,6 @@
 // The frame relay: the pool hands the epoch's validators every frame a client gave this node, each
-// validator from where its link stands: a link that starts takes them all, and one whose reader
-// made room takes the next, in the turns their senders take in the pool where it has not room for
-// all. One a validator's pool had no room for is handed again once a block has made some. The room a
-// validator makes also tells what it has read, and once a quorum has read a frame this node names it
-// to each of them, on a channel for names alone: what a block lists of the frames a quorum holds,
-// nobody waits for. Frames members relay here are kept as they are read, for a block that lists
-// them, and go to this node's own pool once they are checked, each for whoever signed it. Each
-// member's wait in a line of their own, and it is given room for the next once one is done, so a
-// crowd of them keeps only its own member waiting.
+// from where its link stands. What members hand over here is checked, each member's in a line of its
+// own, and goes to this node's own pool. README.md, "Use a network", tells the whole of it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::pin;
@@ -33,10 +26,20 @@ use crate::mesh::{RELAYED, Relaying};
 use crate::turns::Party;
 use crate::{Context, Daemon, Error};
 
+/// What a member said on its link of the room it has for frames.
+#[derive(Clone, Copy)]
+enum Room {
+    /// Nothing yet. The link carries frames plain, nothing tells what becomes of them, and all that are
+    /// still held go again with the first room.
+    Unsaid,
+    /// It takes so many more, and tells what it read.
+    For(u64),
+}
+
 /// What one validator is handed over the link it has, each frame by the number the pool gave it.
 struct Line {
     link: Link,
-    room: u64,
+    room: Room,
     /// The number of the next frame a client gives that is not lined up here.
     next: u64,
     waiting: BTreeMap<Place, u64>,
@@ -67,7 +70,7 @@ impl Line {
     fn over(link: Link) -> Line {
         Line {
             link,
-            room: 0,
+            room: Room::Unsaid,
             next: 0,
             waiting: BTreeMap::new(),
             handed: HashMap::new(),
@@ -75,6 +78,21 @@ impl Line {
             refused: Vec::new(),
             names: Names::default(),
         }
+    }
+
+    fn tells(&self) -> bool {
+        matches!(self.room, Room::For(_))
+    }
+
+    fn give_room(&mut self, amount: u64) {
+        let room = match self.room {
+            Room::Unsaid => {
+                self.next = 0;
+                0
+            }
+            Room::For(room) => room,
+        };
+        self.room = Room::For(room.saturating_add(amount));
     }
 
     fn wait(&mut self, held: &Held<Party>) {
@@ -86,14 +104,18 @@ impl Line {
     /// Takes what there is room to hand: all that wait as clients gave them, or where they are more
     /// than that, the first in the pool's turns.
     fn next<'a>(&mut self, pool: &'a Pool<Party>) -> Vec<(u64, &'a Held<Party>)> {
-        let room = usize::try_from(self.room).unwrap_or(usize::MAX);
+        let Room::For(room) = &mut self.room else {
+            return Vec::new();
+        };
+        let most = usize::try_from(*room).unwrap_or(usize::MAX);
         let mut next = Vec::new();
-        while next.len() < room {
+        while next.len() < most {
             let Some((_, given)) = self.waiting.pop_first() else {
                 break;
             };
             next.extend(pool.given(given).map(|held| (given, held)));
         }
+        *room -= next.len() as u64;
         if self.waiting.is_empty() {
             next.sort_unstable_by_key(|(given, _)| *given);
         }
@@ -131,7 +153,6 @@ pub struct Relay<S> {
     lines: HashMap<PublicKey, Line>,
     /// How many of `validators` have read each frame clients gave here.
     readers: HashMap<u64, usize>,
-    next_unstated: u64,
     /// The block the pool stood at when frames were last handed out.
     applied: u64,
     /// The frames a member handed over here and has not named, by that member.
@@ -148,7 +169,6 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
             others_of_a_quorum: 0,
             lines: HashMap::new(),
             readers: HashMap::new(),
-            next_unstated: 0,
             applied: 0,
             unnamed: HashMap::new(),
         };
@@ -166,7 +186,6 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
         let quorum = N3f1::quorum(validators.len().max(1)) as usize;
         let this_node = usize::from(validators.contains(&self.me));
         self.others_of_a_quorum = quorum - this_node;
-        self.next_unstated = 0;
         self.readers.clear();
         let seated = self.validators.iter();
         for given in seated
@@ -181,7 +200,7 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
     /// How many others have to have a frame for a quorum to have it, as far as their links tell: a
     /// validator whose link tells nothing keeps no frame waiting.
     fn enough(&self) -> usize {
-        let tells = |key: &&PublicKey| self.lines.contains_key(*key);
+        let tells = |key: &&PublicKey| self.lines.get(*key).is_some_and(Line::tells);
         let telling = self.validators.iter().filter(tells).count();
         self.others_of_a_quorum.min(telling)
     }
@@ -226,7 +245,7 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
             Fate::Ended { peer, link } => self.ended(&peer, link),
             Fate::Refused { peer, token, .. } => self.refused(&peer, token),
             Fate::Queued { peer, token, link } => self.queued(&peer, token, link),
-            Fate::Linked { .. } => {}
+            Fate::Linked { peer, link } => self.linked(&peer, link),
         }
     }
 
@@ -244,7 +263,10 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
         }
     }
 
-    /// The line over `link`, which its first room starts. None over a link older than the one known.
+    fn linked(&mut self, peer: &PublicKey, link: Link) {
+        self.line_over(peer, link);
+    }
+
     fn line_over(&mut self, peer: &PublicKey, link: Link) -> Option<&mut Line> {
         let newest = self.lines.get(peer).map(|line| line.link);
         if newest.is_some_and(|newest| link < newest) {
@@ -263,7 +285,7 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
         let Some(line) = self.line_over(peer, link) else {
             return;
         };
-        line.room = line.room.saturating_add(amount);
+        line.give_room(amount);
         let read = line.read_with(amount);
         line.names.early.extend(&read);
         if !self.validators.contains(peer) {
@@ -356,17 +378,15 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
             self.applied = applied;
             self.offer_again(pool);
         }
-        self.send_unstated(pool);
         for validator in self.validators.clone() {
-            self.send_stated(&validator, pool);
+            self.hand(&validator, pool);
         }
         self.send_names(pool);
     }
 
-    /// Hands the member whose link made room what waits for it, and names what it read last.
     pub fn send_to(&mut self, peer: &PublicKey, pool: &Pool<Party>) {
         if self.validators.contains(peer) {
-            self.send_stated(peer, pool);
+            self.hand(peer, pool);
         }
         self.send_names(pool);
     }
@@ -389,6 +409,30 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
         self.unnamed.retain(|id, _| pool.get(id).is_some());
     }
 
+    fn hand(&mut self, validator: &PublicKey, pool: &Pool<Party>) {
+        let Some(line) = self.lines.get(validator) else {
+            return;
+        };
+        match line.room {
+            Room::Unsaid => self.send_plain(validator, pool),
+            Room::For(_) => self.send_stated(validator, pool),
+        }
+    }
+
+    fn send_plain(&mut self, validator: &PublicKey, pool: &Pool<Party>) {
+        let Some(line) = self.lines.get_mut(validator) else {
+            return;
+        };
+        for (given, held) in pool.given_by_clients(line.next) {
+            let to = Recipients::One(validator.clone());
+            let taken_for = self.frames.send(to, held.shared(), false);
+            if taken_for.is_empty() {
+                return;
+            }
+            line.next = given + 1;
+        }
+    }
+
     fn send_stated(&mut self, validator: &PublicKey, pool: &Pool<Party>) {
         let Some(line) = self.lines.get_mut(validator) else {
             return;
@@ -405,7 +449,6 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
             };
             let handed = Handed { given, read: false };
             line.handed.insert(token, handed);
-            line.room -= 1;
         }
     }
 
@@ -421,23 +464,6 @@ impl<S: LimitedSender<PublicKey = PublicKey>> Relay<S> {
             if named.is_ok() {
                 names.room -= 1;
             }
-        }
-    }
-
-    fn send_unstated(&mut self, pool: &Pool<Party>) {
-        let unstated: Vec<PublicKey> = self
-            .validators
-            .iter()
-            .filter(|key| !self.lines.contains_key(*key))
-            .cloned()
-            .collect();
-        for (given, held) in pool.given_by_clients(self.next_unstated) {
-            self.next_unstated = given + 1;
-            if unstated.is_empty() {
-                continue;
-            }
-            self.frames
-                .send(Recipients::Some(unstated.clone()), held.shared(), false);
         }
     }
 }
