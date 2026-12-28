@@ -5772,7 +5772,9 @@ filesystem holding the workspace (total, free and available to the node's user;
 unknown where the platform has no statvfs), and each of the store's own
 directories in the workspace (`activity`, `blobs`, `history`, `runtime`,
 `snapshots`, `state`) that exists carries the bytes its tree allocates on disk. Nothing else
-in the workspace is named, since the answer is unsigned and public. The blob log reports its own accounting: segments and their file lengths,
+in the workspace is named, since the answer is unsigned and public. Those bytes are counted file by
+file for each answer, a third of a second of a processor on a node with six million blocks, so a
+reader counts them once and asks again with `without_workspace`, which counts none. The blob log reports its own accounting: segments and their file lengths,
 live and dead record bytes (dead bytes wait for a tidy round) and the framed
 files a large blob takes.
 

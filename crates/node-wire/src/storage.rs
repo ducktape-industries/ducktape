@@ -1,11 +1,15 @@
 //! Node-local storage as one read observes it: the filesystem, the workspace's entries, the blob
 //! log and a page of state namespaces; and the blobs the state names, by holder.
+use abi::open::Later;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Ask {
     pub namespace_after: Option<String>,
     pub namespace_limit: u32,
+    /// A reader that has the workspace's bytes says so, and none come: the node counts them file by
+    /// file, so what they cost grows with its history.
+    pub without_workspace: Later<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

@@ -64,10 +64,17 @@ fn measured<E: Context>(
             free_bytes: space.free,
             available_bytes: space.available,
         }),
-        workspace: workspace(dir)?,
+        workspace: counted(dir, ask)?,
         blobs: blob_log(blobs.usage()?),
         namespaces: namespaces(view, ask)?,
     })
+}
+
+fn counted(dir: &Path, ask: &Ask) -> Result<Vec<WorkspaceEntry>> {
+    match ask.without_workspace.0 {
+        true => Ok(Vec::new()),
+        false => workspace(dir),
+    }
 }
 
 fn workspace(dir: &Path) -> Result<Vec<WorkspaceEntry>> {

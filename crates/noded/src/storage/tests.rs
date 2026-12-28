@@ -46,6 +46,22 @@ fn workspace_lists_only_the_stores_own_directories_with_their_bytes() {
 }
 
 #[test]
+fn a_reader_that_has_the_workspaces_bytes_makes_the_node_count_none() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(host::BLOBS_DIR)).unwrap();
+    let from_before_the_field = abi::encode(&(None::<String>, 0u32));
+    let first: Ask = abi::open::read(&from_before_the_field).unwrap();
+    assert_eq!(counted(dir.path(), &first).unwrap().len(), 1);
+    let again = Ask {
+        without_workspace: abi::open::Later(true),
+        ..first
+    };
+    assert!(counted(dir.path(), &again).unwrap().is_empty());
+    let read: Option<(Option<String>, u32)> = abi::open::read(&abi::encode(&again));
+    assert_eq!(read, Some((None, 0)));
+}
+
+#[test]
 fn blob_log_carries_every_usage_field_in_wire_order() {
     let usage = blob::Usage {
         segments: 1,
