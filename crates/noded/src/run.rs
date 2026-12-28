@@ -1309,6 +1309,7 @@ async fn start<E: Context>(
         None => None,
     };
     hold.serving()?;
+    crate::page::announced(&daemon.web, &daemon.voted_page.borrow(), &daemon);
     let rpc = crate::server::Rpc::start(
         daemon.clone(),
         listeners.http,

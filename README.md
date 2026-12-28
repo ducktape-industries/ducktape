@@ -1248,7 +1248,8 @@ holds no link. The node listens first and unpacks it into the workspace's
 up until the next one is unpacked whole, so an archive that never arrives, or
 holds no `index.html`, takes no page down. The log says which page is served and
 where it came from (`web_placed`), and which was not placed and why
-(`web_unplaced`); a node with no page answers `/app` 503 with the same words.
+(`web_unplaced`). A request for `/app` while the node's first page is on its way is
+answered once that page is placed, or 503 with why it was not.
 `--artifact-origin URL` and `--artifact-page URL`, once
 for each page (`node.toml` `[artifact]` `origin` and `pages`), pair an artifact
 origin with the pages that open artifacts: a request naming the artifact

@@ -137,13 +137,37 @@ async fn a_placed_page_answers_beneath_app_and_sends_the_root_and_app_there() {
 }
 
 #[tokio::test]
+async fn a_page_on_its_way_is_answered_once_it_is_placed_or_refused() {
+    let built = built_page();
+    let page = "the one the vote names";
+    let asks = [
+        ("pond.example.org", "/app/", "the page"),
+        ("artifact.example.org", "/", "the loader"),
+    ];
+    for (host, path, body) in asks {
+        let on_its_way = Placement::Placing { page: page.into() };
+        let web = Web::of(on_its_way.clone(), Some(pairing()));
+        let served = web.served(Router::new());
+        let places = async { web.serves(built.path().to_path_buf(), page.to_owned()) };
+        let (answer, ()) = tokio::join!(asked(&served, host, path), places);
+        assert_eq!(answer.status, StatusCode::OK, "{host}");
+        assert_eq!(answer.text(), body, "{host}");
+        let web = Web::of(on_its_way, Some(pairing()));
+        let served = web.served(Router::new());
+        let refuses = async { web.gives_up("no node holds it") };
+        let (answer, ()) = tokio::join!(asked(&served, host, path), refuses);
+        assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{host}");
+        assert!(
+            answer.text().contains("no node holds it"),
+            "{}",
+            answer.text()
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_page_not_placed_says_why_on_every_path() {
     let page = "the one the vote names";
-    let placing = Web::of(Placement::Placing { page: page.into() }, None).served(Router::new());
-    let answer = asked(&placing, "pond.example.org", "/app/app.js").await;
-    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(answer.text().contains(page), "{}", answer.text());
-    assert_eq!(answer.headers[header::CACHE_CONTROL], "no-cache");
     let failed = Placement::Failed {
         page: page.into(),
         reason: "its bytes are refused".into(),
@@ -153,6 +177,7 @@ async fn a_page_not_placed_says_why_on_every_path() {
     assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(answer.text().contains(page), "{}", answer.text());
     assert!(answer.text().contains("are refused"), "{}", answer.text());
+    assert_eq!(answer.headers[header::CACHE_CONTROL], "no-cache");
     let unnamed = Web::unnamed().served(Router::new());
     let answer = asked(&unnamed, "pond.example.org", "/app/").await;
     assert_eq!(answer.status, StatusCode::NOT_FOUND);
@@ -444,6 +469,8 @@ async fn a_page_stays_up_until_the_next_one_is_placed_whole() {
         assert!(!home.path().join(folder_of(&archive(2))).exists());
     }
     web.lacks("the bad one", "no node holds it");
+    assert_eq!(web.placement(), placed_at(&first, "the first"));
+    web.gives_up("nobody places it any more");
     assert_eq!(web.placement(), placed_at(&first, "the first"));
     let page = packed(&[(PAGE, "the second page")]);
     web.place(archive(2), page, "the second").await;

@@ -173,6 +173,14 @@ impl Web {
         self.placement.subscribe()
     }
 
+    /// The placement once no page is on its way: whoever opens the node as it first starts waits for its page.
+    async fn settled(&self) -> Placement {
+        let mut placements = self.placements();
+        let on_its_way = |now: &Placement| matches!(now, Placement::Placing { .. });
+        let settled = placements.wait_for(|now| !on_its_way(now)).await;
+        settled.map_or_else(|_| self.placement(), |now| now.clone())
+    }
+
     pub fn takes_archives(&self) -> bool {
         self.placed_in.is_some()
     }
@@ -205,6 +213,13 @@ impl Web {
             page: page.to_owned(),
             reason: why.to_owned(),
         });
+    }
+
+    /// Ends the wait for a page that is still on its way: nobody will place it any more, for this reason.
+    pub fn gives_up(&self, why: &str) {
+        if let Placement::Placing { page } = self.placement() {
+            self.lacks(&page, why);
+        }
     }
 
     pub async fn place(&self, archive: BlobId, bytes: Vec<u8>, page: &str) {
@@ -418,7 +433,7 @@ async fn to_the_page(uri: Uri) -> Response {
 }
 
 async fn answer_page(State(web): State<Web>, request: Request) -> Response {
-    let folder = match placed_or_said(web.placement()) {
+    let folder = match placed_or_said(web.settled().await) {
         Ok(folder) => folder,
         Err(said) => return uncached(said.into_response()),
     };
@@ -495,7 +510,7 @@ async fn under_policy(State(web): State<Web>, mut request: Request, next: Next) 
 }
 
 async fn loader_and_policy(web: &Web) -> std::result::Result<(Loader, HeaderValue), Said> {
-    let folder = placed_or_said(web.placement())?.join(LOADER);
+    let folder = placed_or_said(web.settled().await)?.join(LOADER);
     let unsaid = |why: String| {
         (
             StatusCode::SERVICE_UNAVAILABLE,

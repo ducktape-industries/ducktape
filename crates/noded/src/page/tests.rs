@@ -6,7 +6,7 @@ use abi::open::Open;
 use node_home::{Placement, Web};
 use tokio::sync::{Notify, watch};
 
-use super::{Archives, FILE, Named, UNREAD, following, from_pack, told};
+use super::{Archives, FILE, Named, UNREAD, announced, following, from_pack, told};
 use crate::Workspace;
 
 const PACK: &str = "the one in the pack under test";
@@ -180,6 +180,21 @@ async fn a_vote_this_node_cannot_read_is_said_and_never_passes_for_no_vote() {
     let placement = placements.wait_for(failed).await.unwrap().clone();
     let (page, reason) = ("the one the vote names".to_owned(), UNREAD.to_owned());
     assert_eq!(placement, Placement::Failed { page, reason });
+}
+
+#[test]
+fn a_page_is_said_to_be_on_its_way_before_anything_takes_it() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(home.path());
+    let web = Web::start(&workspace, None, None);
+    announced(&web, &None, &Held::default());
+    let page = PACK.to_owned();
+    assert_eq!(web.placement(), Placement::Placing { page });
+    let own = tempfile::tempdir().unwrap();
+    let web = Web::start(&workspace, Some(own.path()), None);
+    let before = web.placement();
+    announced(&web, &named(archive(1)), &Held::default());
+    assert_eq!(web.placement(), before);
 }
 
 #[tokio::test]

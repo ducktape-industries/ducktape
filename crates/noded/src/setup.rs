@@ -26,7 +26,7 @@ use connections::http::{Caller, Door, Listening, Port};
 use node_seal::SetupCode;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::Workspace;
 use crate::catalog::Shelf;
@@ -114,20 +114,25 @@ pub async fn set_up<E: Context>(
     let lane = tokio::spawn(crate::halo::served(lane, called(routes.clone())));
     let routes = routes.layer(map_response(last_on_its_connection));
     let app = called(web.served(routes).layer(node_home::cors()));
+    let online = Arc::new(Online::new(
+        node_home::release::Channel::of_this_build(),
+        workspace.dir(),
+    ));
+    let page = page_in(programs, &online);
+    let takes_page = web.takes_archives();
+    if takes_page {
+        web.awaits(&page);
+    }
     let port = Port {
         listener,
         connections: reach.connections().clone(),
     };
     let server = Server::start(port, app);
     let published = crate::founding::published(halo);
-    let online = Arc::new(Online::new(
-        node_home::release::Channel::of_this_build(),
-        workspace.dir(),
-    ));
     workspace.forget_founding()?;
-    let mut placing = tokio::task::JoinSet::new();
-    if web.takes_archives() {
-        placing.spawn(page_of(web, programs.clone(), online.clone()));
+    let mut placing = JoinSet::new();
+    if takes_page {
+        placing.spawn(page_of(web.clone(), page, programs.clone(), online.clone()));
     }
     let mut ids = context.child("foundings");
     let mut founder = Arc::new(Founder::new(ids.next_u64(), PROGRAMS_STEP));
@@ -222,7 +227,7 @@ pub async fn set_up<E: Context>(
     let serving = server.shut().await;
     founder.close();
     drop(founding);
-    drop(placing);
+    page_given_up(&web, placing);
     drop(held);
     lane.abort();
     drop(reach);
@@ -232,15 +237,25 @@ pub async fn set_up<E: Context>(
     })
 }
 
-async fn page_of(web: node_home::Web, programs: Programs, online: Arc<Online>) {
-    let page = match &programs {
+fn page_in(programs: &Programs, online: &Online) -> String {
+    match programs {
         Programs::Folder(folder) => {
             format!("the one in the programs folder {}", folder.display())
         }
-        Programs::Released => crate::page::released(&online),
-    };
+        Programs::Released => crate::page::released(online),
+    }
+}
+
+async fn page_of(web: node_home::Web, page: String, programs: Programs, online: Arc<Online>) {
     let pack = fetched(&programs, online.newest());
     crate::page::from_pack(web, page, pack).await;
+}
+
+/// Setup is over, and with it the page's way here. The server ends once it has answered every request it took, so one
+/// that waits for the page is answered now: the network's node starts after it.
+fn page_given_up(web: &node_home::Web, placing: JoinSet<()>) {
+    drop(placing);
+    web.gives_up("this node's network was founded before it arrived");
 }
 
 /// The setup server on the port the network's node serves next.
@@ -554,6 +569,39 @@ mod tests {
     use crate::founder::Founder;
     use crate::founder::words::{Phrase, phrase};
     use crate::wire::{SetupAnswer, SetupAsk, Watching};
+
+    #[tokio::test]
+    async fn a_page_still_on_its_way_keeps_no_founded_network_from_starting() {
+        let home = tempfile::tempdir().unwrap();
+        let web = node_home::Web::start(&crate::Workspace::at(home.path()), None, None);
+        web.awaits("the one under test");
+        let port = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = port.local_addr().unwrap();
+        let (asked, mut taken) = mpsc::unbounded_channel();
+        let heard = move |request: axum::extract::Request| {
+            asked.send(()).ok();
+            async move { request }
+        };
+        let routes = web
+            .served(Router::new())
+            .layer(axum::middleware::map_request(heard))
+            .layer(map_response(super::last_on_its_connection));
+        let setup = super::Server::start(unbounded(port), routes);
+        let mut placing = super::JoinSet::new();
+        placing.spawn(std::future::pending());
+        let mut waiting = TcpStream::connect(address).await.unwrap();
+        let ask = b"GET /app/ HTTP/1.1\r\nhost: node\r\n\r\n";
+        waiting.write_all(ask).await.unwrap();
+        taken.recv().await.unwrap();
+
+        let serving = setup.shut().await;
+        super::page_given_up(&web, placing);
+        serving.await.unwrap().unwrap();
+        let mut answered = String::new();
+        waiting.read_to_string(&mut answered).await.unwrap();
+        assert!(answered.starts_with("HTTP/1.1 503"), "{answered}");
+        assert!(answered.contains("was founded before"), "{answered}");
+    }
 
     fn unbounded(listener: TcpListener) -> super::Port<TcpListener> {
         super::Port {

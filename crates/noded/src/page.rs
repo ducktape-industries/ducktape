@@ -64,6 +64,32 @@ pub(crate) fn told(voted: &watch::Sender<Option<Named>>, named: Option<Named>) {
     });
 }
 
+/// The archive a vote names, or why it is not read, and the words that say which page a node takes for it.
+fn asked_for(
+    voted: &Option<Named>,
+    archives: &impl Archives,
+) -> (Option<std::result::Result<BlobId, &'static str>>, String) {
+    let named = voted
+        .as_ref()
+        .map(|named| named.read().map(|web| web.archive).ok_or(UNREAD));
+    let page = match named {
+        Some(Ok(archive)) => {
+            format!("the archive {} the vote names", abi::hex(archive.digest()))
+        }
+        Some(Err(_)) => "the one the vote names".to_owned(),
+        None => archives.released(),
+    };
+    (named, page)
+}
+
+/// Says which page is on its way, before the server that answers from the placement starts: `following` takes it.
+pub(crate) fn announced(web: &Web, voted: &Option<Named>, archives: &impl Archives) {
+    if web.takes_archives() {
+        let (_, page) = asked_for(voted, archives);
+        web.awaits(&page);
+    }
+}
+
 pub(crate) async fn following(
     web: Web,
     mut voted: watch::Receiver<Option<Named>>,
@@ -73,15 +99,7 @@ pub(crate) async fn following(
         return;
     }
     loop {
-        let named = voted.borrow_and_update().clone();
-        let named = named.map(|named| named.read().map(|web| web.archive).ok_or(UNREAD));
-        let page = match named {
-            Some(Ok(archive)) => {
-                format!("the archive {} the vote names", abi::hex(archive.digest()))
-            }
-            Some(Err(_)) => "the one the vote names".to_owned(),
-            None => archives.released(),
-        };
+        let (named, page) = asked_for(&voted.borrow_and_update(), &archives);
         let archive = named.and_then(std::result::Result::ok);
         let served = archive.is_some_and(|archive| web.keeps(&archive, &page));
         if !served {
@@ -111,8 +129,8 @@ async fn taken(
     }
 }
 
+/// Places the page a pack holds. Whoever starts it has said that this page is on its way.
 pub(crate) async fn from_pack(web: Web, page: String, pack: impl Future<Output = Result<PathBuf>>) {
-    web.awaits(&page);
     let taken = match pack.await {
         Ok(folder) => packed(&folder).await,
         Err(error) => Err(error.to_string()),
