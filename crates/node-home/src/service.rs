@@ -181,6 +181,8 @@ pub fn handed() -> Result<Handed, String> {
     };
     if let Some(http) = &handed.http {
         rustix::io::fcntl_setfd(http, rustix::io::FdFlags::CLOEXEC).map_err(said)?;
+        #[cfg(target_os = "macos")]
+        manager::leave_port_to_any_user(http).map_err(said)?;
     }
     Ok(handed)
 }
@@ -851,6 +853,31 @@ mod manager {
         };
         listeners.into_iter().next()
     }
+
+    /// Has the port of `http` free for every user once nobody listens there. launchd's socket is root's, and macOS keeps
+    /// a port from any other user for some 30 seconds after the last connection a socket of root's had there has closed. A
+    /// node at every address leaves that so: while it runs, the same rule keeps another user from one of them.
+    pub fn leave_port_to_any_user(http: &TcpListener) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        if http.local_addr()?.ip().is_unspecified() {
+            return Ok(());
+        }
+        let on: libc::c_int = 1;
+        // SAFETY: the option is read from `on`, which outlives the call, at its own size
+        let set = unsafe {
+            libc::setsockopt(
+                http.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSESHAREUID,
+                (&raw const on).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        match set {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1232,6 +1259,35 @@ mod tests {
         let_go(address);
         assert_eq!(answers.join().unwrap(), 0);
         let_go("192.0.2.1:8545".parse().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_connection_keeps_the_port_from_no_user_but_where_the_node_is_at_every_address() {
+        use std::os::fd::AsRawFd as _;
+        let left_to_any_user = |host: &str| {
+            let http = TcpListener::bind((host, 0)).unwrap();
+            manager::leave_port_to_any_user(&http).unwrap();
+            let port = http.local_addr().unwrap().port();
+            let _asked = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (connection, _) = http.accept().unwrap();
+            let mut left: libc::c_int = 0;
+            let mut size = size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: the option is written to `left`, of the size `size` says
+            let read = unsafe {
+                libc::getsockopt(
+                    connection.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSESHAREUID,
+                    (&raw mut left).cast(),
+                    &mut size,
+                )
+            };
+            assert_eq!(read, 0);
+            left != 0
+        };
+        assert!(left_to_any_user("127.0.0.1"));
+        assert!(!left_to_any_user("0.0.0.0"));
     }
 
     #[test]

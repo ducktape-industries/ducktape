@@ -790,8 +790,11 @@ workspace that founded and joined no network waits under (`null` once it has).
 workspace. Each answers once the service manager holds nothing of the node's any more, its `http`
 address included, so whoever asked may take that address, or install again, at once. launchd closes
 the address a moment after the node has ended and tells nobody, so on macOS the stop waits on a
-connection there, which ends as launchd closes it. Install's JSON also names `workspace`, the folder
-it installed, and `pid` and `started` as start does.
+connection there, which ends as launchd closes it. macOS also keeps a port on which launchd listened
+from everyone but root for some 30 seconds after the last connection there has closed, so a node leaves
+its port to any user (`SO_REUSESHAREUID`). One that serves at every address (`0.0.0.0`) does not, since
+another user could then listen at one of them while it runs: its port is free only after those seconds.
+Install's JSON also names `workspace`, the folder it installed, and `pid` and `started` as start does.
 
 What a computer does for a node on it, from its first start to its stop, is
 `node_home`'s, and each verb below only prints what that answered, so the command
