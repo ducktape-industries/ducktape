@@ -3017,7 +3017,12 @@ or not its address moved and whether or not it holds a link to the asker: a key
 asks only while it holds none, so an app killed without a word and opened again
 is answered while its dead link still counts as open here. Where the ask comes
 from another address than the direct link's, the asker is dialed there at once,
-and the link it left carries on until it ends by itself.
+and the link it left carries on until it ends by itself. The key asked for asks for
+nothing then, since its answer says where it is. Only an ask that is not the
+carrier's last word over again tells that a link was left: a carrier says each word
+it holds on every new link, and one of an older build holds an ask for as long as it
+runs, whatever became of the asker. A link inside one private network goes between
+addresses neither end says of itself, so an ask never names them.
 The `/v1/seen` answer is not authenticated: someone on the path can rewrite
 it, and the member then tells a wrong address. That costs reachability, not
 data. Its members' direct dials miss and it stays on the relayed link, while

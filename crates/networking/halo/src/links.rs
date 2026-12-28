@@ -375,6 +375,9 @@ impl Spoken {
     }
 }
 
+/// Where a peer asks from by each carrier's word, while that word is an ask.
+type Asked = HashMap<PublicKey, Vec<SocketAddr>>;
+
 /// Where to answer each key that asked for a peer, by the link it asked over.
 type Askers = HashMap<PublicKey, HashMap<usize, mpsc::Sender<Said>>>;
 
@@ -436,6 +439,7 @@ struct Peer {
     told: watch::Sender<Told>,
     ended: watch::Sender<Option<Told>>,
     outbox: Mutex<Outbox>,
+    asks: Mutex<Asked>,
     askers: Mutex<Askers>,
     posted: watch::Sender<()>,
     theirs: watch::Sender<Option<HashMap<String, LaneId>>>,
@@ -453,6 +457,7 @@ impl Default for Peer {
             told: watch::channel(Told::default()).0,
             ended: watch::channel(None).0,
             outbox: Mutex::default(),
+            asks: Mutex::default(),
             askers: Mutex::default(),
             posted: watch::channel(()).0,
             theirs: watch::channel(None).0,
@@ -641,6 +646,13 @@ impl Peer {
             .is_some_and(|link| link.path == Path::Direct && link.left.is_none())
     }
 
+    fn holds_a_direct_link_at_this_end(&self) -> bool {
+        self.held().iter().any(|link| {
+            let left_from_here = matches!(link.left, Some(Left::Near | Left::Beside));
+            link.open() && link.path == Path::Direct && !left_from_here
+        })
+    }
+
     async fn linked_directly(&self) {
         let mut changed = self.changed.subscribe();
         while !self.direct() {
@@ -687,6 +699,10 @@ impl Peer {
             link.connection.close(0u32.into(), b"unseated");
         }
         self.told.send_replace(Told::default());
+        self.asks
+            .lock()
+            .expect("the asks lock is never poisoned")
+            .clear();
         self.changed.send_replace(());
     }
 
@@ -727,6 +743,16 @@ impl Peer {
             told.introductions += 1;
             true
         })
+    }
+
+    /// A carrier says an ask it holds on every new link, and an older one holds it for good.
+    fn asks_anew(&self, by: &PublicKey, asked: Option<Vec<SocketAddr>>) -> bool {
+        let mut asks = self.asks.lock().expect("the asks lock is never poisoned");
+        let Some(asked) = asked else {
+            asks.remove(by);
+            return false;
+        };
+        asks.insert(by.clone(), asked.clone()) != Some(asked)
     }
 
     fn undialed(&self, told: &Told) -> bool {
@@ -1666,7 +1692,9 @@ impl Links {
     }
 
     fn introduce(&self, key: &PublicKey, peer: &Peer) {
-        let unfit = !self.members.dialable(key) || self.members.coordinating(key) || peer.direct();
+        let unfit = !self.members.dialable(key)
+            || self.members.coordinating(key)
+            || peer.holds_a_direct_link_at_this_end();
         if unfit {
             return;
         }
@@ -1907,7 +1935,7 @@ impl Links {
         };
         introduced.introduced(from, dialed);
         let asks = reply && !withdrawn;
-        if asks {
+        if introduced.asks_anew(from, asks.then(|| addrs.clone())) {
             introduced.left(|link| {
                 let elsewhere = !addrs.contains(&far(&link.connection));
                 elsewhere.then(|| Left::Far(addrs.clone()))
@@ -5110,6 +5138,112 @@ mod tests {
             let heard = peer.told.borrow().clone();
             peer.stays(&heard);
             assert!(direct(), "nothing came up where it asked from");
+        });
+    }
+
+    /// Runs `test` on a clock that goes on only while nothing is left to do.
+    fn on_a_clock_that_waits<T: Future<Output = ()>>(test: impl FnOnce(runtime::Context) -> T) {
+        let context = runtime::Runner::default().start(|context| async move { context });
+        let alone = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        alone.block_on(async {
+            tokio::time::pause();
+            test(context).await;
+        });
+    }
+
+    /// Four halos linked at addresses of one private network, where no coordinator sees them: each says
+    /// of itself an address of the internet's that nobody answers at.
+    async fn linked_inside(context: &runtime::Context) -> [Arc<Links>; 4] {
+        let internet = Internet::default();
+        let start = |(name, seed): (&'static str, u8)| {
+            let inside = std::net::Ipv4Addr::new(10, 0, 0, seed);
+            let host = Router::new(Kind::Open, inside, &internet);
+            let halo = Links::start(
+                &context.child(name),
+                PrivateKey::from_seed(seed.into()),
+                Arc::new(Members::default()),
+                host.behind(9100).unwrap().into(),
+                None,
+                Queues::default(),
+                crate::reach::Https::shared(),
+                None,
+                Arc::default(),
+            )
+            .unwrap();
+            let said = SocketAddr::from(([203, 0, 113, seed], 9100));
+            halo.publish(|seeing| seeing.guessed = Some(said));
+            halo
+        };
+        let halos = [("first", 1), ("second", 2), ("third", 3), ("fourth", 4)].map(start);
+        let seats = halos.iter().zip(1u8..).map(|(halo, seed)| Seat {
+            halo: Some(format!("10.0.0.{seed}:9100")),
+            ..seat(halo.me.clone(), 0)
+        });
+        let seats: Vec<Seat> = seats.collect();
+        for halo in &halos {
+            halo.seated(halo.members.seat(seats.clone()));
+        }
+        for near in &halos {
+            for far in halos.iter().filter(|far| far.me != near.me) {
+                near.direct(&far.me).await;
+            }
+        }
+        halos
+    }
+
+    #[test]
+    fn an_ask_its_carrier_never_lets_go_of_is_dialed_once_and_not_on_each_new_link() {
+        on_a_clock_that_waits(|context| async move {
+            let [node, one, other, _far] = linked_inside(&context).await;
+            let peer = node.known(&one.me).unwrap();
+            let links = || peer.held().len() as u64 + peer.links_ended.load(Ordering::Acquire);
+            let silent = async || {
+                let mut changed = peer.changed.subscribe();
+                let dialed_on_and_on = async {
+                    while links() < 20 {
+                        changed.changed().await.unwrap();
+                    }
+                };
+                let silence = tokio::time::sleep(quic::IDLE / 2);
+                futures::pin_mut!(silence, dialed_on_and_on);
+                let ended = futures::future::select(silence, dialed_on_and_on).await;
+                assert!(
+                    matches!(ended, Either::Left(_)),
+                    "each new link to one has the other dialed again"
+                );
+            };
+            silent().await;
+            for (carrier, asker) in [(&one, &other), (&other, &one)] {
+                let left = "203.0.113.9:9100".parse().unwrap();
+                carrier.peer(&node.me).post(|outbox| {
+                    let ask = asking(&[left], true);
+                    outbox.introduced.insert(asker.me.clone(), ask);
+                });
+            }
+            silent().await;
+            assert!(peer.direct());
+        });
+    }
+
+    #[test]
+    fn a_node_asked_for_from_elsewhere_answers_and_asks_nobody_for_the_peer_it_is_linked_to() {
+        on_a_clock_that_waits(|context| async move {
+            let [node, asker, carrier, another] = linked_inside(&context).await;
+            tokio::time::sleep(quic::IDLE / 2).await;
+            let elsewhere = vec!["203.0.113.9:9100".parse().unwrap()];
+            node.take(&carrier.me, asker.me.clone(), elsewhere, true);
+            node.introduce(&asker.me, &node.peer(&asker.me));
+            let asks = |carrier: &Links| {
+                let carrying = node.peer(&carrier.me);
+                let outbox = carrying.outbox.lock().unwrap();
+                let word = outbox.introduce.get(&asker.me);
+                word.map(|word| word.reply)
+            };
+            assert_eq!(asks(&carrier), Some(false));
+            assert_ne!(asks(&another), Some(true));
         });
     }
 
