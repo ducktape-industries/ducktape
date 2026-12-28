@@ -479,7 +479,7 @@ fn a_line_leads_to_the_members_it_names_and_then_to_the_others_of_its_text() {
     };
     let web = || Some("wss://member.example:443".to_owned());
     let met = (shown.public_key(), None);
-    assert_eq!(ways(&[]), [met.clone()]);
+    assert_eq!(ways(&[]), std::slice::from_ref(&met));
     assert_eq!(
         ways(&[on_a_line(&other, "wss://member.example")]),
         [(other.public_key(), web()), met.clone()]
@@ -494,7 +494,7 @@ fn a_line_leads_to_the_members_it_names_and_then_to_the_others_of_its_text() {
         .unwrap();
     let no_key = format!("{}@", hex::encode(no_key));
     let unread = ["", "00@", &no_key].map(|key| format!("{key}wss://member.example"));
-    assert_eq!(ways(&unread), [met.clone()]);
+    assert_eq!(ways(&unread), std::slice::from_ref(&met));
     assert_eq!(
         ways(&[on_a_line(&other, "tcp://member.example:9100")]),
         [met]
