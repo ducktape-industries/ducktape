@@ -4169,9 +4169,10 @@ when. A core that reads packs names its build in the state store once it has don
 says whether the build named before it was another such one; each block writes that row again with its
 height (`Writer`, `crates/kernel/state/src/storage.rs`). The first core with packs in it therefore
 packs nothing, and the next one starts once it has done its work, whether a vote brought it or whoever
-owns the computer. Only the core that `core/node.moves` keeps as the one that worked names itself: while
-another is tried, or once its operator said `ducktape core use-installed`, the computer may still go
-back to an earlier one, and the row stays as it is. A core from before packs moves the height and not the
+owns the computer. Only the core a start would run again names itself: the one `core/node.moves` keeps as
+the one that worked, or, where it keeps none, the file the node is started with, as after
+`ducktape core use-installed`. While another is tried the computer may still go back to an earlier one, and
+the row stays as it is. A core from before packs moves the height and not the
 row, so once one ran in between, the next core waits again. A store that was just founded, joined or
 made again waits for the next core too, and a build that names no commit neither counts nor starts.
 
