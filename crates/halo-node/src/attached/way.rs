@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 
 use commonware_cryptography::ed25519::PrivateKey;
 use halo::Path;
+use node_client::wire::Status;
 use node_client::{Client, carrier};
 use seating::endpoint::{Endpoint, Scheme};
 
@@ -44,6 +45,19 @@ impl Way {
     }
 }
 
+/// What a command that asks through this halo's own door is told: the way there, and the link id of the
+/// network it works on, unless the node did not say it as the command started.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Told {
+    pub(crate) way: Way,
+    pub(crate) network: Option<String>,
+}
+
+fn link_of(status: &Status) -> Option<String> {
+    let chain = ducklink::ChainId::of(&status.network, &status.genesis);
+    chain.map(|chain| chain.authority())
+}
+
 /// What a command's halo asks its node before telling the command a way: where the members answer, the
 /// network's link id, and whether it answers its own accounts and computers alone.
 pub(crate) struct Network {
@@ -61,10 +75,9 @@ impl Network {
         let closed = carrier::closed(client, key, &status)
             .await
             .map_err(|error| error.to_string())?;
-        let chain = ducklink::ChainId::of(&status.network, &status.genesis);
         Ok(Network {
             members: (seats.into_iter()).filter_map(|seat| seat.https).collect(),
-            link: chain.map(|chain| chain.authority()),
+            link: link_of(&status),
             closed,
         })
     }
@@ -109,16 +122,20 @@ impl OwnApi {
         })
     }
 
-    pub(crate) async fn way_through_this_door(&self, client: &Client, key: &PrivateKey) -> Way {
-        let closed = async {
-            let status = client.status().await?;
-            carrier::closed(client, key, &status).await
+    pub(crate) async fn told_through_this_door(&self, client: &Client, key: &PrivateKey) -> Told {
+        let status = client.status().await.ok();
+        let closed = match &status {
+            Some(status) => carrier::closed(client, key, status).await.ok(),
+            None => None,
         };
-        let says_it_answers_others = matches!(closed.await, Ok(false));
-        Way(match says_it_answers_others {
-            true => self.at.map(Node::Own),
-            false => self.lent(),
-        })
+        let says_it_answers_others = closed == Some(false);
+        Told {
+            way: Way(match says_it_answers_others {
+                true => self.at.map(Node::Own),
+                false => self.lent(),
+            }),
+            network: status.as_ref().and_then(link_of),
+        }
     }
 
     fn lent(&self) -> Option<Node> {

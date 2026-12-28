@@ -1,7 +1,7 @@
 //! The node API a halo node answers the programs on its own computer, such as git: each call goes as asked
 //! over halo to its relay, at the client class, so it yields to the egress the halo node serves. Under the
-//! path only the commands the halo runs are told, what a program or a blob holds and the node's health are
-//! asked as this computer.
+//! path only the commands the halo runs are told, what a program or a blob holds, what a program changes and
+//! the node's health are asked as this computer.
 #[cfg(test)]
 mod tests;
 pub(crate) mod way;
@@ -79,19 +79,20 @@ fn lent(key: &PrivateKey) -> String {
 
 pub(crate) fn routes(source: Client, key: &PrivateKey) -> Router {
     let own = source.clone().asking_as(key.clone());
-    let mut as_this_computer = Router::new();
+    let changes = format!("{}/{{*program}}", route::CHANGES);
+    let mut as_this_computer = Router::new().route(&changes, get(socket_as_this_computer));
     for route in ASKED_AS_THIS_COMPUTER {
         as_this_computer = as_this_computer.route(route, any(asked_as_this_computer));
     }
-    let as_asked = as_asked(source);
-    let to_commands = as_asked.clone().merge(as_this_computer.with_state(own));
-    as_asked.nest(&lent(key), to_commands)
+    let attached = Arc::new(Attached { source });
+    let to_commands = as_asked(attached.clone()).merge(as_this_computer.with_state(own));
+    as_asked(attached.clone())
+        .route(&changes, get(socket).with_state(attached))
+        .nest(&lent(key), to_commands)
 }
 
-fn as_asked(source: Client) -> Router {
-    let attached = Arc::new(Attached { source });
+fn as_asked(attached: Arc<Attached>) -> Router {
     Router::new()
-        .route(&format!("{}/{{*program}}", route::CHANGES), get(socket))
         .route(&format!("{}/{{*program}}", route::WATCH), get(socket))
         .route(route::HEADS, get(socket))
         .route(route::SESSION, get(socket))
@@ -145,10 +146,34 @@ async fn socket(
     let said = |name: &str| headers.get(name)?.to_str().ok();
     let protocols = said(SEC_WEBSOCKET_PROTOCOL.as_str());
     let pass = read_pass(said(READ_HEADER), protocols, uri.query()).map(str::to_owned);
+    let unbounded = WebSocketConfig {
+        max_message_size: None,
+        max_frame_size: None,
+        ..WebSocketConfig::default()
+    };
+    relayed(upgrade, async move {
+        let opened = source.websocket(url, pass.as_deref(), Some(unbounded));
+        opened.await.ok()
+    })
+}
+
+async fn socket_as_this_computer(
+    State(own): State<Client>,
+    uri: Uri,
+    upgrade: Upgrade,
+) -> Response {
+    let at = asked_at(&uri).to_owned();
+    relayed(upgrade, async move { own.socket_at(&at).await.ok() })
+}
+
+fn relayed(
+    upgrade: Upgrade,
+    far: impl Future<Output = Option<node_client::Socket>> + Send + 'static,
+) -> Response {
     upgrade
         .most(SESSION_MESSAGE_BYTES)
         .protocols([SOCKET_PROTOCOL])
-        .on_upgrade(move |socket| relayed_socket(socket, source, url, pass))
+        .on_upgrade(move |near| relayed_socket(near, far))
 }
 
 fn unreached(status: StatusCode, said: impl std::fmt::Display) -> Response {
@@ -202,16 +227,11 @@ impl Attached {
     }
 }
 
-async fn relayed_socket(mut socket: Socket, source: Client, url: String, pass: Option<String>) {
-    let unbounded = WebSocketConfig {
-        max_message_size: None,
-        max_frame_size: None,
-        ..WebSocketConfig::default()
-    };
-    let connected = source
-        .websocket(url, pass.as_deref(), Some(unbounded))
-        .await;
-    let Ok(far) = connected else {
+async fn relayed_socket(
+    mut socket: Socket,
+    far: impl Future<Output = Option<node_client::Socket>>,
+) {
+    let Some(far) = far.await else {
         let _ = socket.close().await;
         return;
     };

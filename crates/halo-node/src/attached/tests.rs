@@ -121,17 +121,18 @@ fn status() -> node_client::wire::Status {
     }
 }
 
+fn asker(headers: &HeaderMap) -> Option<Vec<u8>> {
+    let pass = headers.get(READ_HEADER)?;
+    let frame = Frame::decode(&hex::decode(pass).unwrap()).unwrap();
+    Some(frame.body.signer)
+}
+
 async fn hearing() -> (String, Heard) {
     let heard = Heard::default();
     let kept = heard.clone();
     let answered = move |uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
-        let pass = headers.get(READ_HEADER).map(|pass| {
-            let frame = Frame::decode(&hex::decode(pass).unwrap()).unwrap();
-            frame.body.signer
-        });
-        kept.lock()
-            .unwrap()
-            .push((uri.path().to_owned(), pass, body.to_vec()));
+        let asked = (uri.path().to_owned(), asker(&headers), body.to_vec());
+        kept.lock().unwrap().push(asked);
         async { abi::encode(&b"read".to_vec()) }
     };
     let node = Router::new()
@@ -186,6 +187,25 @@ async fn a_command_reads_programs_blobs_and_health_as_this_computer_and_the_rest
         health,
         &(route::HEALTH.to_owned(), by_this_computer, Vec::new())
     );
+}
+
+#[tokio::test]
+async fn a_command_follows_a_programs_changes_as_this_computer_and_any_other_asker_as_itself() {
+    let (heard, mut askers) = tokio::sync::mpsc::unbounded_channel();
+    let followed = move |headers: HeaderMap, up: WebSocketUpgrade| {
+        heard.send(asker(&headers)).unwrap();
+        async move { up.on_upgrade(|_| async {}) }
+    };
+    let node = Router::new()
+        .route(route::STATUS, get(|| async { abi::encode(&status()) }))
+        .route("/v1/changes/{*program}", get(followed));
+    let door = served(routes(Client::new(served(node).await), &key())).await;
+    let (computer, run) = (key(), PrivateKey::from_seed(7));
+    for (path, by) in [(lent(&computer), &computer), (String::new(), &run)] {
+        let client = Client::new(format!("{door}{path}")).asking_as(run.clone());
+        let _changes = client.changes("blobs").await.unwrap();
+        assert_eq!(askers.recv().await.unwrap(), Some(public(by)), "{path:?}");
+    }
 }
 
 #[tokio::test]

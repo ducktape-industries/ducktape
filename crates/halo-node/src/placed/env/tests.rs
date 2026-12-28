@@ -94,7 +94,10 @@ fn an_unconfined_env_naming_no_folder_runs_in_the_placements_own_and_is_kept_as_
     assert_eq!(located.kept_as(), None);
     let made = Made {
         located,
-        how: How::Unconfined(told::NONE),
+        how: How::Unconfined(Told {
+            way: told::NONE,
+            network: None,
+        }),
     };
     let command = made.command(&argv(&["true"])).unwrap().unwrap();
     let at = real(dir.path());
@@ -308,7 +311,8 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
 }
 
 #[tokio::test]
-async fn a_command_is_lent_its_computers_reads_unless_the_network_says_it_answers_others_too() {
+async fn a_command_is_told_its_network_and_lent_its_computers_reads_unless_that_answers_others_too()
+{
     let key = PrivateKey::from_seed(1);
     let own_api = OwnApi::new("127.0.0.1:9180".parse().unwrap(), &key, || None);
     let own = told::own("127.0.0.1:9180");
@@ -346,7 +350,8 @@ async fn a_command_is_lent_its_computers_reads_unless_the_network_says_it_answer
             let (How::Unconfined(told) | How::Folder(told)) = &made.how else {
                 panic!("a command confined to a folder at most")
             };
-            assert_eq!(told, way);
+            assert_eq!(&told.way, way);
+            assert_eq!(told.network.as_deref(), Some("duckpond-00000000"));
         }
     }
 }
@@ -358,20 +363,22 @@ fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
     let write = located.rules.write.clone();
     let made = Made {
         located,
-        how: How::Folder(told::lent("127.0.0.1:9180", "/lent")),
+        how: How::Folder(Told {
+            way: told::lent("127.0.0.1:9180", "/lent"),
+            network: Some("pond-0a1b2c3d".into()),
+        }),
     };
     let image = Path::new("/opt/halo/bin/halo");
     let keeper = made
         .keeper(image, kept.path(), None, &argv(&["true"]))
         .unwrap();
-    let node = keeper
-        .keeper
-        .get_envs()
-        .find(|(name, _)| *name == backend::NODE);
-    assert_eq!(
-        node.unwrap().1,
-        Some(OsStr::new("http://127.0.0.1:9180/lent"))
-    );
+    let said = |name: &str| {
+        let mut envs = keeper.keeper.get_envs();
+        envs.find(|(named, _)| *named == name).unwrap().1
+    };
+    let node = OsStr::new("http://127.0.0.1:9180/lent");
+    assert_eq!(said(backend::NODE), Some(node));
+    assert_eq!(said(backend::NETWORK), Some(OsStr::new("pond-0a1b2c3d")));
     assert_eq!(keeper.within.unwrap().write, write);
     assert_eq!(keeper.argv, [OsString::from("true")]);
 }

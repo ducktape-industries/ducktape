@@ -993,24 +993,27 @@ impl Client {
         &self,
         path: String,
     ) -> Result<impl Stream<Item = Result<T>> + Unpin + use<T>> {
+        Ok(pushes(self.socket_at(&path).await?))
+    }
+
+    /// The node's socket at `path`, opened under this client's read pass.
+    pub async fn socket_at(&self, path: &str) -> Result<Socket> {
         let url = format!("{}{path}", self.base.replacen("http", "ws", 1));
-        let socket = self
-            .answering(|used| {
-                let url = url.clone();
-                async move {
-                    let pass = self.passed(&used).await?;
-                    let unbounded = WebSocketConfig {
-                        max_message_size: None,
-                        max_frame_size: None,
-                        ..WebSocketConfig::default()
-                    };
-                    self.websocket(url, pass.as_deref(), Some(unbounded))
-                        .await
-                        .map_err(handshake_refused)
-                }
-            })
-            .await?;
-        Ok(pushes(socket))
+        self.answering(|used| {
+            let url = url.clone();
+            async move {
+                let pass = self.passed(&used).await?;
+                let unbounded = WebSocketConfig {
+                    max_message_size: None,
+                    max_frame_size: None,
+                    ..WebSocketConfig::default()
+                };
+                self.websocket(url, pass.as_deref(), Some(unbounded))
+                    .await
+                    .map_err(handshake_refused)
+            }
+        })
+        .await
     }
 
     pub async fn websocket(

@@ -1893,7 +1893,8 @@ for the member it goes through. So a repository of a network the app founded or 
 is cloned on that computer with no node named, while the app is open. It finds
 either by the address its run wrote (`http`), and a halo from before halos wrote theirs by
 the `http` its `node.toml` keeps. Any other network's
-node is named once in git's config, `duck.<label>-<salt>.node`, which goes before both.
+node is named once in git's config, `duck.<label>-<salt>.node`, which goes before both. The
+node a halo hands a command it runs (`DUCKTAPE_NODE`, below) goes before them all.
 
 A `git push` signs with the computer's own git key for the network. A clone or a fetch
 reads under a key made for that one command, and under the git key where the network
@@ -1907,7 +1908,10 @@ code, it fails at once and says so.
 A command a workspace runs (`DUCKTAPE_WORKSPACE` below) pushes otherwise: it works for
 an agent and the keys are the computer's owner's, so the push goes through the
 command's own `ducktape` as that agent, whatever keys the computer holds. It needs a
-forge that takes a push in runs (its op `Receive`).
+forge that takes a push in runs (its op `Receive`). That `ducktape` acts on the network
+the halo names in `DUCKTAPE_NETWORK` and on no other, so with a link of another network
+such a command reads what that network answers anyone, and a push or a `git duck create`
+there is refused before anything is sent.
 
 ### What a run may spend
 
@@ -2296,7 +2300,9 @@ and each path it opens writable, reading the computer's system folders and the
 paths it opens read-only, on the computer's own network (Seatbelt included).
 Commands under either are told their node in `DUCKTAPE_NODE`: the halo's own door
 on this computer, and that door's lent path (below) unless the node says, as the command
-starts, that the network answers others than its own accounts and computers too.
+starts, that the network answers others than its own accounts and computers too. They are
+told the network they work on in `DUCKTAPE_NETWORK`, its link id as a compute run is told it,
+where the node answered as the command started.
 `Full` confines them as a compute run does, in that same folder: on Linux in
 bubblewrap with namespaces, `/proc` and a cgroup of their own, a
 network of their own through pasta reaching their node (`DUCKTAPE_NODE`) and the
@@ -3502,12 +3508,13 @@ A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `xcode_unfound` and its runs get neither.
 Git in a run reads no setting of the computer it runs on: `HOME` is the run's
 own, and `GIT_CONFIG_NOSYSTEM=1` keeps the computer's `/etc/gitconfig` out, in a
-fully confined env too. So a build is the same whichever computer takes it, and a
-`duck.<network>.node` someone once put there never outranks what the halo hands
-the run.
+fully confined env too. So a build is the same whichever computer takes it.
 `DUCKTAPE_NODE` is what the run asks for its node, which git-remote-duck does
-after any node the run's own git config names, so a fetch from forge and a `duck://`
-dependency a build's cache lacks need nothing set first. How this computer's node is
+before any node git's config names, so a fetch from forge and a `duck://`
+dependency a build's cache lacks need nothing set first. A command confined less reads
+the computer's git settings, and a `duck.<network>.node` someone once put there never
+outranks what the halo hands it: on a network that answers its own alone, that node
+would answer the command nothing. How this computer's node is
 reached is its halo's to know, so nobody configures it, and a network none of whose
 members names an address on the chain needs none for it:
 
@@ -3526,10 +3533,12 @@ members names an address on the chain needs none for it:
 
 On a network that answers its own accounts and computers alone, a command that holds no key
 of an account would be answered nothing, so the run is handed the door at its lent path,
-direct or relayed: under it the door asks for a query, a scan, the program list, blobs and
-`/v1/health` as this computer, with the halo's pass and signature in place of the caller's
-(`node_client::Client::asked_for`). Health is among them because an agent that looks after a
-computer starts there, and holds no key of its own in its shell. What is asked so is no more
+direct or relayed: under it the door asks for a query, a scan, the program list, a program's
+changes, blobs and `/v1/health` as this computer, with the halo's pass and signature in place
+of the caller's (`node_client::Client::asked_for`, `socket_at`). The changes are among them
+because a push follows the blobs program until its pack is held, and health because an agent
+that looks after a computer starts there, and holds no key of its own in its shell. What is
+asked so is no more
 than any account of the network reads, but for a member's computer under read lists: a member
 reads the node's own records whatever the lists say, so its commands read health there, which
 holds names and times and nothing a program keeps.

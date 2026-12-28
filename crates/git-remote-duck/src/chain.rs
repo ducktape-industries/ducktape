@@ -1,6 +1,7 @@
-// Which node serves a duck:// link's chain, from what this computer already knows: the node git's config
-// records (duck.<label>-<salt>.node), else the node a confined run is handed in DUCKTAPE_NODE, else each
-// node and each halo in this user's ducktape home that is on a network so named.
+// Which node serves a duck:// link's chain, from what this computer already knows: the node a halo hands the
+// command it runs in DUCKTAPE_NODE, which answers that command on a network that answers its own alone, else the
+// node git's config records (duck.<label>-<salt>.node), else each node and each halo in this user's ducktape home
+// that is on a network so named.
 
 use std::path::Path;
 use std::process::Command;
@@ -16,8 +17,8 @@ const NAMED: &str = "DUCKTAPE_NODE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Knows {
-    Config,
     Run,
+    Config,
     Home,
 }
 
@@ -82,8 +83,8 @@ pub async fn node_of(chain: &ChainId) -> Result<(Client, Status), String> {
     let recorded = recorded(chain)?;
     let here = ducktape_home::root().map(|home| nodes_here(&home, &chain.label));
     let known = known_nodes(
-        recorded,
         std::env::var(NAMED).ok(),
+        recorded,
         here.unwrap_or_default(),
     );
     serving(chain, known).await
@@ -224,15 +225,15 @@ fn halo_door(workspace: &Workspace, network: String) -> Option<Door> {
 }
 
 fn known_nodes(
-    recorded: Option<String>,
     named: Option<String>,
+    recorded: Option<String>,
     here: Vec<String>,
 ) -> Vec<(String, Knows)> {
-    let recorded = recorded.into_iter().map(|base| (base, Knows::Config));
     let named = named.into_iter().map(|base| (base, Knows::Run));
+    let recorded = recorded.into_iter().map(|base| (base, Knows::Config));
     let here = here.into_iter().map(|base| (base, Knows::Home));
     let mut nodes: Vec<(String, Knows)> = Vec::new();
-    for (base, knows) in recorded.chain(named).chain(here) {
+    for (base, knows) in named.chain(recorded).chain(here) {
         let base = base.trim_end_matches('/').to_owned();
         if !nodes.iter().any(|(known, _)| *known == base) {
             nodes.push((base, knows));
@@ -296,19 +297,18 @@ mod tests {
     }
 
     #[test]
-    fn the_node_a_run_is_handed_is_asked_after_the_recorded_one_and_once() {
+    fn the_node_a_command_is_handed_is_asked_before_the_recorded_one_and_once() {
         let (a, b, c) = ("http://a", "http://b", "http://c");
         let known = |named: &str, here: &[&str]| {
             let here = here.iter().map(|base| (*base).to_owned()).collect();
-            known_nodes(Some(a.into()), Some(named.into()), here)
+            known_nodes(Some(named.into()), Some(a.into()), here)
         };
         let by = |base: &str, knows| (base.to_owned(), knows);
-        let first = by(a, Knows::Config);
         assert_eq!(
             known("http://b/", &[c, b]),
-            [first.clone(), by(b, Knows::Run), by(c, Knows::Home)]
+            [by(b, Knows::Run), by(a, Knows::Config), by(c, Knows::Home)]
         );
-        assert_eq!(known(a, &[a]), [first]);
+        assert_eq!(known(a, &[a]), [by(a, Knows::Run)]);
     }
 
     #[tokio::test]

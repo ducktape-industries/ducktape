@@ -17,7 +17,7 @@ use abi::{Refusal, reason};
 use sandbox::{Net, Rules};
 
 use crate::attached::OwnApi;
-use crate::attached::way::{Network, Way};
+use crate::attached::way::{Network, Told, Way};
 
 use super::asks::Asking;
 use super::compute::keep::{self, Image, Within};
@@ -47,8 +47,8 @@ pub(crate) struct Made {
 }
 
 enum How {
-    Unconfined(Way),
-    Folder(Way),
+    Unconfined(Told),
+    Folder(Told),
     Full(Full),
 }
 
@@ -206,15 +206,22 @@ pub(crate) async fn made(
     talk: &Talk,
 ) -> Result<Made, Refusal> {
     let how = match isolation {
-        Isolation::Unconfined => How::Unconfined(own_way(talk).await),
-        Isolation::Folder => How::Folder(own_way(talk).await),
+        Isolation::Unconfined => How::Unconfined(told_here(talk).await),
+        Isolation::Folder => How::Folder(told_here(talk).await),
         Isolation::Full { connect } => How::Full(full(&located, connect, ready, talk).await?),
     };
     Ok(Made { located, how })
 }
 
-async fn own_way(talk: &Talk) -> Way {
-    (talk.own_api.way_through_this_door(&talk.client, &talk.key)).await
+async fn told_here(talk: &Talk) -> Told {
+    (talk.own_api.told_through_this_door(&talk.client, &talk.key)).await
+}
+
+fn names(way: &Way, network: Option<&str>) -> impl Iterator<Item = (String, OsString)> {
+    let node = way.url().map(|url| (backend::NODE, url));
+    let network = network.map(|link| (backend::NETWORK, link.to_owned()));
+    let named = node.into_iter().chain(network);
+    named.map(|(name, value)| (name.to_owned(), OsString::from(value)))
 }
 
 async fn full(
@@ -233,11 +240,7 @@ async fn full(
         })?;
     let way = way_opened(&talk.own_api, &network, &mut connect);
     let mut env = kept_env(&located.folder);
-    env.extend(
-        way.url()
-            .map(|url| (backend::NODE.to_owned(), OsString::from(url))),
-    );
-    env.extend((network.link()).map(|link| (backend::NETWORK.to_owned(), OsString::from(link))));
+    env.extend(names(&way, network.link()));
     Ok(Full {
         rules: full_rules(&located.rules, connect),
         env,
@@ -499,10 +502,8 @@ impl Full {
     }
 }
 
-fn told(way: &Way, mut command: Command) -> Command {
-    if let Some(url) = way.url() {
-        command.env(backend::NODE, url);
-    }
+fn told(told: &Told, mut command: Command) -> Command {
+    command.envs(names(&told.way, told.network.as_deref()));
     command
 }
 
@@ -521,8 +522,8 @@ impl Made {
         };
         let (folder, program) = (&self.located.folder, Path::new(program));
         let command = match &self.how {
-            How::Unconfined(way) => told(way, unconfined(folder, program, args)),
-            How::Folder(way) => told(way, confined(&self.located.rules, folder, program, args)?),
+            How::Unconfined(here) => told(here, unconfined(folder, program, args)),
+            How::Folder(here) => told(here, confined(&self.located.rules, folder, program, args)?),
             How::Full(_) => return Ok(None),
         };
         Ok(Some(command))
@@ -538,8 +539,8 @@ impl Made {
         let folder = &self.located.folder;
         let asked: Vec<OsString> = argv.iter().map(OsString::from).collect();
         match &self.how {
-            How::Unconfined(way) => {
-                let mut keeper = told(way, std::process::Command::new(image));
+            How::Unconfined(here) => {
+                let mut keeper = told(here, std::process::Command::new(image));
                 keeper.current_dir(folder);
                 if let Some(asking) = asking {
                     asking.told(&mut keeper);
@@ -550,9 +551,9 @@ impl Made {
                     argv: asked,
                 })
             }
-            How::Folder(way) => {
+            How::Folder(here) => {
                 let image_command = std::process::Command::new(image);
-                let mut keeper = told(way, commanded::<&str>(Ok(image_command), folder, &[])?);
+                let mut keeper = told(here, commanded::<&str>(Ok(image_command), folder, &[])?);
                 let within = Within {
                     read: self.located.rules.read.clone(),
                     write: self.located.rules.write.clone(),

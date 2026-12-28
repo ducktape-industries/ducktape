@@ -23,7 +23,7 @@ fn prompts(told: &str) -> bool {
 }
 
 pub async fn signing(chain: &ChainId, then: &str, again: &str) -> Result<Node, String> {
-    if crate::workspace::runs_here() {
+    if crate::workspace::acts_on(chain)? {
         return Node::through_workspace(chain).await;
     }
     let kept = match keys::open(chain)? {

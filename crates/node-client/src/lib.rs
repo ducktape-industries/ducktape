@@ -7,8 +7,8 @@ pub mod wire;
 use abi::{BlobId, Refusal, reason};
 
 pub use client::{
-    BlobsHeld, Client, Handed, Heights, Keepalive, Leaf, PinnedHead, Pooled, Section, Upload,
-    heads_over, known,
+    BlobsHeld, Client, Handed, Heights, Keepalive, Leaf, PinnedHead, Pooled, Section, Socket,
+    Upload, heads_over, known,
 };
 pub use hold::{HoldSource, Holder, Holding, Wanted};
 

@@ -1,20 +1,44 @@
 // Acting on a network from a command a workspace runs: the halo puts a `ducktape` of its own first
 // on the command's PATH, which sends an op or puts a file as the account the command works for, so
-// a push signs through it and the command holds no key.
+// a push signs through it and the command holds no key. That `ducktape` acts on the one network the
+// halo names to the command, so git acts through it for a link of that network alone.
 
 use std::path::Path;
 use std::process::Command;
 
 use abi::{Refusal, reason};
+use ducklink::ChainId;
 use serde_json::Value;
 
 use crate::Failure;
 
 const ENV: &str = "DUCKTAPE_WORKSPACE";
+const NETWORK: &str = "DUCKTAPE_NETWORK";
 const DUCKTAPE: &str = "ducktape";
 
-pub(crate) fn runs_here() -> bool {
-    std::env::var_os(ENV).is_some()
+/// Whether git acts on `chain` through the workspace command it runs in; refused where that command
+/// acts on another network.
+pub(crate) fn acts_on(chain: &ChainId) -> Result<bool, String> {
+    if std::env::var_os(ENV).is_none() {
+        return Ok(false);
+    }
+    let network = std::env::var(NETWORK).ok();
+    works_on(network.as_deref(), chain).map(|()| true)
+}
+
+fn works_on(network: Option<&str>, chain: &ChainId) -> Result<(), String> {
+    let asked = chain.authority();
+    let own = network.and_then(|network| network.parse::<ChainId>().ok());
+    match own {
+        Some(own) if own.label == chain.label && chain.salt.starts_with(&own.salt) => Ok(()),
+        Some(own) => Err(format!(
+            "this command works for an agent of {} and acts on that network alone: on {asked} it reads what anyone may read, and it pushes and creates nothing there",
+            own.authority()
+        )),
+        None => Err(format!(
+            "this computer's halo could not name its network as this command started, so git does not know whether that is {asked}: start the command again"
+        )),
+    }
 }
 
 pub(crate) fn called(program: &str, op: &Value) -> Result<Value, Failure> {
@@ -71,6 +95,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_command_acts_on_the_network_its_halo_names_and_on_no_other() {
+        let chain = |link: &str| link.parse::<ChainId>().unwrap();
+        let pond = Some("pond-0a1b2c3d");
+        for same in ["pond-0a1b2c3d", "pond-0a1b2c3d4e5f"] {
+            works_on(pond, &chain(same)).unwrap();
+        }
+        for another in ["pond-0a1b2c3e", "lake-0a1b2c3d"] {
+            let refused = works_on(pond, &chain(another)).unwrap_err();
+            assert!(refused.contains("an agent of pond-0a1b2c3d"), "{refused}");
+            assert!(refused.contains(&format!("on {another} ")), "{refused}");
+        }
+        works_on(None, &chain("pond-0a1b2c3d")).unwrap_err();
+    }
 
     #[test]
     fn a_put_answers_the_bundle_that_holds_it() {
