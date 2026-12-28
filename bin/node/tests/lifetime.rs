@@ -3,6 +3,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use abi::BlobId;
 use node_home::adopted::moves::{Moves, Step, Try};
@@ -42,6 +43,10 @@ echo hangs 3>&- 4>&- > "$2/serves" &
 tells=$!
 wait
 "#;
+
+/// Held as a test starts a process: one forked beside it has a copy of the address being handed on until it execs.
+static STARTS: Mutex<()> = Mutex::new(());
+
 const WORKED: BlobId = BlobId::Sha256([1; 32]);
 const VOTED: BlobId = BlobId::Sha256([2; 32]);
 
@@ -68,6 +73,11 @@ esac
     )
 }
 
+fn alone<T>(starts: impl FnOnce() -> T) -> T {
+    let _held = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+    starts()
+}
+
 struct Home {
     dir: tempfile::TempDir,
     workspace: Workspace,
@@ -82,16 +92,22 @@ fn home(node: &str) -> Home {
     let workspace = Workspace::at(dir.path());
     let script = script(node);
     adopted::take(dir.path(), Role::Node, 1, &WORKED, script.as_bytes()).unwrap();
-    let serves = Command::new("mkfifo")
-        .arg(dir.path().join("serves"))
-        .status();
+    let serves = alone(|| {
+        Command::new("mkfifo")
+            .arg(dir.path().join("serves"))
+            .status()
+    });
     assert!(serves.unwrap().success());
     Home { dir, workspace }
 }
 
 impl Home {
     fn start(&self) -> lifetime::Running {
-        lifetime::start(&self.workspace, Path::new(DUCKTAPE)).unwrap()
+        alone(|| lifetime::start(&self.workspace, Path::new(DUCKTAPE))).unwrap()
+    }
+
+    fn start_anew(&self) -> lifetime::Running {
+        alone(|| lifetime::start_anew(&self.workspace, Path::new(DUCKTAPE))).unwrap()
     }
 
     /// Has the workspace's next start try a core its network voted for, after the one it runs.
@@ -185,14 +201,13 @@ fn a_node_that_does_not_serve_makes_way_for_the_program_its_workspace_is_given()
     home.is_given(SERVES);
     let left = home.start();
     assert_eq!((left.pid, left.started), (hung.pid, false));
-    let program = Path::new(DUCKTAPE);
-    let anew = lifetime::start_anew(&home.workspace, program).unwrap();
+    let anew = home.start_anew();
     assert_eq!((anew.address, anew.started), (hung.address, true));
     home.serves();
     let ran = home.ran();
     assert_eq!(ran.len(), 2, "{}", home.log());
     assert!(!is_there(ran[0]));
-    let serves = lifetime::start_anew(&home.workspace, program).unwrap();
+    let serves = home.start_anew();
     assert_eq!((serves.pid, serves.started), (anew.pid, false));
     lifetime::stop(&home.workspace).unwrap();
 }
@@ -241,9 +256,12 @@ fn a_node_stopped_as_it_starts_is_stopped() {
 #[test]
 fn starts_at_once_start_one_node_and_a_later_one_finds_it() {
     let home = home(SERVES);
-    let both = std::thread::scope(|scope| {
-        let starts = [(); 2].map(|()| scope.spawn(|| home.start()));
-        starts.map(|start| start.join().unwrap())
+    let start = || lifetime::start(&home.workspace, Path::new(DUCKTAPE)).unwrap();
+    let both = alone(|| {
+        std::thread::scope(|scope| {
+            let starts = [(); 2].map(|()| scope.spawn(start));
+            starts.map(|start| start.join().unwrap())
+        })
     });
     home.serves();
     let later = home.start();
