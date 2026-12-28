@@ -283,10 +283,10 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 ## What a release costs
 
 - `cost.py RELEASE` measures what a release spends while nobody uses it, on the machine it runs on: it founds a
-  throwaway network with the release's own binaries, places on a joined halo the programs the founding placed on its
-  own node, and prints one table that names the build, the machine and the programs. `RELEASE` is `stable`,
-  the published release, or a folder holding `ducktape`, `halo`, `ducktape-found` and, for programs
-  other than the pack that release's channel names, `programs/`.
+  throwaway network with the release's own binaries, allows a joined halo what the founding allowed its own node,
+  places there the programs it placed on that node, and prints one table that names the build, the machine and the
+  programs. `RELEASE` is `stable`, the published release, or a folder holding `ducktape`, `halo`, `ducktape-found`
+  and, for programs other than the pack that release's channel names, `programs/`.
   The rows are the node, a halo with nothing placed, that halo as its programs are placed and once it started again,
   and the coordinator, whose bytes a link are counted by a UDP pass-through in front of it. `--keep FILE` writes the
   numbers as JSON and `--against FILE` shows an earlier measurement beside them, so a heavier build is seen. Every

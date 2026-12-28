@@ -224,6 +224,9 @@ class Network:
         page = {"placements": {"node": key, "after": None, "limit": 100}}
         return re.findall(r'"program":\s*"([^"]+)"', self.account("query", "halo", page))
 
+    def allowed_on(self, key):
+        return json.loads(self.account("query", "halo", {"hosting": {"key": key}}))["hosting"]["allowed"]
+
     def stop(self):
         for process in reversed(self.running):
             if process.poll() is None:
@@ -263,6 +266,8 @@ def measured(release, home, seconds, settle, links):
 
         programs = network.placed_on(theirs)
         network.account("op", "halo", {"claim": {"node": mine}}, "--land")
+        allowing = {"change_allowed": {"node": mine, "add": network.allowed_on(theirs), "remove": []}}
+        network.account("op", "halo", allowing, "--land")
         for program in programs:
             place = {"place_on": {"folder": None, "node": mine, "program": program}}
             network.account("op", "halo", place, "--land")
