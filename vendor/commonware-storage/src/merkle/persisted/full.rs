@@ -613,6 +613,11 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
                 .put(U64::new(NODE_PREFIX, *pos), digest.to_vec());
             pinned_nodes.insert(pos, digest);
         }
+        // The pins of earlier boundaries go in the same sync: every node a tree pruned here can
+        // still ask for below the boundary is one of the new pins.
+        self.metadata.retain(|key, _| {
+            key.prefix() != NODE_PREFIX || pinned_nodes.contains_key(&Position::new(key.value()))
+        });
 
         let key: U64 = U64::new(PRUNED_TO_PREFIX, 0);
         self.metadata = self
@@ -2424,6 +2429,55 @@ mod tests {
     fn test_full_pruning_mmb() {
         let executor = deterministic::Runner::default();
         executor.start(full_pruning_inner::<mmb::Family>);
+    }
+
+    async fn full_pruning_keeps_only_its_pins_inner<F: Family>(context: deterministic::Context) {
+        let hasher: Standard<Sha256> = Standard::new(ForwardFold);
+        let cfg = test_config();
+        let mut merkle =
+            Merkle::<F, _, Digest, _>::init(context.child("first"), &hasher, cfg.clone())
+                .await
+                .unwrap();
+        let mut batch = merkle.new_batch();
+        for i in 0u64..500 {
+            batch = batch.add(&hasher, &i.to_be_bytes());
+        }
+        let batch = batch.merkleize(merkle.mem(), &hasher);
+        merkle = merkle.apply_batch(&batch).unwrap();
+        let root = merkle.root(&hasher, 0).unwrap();
+
+        for to in [1u64, 7, 100, 101, 255, 256, 499] {
+            merkle = merkle.prune(Location::new(to)).await.unwrap();
+            let mut held: Vec<u64> = merkle
+                .metadata
+                .keys()
+                .filter(|key| key.prefix() == NODE_PREFIX)
+                .map(U64::value)
+                .collect();
+            held.sort_unstable();
+            let mut pins: Vec<u64> = F::nodes_to_pin(Location::new(to)).map(|pos| *pos).collect();
+            pins.sort_unstable();
+            assert_eq!(held, pins, "pruned to {to}");
+        }
+
+        drop(merkle);
+        let merkle = Merkle::<F, _, Digest, _>::init(context.child("second"), &hasher, cfg)
+            .await
+            .unwrap();
+        assert_eq!(merkle.root(&hasher, 0).unwrap(), root);
+        merkle.destroy().await.unwrap();
+    }
+
+    #[test_traced]
+    fn test_full_pruning_keeps_only_its_pins_mmr() {
+        let executor = deterministic::Runner::default();
+        executor.start(full_pruning_keeps_only_its_pins_inner::<mmr::Family>);
+    }
+
+    #[test_traced]
+    fn test_full_pruning_keeps_only_its_pins_mmb() {
+        let executor = deterministic::Runner::default();
+        executor.start(full_pruning_keeps_only_its_pins_inner::<mmb::Family>);
     }
 
     /// Simulate partial writes after pruning, making sure we recover to a valid state.

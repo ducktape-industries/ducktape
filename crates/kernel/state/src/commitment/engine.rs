@@ -11,13 +11,17 @@ use commonware_cryptography::sha256::Digest;
 use commonware_parallel::Sequential;
 use commonware_runtime::ReadOptions;
 use commonware_storage::Context;
-use commonware_storage::journal::contiguous::{Contiguous as _, Many, variable};
 use commonware_storage::merkle::{self, Family as _, batch::MerkleizedBatch, full};
+use commonware_utils::range::NonEmptyRange;
 use futures::StreamExt as _;
 use state_proof::tree::Tree;
 
 use super::active::Active;
 use super::joined::{NewFiles, Partitions};
+use super::log;
+pub use super::log::Log;
+use super::packs::Stretch;
+use super::reader::Reader;
 use super::rows::{Header, Index, Rows};
 use super::touched::Touches;
 use super::{Reopened, Tuning};
@@ -25,11 +29,10 @@ use crate::keys::Keys;
 use crate::storage::Change;
 use crate::{Cut, Error, Family, Location, Op, Result, SyncTarget};
 
-pub type Log<E> = variable::Journal<Partitions<E>, Op>;
 pub type Nodes<E> = full::Merkle<Family, Partitions<E>, Digest, Sequential>;
 
 pub struct Config {
-    pub log: variable::Config<()>,
+    pub log: log::Config,
     pub nodes: full::Config<Sequential>,
 }
 
@@ -89,6 +92,7 @@ impl<E: Context> Engine<E> {
         let files = Partitions::new(context.child("merkle"), &touches);
         let nodes = Nodes::init_at_most(files, &Tree::new(), config.nodes, leaves).await?;
         let nodes = grown(nodes, &log).await?;
+        let nodes = nodes.prune(Location::new(log.newest_start())).await?;
         let commit = last_commit(&log).await?;
         Self::over(touches, log, nodes, commit)
     }
@@ -110,9 +114,18 @@ impl<E: Context> Engine<E> {
         let nodes = match nodes {
             Some(nodes) => nodes,
             None => {
+                let (range, pinned) = match log.packs().end() {
+                    None => (target.range.clone(), pinned),
+                    Some(end) => {
+                        let range = Location::new(end)..target.range.end();
+                        let range = NonEmptyRange::new(range)
+                            .map_err(|_| Error::Sync("the packs reach the target's end".into()))?;
+                        (range, log.packs().peaks(end).await?)
+                    }
+                };
                 let sync = full::SyncConfig {
                     config,
-                    range: target.range.clone(),
+                    range,
                     pinned_nodes: Some(pinned),
                 };
                 let files = Partitions::new(context.child("merkle"), &touches);
@@ -132,7 +145,7 @@ impl<E: Context> Engine<E> {
                 return Err(error);
             }
         };
-        let nodes = nodes.prune(Location::new(log.bounds().start)).await?;
+        let nodes = nodes.prune(Location::new(log.newest_start())).await?;
         Self::over(touches, log, nodes, commit)
     }
 
@@ -148,6 +161,10 @@ impl<E: Context> Engine<E> {
             log,
             ..
         } = files;
+        let the_packs_have_them = log.packs().end().is_some();
+        if the_packs_have_them {
+            return Ok(Some(Vec::new()));
+        }
         let partitions = Partitions::new(context, touches).making(new_files.clone());
         let nodes = match Nodes::init(partitions, &Tree::new(), config).await {
             Ok(nodes) => nodes,
@@ -248,12 +265,13 @@ impl<E: Context> Engine<E> {
     pub async fn plan(
         &self,
         mut writes: BTreeMap<Digest, Option<Vec<u8>>>,
+        stood: Option<&BTreeSet<Digest>>,
         metadata: Vec<u8>,
     ) -> Result<Planned> {
         let base = self.log.size();
         let index = self.active()?;
         let keys: BTreeSet<Digest> = writes.keys().copied().collect();
-        let located = index.locate(&self.log, &keys).await?;
+        let located = index.locate(&self.log, &keys, stood).await?;
         let steps = located.len() + 1;
         let mut ops = Vec::new();
         let mut moves = BTreeMap::new();
@@ -352,7 +370,7 @@ impl<E: Context> Engine<E> {
     }
 
     pub async fn land(mut self, planned: Planned) -> Result<Self> {
-        (self.log, _) = self.log.append_many(Many::Flat(&planned.ops)).await?;
+        self.log = self.log.append(&planned.ops).await?;
         self.nodes = self.nodes.apply_batch(&planned.nodes)?;
         let size = self.log.size();
         let active = self.active.as_mut().ok_or(Error::Unindexed)?;
@@ -389,21 +407,44 @@ impl<E: Context> Engine<E> {
         if let Some(active) = &self.active {
             active.settle()?;
         }
-        (self.log, _) = self.log.prune(to).await?;
-        let start = Location::new(self.log.bounds().start);
-        self.nodes = self.nodes.prune(start).await?;
+        self.log = self.log.prune(to).await?;
+        self.nodes = self
+            .nodes
+            .prune(Location::new(self.log.newest_start()))
+            .await?;
+        let start = self.log.bounds().start;
         if let Some(active) = &mut self.active {
-            active.prune(*start);
+            active.prune(start);
         }
         Ok(self)
     }
 
+    pub fn start_after(&self, to: u64) -> u64 {
+        self.log.start_after(to)
+    }
+
+    pub async fn adopt(mut self, packed: Vec<Stretch>) -> Result<Self> {
+        self = self.sync().await?;
+        self.log = self.log.adopt(packed).await?;
+        self.nodes = self
+            .nodes
+            .prune(Location::new(self.log.newest_start()))
+            .await?;
+        Ok(self)
+    }
+
+    pub async fn without_strays(self) -> Result<Self> {
+        self.log.packs().remove_strays().await?;
+        Ok(self)
+    }
+
     pub async fn reader(mut self) -> Result<(Self, Reader<E>)> {
-        let (log, ops) = self.log.snapshot().await?;
+        let (log, ops) = self.log.shown().await?;
         let (nodes, tree) = self.nodes.reader().await?;
+        let from = nodes.bounds().start;
         self.log = log;
         self.nodes = nodes;
-        Ok((self, Reader { ops, tree }))
+        Ok((self, Reader::new(ops, tree, from)))
     }
 
     pub(crate) fn touches(&self) -> &Touches {
@@ -420,50 +461,37 @@ impl<E: Context> Engine<E> {
     }
 }
 
-pub struct Reader<E: Context> {
-    pub ops: variable::Reader<'static, Partitions<E>, Op>,
-    pub tree: full::Reader<Family, Partitions<E>, Digest>,
-}
-
 async fn committed_log<E: Context>(
     context: &E,
     touches: &Touches,
-    config: variable::Config<()>,
+    config: log::Config,
 ) -> Result<Log<E>> {
-    let files = Partitions::new(context.child("log"), touches);
-    let log = Log::init(files, config.clone()).await?;
-    let bounds = log.bounds();
-    if bounds.end == 0 {
-        let (log, _) = log.append(&Op::Commit(None, Location::new(0))).await?;
-        return Ok(log.sync().await?);
+    let log = Log::init(context, touches, config.clone()).await?;
+    let (start, size) = (log.newest_start(), log.size());
+    if size == 0 {
+        let log = log.append(&[Op::Commit(None, Location::new(0))]).await?;
+        return log.sync().await;
     }
-    let mut end = bounds.end;
-    while end > bounds.start && !matches!(log.read(end - 1).await?, Op::Commit(..)) {
+    let mut end = size;
+    while end > start && !matches!(log.read(end - 1).await?, Op::Commit(..)) {
         end -= 1;
     }
-    if end == bounds.start {
+    if end == start {
         return Err(Cut("an op log holds no commit".into()).into());
     }
-    if end == bounds.end {
+    if end == size {
         return Ok(log);
     }
     drop(log);
-    let files = Partitions::new(context.child("cut"), touches);
-    Ok(Log::init_at_most(files, config, end).await?)
+    Log::init_at_most(context, touches, config, end).await
 }
 
-pub async fn cut_back<E: Context>(
-    context: &E,
-    config: variable::Config<()>,
-    at: u64,
-) -> Result<()> {
+pub async fn cut_back<E: Context>(context: &E, config: log::Config, at: u64) -> Result<()> {
     let touches = Touches::default();
-    let files = Partitions::new(context.child("log"), &touches);
-    let log = Log::init(files, config.clone()).await?;
-    let bounds = log.bounds();
-    let mut end = bounds.end;
+    let log = Log::init(context, &touches, config.clone()).await?;
+    let mut end = log.size();
     let floor = loop {
-        if end == bounds.start {
+        if end == log.newest_start() {
             return Err(Cut(format!("an op log holds no commit from block {at} back")).into());
         }
         if let Op::Commit(metadata, floor) = log.read(end - 1).await? {
@@ -474,16 +502,15 @@ pub async fn cut_back<E: Context>(
         }
         end -= 1;
     };
-    if floor < bounds.start {
+    let start = log.bounds().start;
+    if floor < start {
         return Err(Cut(format!(
-            "an op log starts at {}, past the {floor} its commit of block {at} reads from",
-            bounds.start
+            "an op log starts at {start}, past the {floor} its commit of block {at} reads from"
         ))
         .into());
     }
     drop(log);
-    let files = Partitions::new(context.child("cut"), &touches);
-    let cut = Log::init_at_most(files, config, end).await?;
+    let cut = Log::init_at_most(context, &touches, config, end).await?;
     cut.sync().await?;
     Ok(())
 }
@@ -533,10 +560,7 @@ async fn grown<E: Context>(mut nodes: Nodes<E>, log: &Log<E>) -> Result<Nodes<E>
             bounds.start
         ))));
     }
-    let buffer = Tuning::default().replay_buffer;
-    let read = log
-        .replay(from..bounds.end, buffer, ReadOptions::default())
-        .await?;
+    let read = log.replay(from..bounds.end, ReadOptions::default()).await?;
     let mut read = pin!(read);
     while let Some(batch) = read.next().await {
         let batch = leaves(&nodes, &batch?.items);
@@ -568,11 +592,8 @@ async fn follow<E: Context>(
     mut keys: Option<&mut Keys>,
 ) -> Result<Active> {
     let (from, end) = (active.size(), log.size());
-    let tuning = Tuning::default();
-    let page = tuning.sync_apply_batch.get() as usize;
-    let read = log
-        .replay(from..end, tuning.replay_buffer, ReadOptions::default())
-        .await?;
+    let page = Tuning::default().sync_apply_batch.get() as usize;
+    let read = log.replay(from..end, ReadOptions::default()).await?;
     let mut read = pin!(read);
     while let Some(batch) = read.next().await {
         let batch = batch?;

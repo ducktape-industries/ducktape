@@ -2740,7 +2740,11 @@ async fn snapshot<E: Context>(
     };
     let parts = Parts::asked(query.as_deref());
     match crate::snapshot::served(held, ask, parts, ctx.asker().clone()).await {
-        Ok(answer) => coding::as_it_is((StatusCode::OK, Body::from_stream(answer))),
+        Ok(Some(answer)) => coding::as_it_is((StatusCode::OK, Body::from_stream(answer))),
+        Ok(None) => {
+            let unread = "this node's snapshot holds packs, and the ask names none";
+            Reply::<()>::Refused(Refusal::new(reason::NOT_FOUND, unread)).into_response()
+        }
         Err(error) => failed::<()>(error).into_response(),
     }
 }

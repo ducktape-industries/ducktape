@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use abi::{ProgramId, Refusal};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use fluent31::{Compression, Db, Options, Snapshot, SyncMode, WriteBatch};
@@ -17,6 +18,7 @@ pub(crate) use counting::{Followed, Moved};
 const SEPARATOR: u8 = 0;
 const HEIGHT: &[u8] = b"\xffheight";
 const PENDING: &[u8] = b"\xffpending";
+const WRITER: &[u8] = b"\xffwriter";
 const TOTALS_AT: &[u8] = b"\xfftotals";
 const TOTALS: &[u8] = b"\xfftotals\0";
 const TOTALS_END: &[u8] = b"\xfftotals\x01";
@@ -63,6 +65,41 @@ impl Totals {
     }
 }
 
+/// The height of a store that holds packs. A core from before them reads the height first of all and
+/// not this layout of it, so it refuses the store and leaves it as it is.
+#[derive(BorshSerialize, BorshDeserialize)]
+struct OverPacks(u64);
+
+impl Stored for OverPacks {
+    const RECORD: &'static str = "the height of a store";
+    const LAYOUT: u32 = 2;
+
+    fn older(layout: u32, body: &[u8]) -> Option<std::result::Result<Self, Refusal>> {
+        (layout == 1).then(|| abi::decode(body).map(OverPacks))
+    }
+}
+
+/// The core that did its work on a store last and whether the one before it reads packs too, kept
+/// with each block by the cores that read them. A core from before packs moves the height alone,
+/// and the row then counts for nothing.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+struct Writer {
+    height: u64,
+    core: String,
+    after_a_reader: bool,
+}
+
+impl Stored for Writer {
+    const RECORD: &'static str = "the core that worked on a store last";
+}
+
+/// What a block wrote.
+#[derive(Debug)]
+pub struct Landed {
+    pub writes: Writes,
+    pub stood: BTreeMap<ProgramId, BTreeSet<Vec<u8>>>,
+}
+
 #[derive(Clone)]
 pub struct Storage {
     reads: Reads,
@@ -103,7 +140,30 @@ impl Reads {
     }
 
     pub fn height(&self) -> Result<Option<u64>> {
-        self.raw(HEIGHT)?.map(|bytes| decode(&bytes)).transpose()
+        let height = self.raw(HEIGHT)?.map(|bytes| record::<OverPacks>(&bytes));
+        Ok(height.transpose()?.map(|OverPacks(height)| height))
+    }
+
+    pub fn over_packs(&self) -> Result<bool> {
+        let height = self.raw(HEIGHT)?;
+        Ok(height.is_some_and(|row| abi::decode::<u64>(&row).is_err()))
+    }
+
+    fn writer(&self) -> Result<Option<Writer>> {
+        let writer = self.raw(WRITER)?.map(|bytes| record::<Writer>(&bytes));
+        let height = self.height()?;
+        Ok(writer
+            .transpose()?
+            .filter(|writer| height == Some(writer.height)))
+    }
+
+    pub(crate) fn is_run_by(&self, core: &str) -> Result<bool> {
+        Ok(self.writer()?.is_some_and(|writer| writer.core == core))
+    }
+
+    pub(crate) fn may_pack(&self) -> Result<bool> {
+        let after_a_reader = self.writer()?.is_some_and(|writer| writer.after_a_reader);
+        Ok(after_a_reader || self.over_packs()?)
     }
 
     pub fn pending(&self) -> Result<Option<Pending>> {
@@ -158,21 +218,27 @@ impl Reads {
 
     /// What `keys` move of a namespace's rows, which takes out of them each deletion of a row the
     /// store does not hold.
-    fn moved(&self, program: &str, keys: &mut BTreeMap<Vec<u8>, Slot>) -> Result<Moved> {
+    fn moved(
+        &self,
+        program: &str,
+        keys: &mut BTreeMap<Vec<u8>, Slot>,
+    ) -> Result<(Moved, BTreeSet<Vec<u8>>)> {
         let mut moved = Moved::default();
+        let mut stood = BTreeSet::new();
         let names: Vec<Vec<u8>> = keys.keys().map(|key| namespaced(program, key)).collect();
         let mut held = self.raw_many(&names)?.into_iter();
         keys.retain(|key, slot| {
             let before = held.next().flatten();
             if let Some(before) = &before {
                 moved.went.came(key, before);
+                stood.insert(key.clone());
             }
             if let Some(value) = slot {
                 moved.came.came(key, value);
             }
             before.is_some() || slot.is_some()
         });
-        Ok(moved)
+        Ok((moved, stood))
     }
 
     pub(crate) fn raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -252,12 +318,14 @@ impl Storage {
     /// Writes a block's rows and answers what it wrote: `writes` without the rows that came and went
     /// inside the block. A program left with no row stays named, since every block that names a
     /// program moves its root.
-    pub fn commit(&self, height: u64, mut writes: Writes) -> Result<Writes> {
+    pub fn commit(&self, height: u64, mut writes: Writes) -> Result<Landed> {
+        let mut stood = BTreeMap::new();
         let mut now = self.reads.counting.now();
         let mut meanwhile = Moved::default();
         let mut batch = WriteBatch::new();
         for (program, keys) in &mut writes.programs {
-            let moved = self.moved(program, keys)?;
+            let (moved, held) = self.moved(program, keys)?;
+            stood.insert(program.clone(), held);
             if let Some(standing) = self.counted(program)? {
                 let totals = standing.after(moved);
                 batch.put(totals_key(program), stored::encode(&totals));
@@ -267,12 +335,15 @@ impl Storage {
             }
         }
         stage(&mut batch, &writes);
+        if let Some(writer) = self.writer()? {
+            batch.put(WRITER, stored::encode(&Writer { height, ..writer }));
+        }
         batch.put(TOTALS_AT, abi::encode(&height));
-        batch.put(HEIGHT, abi::encode(&height));
+        batch.put(HEIGHT, height_row(height, self.over_packs()?));
         batch.put(PENDING, stored::encode(&Pending::of(height, &writes)));
         self.write_durably(batch)?;
         now.follow(meanwhile);
-        Ok(writes)
+        Ok(Landed { writes, stood })
     }
 
     pub fn flush(&self) -> Result<()> {
@@ -381,10 +452,27 @@ impl Storage {
         self.write_durably(batch)
     }
 
-    pub(crate) fn mark(&self, height: u64) -> Result<()> {
+    pub(crate) fn mark(&self, height: u64, over_packs: bool) -> Result<()> {
         let mut batch = WriteBatch::new();
         batch.put(TOTALS_AT, abi::encode(&height));
-        batch.put(HEIGHT, abi::encode(&height));
+        batch.put(HEIGHT, height_row(height, over_packs));
+        self.write_durably(batch)
+    }
+
+    pub(crate) fn runs_as(&self, core: &str) -> Result<()> {
+        let Some(height) = self.height()? else {
+            return Ok(());
+        };
+        let before = self.writer()?;
+        let after_a_reader =
+            before.is_some_and(|before| before.core != core || before.after_a_reader);
+        let writer = Writer {
+            height,
+            core: core.to_owned(),
+            after_a_reader,
+        };
+        let mut batch = WriteBatch::new();
+        batch.put(WRITER, stored::encode(&writer));
         self.write_durably(batch)
     }
 
@@ -463,6 +551,13 @@ fn stage(batch: &mut WriteBatch, writes: &Writes) {
             Some(value) => batch.put(namespaced(LOCAL, key), value.clone()),
             None => batch.delete(namespaced(LOCAL, key)),
         }
+    }
+}
+
+fn height_row(height: u64, over_packs: bool) -> Vec<u8> {
+    match over_packs {
+        true => stored::encode(&OverPacks(height)),
+        false => abi::encode(&height),
     }
 }
 

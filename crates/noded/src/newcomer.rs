@@ -11,7 +11,7 @@ use abi::reason;
 use abi::role::halo::Coordinators;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use halo_node::Kept;
 use node_client::HoldSource;
 use statesync::{Exchange, Failure, Fault as _, Joined, Place, Request, Response};
@@ -157,7 +157,8 @@ pub(crate) async fn adopted<E: Context>(
         Duration::from_millis(descriptor.block_time_ms),
         source,
         place,
-    );
+    )
+    .boxed();
     Ok(joining.await?)
 }
 
@@ -183,7 +184,8 @@ async fn caught_up<E: Context>(
         source,
         seat.saturating_sub(1),
         recovery,
-    );
+    )
+    .boxed();
     let joined = joining.await?;
     let now = joined.node.now();
     joined.node.host().mark_unnamed(&ran, now).await?;

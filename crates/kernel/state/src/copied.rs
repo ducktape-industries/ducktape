@@ -10,23 +10,20 @@ use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::sha256::Digest;
 use commonware_runtime::{ReadOptions, Spawner};
 use commonware_storage::Context;
-use commonware_storage::journal::contiguous::{Contiguous as _, variable};
 use commonware_storage::merkle::{self, Family as _};
 use commonware_storage::metadata::{self, Metadata};
 use commonware_utils::range::NonEmptyRange;
 use commonware_utils::sequence::prefixed_u64::U64;
 use futures::StreamExt as _;
 
-use crate::commitment::{Partitions, Touches, config_under, copy_prefix, remove_copy};
+use crate::commitment::{OpLog, Partitions, Touches, config_under, copy_prefix, remove_copy};
 use crate::{
-    Commitment, Error, Family, Location, Op, Receiving, Result, SyncTarget, Tuning,
-    commitment_name, each,
+    Commitment, Error, Family, Location, Receiving, Result, SyncTarget, commitment_name, each,
 };
 
 const NODE: u8 = 0;
 const PRUNED_TO: u8 = 1;
 
-type Log<E> = variable::Journal<Partitions<E>, Op>;
 type TreeMetadata<E> = Metadata<Partitions<E>, U64, Vec<u8>>;
 
 pub async fn taken_in<E: Context + Spawner>(
@@ -96,12 +93,11 @@ impl<E: Context + Spawner> Commitment<E> {
 
 async fn read_into<E: Context + Spawner>(
     mut receiving: Receiving<E>,
-    log: &Log<E>,
+    log: &OpLog<E>,
     end: u64,
 ) -> Result<Receiving<E>> {
     let left = receiving.size()..end;
-    let buffer = Tuning::default().replay_buffer;
-    let read = log.replay(left, buffer, ReadOptions::default()).await?;
+    let read = log.replay(left, ReadOptions::default()).await?;
     let mut read = pin!(read);
     while let Some(batch) = read.next().await {
         receiving = receiving.append(&batch?.items).await?;
@@ -110,7 +106,7 @@ async fn read_into<E: Context + Spawner>(
 }
 
 struct Copied<E: Context> {
-    log: Log<E>,
+    log: OpLog<E>,
     range: NonEmptyRange<Location>,
     pinned: Vec<Digest>,
 }
@@ -119,28 +115,45 @@ impl<E: Context> Copied<E> {
     async fn open(context: &E, name: &str, target: &SyncTarget) -> Result<Copied<E>> {
         let config = config_under(&copy_prefix(name));
         let touches = Touches::default();
-        let tree = metadata::Config {
-            partition: config.nodes.metadata_partition,
-            codec_config: ((0..).into(), ()),
+        let log = OpLog::init(context, &touches, config.log).await?;
+        let (start, tree) = match log.packs().start() {
+            Some(start) => (Location::new(start), None),
+            None => {
+                let tree = tree(context, &touches, config.nodes.metadata_partition).await?;
+                (beginning(&tree)?, Some(tree))
+            }
         };
-        let files = Partitions::new(context.child("tree"), &touches);
-        let tree = Metadata::init(files, tree).await;
-        let tree: TreeMetadata<E> = tree.map_err(merkle::Error::Metadata)?;
-        let start = beginning(&tree)?;
         let named = target.range.start();
         if start > named {
             return Err(Error::Sync(format!(
                 "the copy begins at {start}, past the {named} its source names"
             )));
         }
+        let pinned = match tree {
+            Some(tree) => pinned(&tree, start)?,
+            None => log.packs().peaks(*start).await?,
+        };
         let range = NonEmptyRange::new(start..target.range.end());
-        let files = Partitions::new(context.child("log"), &touches);
         Ok(Copied {
-            log: variable::Journal::init(files, config.log).await?,
+            log,
             range: range.map_err(|error| Error::Sync(error.to_string()))?,
-            pinned: pinned(&tree, start)?,
+            pinned,
         })
     }
+}
+
+async fn tree<E: Context>(
+    context: &E,
+    touches: &Touches,
+    partition: String,
+) -> Result<TreeMetadata<E>> {
+    let config = metadata::Config {
+        partition,
+        codec_config: ((0..).into(), ()),
+    };
+    let files = Partitions::new(context.child("tree"), touches);
+    let tree = Metadata::init(files, config).await;
+    Ok(tree.map_err(merkle::Error::Metadata)?)
 }
 
 fn beginning<E: Context>(tree: &TreeMetadata<E>) -> Result<Location> {

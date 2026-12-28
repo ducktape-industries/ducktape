@@ -68,6 +68,10 @@ impl<E> Partitions<E> {
     pub(crate) fn making(self, new_files: NewFiles) -> Partitions<E> {
         Partitions { new_files, ..self }
     }
+
+    pub(crate) fn touch(&self, partition: &str, name: &[u8]) {
+        self.touches.touch(&place::file(partition, name));
+    }
 }
 
 /// One of a commitment's files.

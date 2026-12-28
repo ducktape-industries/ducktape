@@ -22,7 +22,7 @@ use behind::Witness;
 pub use behind::{Behind, Reached, cut_back};
 pub use commitment::{
     Commitment, Family, Files, Index, Location, Log, OpProof, Reopened, RowAt, Rows, Serving,
-    Steps, Touched, Tuning, copy_of, digest, partition_prefix,
+    Steps, Touched, Tuning, copy_of, digest, holds_packs, partition_prefix,
 };
 pub use copied::taken_in;
 pub use damage::damage;
@@ -31,7 +31,7 @@ pub use overlay::{Checkpoint, Entry, Overlay, Slot};
 pub use place::{commitments, copies, discard, unreadable};
 pub use receiving::Receiving;
 pub use state_proof::Op;
-pub use storage::{RESERVED_PREFIX, Reads, Storage, Totals, reserved, valid_program_id};
+pub use storage::{Landed, RESERVED_PREFIX, Reads, Storage, Totals, reserved, valid_program_id};
 pub use sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
 pub use view::View;
 
@@ -221,6 +221,10 @@ where
         store.index_commitments().await?;
         store.reconcile().await?;
         store.whole()?;
+        let in_packs = store.commitments.values().any(Commitment::in_packs);
+        if in_packs {
+            store.close_to_older_cores()?;
+        }
         Ok(store)
     }
 
@@ -333,7 +337,9 @@ where
             Rows::of(&storage, &commitment_name(name, program)).clear()?;
         }
         let adopted = each(&context, adopting).await?;
-        storage.mark(height)?;
+        let mut adopted_now = adopted.values().map(|(commitment, _)| commitment);
+        let in_packs = adopted_now.any(Commitment::in_packs);
+        storage.mark(height, in_packs)?;
         let mut replaced: BTreeSet<ProgramId> = earlier.into_keys().collect();
         let mut commitments = BTreeMap::new();
         for (program, (commitment, reopened)) in adopted {
@@ -472,12 +478,13 @@ where
         (self.storage, self.commitments)
     }
 
-    pub fn release(&mut self) -> Result<Adoption<E>> {
+    pub async fn release(&mut self) -> Result<Adoption<E>> {
         let mut adoption = Adoption::default();
         for (program, commitment) in std::mem::take(&mut self.commitments) {
             let end = commitment.size()?;
             adoption.adopted.insert(program.clone(), end);
-            adoption.files.insert(program, commitment.into_files()?);
+            let files = commitment.into_files().await?;
+            adoption.files.insert(program, files);
         }
         Ok(adoption)
     }
@@ -540,6 +547,43 @@ where
         Ok(())
     }
 
+    pub fn is_run_by(&self, core: &str) -> Result<bool> {
+        self.storage.is_run_by(core)
+    }
+
+    pub fn runs_as(&self, core: &str) -> Result<()> {
+        self.storage.runs_as(core)
+    }
+
+    fn close_to_older_cores(&self) -> Result<()> {
+        let open_to_them = !self.storage.over_packs()?;
+        match self.storage.height()?.filter(|_| open_to_them) {
+            Some(height) => self.storage.mark(height, true),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn pack(&mut self) -> Result<bool> {
+        if !self.storage.may_pack()? {
+            return Ok(false);
+        }
+        for commitment in self.commitments.values_mut() {
+            let still_written = !commitment.packed().await?;
+            if still_written {
+                return Ok(true);
+            }
+        }
+        if !self.commitments.values().any(Commitment::unpacked) {
+            return Ok(false);
+        }
+        self.close_to_older_cores()?;
+        let mut commitments = self.commitments.values_mut();
+        if let Some(commitment) = commitments.find(|commitment| commitment.unpacked()) {
+            commitment.pack(self.context.child("packing"));
+        }
+        Ok(true)
+    }
+
     pub async fn commit(&mut self, height: u64, writes: Writes) -> Result<Wrote> {
         let unknown = writes
             .programs
@@ -551,7 +595,10 @@ where
             )));
         }
         let began = Instant::now();
-        let written = self.storage.commit(height, writes)?;
+        let Landed {
+            writes: written,
+            stood,
+        } = self.storage.commit(height, writes)?;
         let stored = Instant::now();
         let keys = written.programs.values().map(BTreeMap::len).sum();
         let applies = self
@@ -559,8 +606,9 @@ where
             .iter_mut()
             .filter_map(|(program, commitment)| {
                 let keys = written.programs.get(program)?;
+                let stood = stood.get(program);
                 Some(async move {
-                    let steps = commitment.apply(height, keys).await?;
+                    let steps = commitment.apply_over(height, keys, stood).await?;
                     Ok::<_, Error>((program, steps))
                 })
             });
@@ -601,7 +649,8 @@ where
         .into_iter()
         .map(|(program, task)| {
             let thread = context.child("opening").dedicated();
-            (program, thread.spawn(move |_| task))
+            let on_the_heap = Box::pin(task);
+            (program, thread.spawn(move |_| on_the_heap))
         })
         .collect();
     let mut outcomes = Vec::with_capacity(running.len());

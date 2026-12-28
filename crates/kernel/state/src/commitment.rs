@@ -1,6 +1,6 @@
 //! A program's authenticated state: its log of operations, the tree whose root the chain agrees
 //! on, and the proofs and copies other nodes and clients take of it.
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::pin::pin;
@@ -12,18 +12,17 @@ use abi::{Entry, Root};
 use commonware_codec::Encode as _;
 use commonware_cryptography::sha256::Digest;
 use commonware_parallel::Sequential;
-use commonware_runtime::{ReadOptions, Spawner, Storage as Partitioned, buffer::paged::CacheRef};
+use commonware_runtime::{
+    Handle, ReadOptions, Spawner, Storage as Partitioned, buffer::paged::CacheRef,
+};
 use commonware_storage::{
     Context,
-    journal::{
-        self,
-        contiguous::{Contiguous as _, variable},
-    },
+    journal::contiguous::variable,
     merkle::{self, Family as _, full, storage::Storage as _, verification},
 };
 use commonware_utils::range::NonEmptyRange;
 use disk::Damage;
-use futures::{Stream, TryStreamExt as _};
+use futures::{FutureExt as _, Stream, TryStreamExt as _};
 use sha2::Digest as _;
 use state_proof::tree::Tree;
 
@@ -34,14 +33,20 @@ use crate::{Cut, Error, Op, Receiving, Result, Slot, SyncFailure, damage};
 mod active;
 mod engine;
 mod joined;
+mod log;
+mod pack;
+mod packs;
+mod reader;
 mod rows;
 mod touched;
 pub(crate) mod unfinished;
 
 pub(crate) use engine::Engine;
 pub use engine::Files;
-use engine::Reader;
+pub(crate) use engine::Log as OpLog;
 pub(crate) use joined::{Begun, NewFiles, Partitions};
+use packs::Stretch;
+use reader::Reader;
 use rows::Header;
 pub use rows::{Index, Rows};
 pub use touched::Touched;
@@ -97,7 +102,7 @@ impl<E: Context> Serving<E> {
 
     async fn pinned_at(&self, location: Location) -> Result<Vec<Digest>> {
         let nodes = Family::nodes_to_pin(location).map(async |position| {
-            let node = self.reader.tree.get_node(position).await?;
+            let node = self.reader.get_node(position).await?;
             node.ok_or(merkle::Error::ElementPruned(position))
         });
         Ok(futures::future::try_join_all(nodes).await?)
@@ -127,11 +132,10 @@ impl<E: Context> Serving<E> {
         &self,
         range: Range<u64>,
     ) -> Result<impl Stream<Item = Result<Vec<Op>>> + Send> {
-        let buffer = Tuning::default().replay_buffer;
         let batches = self
             .reader
             .ops
-            .replay(range, buffer, ReadOptions::default())
+            .replay(range, ReadOptions::default())
             .await?;
         Ok(batches.map_ok(|batch| batch.items).map_err(Error::from))
     }
@@ -146,7 +150,7 @@ impl<E: Context> Serving<E> {
             return Err(Error::Sync(format!("no commit ends at size {size}")));
         };
         let inactive = Family::inactive_peaks(size, floor);
-        let (tree, hasher) = (&self.reader.tree, Tree::new());
+        let (tree, hasher) = (&self.reader, Tree::new());
         Ok(verification::historical_range_proof(&hasher, tree, size, range, inactive).await?)
     }
 
@@ -388,6 +392,7 @@ pub struct Tuning {
     pub page_size: NonZeroU16,
     pub page_cache_pages: NonZeroUsize,
     pub sync_apply_batch: NonZeroU64,
+    pub packs_at_once: NonZeroUsize,
 }
 
 impl Default for Tuning {
@@ -401,6 +406,7 @@ impl Default for Tuning {
                 page_size: NonZeroU16::new(128).unwrap(),
                 page_cache_pages: NonZeroUsize::new(64).unwrap(),
                 sync_apply_batch: NonZeroU64::new(1024).unwrap(),
+                packs_at_once: NonZeroUsize::new(32).unwrap(),
             }
         }
     }
@@ -408,12 +414,13 @@ impl Default for Tuning {
 
 const COMMITMENT: &str = "commitment-";
 const COPY: &str = "copied-";
+const PACKS: &str = "packs";
 
 pub fn partition_prefix(name: &str) -> String {
     format!("{COMMITMENT}{name}-")
 }
 
-const PARTITIONS: [&str; 8] = [
+const PARTITIONS: [&str; 9] = [
     "log_data",
     "log_offsets",
     "log_offsets-blobs",
@@ -422,14 +429,16 @@ const PARTITIONS: [&str; 8] = [
     "merkle-journal-blobs",
     "merkle-journal-metadata",
     "merkle-meta",
+    PACKS,
 ];
 
-const COPIED: [&str; 5] = [
+const COPIED: [&str; 6] = [
     "log_data",
     "log_offsets",
     "log_offsets-blobs",
     "log_offsets-metadata",
     "merkle-meta",
+    PACKS,
 ];
 
 pub(crate) fn copy_prefix(name: &str) -> String {
@@ -440,6 +449,10 @@ pub fn copy_of(partition: &str) -> Option<String> {
     let held = partition.strip_prefix(COMMITMENT)?;
     let is_taken_in = COPIED.iter().any(|kind| held.ends_with(kind));
     is_taken_in.then(|| format!("{COPY}{held}"))
+}
+
+pub fn holds_packs(partition: &str) -> bool {
+    partition.starts_with(COMMITMENT) && partition.ends_with(PACKS)
 }
 
 pub(crate) async fn remove_copy(context: &impl Partitioned, name: &str) -> Result<()> {
@@ -474,14 +487,17 @@ pub(crate) fn config_under(prefix: &str) -> engine::Config {
             strategy: Sequential,
             page_cache: page_cache.clone(),
         },
-        log: variable::Config {
-            partition: format!("{prefix}log"),
-            items_per_section: tuning.items_per_section,
-            write_buffer: tuning.write_buffer,
-            replay_buffer: tuning.replay_buffer,
-            compression: None,
-            codec_config: (),
-            page_cache,
+        log: log::Config {
+            packs: format!("{prefix}{PACKS}"),
+            journal: variable::Config {
+                partition: format!("{prefix}log"),
+                items_per_section: tuning.items_per_section,
+                write_buffer: tuning.write_buffer,
+                replay_buffer: tuning.replay_buffer,
+                compression: None,
+                codec_config: (),
+                page_cache,
+            },
         },
     }
 }
@@ -531,6 +547,35 @@ impl Steps {
     }
 }
 
+type Written = pack::Result<Vec<Stretch>>;
+
+/// The thread that writes closed stretches of a commitment's log into packs, which ends with this.
+struct Writer {
+    written: Handle<Written>,
+    enough: Arc<AtomicBool>,
+}
+
+impl Writer {
+    async fn stopped(&mut self) -> std::result::Result<Written, commonware_runtime::Error> {
+        self.enough.store(true, Ordering::Release);
+        (&mut self.written).await
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.written.abort();
+    }
+}
+
+/// Where a commitment is with packing the closed stretches of its log.
+enum Packing {
+    Idle,
+    Running(Writer),
+    /// A stretch could not be read or written, so the log stays as it is until it opens again.
+    Failed,
+}
+
 /// A program's commitment in the runtime's storage, named for its store and
 /// program. A sync cut short leaves its sign beside what it wrote: `open`
 /// refuses that, and the next sync removes it and starts over, as it does
@@ -544,6 +589,7 @@ where
     touches: Touches,
     engine: Option<Engine<E>>,
     serving: Arc<Serving<E>>,
+    packing: Packing,
     closes: Mutex<VecDeque<u64>>,
     held: AtomicU64,
     kept_whole: AtomicBool,
@@ -620,6 +666,7 @@ where
             touches: engine.touches().clone(),
             engine: Some(engine),
             serving,
+            packing: Packing::Idle,
             closes: Mutex::new(VecDeque::new()),
             kept_whole: AtomicBool::new(false),
             held: AtomicU64::new(u64::MAX),
@@ -661,13 +708,21 @@ where
         engine::cut_back(context, config(name).log, at).await
     }
 
-    pub async fn destroy(self) -> Result<()> {
-        self.into_files()?.destroy().await
+    pub async fn destroy(mut self) -> Result<()> {
+        if let Packing::Running(writer) = &mut self.packing {
+            let _ = writer.stopped().await;
+            self.packing = Packing::Idle;
+        }
+        self.into_files().await?.destroy().await
     }
 
     /// The commitment's open files, for a sync that goes on in them. The readers this commitment
     /// gave out keep the same files open, and the runtime opens no file twice.
-    pub fn into_files(self) -> Result<Files<E>> {
+    pub async fn into_files(mut self) -> Result<Files<E>> {
+        if let Packing::Running(writer) = &mut self.packing {
+            let written = writer.stopped().await;
+            Box::pin(self.take_packs(written)).await?;
+        }
         match self.engine {
             Some(engine) => Ok(engine.into_files()),
             None => Err(Error::Lost(self.name)),
@@ -769,7 +824,18 @@ where
     }
 
     pub async fn apply(&mut self, height: u64, writes: &BTreeMap<Vec<u8>, Slot>) -> Result<Steps> {
+        self.apply_over(height, writes, None).await
+    }
+
+    pub(crate) async fn apply_over(
+        &mut self,
+        height: u64,
+        writes: &BTreeMap<Vec<u8>, Slot>,
+        stood: Option<&BTreeSet<Vec<u8>>>,
+    ) -> Result<Steps> {
         let began = Instant::now();
+        let stood: Option<BTreeSet<Digest>> =
+            stood.map(|stood| stood.iter().map(|key| digest(key)).collect());
         let writes = writes.iter().map(|(key, slot)| {
             let leaf = slot.as_ref().map(|value| {
                 abi::encode(&Entry {
@@ -780,7 +846,9 @@ where
             (digest(key), leaf)
         });
         let writes = writes.collect();
-        let planned = self.engine()?.plan(writes, abi::encode(&height)).await?;
+        let engine = self.engine()?;
+        let planned = engine.plan(writes, stood.as_ref(), abi::encode(&height));
+        let planned = planned.await?;
         let merkleized = Instant::now();
         let engine = self.taken()?.land(planned).await?;
         let applied = Instant::now();
@@ -803,6 +871,76 @@ where
         })
     }
 
+    pub(crate) fn in_packs(&self) -> bool {
+        self.serving.reader.ops.packs().end().is_some()
+    }
+
+    pub(crate) fn unpacked(&self) -> bool {
+        matches!(self.packing, Packing::Idle) && self.serving.reader.has_closed()
+    }
+
+    pub(crate) fn pack(&mut self, context: E) {
+        let serving = self.serving.clone();
+        let most = Tuning::default().packs_at_once.get();
+        let enough = Arc::new(AtomicBool::new(false));
+        let told = enough.clone();
+        let thread = context.dedicated();
+        let written = thread.spawn(move |_| async move { serving.reader.pack(most, &told).await });
+        self.packing = Packing::Running(Writer { written, enough });
+    }
+
+    pub(crate) async fn packed(&mut self) -> Result<bool> {
+        let Packing::Running(writer) = &mut self.packing else {
+            return Ok(true);
+        };
+        let Some(written) = (&mut writer.written).now_or_never() else {
+            return Ok(false);
+        };
+        Box::pin(self.take_packs(written)).await?;
+        Ok(true)
+    }
+
+    async fn take_packs(
+        &mut self,
+        written: std::result::Result<Written, commonware_runtime::Error>,
+    ) -> Result<()> {
+        self.packing = Packing::Idle;
+        let packed = match written.map_err(pack::runtime).flatten() {
+            Ok(packed) => packed,
+            Err(error) => return self.left_unpacked(error).await,
+        };
+        let packs = packed.len();
+        let began = Instant::now();
+        let engine = self.taken()?.adopt(packed).await?;
+        let (engine, serving) = served(engine).await?;
+        tracing::debug!(
+            target: "ducktape::state",
+            event = "commitment_packed",
+            commitment = %self.name,
+            packs,
+            took_ms = began.elapsed().as_millis() as u64,
+            from = engine.bounds().start,
+            to = engine.bounds().end,
+        );
+        self.serving = serving;
+        self.engine = Some(engine);
+        Ok(())
+    }
+
+    async fn left_unpacked(&mut self, error: merkle::Error<Family>) -> Result<()> {
+        tracing::error!(
+            target: "ducktape::state",
+            event = "commitment_pack_failed",
+            commitment = %self.name,
+            %error,
+            "the node could not pack the older part of a program's op log; it keeps the log as it is, and tries again once it starts again"
+        );
+        self.packing = Packing::Failed;
+        let engine = self.taken()?.without_strays().await?;
+        self.engine = Some(engine);
+        Ok(())
+    }
+
     pub async fn sync(&mut self) -> Result<()> {
         self.engine = Some(self.taken()?.sync().await?);
         Ok(())
@@ -818,9 +956,9 @@ where
         let held = self.held.load(Ordering::Acquire);
         let floor = engine.floor().as_u64().min(held);
         let from = engine.bounds().start;
-        let section = Tuning::default().items_per_section.get();
-        let drops_a_section = floor / section > from / section;
-        if !drops_a_section {
+        let drops_nothing = engine.start_after(floor) <= from;
+        let keeps_it = drops_nothing || matches!(self.packing, Packing::Running(_));
+        if keeps_it {
             return Ok(engine);
         }
         let engine = engine.prune(floor).await?;
@@ -951,7 +1089,7 @@ fn unproven(start: Location) -> Error {
 }
 
 fn runtime(error: commonware_runtime::Error) -> Error {
-    journal::Error::from(error).into()
+    pack::runtime(error).into()
 }
 
 pub fn digest(key: &[u8]) -> Digest {

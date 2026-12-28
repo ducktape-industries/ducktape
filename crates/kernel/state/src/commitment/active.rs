@@ -7,7 +7,6 @@ use std::ops::Range;
 
 use commonware_cryptography::sha256::Digest;
 use commonware_storage::Context;
-use commonware_storage::journal::contiguous::Contiguous as _;
 
 use super::engine::Log;
 use super::rows::{CHUNK_BYTES, Chunk, Header, Index, Rows, Taken};
@@ -222,16 +221,29 @@ impl Active {
         &self,
         log: &Log<E>,
         keys: &BTreeSet<Digest>,
+        stood: Option<&BTreeSet<Digest>>,
     ) -> Result<BTreeMap<u64, Digest>> {
-        let candidates: Vec<u64> = self.places(keys.iter())?.into_iter().collect();
-        let ops = log.read_many(&candidates).await?;
-        let located = candidates.into_iter().zip(ops);
-        Ok(located
-            .filter_map(|(at, op)| match op {
-                Op::Update(key, _) if keys.contains(&key) => Some((at, key)),
-                _ => None,
-            })
-            .collect())
+        let sought = stood.unwrap_or(keys);
+        let written: HashMap<u64, Vec<u64>> = self.written(sought)?.into_iter().collect();
+        let mut located = BTreeMap::new();
+        let mut unsure = BTreeSet::new();
+        for key in sought {
+            let changed = self.changed.get(&prefix(key)).map(|chain| &chain.now);
+            let places = changed.or_else(|| written.get(&prefix(key)));
+            match (places.map_or(&[][..], Vec::as_slice), stood) {
+                ([at], Some(_)) => {
+                    located.insert(*at, *key);
+                }
+                (places, _) => unsure.extend(places.iter().copied()),
+            }
+        }
+        let unsure: Vec<u64> = unsure.into_iter().collect();
+        let ops = log.read_many(&unsure).await?;
+        located.extend(unsure.into_iter().zip(ops).filter_map(|(at, op)| match op {
+            Op::Update(key, _) if sought.contains(&key) => Some((at, key)),
+            _ => None,
+        }));
+        Ok(located)
     }
 
     pub fn held(&self, places: &[u64], ops: &[Op]) -> Result<BTreeSet<u64>> {

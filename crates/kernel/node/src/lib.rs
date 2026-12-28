@@ -288,6 +288,10 @@ where
         Ok(self.host.close().await?)
     }
 
+    pub async fn pack_logs(&mut self) -> Result<()> {
+        Ok(self.host.pack_logs().await?)
+    }
+
     pub fn sync_code(&mut self) -> Result<()> {
         Ok(self.host.sync_code()?)
     }

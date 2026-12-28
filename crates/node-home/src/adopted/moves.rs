@@ -207,6 +207,14 @@ pub fn went_back(workspace: &Path, role: Role) -> Result<Option<Try>> {
     Ok(tries.filter(|tried| matches!(tried.step, Step::Failed { .. })))
 }
 
+pub fn has_worked(workspace: &Path, role: Role) -> Result<bool> {
+    comes_back_to(workspace, role, running())
+}
+
+pub(super) fn comes_back_to(workspace: &Path, role: Role, core: Option<BlobId>) -> Result<bool> {
+    Ok(worked(workspace, role)? == core)
+}
+
 pub fn is_tried(workspace: &Path, role: Role) -> Result<bool> {
     let tries = read(workspace, role)?.and_then(|moves| moves.tries);
     Ok(tries.is_some_and(|tried| tried.is_this_process()))

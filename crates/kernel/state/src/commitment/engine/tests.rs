@@ -79,10 +79,20 @@ fn reaches_the_recorded_run(reopened_every: u64, persists: impl Fn(u64) -> bool,
             (engine, reopened)
         };
         let (mut engine, _) = open(context.child("first")).await;
+        let mut live = BTreeSet::new();
         for height in 0..HEIGHTS {
             let past = engine.bounds().end;
             let metadata = height.to_be_bytes().to_vec();
-            let planned = engine.plan(writes(&mut dice), metadata).await.unwrap();
+            let writes = writes(&mut dice);
+            let stood = writes.keys().copied().filter(|key| live.contains(key));
+            let stood: Option<BTreeSet<Digest>> = (height % 3 > 0).then(|| stood.collect());
+            for (key, value) in &writes {
+                match value {
+                    Some(_) => live.insert(*key),
+                    None => live.remove(key),
+                };
+            }
+            let planned = engine.plan(writes, stood.as_ref(), metadata).await.unwrap();
             engine = engine.land(planned).await.unwrap();
             engine = engine.settled().await.unwrap();
             let reached;
@@ -120,7 +130,7 @@ fn an_index_that_lags_the_log_reaches_the_recorded_run() {
 
 async fn block<E: Context>(engine: Engine<E>, dice: &mut Dice, height: u64) -> Engine<E> {
     let metadata = height.to_be_bytes().to_vec();
-    let planned = engine.plan(writes(dice), metadata).await.unwrap();
+    let planned = engine.plan(writes(dice), None, metadata).await.unwrap();
     let mut engine = engine.land(planned).await.unwrap().settled().await.unwrap();
     engine.persist().unwrap();
     engine
@@ -174,14 +184,17 @@ fn a_pruned_index_keeps_every_chunk_its_log_still_holds() {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
         let open = |context| {
             let mut config = config("pruned");
-            config.log.items_per_section = NonZeroU64::new(700).unwrap();
+            config.log.journal.items_per_section = NonZeroU64::new(700).unwrap();
             Engine::open(context, config)
         };
         let mut engine = open(context.child("first")).await.unwrap();
         engine.index(rows.clone(), None, None).await.unwrap();
         for height in 0..HEIGHTS {
             let metadata = height.to_be_bytes().to_vec();
-            let planned = engine.plan(writes(&mut dice), metadata).await.unwrap();
+            let planned = engine
+                .plan(writes(&mut dice), None, metadata)
+                .await
+                .unwrap();
             engine = engine.land(planned).await.unwrap();
         }
         let floor = *engine.floor();
@@ -238,7 +251,7 @@ fn an_index_cut_between_two_steps_names_no_size_and_the_next_is_the_one_never_cu
                 writes.insert(apart(height * 4 - 1), None);
             }
             let metadata = height.to_be_bytes().to_vec();
-            let planned = engine.plan(writes, metadata).await.unwrap();
+            let planned = engine.plan(writes, None, metadata).await.unwrap();
             engine = engine.land(planned).await.unwrap();
             engine = engine.settled().await.unwrap();
         }

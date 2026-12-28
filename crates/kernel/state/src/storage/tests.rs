@@ -73,9 +73,18 @@ fn a_row_that_comes_and_goes_inside_a_block_is_written_nowhere() {
     let moved = [("changed", Some("2")), ("deleted", None)];
     let passing = [("passing", None)];
     let writes = block(&[moved.as_slice(), &passing].concat(), &passing);
-    let written = storage.commit(2, writes).unwrap();
+    let landed = storage.commit(2, writes).unwrap();
     let kept = block(&moved, &[]);
-    assert_eq!(written, kept);
+    assert_eq!(landed.writes, kept);
+    let named = |keys: &[&str]| keys.iter().map(|key| key.as_bytes().to_vec()).collect();
+    let stood = [
+        ("app", named(&["changed", "deleted"])),
+        ("quiet", named(&[])),
+    ];
+    let stood: BTreeMap<String, BTreeSet<Vec<u8>>> = stood
+        .map(|(program, keys)| (program.to_owned(), keys))
+        .into();
+    assert_eq!(landed.stood, stood);
     assert_eq!(storage.pending().unwrap(), Some(Pending::of(2, &kept)));
     let app = storage.read_whole("app").unwrap();
     assert_eq!(storage.counted("app").unwrap(), Some(app));
@@ -91,5 +100,65 @@ fn a_row_that_comes_and_goes_inside_a_block_is_written_nowhere() {
     assert_eq!(
         storage.db().stats().visible_seqno - written_before,
         rows_moved + of_the_block.len() as u64
+    );
+}
+
+#[test]
+fn a_store_may_pack_once_another_core_that_reads_packs_worked_on_it_before_this_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    let runs = |core| {
+        storage.runs_as(core).unwrap();
+        storage.may_pack().unwrap()
+    };
+    rewrite(&storage, 0);
+    assert!(!storage.may_pack().unwrap());
+    assert!(!runs("b"));
+    rewrite(&storage, 1);
+    assert!(!runs("b"), "a core that starts again came before itself");
+    assert!(runs("c"));
+    rewrite(&storage, 2);
+    assert!(storage.may_pack().unwrap());
+    assert!(
+        storage.is_run_by("c").unwrap(),
+        "a block changes who worked here last"
+    );
+    assert!(runs("c"));
+
+    let by_a_core_from_before_packs = || storage.mark(3, false).unwrap();
+    by_a_core_from_before_packs();
+    assert!(!storage.may_pack().unwrap());
+    assert!(!storage.is_run_by("c").unwrap());
+    rewrite(&storage, 4);
+    assert!(!runs("c"));
+    assert!(runs("d"));
+}
+
+#[test]
+fn a_store_over_packs_names_its_height_as_no_core_from_before_them_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    let height = || storage.raw(HEIGHT).unwrap().unwrap();
+    rewrite(&storage, 7);
+    let as_every_core_reads_it = 7u64.to_le_bytes();
+    assert_eq!(height(), as_every_core_reads_it);
+    storage.runs_as("ab").unwrap();
+    let writer = [&as_every_core_reads_it[..], &[2, 0, 0, 0], b"ab", &[0]].concat();
+    assert_eq!(storage.raw(WRITER).unwrap(), Some(writer));
+
+    storage.mark(7, true).unwrap();
+    let layout_2 = [&[0xFF; 8][..], &[2, 0, 0, 0], &as_every_core_reads_it].concat();
+    assert_eq!(height(), layout_2);
+    assert_eq!(storage.height().unwrap(), Some(7));
+    rewrite(&storage, 8);
+    assert!(abi::decode::<u64>(&height()).is_err());
+    assert_eq!(storage.height().unwrap(), Some(8));
+
+    let with_no_core_named_at_its_height = || storage.mark(9, true).unwrap();
+    with_no_core_named_at_its_height();
+    assert!(!storage.is_run_by("ab").unwrap());
+    assert!(
+        storage.may_pack().unwrap(),
+        "no core from before packs opens it"
     );
 }

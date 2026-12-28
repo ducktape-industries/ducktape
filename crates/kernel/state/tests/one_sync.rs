@@ -240,7 +240,7 @@ fn a_store_that_goes_on_in_its_own_files_makes_each_new_one_sure_at_once() {
 
         source.writes(1, 12_000..36_000).await;
         let serving = source.serving();
-        let mut held = Some(joined.into_files().unwrap());
+        let mut held = Some(joined.into_files().await.unwrap());
         let context = on(&source.context, &disk);
         let target = serving.target.clone();
         let went = Commitment::sync_over(context, JOINED, &mut held, target, serving).await;

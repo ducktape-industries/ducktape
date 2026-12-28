@@ -77,7 +77,7 @@ fn a_record_cut_short_is_damaged_not_of_another_layout() {
     );
 }
 
-const RAISED: [&str; 1] = ["KeptFounding"];
+const RAISED: [&str; 2] = ["KeptFounding", "OverPacks"];
 
 #[test]
 fn no_record_is_written_in_a_layout_the_core_before_cannot_read() {
@@ -111,6 +111,7 @@ fn no_record_is_written_in_a_layout_the_core_before_cannot_read() {
         }
     }
     assert!(records > 0);
+    raised.sort();
     assert_eq!(
         raised, RAISED,
         "a computer going back runs the core before this one, which cannot read a raised layout \

@@ -661,7 +661,8 @@ async fn begun<E: Context, X: Exchange>(
         }));
     }
     for (program, commitment) in commitments {
-        open.insert(program, commitment.into_files()?);
+        let files = commitment.into_files().await?;
+        open.insert(program, files);
     }
     Ok(None)
 }
@@ -925,7 +926,8 @@ async fn synced_to<E: Context, X: Exchange>(
         return Ok(commitments);
     };
     for (program, commitment) in commitments {
-        open.insert(program, commitment.into_files()?);
+        let files = commitment.into_files().await?;
+        open.insert(program, files);
     }
     Err(error)
 }

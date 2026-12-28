@@ -97,8 +97,11 @@ under `ops/`.
   after it: a core that does not work goes back to the one before
   (`node_home::adopted::moves`), which has to open what is on the disk. So a new
   `LAYOUT`, store or index is written from that block on or beside the old one,
-  never in its place at open. `crates/kernel/stored/src/tests.rs` fails on a record whose
-  `LAYOUT` was raised without that.
+  never in its place at open. The state store needs no version for that: a row names the
+  last core that did its work there, and a new form begins once a core has done its own
+  after another one that reads the form (packs, `crates/kernel/state/src/storage.rs`).
+  `crates/kernel/stored/src/tests.rs` fails on a record whose `LAYOUT` was raised without
+  that.
 - Every route and message of `/v1` is written once, in `crates/node-wire`, over
   `abi`, borsh and serde alone so a browser app links it. A client that reads a node
   depends on that crate; it never writes a layout of its own, which compiles

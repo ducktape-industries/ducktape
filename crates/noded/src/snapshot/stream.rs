@@ -28,13 +28,17 @@ pub(crate) enum Parts {
     Every,
     /// Those a join takes in: each log, and no tree over one.
     Logs,
+    /// Those a join takes in that reads packs.
+    LogsAndPacks,
 }
 
 impl Parts {
     pub(crate) fn asked(query: Option<&str>) -> Parts {
-        match crate::server::asked(query, "logs") {
-            true => Parts::Logs,
-            false => Parts::Every,
+        let [logs, packs] = ["logs", "packs"].map(|word| crate::server::asked(query, word));
+        match (logs, packs) {
+            (true, true) => Parts::LogsAndPacks,
+            (true, false) => Parts::Logs,
+            (false, _) => Parts::Every,
         }
     }
 }
@@ -50,12 +54,17 @@ pub(crate) async fn served(
     ask: Ask,
     parts: Parts,
     asker: Asker,
-) -> Result<impl Stream<Item = io::Result<Bytes>> + Send + 'static> {
+) -> Result<Option<impl Stream<Item = io::Result<Bytes>> + Send + 'static>> {
     let kept = &held.kept;
     let head = Bytes::from(framed(&abi::encode(&kept.head)));
     let runtime = kept.dir.join(RUNTIME);
     let mut listed = asker.offload(move || walked(&runtime)).await??;
-    if let Parts::Logs = parts {
+    let reads_packs = matches!(parts, Parts::LogsAndPacks);
+    let leaves_some_unread = !reads_packs && listed.iter().any(is_pack);
+    if leaves_some_unread {
+        return Ok(None);
+    }
+    if let Parts::Logs | Parts::LogsAndPacks = parts {
         listed.retain(|file| is_taken_in(&file.name));
     }
     let parts = futures::stream::iter(sent(listed, &ask, kept.height)).flat_map(part);
@@ -67,7 +76,7 @@ pub(crate) async fn served(
         pieces,
         _held: held,
     };
-    Ok(futures::stream::unfold(answer, next_piece))
+    Ok(Some(futures::stream::unfold(answer, next_piece)))
 }
 
 struct Answer {
@@ -83,6 +92,11 @@ async fn next_piece(mut answer: Answer) -> Option<(io::Result<Bytes>, Answer)> {
 fn is_taken_in(path: &str) -> bool {
     let partition = path.split('/').next();
     partition.and_then(state::copy_of).is_some()
+}
+
+fn is_pack(file: &Listed) -> bool {
+    let partition = file.name.split('/').next();
+    partition.is_some_and(state::holds_packs)
 }
 
 fn sent(listed: Vec<Listed>, ask: &Ask, height: u64) -> Vec<(Listed, u64)> {

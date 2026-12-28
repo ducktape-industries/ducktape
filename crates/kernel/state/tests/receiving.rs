@@ -264,7 +264,7 @@ fn a_sync_goes_on_in_open_files_while_readers_hold_them() {
             let read = held.ops(start, NonZeroU64::MAX).await.unwrap();
             readers.push((held, start, read));
 
-            let mut files = Some(synced.into_files().unwrap());
+            let mut files = Some(synced.into_files().await.unwrap());
             synced = Commitment::sync_over(
                 context.child(way),
                 "joined",

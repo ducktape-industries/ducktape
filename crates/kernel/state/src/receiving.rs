@@ -1,15 +1,9 @@
 //! Raw operations received for one commitment, checked against its target before adoption.
 use commonware_cryptography::sha256::Digest;
 use commonware_runtime::Spawner;
-use commonware_storage::{
-    Context,
-    journal::{
-        self,
-        contiguous::{Contiguous as _, Many, variable},
-    },
-};
+use commonware_storage::{Context, journal, merkle};
 
-use crate::commitment::{Begun, Engine, Files, NewFiles, Partitions, Touches, config, unfinished};
+use crate::commitment::{Begun, Engine, Files, NewFiles, OpLog, Touches, config, unfinished};
 use crate::{Commitment, Error, Op, Result, SyncTarget};
 
 pub struct Receiving<E: Context + Spawner> {
@@ -80,7 +74,7 @@ impl<E: Context + Spawner> Receiving<E> {
                 end,
             });
         }
-        (self.files.log, _) = self.files.log.append_many(Many::Flat(ops)).await?;
+        self.files.log = self.files.log.append(ops).await?;
         Ok(self)
     }
 
@@ -137,16 +131,15 @@ async fn left_sure<E: Context>(context: &E, name: &str, end: u64) -> Result<Opti
         return Ok(None);
     }
     let touches = Touches::default();
-    let files = Partitions::new(context.child("log"), &touches);
-    match variable::Journal::init_at_most(files, config(name).log, end).await {
+    match OpLog::init_at_most(context, &touches, config(name).log, end).await {
         Ok(log) => Ok(Some(Files {
             touches,
             new_files: NewFiles::SureAtOnce,
             log,
             nodes: None,
         })),
-        Err(journal::Error::ItemPruned(_)) => Ok(None),
-        Err(error) => Err(error.into()),
+        Err(Error::Commitment(merkle::Error::Journal(journal::Error::ItemPruned(_)))) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -163,8 +156,8 @@ async fn from_nothing<E: Context + Spawner>(
     unfinished::begins(context, name).await?;
     let touches = Touches::default();
     let new_files = NewFiles::SureAtTheEnd(Begun::default());
-    let files = Partitions::new(context.child("fresh"), &touches).making(new_files.clone());
-    let log = variable::Journal::init_at_size(files, config(name).log, start).await?;
+    let made_so = new_files.clone();
+    let log = OpLog::from_nothing(context, &touches, config(name).log, start, made_so).await?;
     Ok(Files {
         touches,
         new_files,
@@ -179,6 +172,6 @@ async fn resumed<E: Context>(files: Files<E>, start: u64) -> Result<Files<E>> {
     if files.nodes.is_some() {
         return Ok(files);
     }
-    let (log, _) = files.log.prune(start).await?;
+    let log = files.log.prune(start).await?;
     Ok(Files { log, ..files })
 }

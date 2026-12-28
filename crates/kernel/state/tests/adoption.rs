@@ -225,7 +225,7 @@ fn a_second_adoption_takes_in_only_what_changed_and_drops_a_program_that_is_gone
         source.commit(2, writes(APP, again)).await.unwrap();
         source.remove_program("other").await.unwrap();
 
-        let mut adoption = joined.release().unwrap();
+        let mut adoption = joined.release().await.unwrap();
         let storage = joined.storage().clone();
         let joined = adopted(&context, &source, storage, 2, &mut adoption).await;
         let replaced: Vec<_> = adoption.replaced().iter().collect();
@@ -263,7 +263,7 @@ fn a_store_that_adopts_again_takes_in_deletes_of_keys_written_where_its_source_h
         };
         assert!(2500 < start && floor < end);
 
-        let mut adoption = joined.release().unwrap();
+        let mut adoption = joined.release().await.unwrap();
         let storage = joined.storage().clone();
         let mut joined = adopted(&context, &source, storage, 3, &mut adoption).await;
         assert!(adoption.replaced().is_empty());

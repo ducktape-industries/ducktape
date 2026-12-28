@@ -2,12 +2,16 @@
 //! its operations and a tree made here, and only at the root and the operations its target names.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::path::Path;
 
 use commonware_runtime::{
-    Blob as _, ReadOptions, Runner as _, Storage as _, Supervisor as _, WriteOptions, deterministic,
+    Blob as _, ReadOptions, Runner as _, Storage as _, Supervisor as _, WriteOptions,
+    deterministic, reschedule,
 };
 use commonware_utils::range::NonEmptyRange;
-use state::{Commitment, Error, Location, Op, Rows, Storage, SyncTarget};
+use state::{
+    Commitment, Error, Location, Op, Rows, Storage, Store, SyncTarget, Writes, commitment_name,
+};
 
 type Ctx = deterministic::Context;
 
@@ -193,5 +197,97 @@ fn a_copy_that_begins_past_the_start_its_target_names_is_refused() {
         };
         let taken = taken_in(&context, &named).await;
         assert!(matches!(taken.err(), Some(Error::Sync(_))));
+    });
+}
+
+#[test]
+fn a_copy_that_says_it_begins_past_where_any_log_can_is_refused() {
+    deterministic::Runner::default().start(|context| async move {
+        let target = of_values(&context, "source", [b"1", b"2"]).await;
+        let start = 3 << 62;
+        let past_any_log = SyncTarget {
+            root: target.root,
+            range: NonEmptyRange::new(Location::new(start)..Location::new(start + 1)).unwrap(),
+        };
+        let far = Commitment::receive(context.child("far"), "far", None, past_any_log).await;
+        let commit = [Op::Commit(None, Location::new(0))];
+        let far = far.unwrap().append(&commit).await.unwrap();
+        drop(far.sync().await.unwrap());
+        laid(&context, "far", &["log_data"]).await;
+        laid(&context, "far", &OFFSETS).await;
+        let name = [start - 1, start].map(u64::to_be_bytes).concat();
+        let (blob, _) = context.open(&copy("packs"), &name).await.unwrap();
+        blob.sync().await.unwrap();
+        drop(blob);
+
+        let taken = taken_in(&context, &target).await;
+        assert!(matches!(taken.err(), Some(Error::Sync(_))));
+    });
+}
+
+const APP: &str = "app";
+const ROWS: u32 = 12_000;
+const REWRITTEN_UNTIL: u64 = 4;
+
+async fn packed(context: &Ctx, dir: &Path) -> Store<Ctx> {
+    let storage = Storage::open(dir).unwrap();
+    let opening = Store::open(context.child("store"), "source", storage, [APP.to_owned()]);
+    let mut store = opening.await.unwrap();
+    for height in 0..8u64 {
+        let rows = (0..ROWS).map(|row| {
+            let value = height.to_be_bytes().repeat(1 + row as usize % 9);
+            let first_of_its_rows = height.max(REWRITTEN_UNTIL);
+            let key = [first_of_its_rows, row.into()].map(u64::to_be_bytes);
+            (key.concat(), Some(value))
+        });
+        let writes = Writes {
+            programs: BTreeMap::from([(APP.to_owned(), rows.collect())]),
+            local: Default::default(),
+        };
+        store.commit(height, writes).await.unwrap();
+        for core in ["the core before", "this core"] {
+            store.runs_as(core).unwrap();
+        }
+        while store.pack().await.unwrap() {
+            reschedule().await;
+        }
+    }
+    store
+}
+
+#[test]
+fn a_copy_in_packs_is_taken_in_whole_and_one_whose_pack_changed_is_refused() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let store = packed(&context, dir.path()).await;
+        let source = store.commitment(APP).unwrap();
+        let (target, held) = (source.target().unwrap(), operations(source).await);
+        let entries = source.entries().await.unwrap();
+        assert!(source.bounds().unwrap().start > 0);
+        drop(store);
+        let from = commitment_name("source", APP);
+        let packs = copy("packs");
+
+        laid_whole(&context, &from).await;
+        let without_packs = taken_in(&context, &target).await;
+        assert!(matches!(without_packs.err(), Some(Error::Sync(_))));
+
+        laid_whole(&context, &from).await;
+        laid(&context, &from, &["packs"]).await;
+        let first = context.scan(&packs).await.unwrap().into_iter().min();
+        let (blob, size) = context.open(&packs, &first.unwrap()).await.unwrap();
+        let changed = blob.write_at(size / 2, vec![0xFF; 64], WriteOptions::default());
+        changed.await.unwrap();
+        blob.sync().await.unwrap();
+        drop(blob);
+        assert!(taken_in(&context, &target).await.is_err());
+
+        laid_whole(&context, &from).await;
+        laid(&context, &from, &["packs"]).await;
+        let taken = taken_in(&context, &target).await.unwrap();
+        assert_eq!(taken.target().unwrap(), target);
+        assert!(operations(&taken).await == held);
+        assert_eq!(taken.entries().await.unwrap(), entries);
+        assert!(context.scan(&packs).await.is_err(), "the copy stays");
     });
 }

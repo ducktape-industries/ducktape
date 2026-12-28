@@ -770,6 +770,34 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_comes_back_to_no_core_it_tries_nor_to_one_its_operator_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let comes_back_to = |core| moves::comes_back_to(dir, Role::Node, core).unwrap();
+        moves::began(dir, Role::Node).unwrap();
+        assert!(comes_back_to(None), "a file somebody started works");
+        let tries = moves::Try {
+            core: blob(2),
+            decision: Some(7),
+            executes_before: 3,
+            step: Step::Started,
+        };
+        let trying = moves::Moves {
+            worked: Some(blob(1)),
+            tries: Some(tries),
+        };
+        moves::started(dir, Role::Node, &trying).unwrap();
+        assert!(comes_back_to(Some(blob(1))));
+        assert!(!comes_back_to(Some(blob(2))));
+        moves::runs_the_file_it_is_started_with(dir, Role::Node).unwrap();
+        assert!(
+            !comes_back_to(Some(blob(2))),
+            "it still runs, and its try is withdrawn"
+        );
+        assert!(comes_back_to(None));
+    }
+
+    #[test]
     fn a_running_core_keeps_its_file_whatever_is_taken_until_the_next_one_runs() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();

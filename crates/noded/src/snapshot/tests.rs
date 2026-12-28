@@ -561,7 +561,8 @@ async fn answered(lender: &Lender, ask: Ask) -> Vec<u8> {
 
 async fn answered_with(lender: &Lender, ask: Ask, parts: Parts) -> Vec<u8> {
     let held = lender.lent().await.unwrap();
-    let mut answer = Box::pin(served(held, ask, parts, stranger()).await.unwrap());
+    let answer = served(held, ask, parts, stranger()).await.unwrap();
+    let mut answer = Box::pin(answer.unwrap());
     let mut bytes = Vec::new();
     while let Some(piece) = answer.next().await {
         bytes.extend_from_slice(&piece.unwrap());
@@ -624,7 +625,8 @@ async fn a_large_file_is_read_a_piece_at_a_time_and_a_download_cut_in_one_holds_
     let keeper = adopting(&snapshots_dir);
     let held = keeper.lender().lent().await.unwrap();
     let answer = served(held, Ask::default(), Parts::Logs, stranger()).await;
-    let sent: Vec<Bytes> = answer.unwrap().map(|piece| piece.unwrap()).collect().await;
+    let pieces_sent = answer.unwrap().unwrap();
+    let sent: Vec<Bytes> = pieces_sent.map(|piece| piece.unwrap()).collect().await;
     let longest = sent.iter().map(Bytes::len).max();
     assert_eq!(longest, Some(blob::PIECE_BYTES as usize));
     let whole = sent.concat();
@@ -687,6 +689,7 @@ fn a_stalled_download_reads_its_snapshot_whole_however_many_newer_ones_land_and_
         let mut stalled = Box::pin(
             served(held, Ask::default(), Parts::Logs, stranger())
                 .await
+                .unwrap()
                 .unwrap(),
         );
         let mut read = Vec::new();
@@ -793,7 +796,7 @@ fn a_join_and_its_source_agree_on_the_logs_whichever_of_them_is_the_older_build(
         let to_an_older = answered_with(&lender, Ask::default(), Parts::asked(None)).await;
         assert_eq!(sent(&to_an_older), lens(&held));
         let logs = logs(held);
-        for asks in [asks, &format!("{asks}&a_later_word")] {
+        for asks in ["logs", asks, &format!("{asks}&a_later_word")] {
             let to_this = answered_with(&lender, Ask::default(), Parts::asked(Some(asks))).await;
             assert_eq!(sent(&to_this), lens(&logs), "asked {asks}");
         }
@@ -810,6 +813,29 @@ fn a_join_and_its_source_agree_on_the_logs_whichever_of_them_is_the_older_build(
             assert_eq!(tree(&into.join(RUNTIME)), logs, "cut at {cut}");
         }
     });
+}
+
+#[::tokio::test(crate = "::tokio")]
+async fn a_snapshot_with_packs_goes_whole_to_a_join_that_reads_them_and_to_no_other() {
+    let temp = tempfile::tempdir().unwrap();
+    let snapshots_dir = temp.path().join(DIR);
+    written_snapshot(&snapshots_dir, 7);
+    let pack = "commitment-a-packs/0000";
+    file_at(snapshots_dir.join("7").join(RUNTIME).join(pack), b"a's");
+    let keeper = adopting(&snapshots_dir);
+    let lender = keeper.lender();
+    let (_, asks) = route::SNAPSHOT_LOGS.split_once('?').unwrap();
+    for older in [None, Some("logs"), Some("logs&a_later_word")] {
+        let held = lender.lent().await.unwrap();
+        let answer = served(held, Ask::default(), Parts::asked(older), stranger()).await;
+        assert!(answer.unwrap().is_none(), "asked {older:?}");
+    }
+    let whole = answered_with(&lender, Ask::default(), Parts::asked(Some(asks))).await;
+    let into = temp.path().join("into");
+    fetched(pieces(&whole, 3), &into).await.unwrap();
+    let mut held = files();
+    held.insert(pack.to_owned(), b"a's".to_vec());
+    assert_eq!(tree(&into.join(RUNTIME)), held);
 }
 
 #[::tokio::test(crate = "::tokio")]

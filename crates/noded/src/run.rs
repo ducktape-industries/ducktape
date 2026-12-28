@@ -2463,7 +2463,7 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
             Event::Unfed => unfed(&mut deliveries),
             Event::BlobsLanded => receipted(&mut writing),
             Event::Asked(command) => commanded(&mut writing, command).await,
-            Event::Housekeeping => housekept(&mut writing),
+            Event::Housekeeping => housekept(&mut writing, &mut deliveries).await,
         };
         match flow {
             Flow::Writing => {}
@@ -2586,8 +2586,8 @@ fn unfed(deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>) -> Flow {
     Flow::Writing
 }
 
-/// Whose turn it is to look at the bundles the blobs program put past the ones this node looked at,
-/// one a turn.
+/// Whose turn it is to do what no block waits for: take in the packs a thread wrote of the logs, and
+/// look at the next bundle the blobs program put past the ones this node looked at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Housekeeping {
     /// A block was applied: one turn goes before the next block or command, whatever waits.
@@ -2598,12 +2598,36 @@ enum Housekeeping {
     Done,
 }
 
-fn housekept<E: Context>(writing: &mut Writing<E>) -> Flow {
+async fn housekept<E: Context>(
+    writing: &mut Writing<E>,
+    deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
+) -> Flow {
+    if let Err(error) = packs(&mut writing.node, &writing.workspace).await {
+        writing.ends_by("packs_untaken", None, error);
+        *deliveries = None;
+        return Flow::Writing;
+    }
     writing.housekeeping = match looked(writing) {
         Some(Looked::One) => Housekeeping::Spare,
         Some(Looked::Caught) | None => Housekeeping::Done,
     };
     Flow::Writing
+}
+
+async fn packs<E: Context>(node: &mut Node<E>, workspace: &Workspace) -> Result<()> {
+    if let Some(core) = node_home::build_commit() {
+        says_that_it_works(node, workspace, core)?;
+    }
+    Ok(node.pack_logs().await?)
+}
+
+fn says_that_it_works<E: Context>(node: &Node<E>, workspace: &Workspace, core: &str) -> Result<()> {
+    let is_said = node.host().is_run_by(core)?;
+    let is_owed = !is_said && moves::has_worked(workspace.dir(), ROLE)?;
+    match is_owed {
+        true => Ok(node.host().runs_as(core)?),
+        false => Ok(()),
+    }
 }
 
 fn looked<E: Context>(writing: &mut Writing<E>) -> Option<Looked> {

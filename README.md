@@ -726,8 +726,11 @@ length and where its bytes start) followed by those bytes, then an empty
 frame. With `?logs` the files are those a joining node takes in: each program's
 log, where each operation lies in it, and where the tree over it begins (the
 partitions `state::copy_of` answers a name for), without the tree, which a joiner
-makes itself. `logs` may stand among other words (`?logs&…`), and one a node does
-not know changes nothing. A node built before `?logs` sends every file to that ask too, so a
+makes itself. A joiner asks `?logs&packs`, for it reads the packs a log's older
+operations lie in. A build from before packs would take the operations after them
+for the whole log, so a snapshot that holds one (`state::holds_packs`) is refused
+`not_found` to an ask without the word `packs`, and that joiner syncs by proof. A
+word a node does not know changes nothing. A node built before `?logs` sends every file to that ask too, so a
 download writes the ones it takes in whatever else it is sent, and a joiner that
 asks as earlier builds do is sent them all.
 A download holds the snapshot it reads until its answer ends, however
@@ -2595,8 +2598,8 @@ corrupt also waits for its readers (`readers_closed`) and lets go of its state
 before it throws both halves of it away for a rejoin.
 
 Whoever ends the node says why, and that is how the node ends. When the
-writer cannot apply a block, read a bundle or take the core its network voted
-(`apply_failed`, `bundle_unread`, `core_untaken`), it stops the node itself,
+writer cannot apply a block, take in a log's packs, read a bundle or take the core its network voted
+(`apply_failed`, `packs_untaken`, `bundle_unread`, `core_untaken`), it stops the node itself,
 and once the state is closed the process ends with that error, never as a stop
 that was asked for, however well the rest closed (`Ended`, `Error::Broke`).
 Only the vote's own answers end it for its core instead (`core_adopted`), and
@@ -3926,6 +3929,47 @@ writes its own records with every one. A node that starts again is handed the bl
 its epoch opened once more, from the archive or from the rounds in hand, applies none it
 applied, and keeps what it lost of them.
 
+Each program's commitment is its op log and the tree over it. A block appends to commonware's
+journals. In a store that packs, they hold a program's newest ops, 32,768 of them at most and what a
+block adds, and each older stretch of 16,384 ops is one file that nothing writes again, a pack
+(`crates/kernel/state/src/commitment/pack.rs`): the ops in zstd chunks of 64 KB, without the key
+digests that their rows give anyway, the tree's nodes of height 6 and up that they complete, and the
+peaks before them. A lower node is hashed again from the ops under it when a proof asks for it. A
+joiner reads packs another node made, so no part of one unpacks to more than 256 KB: what is longer,
+such as one long op, lies as it is with its sha256 behind it, and what is held of the parts read
+last has a bound in number and in bytes. The runtime opens no file twice at once, so all who read a
+pack share one open of it, and it is not let go while one of them still has it. Beside the blocks, a
+thread writes up to 32 packs of one program at a time. It hashes the ops it writes and compares the
+peaks with those of the tree the roots came from, so what a disk changed never becomes a pack: a
+stretch that does not read, or for which the disk has no room, leaves that program's log as it is
+until the node starts again (`commitment_pack_failed`), and no block waits for it. The writer takes
+the packs in and prunes the journals to their end in the turn each block owes, once the block's
+answers are out: no block's answer waits for them, and since that costs the same few waits for the
+disk however many packs there are, they come many at once and seldom. A store that lets a program go
+waits for the pack in hand alone. Where the journal starts is what says which packs count: a crash
+leaves the ops in the journal or in whole packs, and an open removes a pack that no journal goes on
+from. A store from before packs has all its log waiting, and gets there the same way with no
+other step. Pruning a log to its floor drops whole packs, and a file goes once no reader of an
+earlier block has it.
+
+A node packs only what the core it would go back to can open, and no protocol version or vote says
+when. A core that reads packs names its build in the state store once it has done its work there, and
+says whether the build named before it was another such one; each block writes that row again with its
+height (`Writer`, `crates/kernel/state/src/storage.rs`). The first core with packs in it therefore
+packs nothing, and the next one starts once it has done its work, whether a vote brought it or whoever
+owns the computer. Only the core that `core/node.moves` keeps as the one that worked names itself: while
+another is tried, or once its operator said `ducktape core use-installed`, the computer may still go
+back to an earlier one, and the row stays as it is. A core from before packs moves the height and not the
+row, so once one ran in between, the next core waits again. A store that was just founded, joined or
+made again waits for the next core too, and a build that names no commit neither counts nor starts.
+
+Before its first pack, a store writes its height in a layout that the cores from before packs do not
+read, and from then on it packs whichever core runs it. A core from before packs reads the height
+before anything else, so it ends there with the store as it was. Voted, it is a core that does not
+work, and the computer returns to the one that did. As the file of `ducktape core use-installed` it
+ends at every start, until a file that reads packs is started. Without that it would take the shortened
+journals for whole logs and leave the chain.
+
 A node opens every ledger an earlier published node founded. One founded before a
 founding recorded its protocol version holds no `protocol/start` row and no `protocol`
 record beside it, so the first start here makes the record from the ledger's own rows
@@ -4981,8 +5025,10 @@ transaction whole.
 
 A borsh record a node or a halo keeps on its own disk outlives the release that
 wrote it, so each is `stored::Stored` (`crates/kernel/stored`): the state's
-pending row, each namespace's totals and the roots it keeps from before a cut, history's block summaries, closes, openings, set changes and first
-protocol decision, the activity index's frames and refusals, the workspace's
+pending row, each namespace's totals, the height of a store that holds packs, the
+core that worked on a store last, the roots it keeps from before a cut and the head
+of a pack of its op logs, history's block summaries, closes, openings, set changes
+and first protocol decision, the activity index's frames and refusals, the workspace's
 `network`, `anchor`, `protocol`, `open-founding`, `coordinators` and
 `known-network` files, the light node's trust, the lanes table in a halo's peer
 book, which cores the workspace ran and accepted (`core/node.moves`,

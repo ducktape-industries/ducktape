@@ -1174,7 +1174,7 @@ where
     pub async fn release(&mut self) -> Result<(Parts, state::Adoption<E>)> {
         self.blobs.retention().uncommitted();
         self.close().await?;
-        let adoption = self.store.release()?;
+        let adoption = self.store.release().await?;
         let storage = self.store.storage().clone();
         storage.unmark()?;
         storage.flush()?;
@@ -3918,6 +3918,19 @@ where
         Ok(loaded
             .ok_or(Error::BlobUnavailable(entry.code))?
             .map_err(refusal_of))
+    }
+
+    pub fn is_run_by(&self, core: &str) -> Result<bool> {
+        Ok(self.store.is_run_by(core)?)
+    }
+
+    pub fn runs_as(&self, core: &str) -> Result<()> {
+        Ok(self.store.runs_as(core)?)
+    }
+
+    pub async fn pack_logs(&mut self) -> Result<()> {
+        self.store.pack().await?;
+        Ok(())
     }
 
     fn note_lacked(&self, writes: &Writes, told: &Told) -> Result<()> {

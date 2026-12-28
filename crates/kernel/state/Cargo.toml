@@ -23,7 +23,9 @@ sha2 = { workspace = true }
 state-proof = { workspace = true }
 stored = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
