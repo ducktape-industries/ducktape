@@ -21,7 +21,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 [[jobs]]
 id = "codes"
 inputs = [{path = "tools", forge = {repo = "tools", rev = "main"}}, {path = "stable-codes", forge = {repo = "stable-codes", rev = "main"}}]
-runs-on = ["check"]
+runs-on = ["after-landing"]
 steps = ["CARRIED=\"$WORK/tools/publish-stable.py\" CODES=\"$WORK/stable-codes/codes.toml\" ops/release-ducktape.sh codes \"$OUT\""]
 
 [[jobs]]

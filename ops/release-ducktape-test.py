@@ -1,4 +1,4 @@
-"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which both what puts the release out and what counts it wait for, and `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files."""
+"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which both what puts the release out and what counts it wait for, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, and every job of the release wants a machine that may build what ships."""
 import functools
 import http.server
 import json
@@ -211,6 +211,14 @@ for ends_short in (again, stopped, {NAMED: (FAILED, 3)}, {NAMED: (STOPPED, 3)}):
     assert "nobody could found a network with this release" in unfinished.stderr
     assert list(ends_short.values())[-1][0] in unfinished.stderr, "what the founding said last is told"
 workflow = SCRIPT.parent.parent / ".forge" / "workflows" / "release-ducktape-stable.toml"
-needs = {job["id"]: job.get("needs", []) for job in tomllib.loads(workflow.read_text())["jobs"]}
+jobs = tomllib.loads(workflow.read_text())["jobs"]
+needs = {job["id"]: job.get("needs", []) for job in jobs}
 early = "a node that takes the release starts its sums anew, so what it told is kept before the release is out"
 assert "founds" in needs["mirror"] and "founds" in needs["cost"], early
+may_build_what_ships = {"after-landing", "mac-release"}
+for job in jobs:
+    wants = job.get("runs-on", [])
+    ships = may_build_what_ships.intersection(wants)
+    signs = any(label.startswith("sign:") for label in wants)
+    anywhere = f"`{job['id']}` wants {wants}, which a machine kept for checks alone can take: a release's job wants one of {sorted(may_build_what_ships)}, or the signer"
+    assert ships or signs, anywhere
