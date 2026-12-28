@@ -510,8 +510,15 @@ pub(crate) mod tests {
         ed25519::PrivateKey::from_seed(ACCOUNT)
     }
 
+    /// A key that reads as [`person`]'s account and acts as nobody.
+    pub(crate) fn reader() -> ed25519::PrivateKey {
+        ed25519::PrivateKey::from_seed(ACCOUNT + 1)
+    }
+
     pub(crate) fn genesis(key: &ed25519::PrivateKey) -> Genesis {
         let lanes = halo::Genesis { lanes: Vec::new() };
+        let [person, reader] = [person(), reader()].map(|key| key.public_key().as_ref().to_vec());
+        let reads = [b"#reads/", reader.as_slice()].concat();
         let validator = validators::Member {
             key: key.public_key().as_ref().to_vec(),
             address: Some("v1:1".to_owned()),
@@ -526,7 +533,7 @@ pub(crate) mod tests {
                 founding(
                     "identity",
                     IDENTITY,
-                    abi::encode(&vec![(person().public_key().as_ref().to_vec(), ACCOUNT)]),
+                    abi::encode(&vec![(person, ACCOUNT), (reads, ACCOUNT)]),
                     &[role::IDENTITY],
                 ),
                 founding("blobs", BLOBS, Vec::new(), &[role::BLOBS]),

@@ -4,7 +4,8 @@
 //! program the next account from [`PROGRAMS_FROM`], refused while the key
 //! `#closed/<program>` holds a nonzero number. A program runs the account the key
 //! `#runs/<program>` holds, and the crosspond role's program every account from
-//! `abi::FOREIGN` up. It keeps no profiles and issues no foreign accounts.
+//! `abi::FOREIGN` up. A key acts as nobody and reads as the account `#reads/<key>`
+//! holds. It keeps no profiles and issues no foreign accounts.
 
 /// The first account number a program is given.
 pub const PROGRAMS_FROM: u64 = 1000;
@@ -101,7 +102,11 @@ mod program {
                 ));
             };
             let key = match read {
-                Read::Account(key) | Read::ReadsAs(key) => key,
+                Read::Account(key) => key,
+                Read::ReadsAs(key) => match ctx.get(&key) {
+                    Some(_) => key,
+                    None => [b"#reads/", key.as_slice()].concat(),
+                },
                 Read::OfProgram(program) => program_key(&program),
                 Read::OfForeign { .. } => {
                     return Err(Refusal::new(

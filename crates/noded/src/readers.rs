@@ -281,11 +281,10 @@ pub(crate) async fn judged_on<E: Context>(
         carrier::Read::Valset(carrier::valset::Read::QueryPolicy),
         carrier::Read::Valset(carrier::valset::Read::Members),
         carrier::Read::Access(carrier::access::Read::Readable { reader }),
-        carrier::Read::Identity(carrier::identity::Read::ReadsAs(key.to_vec())),
-        carrier::Read::Identity(carrier::identity::Read::Account(key.to_vec())),
     ];
+    let whom = whom_it_reads_as(key).map(carrier::Read::Identity);
     let mut stands_on = ReadSet::default();
-    for read in asked {
+    for read in asked.into_iter().chain(whom) {
         let unfilled = source.role(read.role()).is_err();
         if unfilled {
             continue;
@@ -489,16 +488,21 @@ async fn account<E: Context>(
     reads_as(&foreseen.source(), Layer::Preconfirmed, time, key).await
 }
 
+/// What asks identity whose reads `key` signs: the next is asked where one is refused.
+pub(crate) fn whom_it_reads_as(key: &[u8]) -> [carrier::identity::Read; 2] {
+    let reads_as = carrier::identity::Read::ReadsAs(key.to_vec());
+    let acts_as_in_an_identity_that_reads_no_reader_keys =
+        carrier::identity::Read::Account(key.to_vec());
+    [reads_as, acts_as_in_an_identity_that_reads_no_reader_keys]
+}
+
 async fn reads_as<E: Context>(
     source: &Source<'_, E>,
     layer: Layer,
     time: u64,
     key: &[u8],
 ) -> host::Result<Option<AccountNumber>> {
-    let reads_as = carrier::identity::Read::ReadsAs(key.to_vec());
-    let acts_as_in_an_identity_that_reads_no_reader_keys =
-        carrier::identity::Read::Account(key.to_vec());
-    for asked in [reads_as, acts_as_in_an_identity_that_reads_no_reader_keys] {
+    for asked in whom_it_reads_as(key) {
         let answer = carried_answer(source, layer, time, carrier::Read::Identity(asked)).await?;
         if let Ok(carrier::Answer::Identity(carrier::identity::Answer::Account(account))) = answer {
             return Ok(account);

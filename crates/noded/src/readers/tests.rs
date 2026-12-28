@@ -9,7 +9,7 @@ use node::{Frame, Preconfirm, Signing as _, Taken};
 use crate::census::Asking;
 use crate::turns::Party;
 use crate::view::Speculative;
-use crate::view::tests::{ACCOUNT, Founded, NETWORK, TIME, founded_on, genesis, person};
+use crate::view::tests::{ACCOUNT, Founded, NETWORK, TIME, founded_on, genesis, person, reader};
 
 use super::*;
 
@@ -366,7 +366,7 @@ fn a_closed_network_answers_its_accounts_and_computers_and_anyone_what_lets_them
         declared_by_the_probe(QueryPolicy::Closed),
         |founded| async move {
             let (asks, newest) = (Asks::of(&founded), newest(&founded));
-            for own in [person(), founded.key.clone()].map(|key| public(&key)) {
+            for own in [person(), reader(), founded.key.clone()].map(|key| public(&key)) {
                 assert_eq!(answered(&newest, &own, &asks.for_anyone()).await, [true; 6]);
                 assert_eq!(
                     answered(&newest, &own, &asks.for_its_own()).await,

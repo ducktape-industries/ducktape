@@ -22,7 +22,7 @@ use tower::ServiceExt as _;
 
 use super::{Asker, Keys, Known, Party, Read, Turn, Turns, asker, locked, weighed};
 use crate::Error;
-use crate::view::tests::{ACCOUNT, Founded, NETWORK, founded, person};
+use crate::view::tests::{ACCOUNT, Founded, NETWORK, founded, person, reader};
 use crate::view::{Current, Views};
 use crate::wire::health::By;
 use crate::wire::{REQUEST_HEAD_BYTES, SESSION_MESSAGE_BYTES};
@@ -376,6 +376,26 @@ fn a_coordinator_this_node_keeps_a_link_to_waits_behind_no_stranger() {
     });
 }
 
+#[test]
+fn a_halo_waits_in_its_own_line_whichever_account_named_its_key_as_a_reader() {
+    founded(|founded| async move {
+        let members = Arc::new(Members::default());
+        let keys = Keys::new(viewed(&founded));
+        keys.seating(members.clone());
+        let turns = known_by(Arc::new(keys), 1);
+        let asked = async || proven(&turns.asked(0), signed(&founded, &reader())).await;
+        assert_eq!(asked().await.unwrap(), Some(Party::Account(ACCOUNT)));
+        members.seat([Seat {
+            key: reader().public_key(),
+            halo: None,
+            https: None,
+            validator: false,
+        }]);
+        let key = reader().public_key().as_ref().to_vec();
+        assert_eq!(asked().await.unwrap(), Some(Party::Node(key)));
+    });
+}
+
 #[tokio::test]
 async fn a_request_weighs_what_it_carries_and_is_answered_429_where_there_is_no_room() {
     let body = Body::from(vec![0u8; 100]);
@@ -407,6 +427,11 @@ fn a_signature_puts_an_ask_in_its_accounts_line_and_a_key_met_before_is_checked_
         let account = Some(Party::Account(ACCOUNT));
         let met = proven(&asker, signed(&founded, &person())).await.unwrap();
         assert_eq!(met, account);
+        let read = proven(&asker, signed(&founded, &reader())).await.unwrap();
+        assert_eq!(
+            read, account,
+            "a key that only reads for it waits there too"
+        );
         let new = proven(&asker, signed(&founded, &newcomer)).await.unwrap();
         assert_eq!(new, Some(Party::Strangers));
 

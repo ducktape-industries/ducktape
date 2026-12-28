@@ -4452,12 +4452,14 @@ keeps less for others, and where the system does not say how much room there is,
 keeps what they hold.
 
 **Nobody waits behind a stranger's questions.** A key costs its maker nothing, so no count
-of keys, connections or asks says whom a node should serve. What a request has the node
-work out runs in turns (`noded::turns`), in the line of whoever asks. Each account has a
-line of its own, by the key that signed the ask or its read pass, and so has each halo
-this node keeps a link to: a member's, a linked network's, a coordinator. Whoever has
-neither, or signs nothing, shares one line with all the others like it. A line works on as
-many asks at once as the node has CPUs to answer with (`--asks-at-once`), and the rest of
+of keys, connections or asks says whom a node should serve. What a request has the node work
+out runs in turns (`noded::turns`), in the line of whoever asks. Each account has a line of
+its own, by the key that signed the ask or its read pass, whether it acts as the account or
+only reads for it (`readers::whom_it_reads_as`), and so has each halo this node keeps a link
+to: a member's, a linked network's, a coordinator. A halo's line is found by its own key
+first, since an account names a key as its reader without asking whoever holds it. Whoever
+has neither, or signs nothing, shares one line with all the others like it. A line works on
+as many asks at once as the node has CPUs to answer with (`--asks-at-once`), and the rest of
 it waits, the first to come first.
 
 - There is room for as many bytes to wait as that many of the largest requests take. An ask
@@ -5039,7 +5041,7 @@ never reads as a program that did nothing, whose lists are empty. A node from be
 - `queries`, which is no block's work and so stands beside `queried`, not in `applied.counted`: each query the
   node ran apart from its blocks, by its name, by who asked it (`by`) and how (`way`): how many, how many ran
   out of fuel, their fuel and time, and the most that one took of each. `by` says a kind and never who, since
-  who reads what is told nowhere: an `account`'s key, a `halo` of a member or a coordinator, the halo of a linked
+  who reads what is told nowhere: an `account`'s key or reader key, a `halo` of a member or a coordinator, the halo of a linked
   `network`, a `stranger` (a key nobody here is known by, or none), a `program` through `$reads`, or the `node` itself, such as
   to judge who may read. `way` is `once` for one asked for one answer, `standing` for the first answer of one left on
   `/v1/watch`, `rerun` for one that ran again as something it had read was written, and `same` for a rerun

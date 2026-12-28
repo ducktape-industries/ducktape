@@ -177,18 +177,15 @@ impl Turns {
 
     /// Whose line what `signer` asks waits in, and whether what was read of it still stands.
     fn stands(&self, signer: &Signer) -> (Party, bool) {
-        let read = *locked(&signer.read);
-        let party = match read.and_then(|read| read.account) {
-            Some(account) => Party::Account(account),
-            None if self.known.linked_as(&signer.key).is_some() => Party::Node(signer.key.clone()),
-            None if read.is_some() => Party::Strangers,
-            None => Party::Unmet,
+        let is_a_halo = self.known.linked_as(&signer.key).is_some();
+        if is_a_halo {
+            return (Party::Node(signer.key.clone()), true);
+        }
+        let Some(read) = *locked(&signer.read) else {
+            return (Party::Unmet, false);
         };
-        let stands = match read {
-            Some(read) => read.state == self.known.state(),
-            None => party != Party::Unmet,
-        };
-        (party, stands)
+        let party = read.account.map_or(Party::Strangers, Party::Account);
+        (party, read.state == self.known.state())
     }
 
     /// Reads whose key it is, unless another ask of the same key has meanwhile.
@@ -475,7 +472,11 @@ impl<E: Context> Known for Keys<E> {
     }
 
     fn account(&self, key: &[u8]) -> Option<AccountNumber> {
-        account_of(&self.views, key.to_vec())
+        let mut asked = crate::readers::whom_it_reads_as(key).into_iter();
+        match asked.find_map(|read| answer_of(&self.views, read))? {
+            identity::Answer::Account(account) => account,
+            _ => None,
+        }
     }
 
     fn linked_as(&self, key: &[u8]) -> Option<By> {
@@ -487,14 +488,6 @@ impl<E: Context> Known for Keys<E> {
             (false, true) => Some(By::Network),
             (false, false) => None,
         }
-    }
-}
-
-/// The account identity answers for `key`, read on the thread that asks.
-pub(crate) fn account_of<E: Context>(views: &Views<E>, key: Vec<u8>) -> Option<AccountNumber> {
-    match answer_of(views, identity::Read::Account(key))? {
-        identity::Answer::Account(account) => account,
-        _ => None,
     }
 }
 
