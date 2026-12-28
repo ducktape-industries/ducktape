@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 
 use crate::service::{self, LOG, Registered};
-use crate::{Holder, Keeping, Phase, Place, Record, Workspace};
+use crate::{Holder, Keeping, Phase, Record, Workspace};
 
 /// A node whose workspace is on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,10 +117,7 @@ fn node(dir: &Path, kept: Option<&Registered>) -> Result<Node, String> {
         }
         false => None,
     };
-    let address = match workspace.http() {
-        Ok(answered) => Some(answered),
-        Err(_) => workspace.settings().map_err(said)?.http.map(Place::at),
-    };
+    let address = workspace.address().map_err(said)?;
     Ok(Node {
         workspace: dir.to_owned(),
         keys: kept.and_then(|kept| kept.keys.clone()),

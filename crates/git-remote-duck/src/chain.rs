@@ -216,8 +216,7 @@ fn node_door(workspace: &Workspace) -> Option<Door> {
 
 /// A halo from before it wrote where it answers binds the address its settings name, or nothing.
 fn halo_door(workspace: &Workspace, network: String) -> Option<Door> {
-    let bound = |workspace: &Workspace| Some(workspace.settings().ok()?.http?.at());
-    let at = workspace.http().ok().or_else(|| bound(workspace))?;
+    let at = workspace.address().ok()??;
     Some(Door {
         base: format!("http://{at}"),
         network: Some(network),

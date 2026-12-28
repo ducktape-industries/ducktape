@@ -2764,11 +2764,10 @@ fn set_up_first(
         }
     };
     let kept = http.try_clone().sentence()?;
+    let at = http.local_addr().sentence()?;
+    workspace.write_http(at).sentence()?;
     let ink = Ink::of_stdout();
-    let address = format!(
-        "http://{}",
-        reached_from_another_computer(http.local_addr().sentence()?)
-    );
+    let address = format!("http://{}", reached_from_another_computer(at));
     let settings = workspace.settings().sentence()?;
     let log = flags.log.clone().or(settings.log);
     let ended = Runner::new(runtime_config(workspace)).start(|context| async move {

@@ -825,7 +825,9 @@ into a cgroup the user's systemd delegates to it (see the halo's cgroups below),
 so `LISTEN_PID` still names it, and its node runs there beside it. Start prints one
 line of JSON: `address`, `setup_code` and `workspace`
 as install does, `pid`, the process a stop goes to, `started`, false when a node
-already runs there, and `renewed`.
+already runs there, and `renewed`. The `address` of one that already runs is the one
+its run wrote in `http` as it bound it, one that waits for its founding too, or,
+before it has, the one `node.toml` keeps.
 
 `ducktape start --renew` first puts the release channel's `ducktape` in the
 workspace's own `bin`, beside the `release.signed.json` that names it. One there that

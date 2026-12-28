@@ -587,6 +587,15 @@ impl Workspace {
             .map_err(|error: std::net::AddrParseError| Error::Corrupt(error.to_string()))
     }
 
+    /// Where the workspace's node or halo answers, or will: as its run wrote, else the address its settings keep, as of
+    /// one that waits for its founding or has not come up yet. None where neither says.
+    pub fn address(&self) -> Result<Option<SocketAddr>> {
+        match self.http() {
+            Ok(answered) => Ok(Some(answered)),
+            Err(_) => Ok(self.settings()?.http.map(Place::at)),
+        }
+    }
+
     pub fn write_http(&self, address: SocketAddr) -> Result<()> {
         whole::replace(&self.dir.join(HTTP), address.to_string().as_bytes())
     }

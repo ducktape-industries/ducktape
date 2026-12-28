@@ -75,9 +75,16 @@ fn started(
         if let Some(record) = kept_by(workspace, turn)? {
             let stays = found == Found::Stays || record.phase == Phase::Serving;
             if stays {
+                let address = workspace.address().map_err(said)?;
+                let unsaid = || {
+                    format!(
+                        "{}: its node has not said yet where it answers",
+                        dir.display()
+                    )
+                };
                 return Ok(Running {
+                    address: address.ok_or_else(unsaid)?,
                     workspace: dir,
-                    address: workspace.http().map_err(on(workspace.dir().display()))?,
                     setup_code: setup_code(workspace)?,
                     pid: record.process(),
                     started: false,
@@ -526,6 +533,17 @@ mod tests {
         let log = std::fs::read_to_string(ended.log).unwrap();
         let dir = running.workspace.display();
         assert_eq!(log, format!("--workspace {dir} run\n"));
+    }
+
+    #[test]
+    fn a_start_beside_a_node_that_wrote_no_address_yet_answers_the_one_its_settings_keep() {
+        let (_dir, workspace) = home("#!/bin/sh\n");
+        let (kept, _) = settle_sockets(&workspace, &Settings::default()).unwrap();
+        let _waits_for_its_founding = workspace.hold(Holder::Run).unwrap();
+        assert!(workspace.http().is_err());
+        let running = start(&workspace, Path::new("/none")).unwrap();
+        assert!(!running.started);
+        assert_eq!(running.address, kept.at());
     }
 
     #[test]
