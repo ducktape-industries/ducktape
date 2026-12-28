@@ -1,15 +1,16 @@
-//! Which core a workspace runs, in one record for its node and one for its halo: the last one that
-//! did its work here, and the one it tries. One that ends before its work is done is not started again
-//! for the same vote; the last one that worked runs instead.
+//! Which core a workspace runs, in one record for its node and one for its halo: the last one that did its work
+//! here, and the one it tries. One that ends before its work is done, but by a stop, is not started again for the
+//! same vote; the last one that worked runs instead.
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::BlobId;
 use borsh::{BorshDeserialize, BorshSerialize};
 use stored::Stored;
 
 use super::{FOLDER, READS, Role, placed, running};
-use crate::{Error, On as _, Result};
+use crate::{Error, On as _, Result, signal};
 
 const UNSAID: &str = "it stopped before its work had begun, and gave no reason";
 
@@ -29,9 +30,9 @@ pub struct Try {
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum Step {
-    /// The next start runs it.
+    /// The next start runs it: no process has begun as it, or the one that had was stopped.
     Next,
-    /// It was started, and its work here is not done yet.
+    /// It began, and its work here is not done yet.
     Started,
     /// It ended before its work was done.
     Failed { why: String },
@@ -68,7 +69,13 @@ fn write(workspace: &Path, role: Role, moves: &Moves) -> Result<()> {
     placed(&path(workspace, role), &stored::encode(moves), READS)
 }
 
+fn alone() -> MutexGuard<'static, ()> {
+    static CHANGES: Mutex<()> = Mutex::new(());
+    CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub fn began(workspace: &Path, role: Role) -> Result<()> {
+    let _alone = alone();
     if read(workspace, role)?.is_some() {
         return Ok(());
     }
@@ -91,8 +98,9 @@ pub fn choose(
     decision: Option<u64>,
     executes: u64,
 ) -> Result<()> {
+    let _alone = alone();
     let unproven = read(workspace, role)?.and_then(|moves| {
-        let tried = moves.tries.filter(Try::is_this_process)?;
+        let tried = moves.tries.filter(Try::is_here)?;
         Some((moves.worked, tried.executes_before))
     });
     let (worked, executes_before) = unproven.unwrap_or((running(), executes));
@@ -108,6 +116,29 @@ pub fn choose(
 impl Try {
     fn is_this_process(&self) -> bool {
         self.step == Step::Started && running() == Some(self.core)
+    }
+
+    fn is_to_begin_here(&self) -> bool {
+        self.step == Step::Next && running() == Some(self.core)
+    }
+
+    fn is_here(&self) -> bool {
+        self.is_this_process() || self.is_to_begin_here()
+    }
+}
+
+pub(super) fn begins(workspace: &Path, role: Role) -> Result<()> {
+    let _alone = alone();
+    let moves = read(workspace, role)?;
+    let begun = moves.and_then(|moves| {
+        let tried = moves.tries.filter(Try::is_to_begin_here)?;
+        let step = Step::Started;
+        let tries = Some(Try { step, ..tried });
+        Some(Moves { tries, ..moves })
+    });
+    match begun.filter(|_| !signal::is_asked()) {
+        Some(begun) => write(workspace, role, &begun),
+        None => Ok(()),
     }
 }
 
@@ -147,10 +178,12 @@ pub(crate) fn next_is_another(began: Option<Moves>, left: Option<&Moves>) -> boo
 }
 
 pub(super) fn started(workspace: &Path, role: Role, moves: &Moves) -> Result<()> {
+    let _alone = alone();
     write(workspace, role, moves)
 }
 
 fn change(workspace: &Path, role: Role, into: impl FnOnce(Moves, Try) -> Moves) -> Result<()> {
+    let _alone = alone();
     let Some(moves) = read(workspace, role)? else {
         return Ok(());
     };
@@ -196,6 +229,7 @@ fn steps(workspace: &Path, role: Role, step: Step) -> Result<()> {
 }
 
 pub fn runs_the_file_it_is_started_with(workspace: &Path, role: Role) -> Result<()> {
+    let _alone = alone();
     accepts_none(workspace)?;
     let tries = went_back(workspace, role)?;
     let worked = None;
@@ -215,9 +249,9 @@ pub(super) fn comes_back_to(workspace: &Path, role: Role, core: Option<BlobId>) 
     Ok(worked(workspace, role)? == core)
 }
 
-pub fn is_tried(workspace: &Path, role: Role) -> Result<bool> {
+pub(super) fn is_tried_here(workspace: &Path, role: Role) -> Result<bool> {
     let tries = read(workspace, role)?.and_then(|moves| moves.tries);
-    Ok(tries.is_some_and(|tried| tried.is_this_process()))
+    Ok(tries.is_some_and(|tried| tried.is_here()))
 }
 
 pub fn accepted(workspace: &Path) -> Result<Vec<BlobId>> {

@@ -832,7 +832,10 @@ names them `http:hold`. The keeper keeps both and hands them so to each node it 
 which it names itself to in `DUCKTAPE_KEEPER`, so a node that comes back answers where
 it did. A node takes descriptor 3 as its HTTP socket whatever
 its name, and the one named `hold` as its hold; handed none, it takes the hold
-itself. On Linux the keeper first moves itself, as the same process,
+itself. It keeps the numbers 3 and 4 its own for as long as it runs, handed anything or
+not (`service::reserves_what_it_hands_on_at`), since it hands the core it becomes both
+there: a library of macOS may guard a descriptor it opens, and whoever puts another one
+at that number is killed. On Linux the keeper first moves itself, as the same process,
 into a cgroup the user's systemd delegates to it (see the halo's cgroups below),
 so `LISTEN_PID` still names it, and its node runs there beside it. Start prints one
 line of JSON: `address`, `setup_code` and `workspace`
@@ -862,8 +865,8 @@ ends, and a node whose app is gone ends too. It runs nothing again: `start`'s ke
 runs the app, it stays the keeper the node's record names and a stop goes to, since a keeper that has
 heard of no stop starts the node anew. Under launchd the record names the app, which is the process
 launchd keeps. To the node `DUCKTAPE_KEEPER` names the app, which is what an earlier core that takes its
-place looks for, and `DUCKTAPE_APP_KEEPER` whoever keeps the app. Where the app can't be made, the node
-runs without it and its log says why
+place looks for, and `DUCKTAPE_APP_KEEPER` whoever keeps the app. Where the app can't be made, or the
+Mac does not run it (each start tries it on `true` first), the node runs without it and its log says why
 (`app_unmade`). A node that `run` starts in a terminal is left as it is: macOS lets what a terminal
 or ssh runs reach those devices unasked.
 
@@ -939,7 +942,8 @@ blob from its peers when its own store lacks it, and becomes it in its turn: the
 same process runs the new program (`exec`), with its pid, its arguments, its `http`
 socket, its hold and the CPUs it started with, so the service manager, the app,
 a container's first process or a shell see one process that never ended. A stop
-asked while it moves ends it, as one asked before or after does.
+asked while it moves ends it, as one asked before or after does, and the next start
+goes on to the core it moved to.
 
 A computer starts again when the network asks it to. The halo role's program decides who
 may ask, and keeps the height a computer was last asked at under `again/` and its halo's
@@ -1008,6 +1012,21 @@ one again until the network votes a core again, the same one included. There is
 no way back past the first block of a protocol version the core before does not
 execute. The new core therefore keeps what the workspace stores openable by the
 one before it (`AGENTS.md`, Live contracts).
+
+A process hears no stop while it turns into another program: one that comes then ends it
+with no word left, as a crash would. So a core says itself that it began (`moves::begins`),
+once it hears stops, and until then it is the next to run. From then on each stop has it
+written as the next to run again before the process ends, by a thread that waits for
+nothing else, so a start that takes long keeps neither the word nor the end back
+(`node_home::adopted`, `node_home::signal`). A core that began and then turns into the
+Mac's app or systemd's scope, which run it anew, is the next to run meanwhile
+(`adopted::through_another`). A core this computer can't run, or that does not know the
+line it is started with, never says that it began, and would be started for ever. So
+whoever hands its place to a voted core first runs that core as `takes-over` with the
+line, which ends well where the core runs a node (or a halo) by it, and does nothing else.
+A core that does not answer so, an older one among them, is written as begun before it
+starts. A process that is killed before its work was done, or whose computer loses its
+power, counts as one that ended by itself.
 
 While no validator signed as the new core and the one that tried is silent, no
 other goes, and the network goes on as it was, one short. With seven validators

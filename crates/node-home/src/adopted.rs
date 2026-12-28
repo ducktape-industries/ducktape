@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use abi::BlobId;
@@ -16,7 +16,7 @@ use abi::carrier::{Runs, WentBack};
 use abi::open::{Later, Open};
 use abi::protocol::{Binary, Core, Platform};
 
-use crate::{Error, Hold, On as _, Result, Workspace, cpus, service};
+use crate::{Error, Hold, On as _, Result, Workspace, cpus, mac_app, service, signal};
 
 pub mod moves;
 
@@ -31,6 +31,8 @@ const READS: u32 = 0o644;
 const RUNNING: &str = "DUCKTAPE_CORE";
 const STARTED_WITH: &str = "DUCKTAPE_STARTED_WITH";
 const ASKED_AT: &str = "DUCKTAPE_ASKED_AT";
+
+pub const TAKES_OVER: &str = "takes-over";
 
 /// Which of a core's two programs a process is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,13 +423,60 @@ pub fn become_at_start(
     role: Role,
     executes: u64,
 ) -> std::result::Result<(), String> {
+    let is_answered_for = mac_app::is_answered_for()?;
     // named now, since another file may take its name on disk while this process runs
     let _ = started_with();
+    begins(workspace, role).map_err(said)?;
+    if !is_answered_for {
+        mac_app::answered_for(workspace, role)?;
+    }
     let Some((program, mut command)) = starts_as(workspace, role, executes)? else {
         return Ok(());
     };
     let error = command.exec();
     Err(unstarted(&program, &error))
+}
+
+fn begins(workspace: &Workspace, role: Role) -> Result<()> {
+    let dir = workspace.dir();
+    if !moves::is_tried_here(dir, role)? {
+        return Ok(());
+    }
+    let stopped = dir.to_owned();
+    let keeps = move || {
+        if let Err(error) = moves::stops(&stopped, role) {
+            tracing::error!(target: "ducktape::core", event = "core_unmarked", %error, "the workspace does not keep that this core was stopped");
+        }
+    };
+    signal::at_a_stop(keeps).on("the stop signals")?;
+    moves::begins(dir, role)
+}
+
+pub fn through_another<T>(
+    workspace: &Workspace,
+    role: Role,
+    turns: impl FnOnce() -> T,
+) -> std::result::Result<Option<T>, String> {
+    moves::stops(workspace.dir(), role).map_err(said)?;
+    let unheard = signal::Unheard::from_now();
+    if signal::is_asked() {
+        return Ok(None);
+    }
+    let stayed = turns();
+    drop(unheard);
+    moves::begins(workspace.dir(), role).map_err(said)?;
+    Ok(Some(stayed))
+}
+
+fn takes_over(command: &Command) -> bool {
+    let mut asked = Command::new(command.get_program());
+    asked
+        .args([TAKES_OVER, "--"])
+        .args(command.get_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    asked.status().is_ok_and(|ended| ended.success())
 }
 
 type Starts = std::result::Result<Option<(Newest, Command)>, String>;
@@ -437,8 +486,7 @@ fn starts_as(workspace: &Workspace, role: Role, executes: u64) -> Starts {
     let Some(record) = moves::read(dir, role).map_err(said)? else {
         return starts_as_the_last_named(workspace, role, executes);
     };
-    let is_tried = moves::is_tried(dir, role).map_err(said)?;
-    if is_tried {
+    if moves::is_tried_here(dir, role).map_err(said)? {
         return Ok(None);
     }
     let (runs, left) = moves::at_start(record);
@@ -455,7 +503,10 @@ fn starts_as(workspace: &Workspace, role: Role, executes: u64) -> Starts {
     let program = program_of(dir, role, blob).map_err(said)?;
     let program = program.ok_or_else(|| format!("the core {blob:?} left this workspace"))?;
     let command = command(dir, role, &program)?;
-    moves::started(dir, role, &left).map_err(said)?;
+    let says_it_itself = is_tried_now && takes_over(&command);
+    if !says_it_itself {
+        moves::started(dir, role, &left).map_err(said)?;
+    }
     Ok(Some((program, command)))
 }
 
@@ -483,16 +534,18 @@ pub fn become_in_place(
     let chosen = chosen(workspace.dir(), role).and_then(|(program, left)| {
         let command = command(workspace.dir(), role, &program)?;
         the_holder_lets_go_of_others(workspace.dir(), role, &program.blob).map_err(said)?;
-        Ok((program, left, command))
+        let unsaid = (!takes_over(&command)).then_some(left);
+        Ok((program, unsaid, command))
     });
-    let (program, left, mut command) = match chosen {
+    let (program, unsaid, mut command) = match chosen {
         Ok(chosen) => chosen,
         Err(why) => return Stayed::Failed(why),
     };
     if let Err(stayed) = handed_on(&mut command, http, hold, stop_was_asked) {
         return stayed;
     }
-    if let Err(why) = moves::started(workspace.dir(), role, &left) {
+    let said_for_it = unsaid.map(|left| moves::started(workspace.dir(), role, &left));
+    if let Some(Err(why)) = said_for_it {
         return Stayed::Failed(why.to_string());
     }
     let error = command.exec();

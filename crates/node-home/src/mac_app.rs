@@ -10,7 +10,8 @@ use std::ffi::{OsStr, OsString};
 use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
 
-use crate::{adopted, lifetime, service, signal};
+use crate::adopted::{self, Role};
+use crate::{Workspace, lifetime, service, signal};
 
 /// The word its program is started with, before the program it is to run and that one's arguments. The apps already made
 /// know this one.
@@ -50,13 +51,14 @@ fn answered(mut command: impl Iterator<Item = OsString>) -> Result<u8, String> {
     Ok(code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
 }
 
-/// Has the app answer for what this process is about to run, where something keeps that running: the process turns into the
-/// app, and this answers only in the app's child, which has taken over all that was left to it. Where nobody is to answer,
-/// or the app can't, it answers at once. It is for a process that runs one thread.
-pub fn answered_for() -> Result<(), String> {
+pub(crate) fn answered_for(workspace: &Workspace, role: Role) -> Result<(), String> {
+    turned::where_it_is_kept(workspace, role)
+}
+
+pub(crate) fn is_answered_for() -> Result<bool, String> {
     let own = std::process::id();
     let Some(app) = app_of(std::env::var_os(ANSWERED_BY).as_deref(), own) else {
-        return turned::where_it_is_kept();
+        return Ok(false);
     };
     if service::parent() != Some(app) {
         return Err(format!("\"{NAME}\", which was to answer for this, is gone"));
@@ -66,7 +68,7 @@ pub fn answered_for() -> Result<(), String> {
         unsafe { std::env::set_var(name, value) };
     }
     ends_with(app);
-    Ok(())
+    Ok(true)
 }
 
 /// The app that answers for the process `own`: one that just started it, or that started the core it was before.
@@ -109,7 +111,9 @@ pub(crate) static UNANSWERED: OnceLock<String> = OnceLock::new();
 
 #[cfg(not(target_os = "macos"))]
 mod turned {
-    pub fn where_it_is_kept() -> Result<(), String> {
+    use super::{Role, Workspace};
+
+    pub fn where_it_is_kept(_: &Workspace, _: Role) -> Result<(), String> {
         Ok(())
     }
 }
@@ -123,23 +127,31 @@ mod turned {
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::{Path, PathBuf};
 
-    use super::{ANSWERED_BY, ANSWERS, NAME, UNANSWERED};
+    use super::{ANSWERED_BY, ANSWERS, NAME, Role, UNANSWERED, Workspace};
     use crate::service::{self, ran};
-    use crate::whole;
+    use crate::{adopted, whole};
 
     const FOLDER: &str = "Library/Application Support/industries.ducktape.node";
     const PROGRAM: &str = "Contents/MacOS/ducktape";
     const ICON: &str = "Contents/Resources/node.icns";
 
-    pub fn where_it_is_kept() -> Result<(), String> {
+    pub fn where_it_is_kept(workspace: &Workspace, role: Role) -> Result<(), String> {
         service::takes_launchds_socket()?;
         let has_a_terminal = File::open("/dev/tty").is_ok();
         let is_kept = service::is_handed() && !has_a_terminal;
         if !is_kept {
             return Ok(());
         }
-        let Err(why) = made().and_then(|app| turned_into(&app));
-        UNANSWERED.get_or_init(|| why);
+        let unanswered = match made() {
+            Ok(app) => adopted::through_another(workspace, role, || {
+                let Err(why) = turned_into(&app);
+                why
+            })?,
+            Err(why) => Some(why),
+        };
+        if let Some(why) = unanswered {
+            UNANSWERED.get_or_init(|| why);
+        }
         Ok(())
     }
 
@@ -160,7 +172,9 @@ mod turned {
             let _ = std::fs::remove_dir(&part);
         }
         known(&app)?;
-        Ok(app.join(PROGRAM))
+        let program = app.join(PROGRAM);
+        ran(&program.display().to_string(), &[ANSWERS, "/usr/bin/true"])?;
+        Ok(program)
     }
 
     /// Deletes the app once this account has no node and no halo left to run under it.
@@ -271,7 +285,7 @@ mod turned {
             }
             std::mem::transmute::<*mut c_void, Disclaims>(found)
         };
-        // SAFETY: this process runs one thread
+        // SAFETY: what other thread this process may run here, which waits for a stop, reads the env by std alone
         unsafe { std::env::set_var(ANSWERED_BY, std::process::id().to_string()) };
         let mut how: libc::posix_spawnattr_t = std::ptr::null_mut();
         // SAFETY: the attributes are made before they are read, and the arguments and the env end in null; where posix_spawn
@@ -291,7 +305,7 @@ mod turned {
                 refused => refused.into_iter().find(|code| *code != 0).unwrap_or(0),
             }
         };
-        // SAFETY: this process runs one thread
+        // SAFETY: as above
         unsafe { std::env::remove_var(ANSWERED_BY) };
         let error = std::io::Error::from_raw_os_error(code);
         Err(format!("{}: {error}", app.display()))

@@ -6,6 +6,7 @@ extern crate node_home;
 
 mod join;
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -124,6 +125,19 @@ enum Verb {
                  introductions on with that address; it joins no network and carries no traffic"
     )]
     Coordinate,
+    #[command(
+        name = adopted::TAKES_OVER,
+        hide = true,
+        about = "say whether this core runs by the line it is given, and nothing else; the halo that is \
+                 to become it asks"
+    )]
+    TakesOver {
+        #[arg(
+            last = true,
+            help = "what the halo was started with, without its program"
+        )]
+        line: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -168,7 +182,19 @@ fn exit_of(done: &Result<(), Ended>) -> u8 {
     }
 }
 
+fn takes_over(line: Vec<OsString>) -> Result<(), String> {
+    let line = std::iter::once("halo".into()).chain(line);
+    match Cli::try_parse_from(line).map_err(said)?.verb {
+        None => Ok(()),
+        Some(_) => Err("this line runs no halo".to_owned()),
+    }
+}
+
 fn execute(cli: Cli) -> Result<(), Ended> {
+    if let Some(Verb::TakesOver { line }) = cli.verb {
+        return Ok(takes_over(line)?);
+    }
+    service::reserves_what_it_hands_on_at().map_err(said)?;
     let dir = match cli.workspace {
         Some(dir) => dir,
         None => ducktape_home::root().map_err(said)?,
@@ -176,9 +202,8 @@ fn execute(cli: Cli) -> Result<(), Ended> {
     let workspace = Workspace::at(dir);
     let serves = cli.verb.is_none();
     if serves {
-        node_home::mac_app::answered_for()?;
         adopted::become_at_start(&workspace, Role::Halo, halo_node::EXECUTES)?;
-        halo_node::delegated()?;
+        halo_node::delegated(&workspace, Role::Halo)?;
     }
     let http = match serves {
         true => cli.http.or_else(|| service::kept_http(&workspace)),
@@ -213,6 +238,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
             cli.relay,
             verb,
         )?),
+        Some(Verb::TakesOver { .. }) => unreachable!("answered before the workspace is found"),
         Some(Verb::Coordinate) => {
             let hold = workspace.hold(Holder::Run).map_err(said)?;
             halo_node::process::coordinate(&workspace, &flags, &hold)

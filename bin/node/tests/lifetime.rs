@@ -83,14 +83,15 @@ struct Home {
     workspace: Workspace,
 }
 
-fn script(node: &str) -> String {
-    format!("#!/bin/sh\n{SAYS}\n{node}\n")
+fn script(node: &str, says_it_began: bool) -> String {
+    let refused = u8::from(!says_it_began);
+    format!("#!/bin/sh\n[ \"$1\" != takes-over ] || exit {refused}\n{SAYS}\n{node}\n")
 }
 
 fn home(node: &str) -> Home {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path());
-    let script = script(node);
+    let script = script(node, false);
     adopted::take(dir.path(), Role::Node, 1, &WORKED, script.as_bytes()).unwrap();
     let serves = alone(|| {
         Command::new("mkfifo")
@@ -111,8 +112,8 @@ impl Home {
     }
 
     /// Has the workspace's next start try a core its network voted for, after the one it runs.
-    fn votes_for(&self, node: &str) {
-        let (dir, script) = (self.dir.path(), script(node));
+    fn votes_for(&self, node: &str, says_it_began: bool) {
+        let (dir, script) = (self.dir.path(), script(node, says_it_began));
         adopted::take(dir, Role::Node, 2, &VOTED, script.as_bytes()).unwrap();
         let moves = Moves {
             worked: Some(WORKED),
@@ -130,7 +131,7 @@ impl Home {
     fn is_given(&self, node: &str) {
         let own: PathBuf = self.workspace.programs_dir().join("ducktape");
         std::fs::create_dir(self.workspace.programs_dir()).unwrap();
-        std::fs::write(&own, script(node)).unwrap();
+        std::fs::write(&own, script(node, false)).unwrap();
         std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -182,7 +183,7 @@ fn a_voted_core_that_fails_gives_way_to_the_one_that_worked_until_that_fails_too
     let said = r#"says "$2" failed "it does not start""#;
     for voted in [silent, said] {
         let home = home(r#"says "$2" failed "the disk is full""#);
-        home.votes_for(voted);
+        home.votes_for(voted, false);
         home.start();
         let ended = lifetime::watch(&home.workspace).unwrap();
         let said = NodeEnded::Failed("the disk is full".to_owned());
@@ -190,6 +191,19 @@ fn a_voted_core_that_fails_gives_way_to_the_one_that_worked_until_that_fails_too
         assert_eq!(home.ran().len(), 2, "{}", home.log());
         let went_back = moves::went_back(home.dir.path(), Role::Node).unwrap();
         assert_eq!(went_back.unwrap().core, VOTED);
+    }
+}
+
+#[test]
+fn a_voted_core_stopped_before_it_said_that_it_began_runs_at_the_next_start() {
+    let home = home(SERVES);
+    home.votes_for(GOES, true);
+    for _start in 1..=2 {
+        home.start();
+        home.serves();
+        lifetime::stop(&home.workspace).unwrap();
+        let left = moves::read(home.dir.path(), Role::Node).unwrap().unwrap();
+        assert_eq!(left.tries.unwrap().step, Step::Next, "{}", home.log());
     }
 }
 

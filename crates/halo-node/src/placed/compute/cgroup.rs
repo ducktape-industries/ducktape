@@ -10,8 +10,9 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use node_home::CpuList;
+use node_home::adopted::{self, Role};
 use node_home::cpus::pin;
+use node_home::{CpuList, Workspace};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command as Spawned};
 use tokio::sync::Mutex;
@@ -265,7 +266,7 @@ fn user_manager_delegates_a_scope() -> bool {
         .is_ok_and(|status| status.success())
 }
 
-pub fn delegated() -> Result<(), String> {
+pub fn delegated(workspace: &Workspace, role: Role) -> Result<(), String> {
     let linux = cfg!(target_os = "linux");
     if !linux {
         return Ok(());
@@ -281,10 +282,12 @@ pub fn delegated() -> Result<(), String> {
     }
     let image = std::env::current_exe()
         .map_err(|error| format!("this program does not find its own image: {error}"))?;
-    let error = Command::new(SYSTEMD_RUN)
-        .args(delegated_scope(&image, std::env::args_os().skip(1)))
-        .exec();
-    Err(format!("{SYSTEMD_RUN} does not start: {error}"))
+    let mut scope = Command::new(SYSTEMD_RUN);
+    scope.args(delegated_scope(&image, std::env::args_os().skip(1)));
+    match adopted::through_another(workspace, role, || scope.exec())? {
+        Some(error) => Err(format!("{SYSTEMD_RUN} does not start: {error}")),
+        None => Ok(()),
+    }
 }
 
 fn led(mount: &Path, own: &Path) -> Result<PathBuf, String> {

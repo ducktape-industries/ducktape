@@ -21,6 +21,7 @@ mod written;
 
 use std::collections::BTreeMap;
 use std::error::Error as _;
+use std::ffi::OsString;
 use std::io::{ErrorKind, Read as _};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -145,6 +146,19 @@ enum Verb {
     Prepare {
         #[arg(help = "the folder the node keeps its compiled codes in")]
         images: PathBuf,
+    },
+    #[command(
+        name = adopted::TAKES_OVER,
+        hide = true,
+        about = "say whether this core runs by the line it is given, and nothing else; the node that is \
+                 to become it asks"
+    )]
+    TakesOver {
+        #[arg(
+            last = true,
+            help = "what the node was started with, without its program"
+        )]
+        line: Vec<OsString>,
     },
     #[command(
         about = "found a network in this workspace from a founding file you wrote; `run` on an \
@@ -1413,6 +1427,14 @@ fn workspace_of(dir: Option<PathBuf>, node_keys: Option<PathBuf>) -> Result<Work
     })
 }
 
+fn takes_over(line: Vec<OsString>) -> Result<(), String> {
+    let line = std::iter::once("ducktape".into()).chain(line);
+    match Cli::try_parse_from(line).sentence()?.verb {
+        Verb::Run(_) => Ok(()),
+        _ => Err("this line runs no node".to_owned()),
+    }
+}
+
 fn execute(cli: Cli) -> Result<(), String> {
     if let Verb::Version = cli.verb {
         println!(
@@ -1425,9 +1447,13 @@ fn execute(cli: Cli) -> Result<(), String> {
     if let Verb::Session = cli.verb {
         return serve_session();
     }
+    if let Verb::TakesOver { line } = cli.verb {
+        return takes_over(line);
+    }
     if let Verb::Prepare { images } = &cli.verb {
         return runtime::prepare::serve(std::io::stdin(), images).sentence();
     }
+    node_home::service::reserves_what_it_hands_on_at().sentence()?;
     #[cfg(unix)]
     if let Verb::Nodes = cli.verb {
         return lifetime::nodes();
@@ -1476,13 +1502,11 @@ fn execute(cli: Cli) -> Result<(), String> {
         Verb::Run(args) => {
             #[cfg(unix)]
             if node_home::lifetime::is_keeper(&workspace)? {
-                halo_node::delegated()?;
+                halo_node::delegated(&workspace, Role::Node)?;
                 return node_home::lifetime::keep(&workspace);
             }
-            #[cfg(unix)]
-            node_home::mac_app::answered_for()?;
             adopted::become_at_start(&workspace, Role::Node, host::protocol::CURRENT)?;
-            halo_node::delegated()?;
+            halo_node::delegated(&workspace, Role::Node)?;
             let handed = handed_sockets()?;
             let hold = match handed.hold {
                 Some(hold) => workspace.handed_hold(hold),
@@ -2252,6 +2276,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         }
         Verb::Version
         | Verb::Session
+        | Verb::TakesOver { .. }
         | Verb::Prepare { .. }
         | Verb::Identity { .. }
         | Verb::Init { .. }

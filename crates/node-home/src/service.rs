@@ -5,7 +5,7 @@
 use std::ffi::{CStr, OsString};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener};
-use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -147,6 +147,7 @@ const KEEPER_C: &CStr = c"DUCKTAPE_KEEPER";
 const APP_KEEPER: &str = "DUCKTAPE_APP_KEEPER";
 const HANDED_TO: &str = "LISTEN_PID";
 const FIRST_HANDED: RawFd = 3;
+const LAST_HANDED: RawFd = 4;
 const FIRST_SPARE: RawFd = 10;
 const HANDED_HOLD: &str = "hold";
 const HANDED_NAMES: &str = "http:hold";
@@ -185,7 +186,7 @@ pub(crate) fn takes_launchds_socket() -> Result<(), String> {
     placed(&spare, FIRST_HANDED).map_err(said)?;
     let own = std::process::id().to_string();
     for (name, value) in [(HANDED_TO, own.as_str()), ("LISTEN_FDS", "1")] {
-        // SAFETY: this process runs one thread
+        // SAFETY: what other thread this process may run here, which waits for a stop, reads the env by std alone
         unsafe { std::env::set_var(name, value) };
     }
     Ok(())
@@ -223,6 +224,37 @@ fn listened_here() -> Option<Listened> {
     listened(|name| std::env::var(name).ok(), std::process::id())
 }
 
+pub fn reserves_what_it_hands_on_at() -> std::io::Result<()> {
+    for at in FIRST_HANDED..=LAST_HANDED {
+        // SAFETY: F_GETFD reads no memory of this process
+        let is_open = unsafe { libc::fcntl(at, libc::F_GETFD) } != -1;
+        if !is_open {
+            reserved(at)?;
+        }
+    }
+    Ok(())
+}
+
+fn reserved(at: RawFd) -> std::io::Result<()> {
+    let nothing = std::fs::File::open("/dev/null")?;
+    let nothing = rustix::io::fcntl_dupfd_cloexec(nothing, FIRST_SPARE)?;
+    placed(&nothing, at)?;
+    // SAFETY: the line above opened it
+    let reserved = unsafe { BorrowedFd::borrow_raw(at) };
+    Ok(rustix::io::fcntl_setfd(
+        reserved,
+        rustix::io::FdFlags::CLOEXEC,
+    )?)
+}
+
+fn taken(at: RawFd) -> std::io::Result<OwnedFd> {
+    // SAFETY: whoever LISTEN_PID names this process for handed it this descriptor
+    let handed = unsafe { BorrowedFd::borrow_raw(at) };
+    let taken = rustix::io::fcntl_dupfd_cloexec(handed, FIRST_SPARE)?;
+    reserved(at)?;
+    Ok(taken)
+}
+
 pub fn handed() -> Result<Handed, String> {
     let Some(listened) = listened_here() else {
         return Ok(Handed {
@@ -230,11 +262,8 @@ pub fn handed() -> Result<Handed, String> {
             hold: None,
         });
     };
-    // SAFETY: whoever LISTEN_PID names this process for handed it these descriptors
-    let http = unsafe { TcpListener::from_raw_fd(FIRST_HANDED) };
-    // SAFETY: as above, for the descriptor LISTEN_FDNAMES names the hold
-    let hold = listened.hold.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
-    rustix::io::fcntl_setfd(&http, rustix::io::FdFlags::CLOEXEC).map_err(said)?;
+    let http = TcpListener::from(taken(FIRST_HANDED).map_err(said)?);
+    let hold = listened.hold.map(taken).transpose().map_err(said)?;
     #[cfg(target_os = "macos")]
     manager::leave_port_to_any_user(&http).map_err(said)?;
     let http = Some(http);
@@ -333,7 +362,7 @@ pub fn hand_on(command: &mut Command, http: &TcpListener, hold: OwnedFd) -> Resu
 
 fn both_placed(http: &OwnedFd, hold: &OwnedFd) -> std::io::Result<()> {
     placed(http, FIRST_HANDED)?;
-    placed(hold, FIRST_HANDED + 1)
+    placed(hold, LAST_HANDED)
 }
 
 fn in_child(http: &OwnedFd, hold: &OwnedFd) -> std::io::Result<()> {

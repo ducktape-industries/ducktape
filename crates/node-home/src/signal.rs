@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
+static IS_HEARD: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static KEPT: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(unix)]
@@ -18,7 +20,11 @@ pub fn signalled() -> std::io::Result<impl Future<Output = ()>> {
     }
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    IS_HEARD.store(true, Ordering::SeqCst);
     Ok(async move {
+        if is_asked() {
+            return;
+        }
         tokio::select! {
             _ = terminate.recv() => {}
             _ = interrupt.recv() => {}
@@ -36,6 +42,36 @@ pub fn signalled() -> std::io::Result<impl Future<Output = ()>> {
 
 pub fn stop_asked() {
     ASKED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+pub(crate) fn at_a_stop(then: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    use std::io::Read as _;
+    use std::sync::Arc;
+    let (mut asked, asks) = std::io::pipe()?;
+    let asks = Arc::new(asks);
+    for stop in STOPS {
+        let asks = asks.clone();
+        let hears = move || {
+            stop_asked();
+            let _ = rustix::io::write(&asks, &stop.to_ne_bytes());
+        };
+        // SAFETY: the handler stores into an atomic and calls write
+        unsafe { signal_hook_registry::register(stop, hears) }?;
+    }
+    std::thread::spawn(move || {
+        let mut stop = libc::c_int::default().to_ne_bytes();
+        if asked.read_exact(&mut stop).is_err() {
+            return;
+        }
+        then();
+        if !IS_HEARD.load(Ordering::SeqCst) {
+            was_asked();
+            // SAFETY: the signal, whose action is its default one again, ends this process
+            unsafe { libc::raise(libc::c_int::from_ne_bytes(stop)) };
+        }
+    });
+    Ok(())
 }
 
 /// Hands each stop this process is asked for on to the child it keeps, and keeps that one was asked.
@@ -78,11 +114,37 @@ pub(crate) fn is_asked() -> bool {
 /// Whether a stop was asked before now; one asked from now on ends this process at once.
 #[cfg(unix)]
 pub fn was_asked() -> bool {
-    for stop in STOPS {
-        // SAFETY: the signal's default action takes the place of a handler nothing waits on any more
-        unsafe { libc::signal(stop, libc::SIG_DFL) };
+    std::mem::forget(Unheard::from_now());
+    is_asked()
+}
+
+/// While it lasts, a stop ends this process at once; then each is heard again as before.
+#[cfg(unix)]
+pub(crate) struct Unheard([libc::sigaction; 2]);
+
+#[cfg(unix)]
+impl Unheard {
+    pub(crate) fn from_now() -> Unheard {
+        Unheard(STOPS.map(|stop| {
+            // SAFETY: zeroed, a sigaction is the signal's default one, and each is read and written at its own size
+            unsafe {
+                let ends: libc::sigaction = std::mem::zeroed();
+                let mut before: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(stop, &ends, &mut before);
+                before
+            }
+        }))
     }
-    ASKED.load(Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+impl Drop for Unheard {
+    fn drop(&mut self) {
+        for (stop, before) in STOPS.into_iter().zip(&self.0) {
+            // SAFETY: the action is the one that stood for this signal
+            unsafe { libc::sigaction(stop, before, std::ptr::null_mut()) };
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
