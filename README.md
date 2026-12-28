@@ -5602,14 +5602,15 @@ job, which asks for one place. And
 run UDP and Unix sockets of its own, and `merge`: every change behind a landing waits for its
 slowest job, and compute hands a run to the machine holding the fewest, however fast that machine is,
 so a network rules `merge` on the slots of its fastest machines alone. It builds through `target-used cargo` and ends with
-`target-used sweep`, so the job's cache line keeps only the units that build used.
-Its test programs have their `fsync` and `fdatasync` answered at once by `ops/unsynced.c`: a disk
-may confirm fewer than a hundred writes a second, the stores the tests open wait for thousands, and
-every file they write is deleted with the run. cargo and rustc, which write the cache line, wait
-for the disk as ever, and so does a test you run yourself. The programs run eight at once
-(`ops/beside.py`), each one's words whole but for a test that goes on for long, which is named while it
-does, so a test shares its machine with other
-programs' tests as well as with its own program's.
+`target-used sweep`, so the job's cache line keeps only the units that build used, each with the
+incremental session its next build takes up.
+Its test programs have their `fsync` and `fdatasync` answered at once by `ops/unsynced.c`: a disk may
+confirm fewer than a hundred writes a second, the stores the tests open wait for thousands, and every file
+they write is deleted with the run. cargo and rustc, which write the cache line, wait for the disk as ever,
+and so does a test you run yourself. Each program runs as soon as it is built, eight at once beside the
+build (`ops/beside.py`), each one's words whole but for a test that goes on for long, which is named while
+it does, so a test shares its machine with other programs' tests as well as with its own program's. The own
+tests of the crates patched in `vendor/` follow in the same job where a change touches one.
 `.forge/workflows/lint.toml` runs there too, and on each change opened or given a new head, so its
 author sees a red before asking to merge. Its `macos` runs
 clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with
@@ -5618,8 +5619,7 @@ macOS-only code compiles: a cross build from Linux has no macOS SDK for their de
 `.forge/workflows/compile.toml` asks for the format too and checks that every target of every workspace crate
 compiles and passes clippy, tests
 included, on each change opened or given a new head and on each push to `main`, whose run writes the
-cache line the heads read, and runs the own tests of the crates patched in `vendor/` in both where the
-change touches one. The merge line does not require it: `ops` and `tests` ask for the same there.
+cache line the heads read. The merge line does not require it: `ops` and `tests` ask for the same there.
 A check leaves only pass or fail, so `ops` and the job of `compile.toml` ask for a slot
 labelled `check`. A network that hosts this repository rules that label on the terms of the compute slots that take
 its checks (halo `terms`), or they wait in compute's queue; a slot kept `reserved` because its machine may

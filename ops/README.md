@@ -227,10 +227,11 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   glib, with every library they need and the pkg-config files they ship, and
   pkgconf, each deb pinned by its sha256 in one snapshot.debian.org snapshot, and
   every absolute link the debs ship rewritten to the same path inside the sysroot),
-  `target-used` (built from `bin/target-used`), and the folder's `env`:
+  `target-used` (built from `bin/target-used`), `beside` (§ The tests' runner), and the folder's `env`:
   `RUSTUP_HOME` in the folder, `CARGO_HOME` and `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` in
   the run's `$CACHE`, `CARGO_INCREMENTAL=0`, since a cache line would only gather incremental
-  sessions, `TARGET_USED` in the run's `$TMPDIR`, and the compilers below. Every C and C++
+  sessions no sweep can tell apart (`target-used cargo` takes it away again, for its sessions),
+  `TARGET_USED` in the run's `$TMPDIR`, and the compilers below. Every C and C++
   compile, archive and link a run makes goes through the folder, and no build reads a
   compiler, linker, header or library from the host's /usr. The installer builds the folder's
   own tools with them too: only a first cargo-zigbuild, which the compilers call, is built with
@@ -245,14 +246,19 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   target: `CC_`, `CXX_`, `AR_`, `CXXSTDLIB_` and `CARGO_TARGET_<TRIPLE>_LINKER` for x86_64
   and aarch64 Linux, and `CC_` and `AR_wasm32_unknown_unknown`. The glibc is in the
   compiler's name, so cargo and cc-rs rebuild when it changes; a build that needs an older
-  glibc names that compiler itself, as `release-ducktape.sh` does for its Linux targets. A run's build calls each cargo build as
-  `target-used cargo …`, which keeps the units cargo reports the call used, and ends with
-  `target-used sweep`, which removes from the target dir every unit no kept call used, so a
-  passed run leaves its cache line exactly the units its build used. It builds `DEST.new` and swaps
-  it in, keeping the folder it replaced as `DEST.old`, so a run already
-  started keeps its own. A run can't install a package, so the
-  host holds what release-ducktape's jobs call outside the folder:
-  `brotli` (the web check).
+  glibc names that compiler itself, as `release-ducktape.sh` does for its Linux targets.
+  A run's build calls each cargo build as `target-used cargo …`, which keeps the units cargo reports the call
+  used, and ends with `target-used sweep`, which removes from the target dir every unit no kept call used, so
+  a passed run leaves its cache line exactly the units its build used. A call through it keeps the incremental
+  sessions its cargo profile asks for (dev and test, never release), so a crate whose dependency changed
+  compiles again only where that reaches it: rustc runs through `unit-session`, which `bin/target-used` builds
+  beside it and which puts a unit's sessions in a folder named as the unit's other files are, and the sweep
+  keeps the last session of each unit used. rustdoc runs through `doc-tests`, built there too: it answers for
+  a library whose docs hold no code that there is no documentation test, which rustdoc says only after
+  compiling the library through. Docs a macro of another crate writes into one are not looked at, so a
+  documentation test does not go there. The installer builds `DEST.new` and swaps it in, keeping the folder it
+  replaced as `DEST.old`, so a run already started keeps its own. A run can't install a package, so the host
+  holds what release-ducktape's jobs call outside the folder: `brotli` (the web check).
 - `toolchain/install-node DEST`, run by that same user, installs a
   Node.js toolchain folder the same way: Node.js v26.13.0 (node, npm, npx)
   from nodejs.org's linux-x64 tarball, checked against its pinned sha256,
@@ -331,17 +337,24 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 
 ## The tests' runner
 
-- `beside.py AT_ONCE PRELOAD COMMAND...`, called by `.forge/workflows/gates.toml`'s `tests`, runs a
-  `cargo test` command's test programs beside the command, `AT_ONCE` at a time with it, each with the library
-  `PRELOAD` loaded. cargo runs them one after another, and most of them leave most of the machine idle. For
-  that one command the script makes itself cargo's runner (`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER`):
-  called by cargo, which has built them all by then, it hands on a test program's folder, environment and
-  arguments and answers that it passed, and runs a documentation test where cargo asks, since rustdoc deletes
-  that program right after. The
-  programs are not handed the runner, so a test that calls cargo itself gets cargo's own behaviour. A
-  program's words come out whole once the command is over, and what libtest says of a test that goes on for long comes out
-  as it says it, with the program's name, so a test that never ends is named while the line waits. The run fails if the command or any program failed, and names
-  them on its last lines. `beside-test.py` drives it with a stand-in for cargo.
+- `beside.py [--preload LIBRARY] AT_ONCE cargo test OPTIONS [-- ARGS]`, called by
+  `.forge/workflows/gates.toml`'s `tests` and, as the toolchain folder's `beside`, by any repository's job,
+  runs each test program as soon as cargo says it is built, `AT_ONCE` at a time beside the build, each with
+  `LIBRARY` loaded. cargo builds them all first and then runs them one after another, so a red among the first
+  crates built is known only once all are, and holds the changes tested behind it as long. It asks cargo for
+  the build and then, where the options choose no targets, for the documentation tests, as `cargo test` does.
+  A program runs in its crate's folder with `ARGS`, `CARGO_MANIFEST_DIR` and the toolchain's libraries; what
+  else cargo would set, a test reads with `env!`. One this call compiled goes before one that stood built.
+  cargo compiles a program of a package's `tests/` with no regard to whether that package's binaries are
+  built, which it may run (`CARGO_BIN_EXE_<name>`), so such a program waits until cargo has said each of them
+  is built, or that the build is over: started before, it would run what the cache line kept of an earlier
+  build. A test that runs another package's binary, or an example, has nothing to wait by, and must not.
+  Once one fails cargo is stopped, and what is built by then still runs, so the reds that come together are
+  named together, and one in a crate not built yet is named the next time. A program's words come out whole
+  once cargo is over, and what libtest says of a test that goes on for long comes out as it says it, with the
+  program's name, so a test that never ends is named while the line waits. The run fails if cargo or any
+  program failed, and names them on its last lines. A job calls it as `target-used beside ...`, whose own
+  messages from cargo it passes on. `beside-test.py` drives it with a stand-in for cargo.
 
 ## Worktrees
 

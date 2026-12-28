@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Holds vendor/Cargo.lock to the versions the root Cargo.lock ships. vendor/ is a workspace of its own so that the
-# patched crates' own tests run (.forge/workflows/compile.toml), and a workspace has a lock of its own. The root
+# patched crates' own tests run (.forge/workflows/gates.toml), and a workspace has a lock of its own. The root
 # lock owns the versions: a crate cargo would build once for both (the same major version, or the same minor below
 # 1.0) is held at one version from one source, or those tests run on what we don't ship. A crate they alone use is
 # in that lock alone, and may ask for a newer one than we ship: NEWER says who asks, and for what.

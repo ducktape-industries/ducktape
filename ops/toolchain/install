@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs a compute machine's toolchain folder DEST (a toolchain a node's compute offer names): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, zig with cargo-zigbuild, a Debian bookworm sysroot (sysroot.debs), the C compilers, archiver and linkers every run builds with, target-used (bin/target-used, which keeps a run's cargo target dir to the units its build used), and the env file a compute run takes from it.
+# Installs a compute machine's toolchain folder DEST (a toolchain a node's compute offer names): Rust 1.96.1 with rustfmt, clippy and every target core, programs and app's rust-toolchain.toml name, binaryen 132 (wasm-opt), wasm-tools, cargo-deny, zig with cargo-zigbuild, a Debian bookworm sysroot (sysroot.debs), the C compilers, archiver and linkers every run builds with, target-used with its unit-session and doc-tests (bin/target-used, which keeps a run's cargo target dir to the units its build used and each one's incremental session), beside (ops/beside.py, which runs a workspace's test programs as they are built), and the env file a compute run takes from it.
 # Usage: ops/toolchain/install DEST, as the user who owns DEST's folder, e.g. ops/toolchain/install /opt/toolchains/rust-1.96.1; it builds DEST.new, then swaps it in and keeps the folder it replaces as DEST.old.
 set -eu
 dest=${1:?usage: ops/toolchain/install DEST}
@@ -70,6 +70,7 @@ env $compilers CARGO_HOME="$tmp/cargo" cargo install --locked --force --root "$n
 env $compilers CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" wasm-tools --version "$wasm_tools_version"
 env $compilers CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" cargo-deny --version "$cargo_deny_version"
 (cd "$core" && env $compilers CARGO_HOME="$tmp/cargo" cargo install --locked --root "$new" --path bin/target-used)
+install -m 755 "$core/ops/beside.py" "$new/bin/beside"
 rm -f "$new/env" "$new/env.fish" "$new/env.nu"
 printf '%s\n' 'RUSTUP_HOME=${TOOLCHAIN}/rustup' 'CARGO_HOME=${CACHE}/cargo' 'CARGO_TARGET_DIR=${CACHE}/target' 'CARGO_INCREMENTAL=0' 'ZIG_GLOBAL_CACHE_DIR=${CACHE}/zig' 'TARGET_USED=${TMPDIR}/target-used' \
   "CC_x86_64_unknown_linux_gnu=\${TOOLCHAIN}/bin/x86_64-linux-gnu.$glibc-cc" "CXX_x86_64_unknown_linux_gnu=\${TOOLCHAIN}/bin/x86_64-linux-gnu.$glibc-c++" 'AR_x86_64_unknown_linux_gnu=${TOOLCHAIN}/bin/ar' 'CXXSTDLIB_x86_64_unknown_linux_gnu=c++' \

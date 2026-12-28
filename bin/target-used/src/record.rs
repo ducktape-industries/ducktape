@@ -1,5 +1,7 @@
 //! One cargo call run with its JSON messages asked for: the messages naming what the build used go
-//! to the run's record with the inode of each file they name, and every other line passes through.
+//! to the run's record with the inode of each file they name, and every other line passes through. The
+//! call keeps the incremental sessions its profiles ask for, each where the sweep finds whose it is, and
+//! asks rustdoc for no documentation tests of a library whose docs hold no code.
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Write as _};
@@ -21,6 +23,11 @@ const MESSAGES_ASKED: &str = "--message-format=json-render-diagnostics";
 const MESSAGE_FORMAT: &str = "--message-format";
 const END_OF_OPTIONS: &str = "--";
 const STDOUT: &str = "stdout";
+const NO_SESSIONS: &str = "CARGO_INCREMENTAL";
+const RUSTC_WRAPPER: &str = "RUSTC_WRAPPER";
+const UNIT_SESSION: &str = "unit-session";
+const RUSTDOC: &str = "RUSTDOC";
+const DOC_TESTS: &str = "doc-tests";
 
 /// What one line of the call's stdout is.
 enum Line {
@@ -122,7 +129,11 @@ pub fn recorded(call: &[OsString], record: &Path) -> Result<ExitCode> {
         .open(&kept_at)
         .map_err(at(&kept_at))?;
     let program_at = Path::new(program);
+    let own = std::env::current_exe().map_err(at(Path::new(UNIT_SESSION)))?;
     let mut child = (Command::new(program).args(args).stdout(Stdio::piped()))
+        .env_remove(NO_SESSIONS)
+        .env(RUSTC_WRAPPER, own.with_file_name(UNIT_SESSION))
+        .env(RUSTDOC, own.with_file_name(DOC_TESTS))
         .spawn()
         .map_err(at(program_at))?;
     let Some(stdout) = child.stdout.take() else {

@@ -313,13 +313,12 @@ under `ops/`.
   forge change at once. Do not wait for a review round, do not open a
   follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (`ops`: the grep for one network's
   addresses, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
-  under `ops/`; `tests`: the workspace's tests) and `lint.toml` (the macOS clippy of what the macOS release
+  under `ops/`; `tests`: the workspace's tests, and the vendored crates' own where a change touches one) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes); that squash is the
   commit `main` then holds, so a push to `main` runs only `compile.toml`, which checks that every
   target compiles and passes clippy, tests included, and publishes nothing: the one release is the stable
-  dispatch (`release-ducktape-stable.toml`). `lint.toml` and `compile.toml`, which asks for rustfmt too and
-  runs the vendored crates' own tests where a change touches one, also run on each
+  dispatch (`release-ducktape-stable.toml`). `lint.toml` and `compile.toml`, which asks for rustfmt too, also run on each
   change opened or given a new head, so a macOS-only break or a test that does not
   compile shows before the change asks to merge; `compile.toml` is no required status,
   since `gates.toml` asks for the same in the merge line. A check that takes seconds is a step of a job, never a

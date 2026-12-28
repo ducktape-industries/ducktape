@@ -32,6 +32,13 @@ fn fingerprint(name: &str, inode: u64, holds: &[&str]) -> Entry {
     }
 }
 
+fn sessions(name: &str, inode: u64, holds: &[&str]) -> Entry {
+    Entry {
+        place: Place::Incremental,
+        ..fingerprint(name, inode, holds)
+    }
+}
+
 fn artifact(target: &str, files: &[(&str, u64)]) -> Kept {
     Kept::CompilerArtifact {
         filenames: files.iter().map(|(file, _)| profile().join(file)).collect(),
@@ -223,6 +230,61 @@ fn a_cdylib_named_by_its_package_alone_stays_while_an_unused_check_of_it_leaves(
         "deps/gone.wasm".to_owned(),
         format!("deps/libc_dy-{CHECK_STALE}.rmeta"),
         format!(".fingerprint/c-dy-{CHECK_STALE}"),
+    ]);
+    assert_eq!(leaving(&dir, &kept), expected);
+}
+
+#[test]
+fn a_used_units_last_session_stays_with_its_lock_and_an_unused_units_folder_leaves() {
+    let used = format!("a-{LIB_USED}");
+    let stale = format!("a-{LIB_STALE}");
+    let dir = ProfileDir {
+        at: profile(),
+        entries: vec![
+            entry(Place::Deps, &format!("liba-{LIB_USED}.rmeta"), 70),
+            sessions(
+                &used,
+                71,
+                &[
+                    "a-1x/s-hpha2-0m-7f",
+                    "a-1x/s-hpha2-0m.lock",
+                    "a-1x/s-hpha1-9z-6e",
+                    "a-1x/s-hpha1-9z.lock",
+                ],
+            ),
+            sessions(&stale, 72, &["a-2y/s-hpha3-1a-5d"]),
+        ],
+    };
+    let kept = [artifact(
+        "a",
+        &[(&format!("deps/liba-{LIB_USED}.rmeta"), 70)],
+    )];
+    let expected = paths(&[
+        format!("incremental/{used}/a-1x/s-hpha1-9z-6e"),
+        format!("incremental/{used}/a-1x/s-hpha1-9z.lock"),
+        format!("incremental/{stale}"),
+    ]);
+    assert_eq!(leaving(&dir, &kept), expected);
+}
+
+#[test]
+fn a_cdylib_keeps_the_session_of_its_last_build_alone_and_leaves_when_nothing_uses_it() {
+    let dir = ProfileDir {
+        at: profile(),
+        entries: vec![
+            entry(Place::Deps, "libc_dy.so", 80),
+            sessions(
+                "c_dy",
+                81,
+                &["c_dy-3z/s-hpha1-0m-7f", "c_dy-4w/s-hpha2-0m-8g"],
+            ),
+            sessions("gone", 82, &["gone-5v/s-hpha3-0m-9h"]),
+        ],
+    };
+    let kept = [artifact("c-dy", &[("deps/libc_dy.so", 80)])];
+    let expected = paths(&[
+        "incremental/c_dy/c_dy-3z".to_owned(),
+        "incremental/gone".to_owned(),
     ]);
     assert_eq!(leaving(&dir, &kept), expected);
 }

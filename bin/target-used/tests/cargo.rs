@@ -1,6 +1,10 @@
 //! target-used against cargo itself: a swept target dir keeps every unit its build used, so the same
-//! build again is all fresh, and loses the units only an earlier run's build used.
+//! build again is all fresh, and loses the units only an earlier run's build used. Each unit of the
+//! workspace keeps one incremental session, which its next build takes up, and rustdoc is asked for the
+//! documentation tests of a library whose docs hold code, and of no other.
+use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -171,6 +175,89 @@ fn a_sweep_removes_the_units_only_an_earlier_runs_build_used() {
         .filter(|message| message["reason"] == "compiler-artifact")
         .any(|message| message["fresh"] != true);
     assert!(!rebuilt, "the second run's units left with the first's");
+}
+
+fn sessions(root: &Path) -> PathBuf {
+    target(root).join("debug/incremental")
+}
+
+fn folders_in(folder: &Path) -> Vec<PathBuf> {
+    let listed = fs::read_dir(folder).unwrap();
+    (listed.map(|entry| entry.unwrap().path()))
+        .filter(|path| path.is_dir())
+        .collect()
+}
+
+fn session_of(unit: &Path) -> PathBuf {
+    let sessions: Vec<PathBuf> = (folders_in(unit).iter())
+        .flat_map(|folder| folders_in(folder))
+        .collect();
+    let [only] = sessions.as_slice() else {
+        panic!("{} holds {sessions:?}", unit.display());
+    };
+    only.clone()
+}
+
+fn code_of(unit: &Path) -> BTreeSet<u64> {
+    let files = fs::read_dir(session_of(unit)).unwrap();
+    (files.map(|file| file.unwrap()))
+        .filter(|file| file.path().extension().is_some_and(|kind| kind == "o"))
+        .map(|file| file.metadata().unwrap().ino())
+        .collect()
+}
+
+#[test]
+fn a_units_next_build_takes_up_the_one_session_a_sweep_leaves_it() {
+    let root = workspace();
+    let lib = "pub mod kept {\n    pub fn a() -> usize {\n        env!(\"A\").len()\n    }\n}\npub use kept::a;\n";
+    put(root.path(), "ws/a/src/lib.rs", lib);
+    ran(root.path(), &["cargo", "build"]);
+    ran(root.path(), &["cargo", "test", "--no-run"]);
+    ran(root.path(), &["sweep"]);
+    let before: Vec<(PathBuf, BTreeSet<u64>)> = (folders_in(&sessions(root.path())).into_iter())
+        .map(|unit| (unit.clone(), code_of(&unit)))
+        .collect();
+    let named = |unit: &Path| unit.file_name().unwrap().to_str().unwrap().to_owned();
+    assert!(before.iter().any(|(unit, _)| named(unit) == "c_dy"));
+    let edited =
+        format!("{lib}pub mod more {{\n    pub fn more() -> usize {{\n        2\n    }}\n}}\n");
+    put(root.path(), "ws/a/src/lib.rs", &edited);
+    ran(root.path(), &["cargo", "build"]);
+    ran(root.path(), &["cargo", "test", "--no-run"]);
+    ran(root.path(), &["sweep"]);
+    let units: BTreeSet<PathBuf> = folders_in(&sessions(root.path())).into_iter().collect();
+    let expected: BTreeSet<PathBuf> = before.iter().map(|(unit, _)| unit.clone()).collect();
+    assert_eq!(units, expected);
+    let of_a = |unit: &Path| named(unit).starts_with("a-");
+    for (unit, code) in before.iter().filter(|(unit, _)| of_a(unit)) {
+        let again = code_of(unit).intersection(code).count();
+        assert!(again > 0, "{} was built from nothing", unit.display());
+    }
+}
+
+#[test]
+fn a_release_build_keeps_no_session() {
+    let root = workspace();
+    ran(root.path(), &["cargo", "build", "--release"]);
+    let kept = target(root.path()).join("release/incremental");
+    assert_eq!(names_under(&kept), Vec::<String>::new());
+}
+
+#[test]
+fn documentation_tests_run_where_the_docs_hold_code_and_rustdoc_is_asked_nowhere_else() {
+    let root = workspace();
+    let asked = ["cargo", "test", "--doc"];
+    let said = |output: &Output| String::from_utf8_lossy(&output.stdout).into_owned();
+    let none = target_used(root.path(), &asked);
+    assert!(none.status.success(), "{none:?}");
+    assert!(!said(&none).contains("running"), "{none:?}");
+    let tested = "/// ```\n/// assert_eq!(a::a(), 1);\n/// ```\npub fn a() -> usize {\n    env!(\"A\").len()\n}\n";
+    put(root.path(), "ws/a/src/lib.rs", tested);
+    let one = target_used(root.path(), &asked);
+    assert!(one.status.success(), "{one:?}");
+    assert!(said(&one).contains("running 1 test"), "{one:?}");
+    put(root.path(), "ws/a/src/lib.rs", &tested.replace("1)", "2)"));
+    assert!(!target_used(root.path(), &asked).status.success());
 }
 
 fn built_again(root: &Path) -> Vec<Value> {

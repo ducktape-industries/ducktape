@@ -53,7 +53,8 @@
 #   bin/node           — the `ducktape` binary: the node and its CLI
 #   bin/halo           — the `halo` binary: a halo node, with no consensus and no state
 #   bin/target-used    — the compute toolchain's record of the units a run's cargo
-#                        calls used, and its sweep of the run's target dir to them
+#                        calls used, and its sweep of the run's target dir to them, each
+#                        with the incremental session its next build takes up
 
 [workspace]
 resolver = "2"
@@ -275,6 +276,9 @@ quinn-proto = { path = "vendor/quinn-proto" }
 # build: CARGO_PROFILE_DEV_DEBUG=2.
 [profile.dev]
 debug = false
+# As many as without incremental sessions, which would cut each crate into 256: its tests run slower then, and
+# a kept build holds six times the files.
+codegen-units = 16
 
 # dev/test builds compile wasm programs through cranelift (the fixture programs
 # in the kernel tests). unoptimized

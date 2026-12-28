@@ -1,5 +1,6 @@
 //! A cargo target dir swept to exactly the units a run's kept calls used, each named by the inodes its
-//! files had when cargo reported them: an entry no kept message names leaves, with its hard links.
+//! files had when cargo reported them: an entry no kept message names leaves, with its hard links. Of a
+//! unit's incremental sessions the last stays, the only one rustc reads again.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -14,6 +15,7 @@ const FINGERPRINTS: &str = ".fingerprint";
 const DEPS: &str = "deps";
 const EXAMPLES: &str = "examples";
 const BUILD: &str = "build";
+const INCREMENTAL: &str = "incremental";
 const UNIT_HASH_DIGITS: usize = 16;
 const KINDS_WITHOUT_FLAVOR: [&str; 2] = ["lib", "bin"];
 
@@ -65,15 +67,18 @@ pub enum Place {
     Build,
     /// .fingerprint/, a unit's fingerprint folder.
     Fingerprint,
+    /// incremental/, a unit's sessions, in the folder unit-session names.
+    Incremental,
 }
 
 impl Place {
-    const ALL: [Place; 5] = [
+    const ALL: [Place; 6] = [
         Place::Root,
         Place::Deps,
         Place::Examples,
         Place::Build,
         Place::Fingerprint,
+        Place::Incremental,
     ];
 
     fn folder(self, profile: &Path) -> PathBuf {
@@ -83,19 +88,20 @@ impl Place {
             Place::Examples => profile.join(EXAMPLES),
             Place::Build => profile.join(BUILD),
             Place::Fingerprint => profile.join(FINGERPRINTS),
+            Place::Incremental => profile.join(INCREMENTAL),
         }
     }
 
     fn holds_unit_files(self) -> bool {
         match self {
             Place::Deps | Place::Examples => true,
-            Place::Root | Place::Build | Place::Fingerprint => false,
+            Place::Root | Place::Build | Place::Fingerprint | Place::Incremental => false,
         }
     }
 
     fn carries_unit_hashes(self) -> bool {
         match self {
-            Place::Deps | Place::Examples | Place::Build => true,
+            Place::Deps | Place::Examples | Place::Build | Place::Incremental => true,
             Place::Root | Place::Fingerprint => false,
         }
     }
@@ -242,13 +248,43 @@ fn fingerprint_stays(entry: &Entry, used: &Used, carried: &BTreeSet<&str>) -> bo
     used_by_its_hash || (named_by_its_package_alone && of_a_hashless_target)
 }
 
+fn sessions_stay(name: &str, used: &Used) -> bool {
+    match hash_of(name) {
+        Some(hash) => used.hashes.contains(hash),
+        None => (used.hashless_targets.iter()).any(|target| target.replace('-', "_") == name),
+    }
+}
+
 fn stays(entry: &Entry, used: &Used, carried: &BTreeSet<&str>) -> bool {
     match entry.place {
         Place::Root => true,
         Place::Deps | Place::Examples => unit_file_stays(&entry.name, used),
         Place::Build => build_folder_stays(&entry.name, used),
         Place::Fingerprint => fingerprint_stays(entry, used, carried),
+        Place::Incremental => sessions_stay(&entry.name, used),
     }
+}
+
+fn began(session: &str) -> Option<(&str, &str)> {
+    let mut parts = stem(session).split('-').skip(1);
+    parts.next().zip(parts.next())
+}
+
+fn earlier_sessions(entry: &Entry) -> BTreeSet<PathBuf> {
+    let held: Vec<(&str, &str)> = (entry.holds.iter())
+        .filter_map(|held| held.split_once('/'))
+        .collect();
+    let last = held.iter().max_by_key(|(_, session)| began(session));
+    let Some((lasts_folder, last)) = last else {
+        return BTreeSet::new();
+    };
+    (held.iter())
+        .filter(|(_, session)| began(session) != began(last))
+        .map(|(folder, session)| match folder == lasts_folder {
+            true => Path::new(folder).join(session),
+            false => PathBuf::from(folder),
+        })
+        .collect()
 }
 
 pub fn removed(dir: &ProfileDir, kept: &[Kept]) -> Vec<PathBuf> {
@@ -268,8 +304,15 @@ pub fn removed(dir: &ProfileDir, kept: &[Kept]) -> Vec<PathBuf> {
     let uplifted_leaving = (dir.entries.iter())
         .filter(|entry| entry.place == Place::Root)
         .filter(|entry| inodes_leaving.contains(&entry.inode));
-    (leaving.into_iter().chain(uplifted_leaving))
+    let earlier = (dir.entries.iter())
+        .filter(|entry| entry.place == Place::Incremental)
+        .flat_map(|entry| {
+            let sessions = entry.place.folder(&dir.at).join(&entry.name);
+            (earlier_sessions(entry).into_iter()).map(move |held| sessions.join(held))
+        });
+    (leaving.iter().copied().chain(uplifted_leaving))
         .map(|entry| entry.place.folder(&dir.at).join(&entry.name))
+        .chain(earlier)
         .collect()
 }
 
@@ -294,6 +337,16 @@ fn names_in(folder: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn sessions_in(unit: &Path) -> Result<Vec<String>> {
+    let mut sessions = Vec::new();
+    for folder in folders_in(unit)? {
+        let of = folder.strip_prefix(unit).unwrap_or(&folder).display();
+        let named = names_in(&folder)?;
+        sessions.extend(named.iter().map(|session| format!("{of}/{session}")));
+    }
+    Ok(sessions)
+}
+
 fn read_entry(place: Place, folder: &Path, name: String) -> Result<Option<Entry>> {
     let path = folder.join(&name);
     let meta = fs::symlink_metadata(&path).map_err(at(&path))?;
@@ -303,6 +356,7 @@ fn read_entry(place: Place, folder: &Path, name: String) -> Result<Option<Entry>
     }
     let holds = match place {
         Place::Fingerprint => names_in(&path)?,
+        Place::Incremental => sessions_in(&path)?,
         Place::Root | Place::Deps | Place::Examples | Place::Build => Vec::new(),
     };
     Ok(Some(Entry {

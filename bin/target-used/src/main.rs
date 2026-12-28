@@ -1,5 +1,5 @@
 //! target-used: runs one cargo call of a compute run and keeps what it reports using, or sweeps the
-//! run's cargo target dir to exactly the units its kept calls used.
+//! run's cargo target dir to exactly the units its kept calls used, each with its last incremental session.
 mod error;
 mod record;
 mod sweep;

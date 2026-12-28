@@ -1,4 +1,5 @@
-"""Drives beside.py with a stand-in for cargo, which hands its runner one program after another as `cargo test` does."""
+"""Drives beside.py with a stand-in for cargo, which says what it built and tests the documentation as each case has it."""
+import json
 import os
 import pathlib
 import signal
@@ -7,101 +8,177 @@ import sys
 import tempfile
 
 BESIDE = pathlib.Path(__file__).with_name("beside.py").resolve()
-RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
-CARGO = f"""
-import os, subprocess, sys
-runner = os.environ.get("{RUNNER}", "").split()
-code = 0
-for program in sys.argv[1:]:
-    package = os.path.dirname(os.path.dirname(program))
-    env = os.environ | {{"PACKAGE": package}}
-    code |= subprocess.run([*runner, program, "--quiet"], cwd=package, env=env).returncode
-    print("cargo is past", os.path.basename(program), flush=True)
-sys.exit(101 if code else 0)
+MESSAGES = "--message-format=json-render-diagnostics"
+CARGO = """#!/bin/sh
+case "$*" in
+*--no-run*) exec sh "${0%/*}/builds" ;;
+*--doc*) exec sh "${0%/*}/documents" "$@" ;;
+*metadata*) exec cat "${0%/*}/packages" ;;
+esac
+exit 64
 """
+FOR_EVER = 'read met < "$ROOT/never"\n'
 
 
-def program(root, path, script):
+def program(root, path, script, fresh=False, kind="lib"):
+    """A test program of the crate its path begins with, and the line of the build that says it."""
     file = root / path
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text("#!/bin/sh\n" + script)
     file.chmod(0o755)
-    return str(file)
+    crate = root / pathlib.Path(path).parts[0]
+    target = {"name": file.name, "kind": [kind]}
+    said = {
+        "reason": "compiler-artifact", "manifest_path": f"{crate}/Cargo.toml", "target": target, "profile": {"test": True}, "executable": str(file), "fresh": fresh
+    }
+    return f"echo '{json.dumps(said)}'\n"
 
 
-def tested(root, at_once, *programs):
-    (root / "cargo.py").write_text(CARGO)
-    ended = subprocess.run(
-        [sys.executable, str(BESIDE), str(at_once), "", sys.executable, str(root / "cargo.py"), *programs],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+def binary(root, crate, name):
+    """The line of the build that says a binary of the crate is built."""
+    target = {"name": name, "kind": ["bin"]}
+    said = {
+        "reason": "compiler-artifact", "manifest_path": f"{root}/{crate}/Cargo.toml", "target": target, "profile": {"test": False}, "executable": f"{root}/{name}", "fresh": False
+    }
+    return f"echo '{json.dumps(said)}'\n"
+
+
+def started(root, at_once, builds, documents="", options=(), preload=()):
+    for name, script in (("cargo", CARGO), ("builds", builds), ("documents", documents)):
+        (root / name).write_text(script)
+    (root / "cargo").chmod(0o755)
+    return subprocess.Popen(
+        [sys.executable, str(BESIDE), *preload, str(at_once), str(root / "cargo"), "test", *options],
+        env=os.environ | {"ROOT": str(root)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
-    return ended.returncode, ended.stdout
+
+
+def tested(*case, **more):
+    going = started(*case, **more)
+    said = going.communicate()[0]
+    return going.returncode, said
 
 
 with tempfile.TemporaryDirectory() as temp:
     root = pathlib.Path(temp).resolve()
+    for name in ("meet", "never", "end"):
+        os.mkfifo(root / name)
+    waits = 'read met < "$ROOT/meet"; echo "waited for $met"\n'
+    falls = program(root, "falls/deps/falls", "echo why it fell; exit 3\n")
+    stands = program(root, "stands/deps/stands", "echo stood\n")
 
-    os.mkfifo(root / "meet")
     code, said = tested(
         root, 2,
-        program(root, "a/deps/waits", f'read met < "{root}/meet"; echo "waited for $met"\n'),
-        program(root, "b/deps/comes", f'echo "the other" > "{root}/meet"\n'),
+        program(root, "a/deps/waits", waits) + program(root, "b/deps/comes", 'echo "the other" > "$ROOT/meet"\n'),
     )
-    assert code == 0 and "waited for the other" in said, said
+    assert code == 0 and "waited for the other" in said and "2 test programs, 2 at once" in said, said
     print("two programs that wait for each other both end")
 
-    code, said = tested(
-        root, 2,
-        program(root, "a/deps/comes", f'echo "a program" > "{root}/meet"\n'),
-        program(root, "b/doc/rust_out", f'read met < "{root}/meet"; echo "waited for $met"\n'),
-    )
+    code, said = tested(root, 1, program(root, "a/deps/comes", 'echo "a program" > "$ROOT/meet"\n') + waits)
     assert code == 0 and "waited for a program" in said, said
-    print("a program goes while the command goes on")
+    print("a program goes while cargo builds on")
 
     code, said = tested(
         root, 1,
-        program(root, "a/deps/tells", 'echo "in $PWD for $PACKAGE with $1"\n'),
-        program(root, "b/doc/rust_out", 'echo "a documentation test"\n'),
+        program(root, "a/deps/tells", 'echo "in $PWD for $CARGO_MANIFEST_DIR with $1"\n'),
+        'echo "documents with $*"\n', options=["--locked", "--", "--quiet"],
     )
     assert code == 0 and f"in {root}/a for {root}/a with --quiet" in said, said
-    assert said.index("a documentation test") < said.index("cargo is past rust_out") < said.index("in " + str(root)), said
-    print("a program runs in the folder, environment and arguments cargo gave it, a documentation test at once")
+    assert f"documents with test --locked {MESSAGES} --doc -- --quiet" in said, said
+    print("a program runs in its crate's folder with the arguments given, and so do the documentation tests")
 
-    built = program(root, "c/debug/built", "echo a program the test built and ran\n")
-    calls_cargo = f'{sys.executable} "{root}/cargo.py" {built}\n'
-    for path in ("a/deps/calls_cargo", "a/doc/rust_out"):
-        code, said = tested(root, 1, program(root, path, calls_cargo))
-        assert code == 0 and "a program the test built and ran" in said, said
-    print("a test that calls cargo itself has cargo run what it built")
+    for chosen in ("--tests", "--test=one"):
+        code, said = tested(root, 1, stands, "echo documented\n", options=[chosen, "--", "--lib"])
+        assert code == 0 and "stood" in said and "documented" not in said, said
+    print("a call that chooses its targets asks for no documentation tests, as cargo's own does")
 
     code, said = tested(
-        root, 2,
-        program(root, "a/deps/falls", "echo why it fell; exit 3\n"),
-        program(root, "b/deps/stands", "echo stood\n"),
+        root, 1,
+        program(root, "a/deps/tells", 'echo "a program with $LD_PRELOAD"\n') + 'echo "cargo with <$LD_PRELOAD>"\n',
+        preload=["--preload", f"{root}/library.so"],
     )
-    assert code == 1 and "why it fell" in said and "stood" in said, said
-    assert f"error: {root}/a/deps/falls --quiet: exit 3" in said, said
-    print("a program that fails fails the run, and the others still run")
+    assert code == 0 and f"a program with {root}/library.so" in said and "cargo with <>" in said, said
+    print("a library to preload is in the test programs and not in cargo")
 
     code, said = tested(
-        root, 2,
-        program(root, "a/doc/rust_out", "exit 101\n"),
-        program(root, "b/deps/stands", "echo stood\n"),
+        root, 1,
+        program(root, "a/deps/holds", waits) + program(root, "b/deps/old", "echo old\n", fresh=True) + program(root, "c/deps/new", "echo new\n"),
+        'echo "all being built" > "$ROOT/meet"\n',
     )
-    assert code == 1 and "stood" in said and "exit 101" in said, said
-    print("a command that fails fails the run, and the programs it handed over still run")
+    assert code == 0 and said.index("all being built") < said.index("new\n") < said.index("old\n"), said
+    print("a program this build compiled goes before one that stood built")
 
-    os.mkfifo(root / "end")
-    hangs = program(root, "a/deps/hangs", f'echo "test one::hangs has been running for over 60 seconds"; read end < "{root}/end"\n')
-    leaves = program(root, "b/deps/leaves", "echo stood; sleep 600 & echo $!\n")
-    (root / "cargo.py").write_text(CARGO)
-    going = subprocess.Popen(
-        [sys.executable, str(BESIDE), "2", "", sys.executable, str(root / "cargo.py"), hangs, leaves],
-        stdout=subprocess.PIPE, text=True,
+    tool = {"name": "tool", "kind": ["bin"]}
+    packages = [{"manifest_path": f"{root}/{crate}/Cargo.toml", "targets": targets} for crate, targets in (("a", [tool]), ("b", []))]
+    (root / "packages").write_text(json.dumps({"packages": packages}))
+    drives = program(root, "a/deps/drives", 'echo "driving $(cat "$ROOT/tool")"\n', kind="test")
+    others = program(root, "a/deps/a", "echo stood\n") + program(root, "b/deps/other", 'echo "another" > "$ROOT/meet"\n', kind="test")
+    (root / "tool").write_text("what an earlier build left")
+    code, said = tested(root, 1, drives + others + waits + 'echo "what this one made" > "$ROOT/tool"\n' + binary(root, "a", "tool"))
+    assert code == 0 and "waited for another" in said and "driving what this one made" in said, said
+    print("a program of tests/ waits for its package's binaries, and no other program does")
+
+    code, said = tested(root, 1, drives)
+    assert code == 0 and "driving" in said, said
+    print("a binary cargo leaves out holds no program once the build is over")
+
+    for ends in (falls + FOR_EVER, "exit 101\n"):
+        code, said = tested(root, 1, drives + ends)
+        assert code == 1 and "driving" not in said, said
+    print("a program whose binaries were not built is not run")
+
+    code, said = tested(root, 1, stands, options=[MESSAGES])
+    assert code == 0 and '"compiler-artifact"' in said, said
+    code, said = tested(root, 1, stands)
+    assert code == 0 and '"compiler-artifact"' not in said, said
+    print("cargo's messages go on to who asked for them, and to no one else")
+
+    code, said = tested(
+        root, 1,
+        program(root, "a/deps/falls", waits + "exit 3\n") + stands + 'echo "two" > "$ROOT/meet"\n' + FOR_EVER,
+        "echo documented\n",
     )
-    said = [going.stdout.readline() for _ in range(6)]
-    assert f"{hangs} --quiet: test one::hangs has been running for over 60 seconds\n" in said, said
-    os.kill(int(said[said.index("stood\n") + 1]), signal.SIGTERM)
+    assert code == 1 and "waited for two" in said and "stood" in said and "documented" not in said, said
+    assert f"error: {root}/a/deps/falls: exit 3" in said and said.count("error: ") == 1, said
+    assert "cargo was stopped" in said, said
+    print("a program that fails stops the build, and what was built still runs")
+
+    code, said = tested(
+        root, 1, program(root, "a/deps/falls", waits + "exit 3\n"), 'echo "documentation" > "$ROOT/meet"\n' + FOR_EVER
+    )
+    assert code == 1 and "waited for documentation" in said and "cargo was stopped" in said, said
+    print("a program that fails stops the documentation tests")
+
+    code, said = tested(root, 1, stands + "exit 101\n", "echo documented\n")
+    assert code == 1 and "stood" in said and "test: exit 101" in said and "documented" not in said, said
+    print("a build that fails fails the run, and what was built still runs")
+
+    code, said = tested(root, 1, falls + "exit 101\n")
+    assert code == 1 and "falls: exit 3" in said and ("test: exit 101" in said or "cargo was stopped" in said), said
+    print("a build and a program that both fail are both named")
+
+    code, said = tested(root, 1, stands, "exit 101\n")
+    assert code == 1 and "stood" in said and "test: exit 101" in said, said
+    print("a documentation test that fails fails the run")
+
+    code, said = tested(root, 1, stands + "kill -TERM $$\n")
+    assert code == 1 and "stood" in said and "test: exit -15" in said, said
+    print("a cargo that no failed program stopped fails the run")
+
+    lost = program(root, "a/deps/lost", "")
+    (root / "a/deps/lost").unlink()
+    code, said = tested(root, 1, lost + stands)
+    assert code == 1 and "FileNotFoundError" in said, said
+    print("a program that cannot be started fails the run")
+
+    hangs = program(root, "a/deps/hangs", 'echo "test one::hangs has been running for over 60 seconds"; read end < "$ROOT/end"\n')
+    leaves = program(root, "b/deps/leaves", 'echo stood; sleep 600 & echo $! > "$ROOT/meet"\n')
+    going = started(root, 2, hangs + leaves)
+    left = int((root / "meet").read_text())
+    said = going.stdout.readline()
+    assert said == f"{root}/a/deps/hangs: test one::hangs has been running for over 60 seconds\n", said
     (root / "end").write_text("now\n")
-    assert going.wait() == 0
+    said = going.stdout.read()
+    assert going.wait() == 0 and "stood" in said, said
+    os.kill(left, signal.SIGTERM)
     print("a test that goes on is named while it does, and a program whose child holds its output still ends")
