@@ -9,7 +9,15 @@ fn a_node_toml_a_published_stable_took_is_read_but_for_what_no_build_reads_now()
     let read = Settings::parse(TAKEN).unwrap();
     let light = read.light.unwrap();
     assert_eq!((light.epoch, light.verify), (7, true));
-    assert_eq!(read.unread, ["load.state_lane_backlog", "light.sources"]);
+    assert_eq!(
+        read.unread,
+        [
+            "load.live_lane_backlog",
+            "load.halo_lane_backlog",
+            "load.state_lane_backlog",
+            "light.sources"
+        ]
+    );
 }
 
 #[test]
@@ -39,10 +47,8 @@ fn every_key_this_build_takes_is_written_where_no_key_is_taken_out() {
                 live_session_outbound: Some(_),
                 live_group_queue: Some(_),
                 live_peer_queue: Some(_),
-                live_lane_backlog: Some(_),
                 live_lane_per_sender: Some(_),
                 live_linger_ms: Some(_),
-                halo_lane_backlog: Some(_),
                 asks_at_once: Some(_),
                 query_fuel: Some(_),
                 proven_closes: Some(_),
@@ -93,11 +99,10 @@ fn a_workspace_lists_its_coordinators_by_hex_key_and_address_with_their_sequence
 
 #[test]
 fn a_setting_this_build_does_not_have_is_named_and_the_rest_reads() {
-    let text =
-        "log = \"debug\"\nretired = 1\n[load]\negress_lane_backlog = 64\nhalo_lane_backlog = 9\n";
+    let text = "log = \"debug\"\nretired = 1\n[load]\negress_lane_backlog = 64\nblob_backlog = 9\n";
     let read = Settings::parse(text).unwrap();
     assert_eq!(read.log.as_deref(), Some("debug"));
-    assert_eq!(read.load.halo_lane_backlog.unwrap().get(), 9);
+    assert_eq!(read.load.blob_backlog.unwrap().get(), 9);
     assert_eq!(read.unread, ["retired", "load.egress_lane_backlog"]);
     let refused = Settings::parse("\nhttp = \"nowhere\"\n").unwrap_err();
     assert!(refused.starts_with("line 2: "), "{refused}");

@@ -817,15 +817,14 @@ struct RunArgs {
     )]
     live_peer_queue: Option<NonZeroUsize>,
     #[arg(
-        long,
-        value_parser = permits,
-        help = defaulted(
-            "the live lane streams peers opened that wait for this node to take them",
-            "load.live_lane_backlog",
-            LoadConfig::default().live_lane_backlog
+        long = "live-lane-backlog",
+        hide = true,
+        help = setting(
+            "taken because an earlier release did, and read by nothing",
+            "load.live_lane_backlog"
         )
     )]
-    live_lane_backlog: Option<NonZeroUsize>,
+    _live_lane_backlog: Option<String>,
     #[arg(
         long,
         value_parser = permits,
@@ -856,15 +855,14 @@ struct RunArgs {
     )]
     _state_lane_backlog: Option<String>,
     #[arg(
-        long,
-        value_parser = permits,
-        help = defaulted(
-            "the halo lane streams halos opened that wait for this node to take them",
-            "load.halo_lane_backlog",
-            LoadConfig::default().halo_lane_backlog
+        long = "halo-lane-backlog",
+        hide = true,
+        help = setting(
+            "taken because an earlier release did, and read by nothing",
+            "load.halo_lane_backlog"
         )
     )]
-    halo_lane_backlog: Option<NonZeroUsize>,
+    _halo_lane_backlog: Option<String>,
     #[arg(
         long,
         value_parser = permits,
@@ -964,10 +962,8 @@ impl RunArgs {
                 live_session_outbound: self.live_session_outbound,
                 live_group_queue: self.live_group_queue,
                 live_peer_queue: self.live_peer_queue,
-                live_lane_backlog: self.live_lane_backlog,
                 live_lane_per_sender: self.live_lane_per_sender,
                 live_linger_ms: self.live_linger_ms,
-                halo_lane_backlog: self.halo_lane_backlog,
                 asks_at_once: self.asks_at_once,
                 query_fuel: self.query_fuel,
                 proven_closes: self.proven_closes,
@@ -4061,9 +4057,7 @@ mod tests {
             "--live-session-outbound",
             "--live-group-queue",
             "--live-peer-queue",
-            "--live-lane-backlog",
             "--live-lane-per-sender",
-            "--halo-lane-backlog",
             "--asks-at-once",
         ] {
             assert!(run(&[flag, "0"]).is_err(), "{flag}");
@@ -4117,14 +4111,10 @@ mod tests {
             "8",
             "--live-peer-queue",
             "32",
-            "--live-lane-backlog",
-            "4",
             "--live-lane-per-sender",
             "16",
             "--live-linger-ms",
             "700",
-            "--halo-lane-backlog",
-            "2",
             "--asks-at-once",
             "6",
             "--query-fuel",
@@ -4170,10 +4160,8 @@ mod tests {
                     live_session_outbound: Some(count(256)),
                     live_group_queue: Some(count(8)),
                     live_peer_queue: Some(count(32)),
-                    live_lane_backlog: Some(count(4)),
                     live_lane_per_sender: Some(count(16)),
                     live_linger_ms: NonZeroU64::new(700),
-                    halo_lane_backlog: Some(count(2)),
                     asks_at_once: Some(count(6)),
                     query_fuel: NonZeroU64::new(5_000_000),
                     proven_closes: None,

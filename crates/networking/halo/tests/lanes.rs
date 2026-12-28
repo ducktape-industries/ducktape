@@ -143,6 +143,22 @@ async fn a_stream_its_lane_has_no_room_for_is_refused_at_its_open_and_the_next_i
 }
 
 #[tokio::test]
+async fn a_lane_bound_for_however_many_wait_refuses_none_while_its_handler_has_taken_none() {
+    let pair = pair();
+    pair.asking.lanes(served(0));
+    pair.serving.lanes(served(0));
+    let bound = pair.serving.streams_however_many_wait(LANE).unwrap();
+    let mut opened = Vec::new();
+    for _ in 0..1000 {
+        let stream = pair.asking.open(LANE, &pair.server, Class::Member, b"");
+        opened.push(stream.await.unwrap());
+    }
+    for _ in 0..1000 {
+        bound.accept().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_node_that_only_opens_on_a_lane_queues_nothing_there_and_refuses_each_stream_as_unbound()
 {
     let pair = pair();

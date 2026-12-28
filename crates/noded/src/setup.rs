@@ -36,7 +36,7 @@ use crate::founder::{Ended, Founder, Host, NO_NETWORK, Naming, Node, Opening, Pr
 use crate::founding::{Founding, Validator};
 use crate::server::called;
 use crate::wire::{SetupAnswer, SetupAsk, route};
-use crate::{Context, Error, LoadConfig, Result};
+use crate::{Context, Error, Result};
 
 const HOST_FOLDERS: [&str; 9] = [
     "/usr", "/bin", "/sbin", "/etc", "/lib", "/lib64", "/opt", "/System", "/Library",
@@ -110,7 +110,7 @@ pub async fn set_up<E: Context>(
         .route(route::ACCESS, get(access))
         .with_state(reached)
         .merge(crate::founder::channel::routes(code, answer));
-    let lane = crate::halo::bind(&reach, LoadConfig::default().halo_lane_backlog)?;
+    let lane = crate::halo::bind(reach.plane())?;
     let lane = tokio::spawn(crate::halo::served(lane, called(routes.clone())));
     let routes = routes.layer(map_response(last_on_its_connection));
     let app = called(web.served(routes).layer(node_home::cors()));

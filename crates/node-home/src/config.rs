@@ -63,12 +63,8 @@ pub struct LoadSettings {
     #[serde(default, deserialize_with = "held_permits")]
     pub live_peer_queue: Option<NonZeroUsize>,
     #[serde(default, deserialize_with = "held_permits")]
-    pub live_lane_backlog: Option<NonZeroUsize>,
-    #[serde(default, deserialize_with = "held_permits")]
     pub live_lane_per_sender: Option<NonZeroUsize>,
     pub live_linger_ms: Option<NonZeroU64>,
-    #[serde(default, deserialize_with = "held_permits")]
-    pub halo_lane_backlog: Option<NonZeroUsize>,
     #[serde(default, deserialize_with = "held_permits")]
     pub asks_at_once: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
@@ -212,10 +208,8 @@ impl LoadSettings {
             live_session_outbound: self.live_session_outbound.or(under.live_session_outbound),
             live_group_queue: self.live_group_queue.or(under.live_group_queue),
             live_peer_queue: self.live_peer_queue.or(under.live_peer_queue),
-            live_lane_backlog: self.live_lane_backlog.or(under.live_lane_backlog),
             live_lane_per_sender: self.live_lane_per_sender.or(under.live_lane_per_sender),
             live_linger_ms: self.live_linger_ms.or(under.live_linger_ms),
-            halo_lane_backlog: self.halo_lane_backlog.or(under.halo_lane_backlog),
             asks_at_once: self.asks_at_once.or(under.asks_at_once),
             query_fuel: self.query_fuel.or(under.query_fuel),
             proven_closes: self.proven_closes.or(under.proven_closes),

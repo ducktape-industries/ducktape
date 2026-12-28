@@ -89,14 +89,12 @@ fn load_config(load: LoadSettings) -> LoadConfig {
             .unwrap_or(default.live_session_outbound),
         live_group_queue: load.live_group_queue.unwrap_or(default.live_group_queue),
         live_peer_queue: load.live_peer_queue.unwrap_or(default.live_peer_queue),
-        live_lane_backlog: load.live_lane_backlog.unwrap_or(default.live_lane_backlog),
         live_lane_per_sender: load
             .live_lane_per_sender
             .unwrap_or(default.live_lane_per_sender),
         live_linger: load
             .live_linger_ms
             .map_or(default.live_linger, |ms| Duration::from_millis(ms.get())),
-        halo_lane_backlog: load.halo_lane_backlog.unwrap_or(default.halo_lane_backlog),
         rpc_cpus: None,
         asks_at_once: load.asks_at_once,
         query_fuel: load.query_fuel,

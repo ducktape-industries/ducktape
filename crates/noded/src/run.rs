@@ -219,10 +219,8 @@ pub struct LoadConfig {
     pub live_session_outbound: NonZeroUsize,
     pub live_group_queue: NonZeroUsize,
     pub live_peer_queue: NonZeroUsize,
-    pub live_lane_backlog: NonZeroUsize,
     pub live_lane_per_sender: NonZeroUsize,
     pub live_linger: Duration,
-    pub halo_lane_backlog: NonZeroUsize,
     pub rpc_cpus: Option<Vec<usize>>,
     pub asks_at_once: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
@@ -245,10 +243,8 @@ impl Default for LoadConfig {
             live_session_outbound: live.session_outbound,
             live_group_queue: live.group_queue,
             live_peer_queue: live.peer_queue,
-            live_lane_backlog: live.lane_backlog,
             live_lane_per_sender: live.lane_per_sender,
             live_linger: live.linger,
-            halo_lane_backlog: live.lane_backlog,
             rpc_cpus: None,
             asks_at_once: None,
             query_fuel: None,
@@ -273,7 +269,6 @@ impl LoadConfig {
             session_outbound: self.live_session_outbound,
             group_queue: self.live_group_queue,
             peer_queue: self.live_peer_queue,
-            lane_backlog: self.live_lane_backlog,
             lane_per_sender: self.live_lane_per_sender,
             linger: self.live_linger,
         }
@@ -1135,7 +1130,7 @@ async fn start<E: Context>(
         .map(|(_, record)| record.founder().to_vec());
     let halo_cpus = rpc_cpus.clone();
     let node_halo = watch::Sender::new(crate::node_halo::NodeHalo::Unlisted);
-    let halo_lane = crate::halo::bind(&halo, load.halo_lane_backlog)?;
+    let halo_lane = crate::halo::bind(halo.plane())?;
     let (solo_handle, driving) = match solo {
         true => {
             let (handle, driving) = crate::fork::solo(pooling.clone(), inbox, tip);

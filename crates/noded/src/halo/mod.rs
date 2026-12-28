@@ -2,11 +2,10 @@
 //! only over halo, so this node serves its API (`server::api`) on the `ducktape/halo` lane, each halo
 //! stream one HTTP connection, without what `server::router` adds at the node's own address. What it
 //! holds is its link's.
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use ::halo::{Halo, Transport};
+use ::halo::{Plane, Transport};
 use ::halo_lane::LANE;
 use connections::http::{Caller, Door, Listening};
 
@@ -18,8 +17,8 @@ pub(crate) type Lane = Arc<::halo::Streams<Arc<::halo::Links>>>;
 
 type Stream = Pin<Box<::halo::Paced<<Arc<::halo::Links> as Transport>::Stream>>>;
 
-pub(crate) fn bind(halo: &Halo, backlog: NonZeroUsize) -> Result<Lane> {
-    Ok(Arc::new(halo.plane().streams(LANE, backlog.get())?))
+pub(crate) fn bind<T: Transport>(plane: &Plane<T>) -> Result<Arc<::halo::Streams<T>>> {
+    Ok(Arc::new(plane.streams_however_many_wait(LANE)?))
 }
 
 struct LaneDoor(Lane);

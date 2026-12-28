@@ -141,7 +141,7 @@ pub struct Plane {
 impl Plane {
     pub fn open(halo: &Halo, config: &Config) -> Result<Plane, halo::Taken> {
         let plane = halo.plane();
-        let streams = Arc::new(plane.streams(LANE, config.lane_backlog.get())?);
+        let streams = Arc::new(plane.streams_however_many_wait(LANE)?);
         let datagrams = Arc::new(plane.datagrams(LANE, config.lane_per_sender.get())?);
         Ok(Plane { streams, datagrams })
     }

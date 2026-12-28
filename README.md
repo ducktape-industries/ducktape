@@ -2640,10 +2640,8 @@ live_session_inbound = 1024   # --live-session-inbound
 live_session_outbound = 4096  # --live-session-outbound
 live_group_queue = 256        # --live-group-queue
 live_peer_queue = 1024        # --live-peer-queue
-live_lane_backlog = 64        # --live-lane-backlog
 live_lane_per_sender = 256    # --live-lane-per-sender
 live_linger_ms = 5000         # --live-linger-ms
-halo_lane_backlog = 64        # --halo-lane-backlog
 asks_at_once = 6              # --asks-at-once; default the CPUs that answer requests: how many asks of one account run at once, and how many streams the git objects this node lacks come in, which are its blobs of a SHA-1 id
 query_fuel = 1000000000       # --query-fuel; default the network's fuel for one frame
 proven_closes = 4             # --proven-closes; default 4: how many closes back a deleted row still proves at the newest close
@@ -3136,16 +3134,18 @@ The relay's queues are `run` flags too: `--live-session-inbound` and
 `--live-session-outbound` are the messages waiting for one client session's
 loop and for its connection (a session that far behind is closed),
 `--live-group-queue` the objects waiting for one group stream's writer (past
-it the group is dropped short), `--live-peer-queue`, `--live-lane-backlog` and
-`--live-lane-per-sender` the lane items waiting for one peer's writer, the
-peers' streams waiting to be taken and the datagrams waiting per peer.
+it the group is dropped short), `--live-peer-queue` and `--live-lane-per-sender`
+the lane items waiting for one peer's writer and the datagrams waiting per peer.
 `--live-linger-ms` is how long a
 closed session's last message gets to reach the client before the connection
-is closed under it. `--halo-lane-backlog` is how many halo lane streams halo nodes
-opened wait for the node to take them. A member answers every stream's hello with one byte,
-taken or why not (`no_lane`, `critical_unseated`, `unbound`, `backlog_full`), so a stream past
-a lane's backlog fails at its open, and a halo refused so asks its linked members once more which
-to go through before it closes the connection (§ The node API on a halo's computer). A node's
+is closed under it. A member answers every stream's hello with one byte,
+taken or why not (`no_lane`, `critical_unseated`, `unbound`, `backlog_full`), so a stream it
+refuses fails at its open, and a halo refused so asks its linked members once more which
+to go through before it closes the connection (§ The node API on a halo's computer). Only a lane
+whose work has a limit, the blob lane or a program's, answers `backlog_full`. The halo lane and the
+live lane take every stream that comes, however many come at once: whoever was refused there would
+ask again only once a link changes or there is more to say, and neither comes of there being room
+again. A node's
 halo holds the streams that arrive while the node starts and answers none of them until the node
 has bound its lanes and runs their servers, so a halo linked to a starting member is answered by
 what it serves, never refused a lane it is about to serve; a halo node's plane answers each

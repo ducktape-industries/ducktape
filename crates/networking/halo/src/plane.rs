@@ -379,6 +379,10 @@ impl<T: Transport> Plane<T> {
         self.bind(name, backlog, false)
     }
 
+    pub fn streams_however_many_wait(&self, name: &str) -> Result<Streams<T>, Taken> {
+        self.bind(name, tokio::sync::Semaphore::MAX_PERMITS, false)
+    }
+
     /// Binds the streams of the lane `name` as [`Plane::streams`] does, relayed streams taken too:
     /// for a handler that judges what a stream carries, never who opened it.
     pub fn streams_taking_relayed(&self, name: &str, backlog: usize) -> Result<Streams<T>, Taken> {

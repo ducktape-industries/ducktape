@@ -44,10 +44,8 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          live_session_outbound = 256\n\
                          live_group_queue = 8\n\
                          live_peer_queue = 32\n\
-                         live_lane_backlog = 4\n\
                          live_lane_per_sender = 16\n\
                          live_linger_ms = 700\n\
-                         halo_lane_backlog = 2\n\
                          asks_at_once = 6\n\
                          query_fuel = 5000000\n\
                          proven_closes = 5\n\
@@ -85,10 +83,8 @@ fn every_key() -> Settings {
             live_session_outbound: Some(count(256)),
             live_group_queue: Some(count(8)),
             live_peer_queue: Some(count(32)),
-            live_lane_backlog: Some(count(4)),
             live_lane_per_sender: Some(count(16)),
             live_linger_ms: NonZeroU64::new(700),
-            halo_lane_backlog: Some(count(2)),
             asks_at_once: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
             proven_closes: Some(count(5)),
@@ -141,7 +137,6 @@ fn a_count_the_file_names_must_be_nonzero_and_fit_a_tokio_semaphore() {
         "halo_datagrams",
         "blob_serves_in_flight",
         "blob_backlog",
-        "halo_lane_backlog",
         "asks_at_once",
     ] {
         assert!(
@@ -200,10 +195,8 @@ fn file_only_settings_reach_the_config() {
             live_session_outbound: count(256),
             live_group_queue: count(8),
             live_peer_queue: count(32),
-            live_lane_backlog: count(4),
             live_lane_per_sender: count(16),
             live_linger: Duration::from_millis(700),
-            halo_lane_backlog: count(2),
             rpc_cpus: None,
             asks_at_once: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),

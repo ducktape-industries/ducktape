@@ -364,8 +364,7 @@ pub(crate) mod tests {
 
         pub(crate) fn member(&self, seed: u64, node: Router) -> Member {
             let halo = self.halo(seed);
-            let backlog = crate::LoadConfig::default().halo_lane_backlog;
-            let taking = Taking(halo.streams(crate::HALO_LANE, backlog.get()).unwrap());
+            let taking = Taking(crate::halo::bind(&halo).unwrap());
             let (standing, gone) = oneshot::channel();
             let serving = axum::serve(taking, node).with_graceful_shutdown(async move {
                 let _: std::result::Result<(), _> = gone.await;
@@ -416,7 +415,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct Taking(Streams<SimLink>);
+    struct Taking(Arc<Streams<SimLink>>);
 
     impl axum::serve::Listener for Taking {
         type Io = std::pin::Pin<Box<Paced<SimStream>>>;
@@ -526,8 +525,7 @@ pub(crate) mod tests {
             let (own, seat) = member(&context.child("own"), 1);
             let (giver, given) = member(&context.child("giver"), 2);
             own.plane().lanes(Vec::new());
-            let backlog = crate::LoadConfig::default().halo_lane_backlog;
-            let lane = crate::halo::bind(&giver, backlog).unwrap();
+            let lane = crate::halo::bind(giver.plane()).unwrap();
             tokio::spawn(crate::halo::served(lane, named(2)));
             let joined_at = Kept::Member(given.key.clone());
             for halo in [&own, &giver] {
@@ -542,6 +540,20 @@ pub(crate) mod tests {
                 moves.changed().await.unwrap();
             }
         });
+    }
+
+    #[tokio::test]
+    async fn a_member_takes_every_connection_that_came_before_its_node_took_the_first() {
+        let links = Links::beside(&[2]);
+        let (member, halo) = (key(2), links.halo(2));
+        let _untaken = crate::halo::bind(&halo).unwrap();
+        let mut opened = Vec::new();
+        for _ in 0..1000 {
+            let connection = links
+                .own
+                .open(crate::HALO_LANE, &member, Class::Member, &[]);
+            opened.push(connection.await.unwrap());
+        }
     }
 
     fn framed(bytes: &[u8]) -> bytes::Bytes {

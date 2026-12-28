@@ -64,8 +64,6 @@ pub struct Config {
     /// Control items waiting for one peer's lane writer; past it the writer is dropped and the
     /// peer resynced, and the other peers are none the slower.
     pub peer_queue: NonZeroUsize,
-    /// Lane streams peers opened and this node has not taken yet, over every peer.
-    pub lane_backlog: NonZeroUsize,
     /// Lane datagrams waiting per peer; past it the oldest is dropped.
     pub lane_per_sender: NonZeroUsize,
     /// How long a closed session's last message (a refusal, a GoAway) gets to reach the client
@@ -83,7 +81,6 @@ impl Default for Config {
             session_outbound: permits(4096),
             group_queue: permits(256),
             peer_queue: permits(1024),
-            lane_backlog: permits(64),
             lane_per_sender: permits(256),
             linger: Duration::from_secs(5),
         }
