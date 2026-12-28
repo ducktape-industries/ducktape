@@ -17,6 +17,22 @@ pub struct Seat {
     pub validator: bool,
 }
 
+/// The addresses a seat says its key is reached at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Addresses {
+    pub(crate) halo: Option<String>,
+    pub(crate) https: Option<String>,
+}
+
+impl Seat {
+    fn addresses(&self) -> Addresses {
+        Addresses {
+            halo: self.halo.clone(),
+            https: self.https.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seated {
     pub key: PublicKey,
@@ -252,12 +268,12 @@ impl Members {
             .collect()
     }
 
-    fn address(&self, key: &PublicKey, of: impl Fn(&Seat) -> Option<String>) -> Option<String> {
+    pub(crate) fn addresses_if_kept(&self, key: &PublicKey) -> Option<Addresses> {
         if let Some(seat) = self.read().get(key) {
-            return of(seat);
+            return Some(seat.addresses());
         }
         if let Some(peered) = self.peers().get(key) {
-            return of(&peered.seat);
+            return Some(peered.seat.addresses());
         }
         if let Some(listed) = self
             .coordinators
@@ -265,21 +281,21 @@ impl Members {
             .expect("the seats lock is never poisoned")
             .get(key)
         {
-            return of(listed);
+            return Some(listed.addresses());
         }
         self.held_coordinators
             .read()
             .expect("the seats lock is never poisoned")
             .get(key)
-            .and_then(|held| of(&held.seat))
+            .map(|held| held.seat.addresses())
     }
 
     pub fn halo(&self, key: &PublicKey) -> Option<String> {
-        self.address(key, |seat| seat.halo.clone())
+        self.addresses_if_kept(key)?.halo
     }
 
     pub fn https(&self, key: &PublicKey) -> Option<String> {
-        self.address(key, |seat| seat.https.clone())
+        self.addresses_if_kept(key)?.https
     }
 
     pub fn https_asked(&self, me: &PublicKey) -> Vec<String> {

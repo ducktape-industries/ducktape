@@ -2805,7 +2805,8 @@ because nothing answers, a hop on the way answers for the member (a reset, or
 the HTTPS relay's gateway answering an error while the member restarts) or the
 member refuses it, is made again once QUIC's idle timeout has passed since it
 began; a change of the member's seat or address, or a coordinator's introduction,
-dials it at once. This is the one thing halo does because time passed (the port a
+dials it at once, and a dial under way starts over where that changes the
+addresses it goes by. This is the one thing halo does because time passed (the port a
 router opened is renewed on the clock too, as its lease is one; "The door" below).
 A member that comes back dials its members itself, but no halo that is not one of
 them, and when a broken path between two running nodes heals, nothing says so to

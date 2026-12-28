@@ -33,7 +33,7 @@ use tokio::time::Instant;
 
 use crate::control::{self, Place, Said};
 use crate::door::Door;
-use crate::members::Members;
+use crate::members::{Addresses, Members};
 use crate::quic::{self, Home, Quic, Udp, canonical, far, global};
 use crate::reach::Reach;
 use crate::relay::{self, Pipe, Session};
@@ -422,6 +422,31 @@ impl Told {
     }
 }
 
+/// All that says where a key is, which a dial to it goes by: the addresses it is kept at, none where
+/// this node does not keep it, and what was told of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Whereabouts {
+    kept_at: Option<Addresses>,
+    told: Told,
+}
+
+impl Whereabouts {
+    fn kept_at_halo(&self) -> Option<&str> {
+        self.kept_at.as_ref()?.halo.as_deref()
+    }
+
+    fn kept_at_web(&self) -> Option<&str> {
+        self.kept_at.as_ref()?.https.as_deref()
+    }
+
+    fn web_if_kept(&self) -> Option<&str> {
+        let kept_at = self.kept_at.as_ref()?;
+        let mut introduced = self.told.introduced.values();
+        let told = || introduced.find_map(|at| at.web.as_deref());
+        kept_at.https.as_deref().or_else(told)
+    }
+}
+
 fn replaced(held: &mut Vec<SocketAddr>, addrs: Vec<SocketAddr>) -> bool {
     let fresh = *held != addrs;
     if fresh {
@@ -438,7 +463,7 @@ struct Peer {
     kept: AtomicBool,
     judged: AtomicBool,
     told: watch::Sender<Told>,
-    ended: watch::Sender<Option<Told>>,
+    ended: watch::Sender<Option<Whereabouts>>,
     outbox: Mutex<Outbox>,
     asks: Mutex<Asked>,
     askers: Mutex<Askers>,
@@ -756,8 +781,8 @@ impl Peer {
         asks.insert(by.clone(), asked.clone()) != Some(asked)
     }
 
-    fn undialed(&self, told: &Told) -> bool {
-        self.ended.borrow().as_ref() == Some(told)
+    fn undialed(&self, whereabouts: &Whereabouts) -> bool {
+        self.ended.borrow().as_ref() == Some(whereabouts)
     }
 
     fn unmet(&self, by: &PublicKey, step: Unmet) -> bool {
@@ -825,7 +850,7 @@ fn changes<T: Send + Sync + 'static>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attempt {
     Linked,
-    Told,
+    Outdated,
     Unlinked,
 }
 
@@ -833,7 +858,7 @@ impl Attempt {
     fn next(self, began: Instant) -> Next {
         match self {
             Attempt::Linked => Next::Wait,
-            Attempt::Told => Next::Again,
+            Attempt::Outdated => Next::Again,
             Attempt::Unlinked => Next::Until(began + quic::IDLE),
         }
     }
@@ -1208,11 +1233,12 @@ impl Links {
             if !self.members.dialable(key) {
                 return Err(Vec::new());
             }
-            let told = peer.told.borrow().clone();
+            let whereabouts = self.whereabouts(key, &peer);
+            let told = &whereabouts.told;
             let mut unmet = Vec::new();
             let mut asking = false;
-            if self.members.https(key).is_some() {
-                match peer.undialed(&told) {
+            if whereabouts.kept_at_web().is_some() {
+                match peer.undialed(&whereabouts) {
                     true => unmet.push((key.clone(), Unmet::Unreached)),
                     false => asking = true,
                 }
@@ -1223,9 +1249,9 @@ impl Links {
                 woken.push(changes(carrier.ended.subscribe()));
                 let step = match (carrier.live(), told.introduced.get(&coordinator)) {
                     (None, _) => carrier
-                        .undialed(&carrier.told.borrow())
+                        .undialed(&self.whereabouts(&coordinator, &carrier))
                         .then_some(Unmet::Unreached),
-                    (Some(_), Some(at)) => peer.undialed(&told).then(|| Unmet::Undialed {
+                    (Some(_), Some(at)) => peer.undialed(&whereabouts).then(|| Unmet::Undialed {
                         inside: self.dials_inside(&at.udp),
                     }),
                     (Some(_), None) => told.unmet.get(&coordinator).copied(),
@@ -1506,11 +1532,11 @@ impl Links {
             return Ok(connection);
         }
         let dialed = async {
-            let mut told = peer.told.subscribe();
             loop {
-                let targets = self.targets(to, &peer).await;
-                let attempt = self.dial(to, &peer, targets, &mut told).await;
-                if attempt != Attempt::Told {
+                let whereabouts = self.whereabouts(to, &peer);
+                let targets = self.targets(&peer, &whereabouts).await;
+                let attempt = self.dial(to, &peer, targets, &whereabouts).await;
+                if attempt != Attempt::Outdated {
                     return peer.live().ok_or_else(|| Error::Unreachable(to.clone()));
                 }
             }
@@ -1538,15 +1564,20 @@ impl Links {
         self.connection(to).await
     }
 
-    async fn targets(&self, key: &PublicKey, peer: &Peer) -> Vec<SocketAddr> {
-        let mut targets = Vec::new();
-        if let Some(halo) = self.members.halo(key)
-            && let Some(at) = resolved(&self.quic, &halo).await
-        {
-            targets.push(at);
+    fn whereabouts(&self, key: &PublicKey, peer: &Peer) -> Whereabouts {
+        Whereabouts {
+            kept_at: self.members.addresses_if_kept(key),
+            told: peer.told.borrow().clone(),
         }
-        let told = peer.told.borrow().clone();
-        let kept = self.members.kept(key);
+    }
+
+    async fn targets(&self, peer: &Peer, whereabouts: &Whereabouts) -> Vec<SocketAddr> {
+        let mut targets = Vec::new();
+        if let Some(halo) = whereabouts.kept_at_halo() {
+            targets.extend(resolved(&self.quic, halo).await);
+        }
+        let told = whereabouts.told.clone();
+        let kept = whereabouts.kept_at.is_some();
         let known = kept || peer.judged.load(Ordering::Acquire);
         let anchor = peer.arrived_from();
         let outside = self.outside();
@@ -1567,19 +1598,6 @@ impl Links {
         targets
     }
 
-    /// The web address a key is relayed at: its seat's, else what a key this node keeps says of itself
-    /// as it is introduced. No key it does not keep has it call an address of that key's choosing.
-    fn web(&self, key: &PublicKey, peer: &Peer) -> Option<String> {
-        if let Some(seated) = self.members.https(key) {
-            return Some(seated);
-        }
-        if !self.members.kept(key) {
-            return None;
-        }
-        let told = peer.told.borrow();
-        told.introduced.values().find_map(|at| at.web.clone())
-    }
-
     /// This node's own dial to a halo it keeps a link to is that halo's from the start, never a stranger's.
     fn dialing(&self, to: &PublicKey, files: u64) -> Held {
         let held = self.connections.open(files);
@@ -1594,7 +1612,7 @@ impl Links {
         to: &PublicKey,
         peer: &Peer,
         targets: Vec<SocketAddr>,
-        told: &mut watch::Receiver<Told>,
+        whereabouts: &Whereabouts,
     ) -> Attempt {
         let _dialing = peer.dialing.lock().await;
         if peer.direct() {
@@ -1621,26 +1639,33 @@ impl Links {
                 .boxed()
             })
             .collect();
-        let mut https = self.web(to, peer);
-        let mut links = peer.changed.subscribe();
+        let mut https = whereabouts.web_if_kept();
+        let mut changed = peer.changed.subscribe();
         loop {
-            if let Some(https) = https.take_if(|_| !peer.stands()) {
-                attempts.push(async move { self.relay(to, &https).await }.boxed());
+            if self.whereabouts(to, peer) != *whereabouts {
+                return Attempt::Outdated;
             }
-            let heard = told.changed();
-            let linked = links.changed();
-            futures::pin_mut!(heard, linked);
-            let moved = futures::future::select(heard, linked);
+            if let Some(https) = https.take_if(|_| !peer.stands()) {
+                attempts.push(self.dial_at_web(to, https).boxed());
+            }
+            let moved = changed.changed();
+            futures::pin_mut!(moved);
             match futures::future::select(attempts.next(), moved).await {
                 Either::Left((None, _)) => return Attempt::Unlinked,
                 Either::Left((Some(Ok(())), _)) => return Attempt::Linked,
-                Either::Left((Some(Err(error)), _)) => {
-                    tracing::debug!(target: "ducktape::halo", peer = %to, %error, reason = "undialed", "one of halo's dials to a member failed");
-                }
-                Either::Right((Either::Left(_), _)) => return Attempt::Told,
-                Either::Right((Either::Right(_), _)) => {}
+                Either::Left((Some(Err(_)), _)) | Either::Right(_) => {}
             }
         }
+    }
+
+    async fn dial_at_web(self: &Arc<Self>, to: &PublicKey, https: &str) -> Result<(), quic::Error> {
+        tracing::debug!(target: "ducktape::halo", peer = %to, %https, "halo dials a member at its web address");
+        let dialed = self.relay(to, https).await;
+        dialed.inspect_err(|error| {
+            tracing::debug!(target: "ducktape::halo", peer = %to, %https, %error, reason = "undialed", "halo's dial to a member's web address failed");
+        })?;
+        tracing::debug!(target: "ducktape::halo", peer = %to, %https, "halo dialed a member at its web address");
+        Ok(())
     }
 
     async fn relay(self: &Arc<Self>, key: &PublicKey, https: &str) -> Result<(), quic::Error> {
@@ -2261,27 +2286,26 @@ impl Links {
             self.let_go(key);
             return Next::Wait;
         }
-        let halo = self.members.halo(key);
         if peer.direct() {
             *tries = 0;
             return Next::Wait;
         }
         self.introduce(key, &peer);
         let began = Instant::now();
-        let mut told = peer.told.subscribe();
-        let heard = told.borrow().clone();
-        let targets = self.targets(key, &peer).await;
-        let unaddressed = targets.is_empty() && self.web(key, &peer).is_none();
+        let whereabouts = self.whereabouts(key, &peer);
+        let halo = whereabouts.kept_at_halo().map(str::to_owned);
+        let targets = self.targets(&peer, &whereabouts).await;
+        let unaddressed = targets.is_empty() && whereabouts.web_if_kept().is_none();
         if unaddressed {
-            self.unmet_where_asked(key, &peer, &heard);
-            peer.ended.send_replace(Some(heard));
+            self.unmet_where_asked(key, &peer, &whereabouts.told);
+            peer.ended.send_replace(Some(whereabouts));
             return match halo {
                 Some(_) => Attempt::Unlinked.next(began),
                 None => Next::Wait,
             };
         }
         let attempt = {
-            let dialed = self.dial(key, &peer, targets, &mut told);
+            let dialed = self.dial(key, &peer, targets, &whereabouts);
             let arrived = peer.linked_directly();
             futures::pin_mut!(dialed, arrived);
             match futures::future::select(dialed, arrived).await {
@@ -2291,12 +2315,12 @@ impl Links {
         };
         let ended = attempt == Attempt::Unlinked;
         if ended {
-            self.unmet_where_asked(key, &peer, &heard);
+            self.unmet_where_asked(key, &peer, &whereabouts.told);
         }
-        peer.ended.send_replace(ended.then_some(heard));
+        peer.ended.send_replace(ended.then_some(whereabouts));
         match attempt {
             Attempt::Linked => *tries = 0,
-            Attempt::Told => {}
+            Attempt::Outdated => {}
             Attempt::Unlinked => {
                 *tries += 1;
                 let worth_a_line = *tries == 2 || tries.is_multiple_of(10);
@@ -3010,6 +3034,14 @@ mod tests {
             connections,
         )
         .unwrap()
+    }
+
+    fn whereabouts(node: &Arc<Links>, key: &PublicKey) -> Whereabouts {
+        node.whereabouts(key, &node.peer(key))
+    }
+
+    async fn targets(node: &Arc<Links>, key: &PublicKey) -> Vec<SocketAddr> {
+        node.targets(&node.peer(key), &whereabouts(node, key)).await
     }
 
     struct Quiet {
@@ -4352,14 +4384,12 @@ mod tests {
             };
             say(&node, &member, introduced.clone());
             assert!(
-                node.targets(&stranger, &node.peer(&stranger))
-                    .await
-                    .is_empty(),
+                targets(&node, &stranger).await.is_empty(),
                 "a member vouches only for a key this node keeps"
             );
             say(&node, &coordinator, introduced);
             assert_eq!(
-                node.targets(&stranger, &node.peer(&stranger)).await,
+                targets(&node, &stranger).await,
                 at,
                 "a coordinator vouches for a key that linked in"
             );
@@ -4378,7 +4408,7 @@ mod tests {
             say(&node, &coordinator, about(&[seen]));
             say(&node, &member, about(&at));
             say(&node, &member, about(&[]));
-            let targets = node.targets(&far, &node.peer(&far)).await;
+            let targets = targets(&node, &far).await;
             assert!(
                 targets.contains(&seen) && !targets.contains(&at[0]),
                 "a member's take-back leaves the address a coordinator saw"
@@ -4603,14 +4633,16 @@ mod tests {
                 web: Some("wss://told.example".to_owned()),
             };
             node.take(&coordinator, key.clone(), told, false);
-            let peer = node.peer(&key);
-            assert_eq!(node.web(&key, &peer), None);
+            assert_eq!(whereabouts(&node, &key).web_if_kept(), None);
             let holder = node.members.holder();
             node.members.peer(holder, [unaddressed(&key)]);
-            assert_eq!(node.web(&key, &peer).as_deref(), Some("wss://told.example"));
+            assert_eq!(
+                whereabouts(&node, &key).web_if_kept(),
+                Some("wss://told.example")
+            );
             node.members.seat([proxied(4, "wss://seated.example")]);
             assert_eq!(
-                node.web(&key, &peer).as_deref(),
+                whereabouts(&node, &key).web_if_kept(),
                 Some("wss://seated.example")
             );
         });
@@ -4947,10 +4979,31 @@ mod tests {
             let sought = asker.sought(&asked);
             futures::pin_mut!(sought);
             assert!(futures::poll!(sought.as_mut()).is_pending());
-            let peer = asker.peer(&asked);
-            let told = peer.told.borrow().clone();
-            peer.ended.send_replace(Some(told));
+            let ended = Some(whereabouts(&asker, &asked));
+            asker.peer(&asked).ended.send_replace(ended);
             assert_eq!(sought.await, Err(vec![(asked.clone(), Unmet::Unreached)]));
+        });
+    }
+
+    #[test]
+    fn a_web_address_a_key_is_given_once_a_dial_to_it_ended_is_sought_until_one_there_ends() {
+        runtime::Runner::default().start(|context| async move {
+            let asked = PrivateKey::from_seed(2).public_key();
+            let (relay, mut relays) = mpsc::unbounded_channel();
+            let asker = reaching(&context, 1, vec![], Arc::new(Relay(relay)));
+            holding(&asker, &asked, Vec::new());
+            let mut ended = asker.peer(&asked).ended.subscribe();
+            ended.wait_for(Option::is_some).await.unwrap();
+            let changed = asker.members.seat([proxied(2, "wss://far.example")]);
+            let sought = asker.sought(&asked);
+            futures::pin_mut!(sought);
+            assert!(
+                futures::poll!(sought.as_mut()).is_pending(),
+                "the dial that ended never went there"
+            );
+            asker.seated(changed);
+            assert_eq!(relays.recv().await.as_deref(), Some("wss://far.example"));
+            assert!(futures::poll!(sought.as_mut()).is_pending());
         });
     }
 
@@ -5009,7 +5062,7 @@ mod tests {
                 let at = ["203.0.113.7:9100", "192.168.0.7:9100"];
                 let at: Vec<SocketAddr> = at.map(|at| at.parse().unwrap()).to_vec();
                 peer.introduced(&key, at.into());
-                peer.ended.send_replace(Some(peer.told.borrow().clone()));
+                peer.ended.send_replace(Some(whereabouts(asker, &asked)));
                 asker.sought(&asked).await.unwrap_err()
             };
             assert_eq!(
@@ -5041,7 +5094,7 @@ mod tests {
                     reply: true,
                 },
             );
-            assert_eq!(node.targets(&relay, &node.peer(&relay)).await, at);
+            assert_eq!(targets(&node, &relay).await, at);
         });
     }
 
@@ -5205,7 +5258,7 @@ mod tests {
             assert!(!node.members.dialable(&device) && !node.welcomes(&device));
             node.admitted(&coordinator, device.clone(), at.clone().into(), true);
             assert!(node.members.dialable(&device) && node.welcomes(&device));
-            assert_eq!(node.targets(&device, &node.peer(&device)).await, at);
+            assert_eq!(targets(&node, &device).await, at);
             assert_eq!(
                 node.peer(&coordinator).said().len(),
                 1,
@@ -5392,16 +5445,16 @@ mod tests {
             .unwrap();
             let far = PrivateKey::from_seed(2).public_key();
             let peer = here.peer(&far);
-            let mut told = peer.told.subscribe();
+            let began_by = whereabouts(&here, &far);
             let nobody = vec!["198.51.100.9:9100".parse().unwrap()];
-            let dialed = here.dial(&far, &peer, nobody, &mut told);
+            let dialed = here.dial(&far, &peer, nobody, &began_by);
             let moves = async {
                 host.moves_behind(&behind(2)).unwrap();
                 std::future::pending::<()>().await;
             };
             futures::pin_mut!(dialed, moves);
             match futures::future::select(dialed, moves).await {
-                Either::Left((attempt, _)) => assert!(matches!(attempt, Attempt::Told)),
+                Either::Left((attempt, _)) => assert_eq!(attempt, Attempt::Outdated),
                 Either::Right(_) => unreachable!("it moves once"),
             }
         });
@@ -5464,6 +5517,83 @@ mod tests {
                     panic!("the dial kept off the relay until its own silence ended")
                 }
             }
+        });
+    }
+
+    async fn halfway_through_a_dial_to_where_a_coordinator_introduced_it(
+        context: &runtime::Context,
+        reach: Arc<dyn Reach>,
+    ) -> (Arc<Links>, Arc<Links>) {
+        let internet = Internet::default();
+        let start = |name: &'static str, seed: u8| {
+            let public = std::net::Ipv4Addr::new(203, 0, 113, seed);
+            let host = Router::new(Kind::Open, public, &internet);
+            Links::start(
+                &context.child(name),
+                PrivateKey::from_seed(seed.into()),
+                Arc::new(Members::default()),
+                host.behind(9100).unwrap().into(),
+                None,
+                Queues::default(),
+                reach.clone(),
+                None,
+                Arc::default(),
+            )
+            .unwrap()
+        };
+        let (here, there) = (start("here", 1), start("there", 2));
+        let coordinator = PrivateKey::from_seed(3).public_key();
+        let nobody: Vec<SocketAddr> = vec!["198.51.100.9:9100".parse().unwrap()];
+        here.admitted(&coordinator, there.me.clone(), nobody.into(), true);
+        tokio::time::sleep(quic::IDLE / 2).await;
+        (here, there)
+    }
+
+    #[test]
+    fn a_dial_begun_before_its_key_was_seated_starts_over_at_the_seats_web_address() {
+        on_a_clock_that_waits(|context| async move {
+            let (relay, mut relays) = mpsc::unbounded_channel();
+            let reach = Arc::new(Relay(relay));
+            let dialing = halfway_through_a_dial_to_where_a_coordinator_introduced_it;
+            let (here, _there) = dialing(&context, reach).await;
+            let seat = proxied(2, "wss://far.example");
+            let seated = Instant::now();
+            here.seated(here.members.seat([seat.clone()]));
+            assert_eq!(relays.recv().await.as_deref(), Some("wss://far.example"));
+            assert!(
+                seated.elapsed() < quic::IDLE / 4,
+                "the dial begun before waited out its silence"
+            );
+            let no_validator = Seat {
+                validator: false,
+                ..seat
+            };
+            here.seated(here.members.seat([no_validator]));
+            tokio::time::sleep(quic::IDLE / 4).await;
+            assert!(
+                relays.try_recv().is_err(),
+                "a seat that names the same addresses drops no dial under way"
+            );
+        });
+    }
+
+    #[test]
+    fn a_dial_begun_before_its_key_was_seated_starts_over_at_the_seats_halo_address() {
+        on_a_clock_that_waits(|context| async move {
+            let reach = crate::reach::Https::shared();
+            let dialing = halfway_through_a_dial_to_where_a_coordinator_introduced_it;
+            let (here, there) = dialing(&context, reach).await;
+            let seat = Seat {
+                halo: Some("203.0.113.2:9100".to_owned()),
+                ..unaddressed(&there.me)
+            };
+            let seated = Instant::now();
+            here.seated(here.members.seat([seat]));
+            here.direct(&there.me).await;
+            assert!(
+                seated.elapsed() < quic::IDLE / 4,
+                "the dial begun before waited out its silence"
+            );
         });
     }
 
@@ -5591,7 +5721,7 @@ mod tests {
             dead.close(0u32.into(), b"");
             node.unlinked(&device).await;
             assert!(node.members.dialable(&device));
-            assert_eq!(node.targets(&device, &node.peer(&device)).await, asked);
+            assert_eq!(targets(&node, &device).await, asked);
             let peer = node.known(&device).unwrap();
             let heard = peer.told.borrow().clone();
             node.unmet_where_asked(&device, &peer, &heard);
