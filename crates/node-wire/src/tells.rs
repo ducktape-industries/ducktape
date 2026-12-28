@@ -1,7 +1,8 @@
-//! What a node tells whoever may read of it, each fact by a name, at a route of its own. A client
-//! carries an ask and its answer for code it doesn't trust, reading neither, so nothing is told here
-//! that asks the node to act, or that its owner alone may know. What a node learns to tell later is a
-//! line here with an ask and an answer of its own; both only ever gain fields at the end.
+//! What a node tells of itself and its network to whoever may read there, each fact by a name, at a
+//! route of its own. A client carries an ask and its answer for code it doesn't trust, reading neither,
+//! so nothing is told here that asks the node to act, that its owner alone may know, or that is in a
+//! program's state, which that program answers for. What a node learns to tell later is a line here with
+//! an ask and an answer of its own; both only ever gain fields at the end.
 use std::cmp::Reverse;
 
 use abi::open::Open;

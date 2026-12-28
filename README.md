@@ -5529,10 +5529,12 @@ names `tells` in `/v1/capabilities`.
 
 An app carries such an ask for a view that came from the network, reading neither the ask nor the
 answer. So whatever stands there tells every reader alike, and asks nothing of the node but the
-answer: `core` takes no binaries, as `/v1/core` does, and nothing there is the owner's alone. Who may
-read each is judged as for the route that tells the same (`/v1/network`, `/v1/catalog`, `/v1/pack`,
-`/v1/core`, `/v1/core/source`, `/v1/traffic`, `/v1/storage`), and `slow_blocks` as `/v1/health`, whose
-slow blocks it tells a page at a time. `wire::tells::route` gives a name's route, and none for a word
+answer: `core` takes no binaries, as `/v1/core` does, and nothing there is the owner's alone. Nor does
+anything there tell what is in a program's state, as `storage` tells only how much each keeps: the view
+says it reads the chain and the node, and says apart that it asks programs. Who may read each is judged
+as for the route that tells the same (`/v1/network`, `/v1/catalog`, `/v1/pack`, `/v1/core`,
+`/v1/core/source`, `/v1/traffic`, `/v1/storage`), and `slow_blocks` as `/v1/health`, whose slow blocks
+it tells a page at a time. `wire::tells::route` gives a name's route, and none for a word
 that could lead anywhere else.
 
 ### Current traffic observations
