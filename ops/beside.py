@@ -42,10 +42,19 @@ def lines_of(program):
     yield begun
 
 
-def run(built, args, libraries, preload):
+def libraries_of(program, linked, toolchain):
+    """The folders cargo has a test program load libraries from, in its order. Of those a build script links against, only the ones in the target folder, where its own work lies."""
+    deps = os.path.dirname(program)
+    target = os.path.dirname(deps)
+    made = [folder for folder in linked if folder.startswith(f"{target}/")]
+    inherited = os.environ.get("LD_LIBRARY_PATH")
+    return ":".join([*made, target, deps, toolchain, *([inherited] if inherited else [])])
+
+
+def run(built, args, linked, toolchain, preload):
     program, folder = built["executable"], os.path.dirname(built["manifest_path"])
     env = os.environ | preload
-    env |= {"CARGO_MANIFEST_DIR": folder, "LD_LIBRARY_PATH": f"{os.path.dirname(program)}:{libraries}"}
+    env |= {"CARGO_MANIFEST_DIR": folder, "LD_LIBRARY_PATH": libraries_of(program, linked, toolchain)}
     going = subprocess.Popen(
         [program, *args], cwd=folder, env=env, bufsize=0, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
     )
@@ -67,6 +76,12 @@ def binary_of(message):
     return (message["manifest_path"], message["target"]["name"]) if is_binary else None
 
 
+def linked_by(message):
+    """The folders a build script says to link against, each with or without what kind of library it is for."""
+    said = message["linked_paths"] if message.get("reason") == "build-script-executed" else []
+    return [path.split("=", 1)[-1] for path in said]
+
+
 def message_of(line):
     try:
         message = json.loads(line)
@@ -83,9 +98,9 @@ class Beside:
         self.documents = not any(option.split("=")[0] in CHOOSES_TARGETS for option in self.options)
         self.programs, self.count = queue.PriorityQueue(), itertools.count()
         self.ended, self.fell, self.cargo = [], threading.Event(), None
-        self.binaries, self.built, self.held = None, set(), []
+        self.binaries, self.built, self.held, self.linked = None, set(), [], []
         libraries = [os.environ.get("RUSTC", "rustc"), "--print", "target-libdir"]
-        self.libraries = subprocess.run(libraries, check=True, capture_output=True, text=True).stdout.strip()
+        self.toolchain = subprocess.run(libraries, check=True, capture_output=True, text=True).stdout.strip()
         self.at_once, self.preload = at_once, {"LD_PRELOAD": preload} if preload else {}
 
     def put(self, rank, built=None):
@@ -102,7 +117,8 @@ class Beside:
         return self.binaries[manifest]
 
     def takes(self, message):
-        """A program of a package's tests/ may run that package's binaries, which cargo builds in no order with it: it waits for them."""
+        """A program of a package's tests/ may run that package's binaries, which cargo builds in no order with it: it waits for them. What a program links against is said before it is."""
+        self.linked += linked_by(message)
         if is_test_program(message):
             self.held.append(message)
         elif binary := binary_of(message):
@@ -121,7 +137,7 @@ class Beside:
 
     def works(self):
         while built := self.programs.get()[2]:
-            program, code, said = run(built, self.args, self.libraries, self.preload)
+            program, code, said = run(built, self.args, self.linked, self.toolchain, self.preload)
             self.ended.append((program, code, said))
             if code and not self.fell.is_set():
                 say(f"{program} failed: cargo is stopped, and what is built still runs\n".encode())

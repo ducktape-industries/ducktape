@@ -343,7 +343,9 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   `LIBRARY` loaded. cargo builds them all first and then runs them one after another, so a red among the first
   crates built is known only once all are, and holds the changes tested behind it as long. It asks cargo for
   the build and then, where the options choose no targets, for the documentation tests, as `cargo test` does.
-  A program runs in its crate's folder with `ARGS`, `CARGO_MANIFEST_DIR` and the toolchain's libraries; what
+  A program runs in its crate's folder with `ARGS` and `CARGO_MANIFEST_DIR`, and loads libraries from where
+  cargo would have it: the folders in the target folder that a build script says to link against (app's
+  `libcef.so` lies in one), the target folder itself, the toolchain's, and what the call inherited. What
   else cargo would set, a test reads with `env!`. One this call compiled goes before one that stood built.
   cargo compiles a program of a package's `tests/` with no regard to whether that package's binaries are
   built, which it may run (`CARGO_BIN_EXE_<name>`), so such a program waits until cargo has said each of them

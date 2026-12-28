@@ -43,13 +43,18 @@ def binary(root, crate, name):
     return f"echo '{json.dumps(said)}'\n"
 
 
-def started(root, at_once, builds, documents="", options=(), preload=()):
+def links(*paths):
+    """The line of the build that says what a crate's build script links against."""
+    return f"echo '{json.dumps({'reason': 'build-script-executed', 'linked_paths': paths})}'\n"
+
+
+def started(root, at_once, builds, documents="", options=(), preload=(), inherits=""):
     for name, script in (("cargo", CARGO), ("builds", builds), ("documents", documents)):
         (root / name).write_text(script)
     (root / "cargo").chmod(0o755)
     return subprocess.Popen(
         [sys.executable, str(BESIDE), *preload, str(at_once), str(root / "cargo"), "test", *options],
-        env=os.environ | {"ROOT": str(root)}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env=os.environ | {"ROOT": str(root), "LD_LIBRARY_PATH": inherits}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
 
 
@@ -86,6 +91,13 @@ with tempfile.TemporaryDirectory() as temp:
     assert code == 0 and f"in {root}/a for {root}/a with --quiet" in said, said
     assert f"documents with test --locked {MESSAGES} --doc -- --quiet" in said, said
     print("a program runs in its crate's folder with the arguments given, and so do the documentation tests")
+
+    tells = program(root, "target/debug/deps/tells", 'echo "loads from <$LD_LIBRARY_PATH>"\n')
+    made, elsewhere = f"{root}/target/debug/build/engine/out", "/usr/lib/engine"
+    toolchain = subprocess.run(["rustc", "--print", "target-libdir"], check=True, capture_output=True, text=True).stdout.strip()
+    code, said = tested(root, 1, links(f"native={made}", elsewhere) + tells, inherits="/inherited")
+    assert code == 0 and f"loads from <{made}:{root}/target/debug:{root}/target/debug/deps:{toolchain}:/inherited>" in said, said
+    print("a program loads the libraries cargo would have it load, those a build script left among them")
 
     for chosen in ("--tests", "--test=one"):
         code, said = tested(root, 1, stands, "echo documented\n", options=[chosen, "--", "--lib"])
