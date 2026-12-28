@@ -151,11 +151,18 @@ To stop the node, use `ducktape --workspace "$ROOT/node" stop`. It stays stopped
 
 ## Take a computer out, or end the network
 
-A computer leaves its network by one op, halo's `take_out`, which its own keys send, or the validators' vote, or its owner where the computer is no member and only lends itself: its seat, its slots and what each program keeps of it, a model login sealed to it among them, go together. It is for good: the computer joins again only under new keys. To take only a member's seat and have its computer go on lending, the validators vote `vote remove` instead. On the computer itself `leave` sends it, and `remove` then takes the node, its key and its copy of the chain off this computer, once the network no longer waits for its votes:
+A computer leaves its network by one op, halo's `take_out`, which its own keys send, its owner or the validators' vote: its seat, its slots and what each program keeps of it, a model login sealed to it among them, go together. It is for good: the computer joins again only under new keys. To take only a member's seat and have its computer go on lending, the validators vote `vote remove` instead. On the computer itself `leave` sends it, and `remove` then takes the node, its key and its copy of the chain off this computer, once the network no longer waits for its votes:
 
 ```sh
 ducktape --workspace "$ROOT/node" leave
 ducktape --workspace "$ROOT/node" remove
+```
+
+A computer that was sold, lost or broke can't send it, so its owner does, from any device their account signs on. Its key is the one halo's query `nodes` lists with their account as `owner`:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit":20}}'
+ducktape --workspace "$ROOT/account" --node "$URL" op halo '{"take_out":{"node":"<its key>"}}' --land
 ```
 
 A network's last computer can't leave it, so the network ends with it, for everyone and for good. Where it is linked to others, close those links first, so their side closes too: crosspond's `close_all`, by the validators' vote, closes them all, and its query `untold` lists each one the other network has not heard of yet. Whether to wait for one that doesn't answer is the person's to say. Ask them before the last line, since nothing brings the network back:

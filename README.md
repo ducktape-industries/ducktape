@@ -1831,13 +1831,14 @@ candidate's, the candidate's is pushed there first. A role
 moves only with the program change that publishes the program declaring it,
 which only the validators' vote schedules. A motion passes when more than two thirds of
 the current validators vote for it. `ducktape leave` takes this computer out by its own keys, its
-node's and its halo's, with the halo program's `take_out`: its seat, its place on the list, its slots
-and what each program keeps of it go together. A halo program from before that op has each key give up
-its own part instead, with valset's `leave` and halo's. A key that went off the halo's list never comes
-back on it, so a computer that left joins again only under new keys. To give up the seat alone and go on
-lending, a member's own key sends valset's `leave`, or the validators vote it out (`ducktape vote
-remove`). The last validator cannot leave: its network ends as its node is removed (`ducktape remove
---ends-network`). Each prints the block that carried it.
+node's and its halo's, with the halo program's `take_out`: its seat, its place on the list, its
+slots and what each program keeps of it go together. A halo program from before that op has each key
+give up its own part instead, with valset's `leave` and halo's. For a computer that was sold, lost
+or broke, its owner sends the same `take_out` from any other, by `ducktape op halo`. A key that went
+off the halo's list never comes back on it, so a computer that left joins again only under new keys.
+To give up the seat alone and go on lending, a member's own key sends valset's `leave`, or the
+validators vote it out (`ducktape vote remove`). The last validator cannot leave: its network ends
+as its node is removed (`ducktape remove --ends-network`). Each prints the block that carried it.
 
 A validator also votes through the account that manages a program account its
 node key sits on, from any of that manager's keys: the manager makes the

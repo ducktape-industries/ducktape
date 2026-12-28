@@ -501,9 +501,9 @@ enum Verb {
     #[command(
         about = "take this computer out of its network for good, by its own keys: its seat, its \
                  place on the halo list, its slots and what each program keeps of it. It joins again \
-                 only under new keys. The validators' vote does the same from any computer with the \
-                 halo program's take_out; a member that gives up its seat alone and goes on lending sends \
-                 valset's leave"
+                 only under new keys. From any other computer its owner does the same with \
+                 `ducktape op halo '{\"take_out\":{\"node\":\"<its key>\"}}'`, as the validators' vote \
+                 does; a member that gives up its seat alone and goes on lending sends valset's leave"
     )]
     Leave,
     #[command(about = "register the host:port where members reach this node over halo")]
@@ -1027,7 +1027,8 @@ enum VoteVerb {
     Demote { key: String },
     #[command(
         about = "take a member's seat; its halo stays listed and goes on lending, and the halo \
-                 program's take_out, by `vote role halo`, takes the whole computer out"
+                 program's take_out, by its owner's `op halo` or by `vote role halo`, takes the whole \
+                 computer out"
     )]
     Remove { key: String },
     #[command(about = "let anyone enroll without an invite")]
