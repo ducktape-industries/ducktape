@@ -2068,7 +2068,7 @@ consensus and no state, which reaches the network through a member whose node is
 at the chain's present, checks what it is told against the chain, serves its
 computer's programs the node API (below), and runs the program code placed on it
 within the grants its owner allows (halo's `Allow`, the node's own `w/<node>`
-row, read through its light node; with none, all it accepts). It exits 75
+row, read through its light node; with none, all it accepts but `loopback`). It exits 75
 (EX_TEMPFAIL) when it loses every endpoint to its network, which starting it
 again mends, and 1 on any other failure. The service `halo service install` writes starts it again after either.
 On stdout it says `key <hex>` (its node key) and then `http <url>` (the address
@@ -2281,6 +2281,10 @@ address, to one this computer holds, to one in the `/64` of its own IPv6 address
 network lists see it at, its router's where one stands before it, and an IPv6 address that carries such an IPv4 one,
 as NAT64, 6to4 and Teredo write them. The router's is known only while a coordinator holds a direct link to this
 halo, and nothing tells apart another computer beside this one at a public IPv4 address of its own),
+`loopback` (the same requests, sent to a server that listens on this computer and is named by its loopback IP
+address, `http://127.0.0.1:8080/` say: no name leads there, and it opens neither the rest of this computer's network
+nor, without `http`, the internet. A computer can do it unless its operator's settings leave it out, and takes it from
+its owner alone, `is_its_owners_alone`: where the owner's row names it, never by default),
 `secrets` (files of the placement's own, values
 sealed to this node for the program or a name a rename moved it from, each an age file to the
 node's key of borsh (the program's id, the value), where a program that takes a value for one

@@ -953,11 +953,14 @@ pub mod role {
                 Shell = 6,
                 Screen = 8,
                 Input = 9,
+                /// Sends HTTP requests to servers that listen on this computer's loopback, named by
+                /// its IP address.
+                Loopback = 10,
             }
         }
 
         impl Capability {
-            pub const ALL: [Capability; 9] = [
+            pub const ALL: [Capability; 10] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -967,9 +970,11 @@ pub mod role {
                 Capability::Shell,
                 Capability::Screen,
                 Capability::Input,
+                Capability::Loopback,
             ];
 
-            pub const BY_DEFAULT: [Capability; 7] = [
+            /// What a computer can do where its operator's settings name nothing.
+            pub const BY_DEFAULT: [Capability; 8] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -977,7 +982,14 @@ pub mod role {
                 Capability::Submit,
                 Capability::Lane,
                 Capability::Shell,
+                Capability::Loopback,
             ];
+
+            /// Whether nobody but the computer's owner gives it: a computer whose owner said nothing
+            /// takes it from no one, and no vote places a program with it there.
+            pub fn is_its_owners_alone(self) -> bool {
+                self == Capability::Loopback
+            }
 
             pub fn as_str(self) -> &'static str {
                 match self {
@@ -990,6 +1002,7 @@ pub mod role {
                     Capability::Shell => "shell",
                     Capability::Screen => "screen",
                     Capability::Input => "input",
+                    Capability::Loopback => "loopback",
                     Capability::Other(_) => "a grant this build has no name for",
                 }
             }
@@ -2429,7 +2442,7 @@ mod tests {
             .iter()
             .map(|grant| borsh::to_vec(grant).unwrap()[0])
             .collect();
-        assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9]);
+        assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9, 10]);
         let retired = borsh::from_slice::<Capability>(&[7]).unwrap();
         assert_eq!(retired, Capability::Other(7));
     }

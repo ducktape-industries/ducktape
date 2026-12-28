@@ -7,12 +7,15 @@ use borsh::BorshDeserialize;
 use borsh::schema::{BorshSchemaContainer, Definition, Fields};
 
 use crate::open::{OTHER, OTHER_TAG};
+use crate::role::halo::Capability;
 use crate::version::Version;
 use crate::{HostOp, Refusal, Scheme, carrier, open, reason, role::reads};
 
 pub const FIRST: u64 = Version::First as u64;
 
 pub const SCHEME: &str = "Scheme";
+
+const CAPABILITY: &str = "Capability";
 
 /// A tag that began after [`FIRST`]: its enum, its number and variant there, and the version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,9 +33,15 @@ const RUNS: &str = "Runs";
 
 pub const LATER: &[Later] = &[
     Later {
-        kind: "Capability",
+        kind: CAPABILITY,
         tag: OTHER_TAG,
         name: OTHER,
+        version: Version::OpenWords,
+    },
+    Later {
+        kind: CAPABILITY,
+        tag: 10,
+        name: "Loopback",
         version: Version::OpenWords,
     },
     Later {
@@ -151,6 +160,15 @@ const fn same(one: &str, other: &str) -> bool {
 impl Scheme {
     pub fn began(self) -> u64 {
         began(SCHEME, self as u8)
+    }
+}
+
+impl Capability {
+    pub fn began(self) -> u64 {
+        match self {
+            Capability::Other(_) => began(CAPABILITY, OTHER_TAG),
+            named => began(CAPABILITY, named.byte()),
+        }
     }
 }
 

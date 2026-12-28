@@ -117,6 +117,16 @@ fn a_full_page_names_where_the_next_starts_and_rows_outside_the_range_are_droppe
 }
 
 #[test]
+fn an_http_request_is_asked_under_either_grant_that_lets_it_go_somewhere() {
+    for target in [HTTP, HTTP_OPEN, HTTP_NEXT] {
+        assert_eq!(
+            needed(target, &[]).unwrap(),
+            Needs::AnyOf(&[Capability::Http, Capability::Loopback])
+        );
+    }
+}
+
+#[test]
 fn a_landing_is_asked_under_the_submit_grant() {
     assert_eq!(
         needed(LAND, &[]).unwrap(),

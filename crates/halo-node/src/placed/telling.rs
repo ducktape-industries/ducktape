@@ -1,5 +1,6 @@
-//! When a halo tells its network what it runs: once it is listed, and where the network did not take
-//! it, again only once something moved that could change that answer. Each answer is said once.
+//! When a halo tells its network a fact of its computer (what it runs, the grants it accepts): once it is
+//! listed, and where the network did not take all of it, again only once something moved that could change
+//! that answer. Each answer is said once.
 use abi::{Refusal, reason};
 
 use super::TARGET;

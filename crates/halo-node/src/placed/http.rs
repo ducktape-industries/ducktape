@@ -1,13 +1,13 @@
-//! A placement shares one HTTP client across whole and streamed requests to public URLs, none of them
-//! this computer's or its network's. A server that answers no HTTP/2 ping is gone. Response streams
-//! belong to the run that opened them. A request no connection opened for is told apart from one cut.
+//! A placement shares one HTTP client across whole and streamed requests. They go to public URLs, none of
+//! them this computer's or its network's, and, by a grant of its own, to servers on this computer's
+//! loopback. Response streams belong to the run that opened them. One not sent is told from one cut.
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use abi::role::halo::http;
+use abi::role::halo::{Capability, http};
 use abi::{Refusal, reason};
 use node_client::Keepalive;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -38,6 +38,22 @@ impl Pool {
             client.map_err(|error| refused(&error))
         };
         self.client.get_or_try_init(built).await
+    }
+}
+
+/// Where a placement's grants let its requests go.
+#[derive(Clone, Copy)]
+pub(crate) struct Reach {
+    beyond: bool,
+    loopback: bool,
+}
+
+impl Reach {
+    pub(crate) fn of(grants: &[Capability]) -> Reach {
+        Reach {
+            beyond: grants.contains(&Capability::Http),
+            loopback: grants.contains(&Capability::Loopback),
+        }
     }
 }
 
@@ -175,7 +191,7 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     given_out || parts.starts_with(&NAT64)
 }
 
-fn public_url(beyond: &Beyond, target: &str) -> Result<Url, Refusal> {
+fn url_within(reach: Reach, beyond: &Beyond, target: &str) -> Result<Url, Refusal> {
     let url = Url::parse(target).map_err(|error| {
         Refusal::new(
             reason::INVALID_INPUT,
@@ -188,7 +204,21 @@ fn public_url(beyond: &Beyond, target: &str) -> Result<Url, Refusal> {
             .parse()
             .ok()
     });
-    if literal.is_some_and(|ip: IpAddr| !beyond.holds(ip)) {
+    let on_loopback = literal.is_some_and(|ip: IpAddr| ip.to_canonical().is_loopback());
+    let let_there = reach.loopback && on_loopback;
+    if let_there {
+        return Ok(url);
+    }
+    if !reach.beyond {
+        return Err(Refusal::new(
+            reason::UNAUTHORIZED,
+            format!(
+                "{url} names no server on this computer's loopback by its IP address, and the placement grants no {}",
+                Capability::Http.as_str()
+            ),
+        ));
+    }
+    if literal.is_some_and(|ip| !beyond.holds(ip)) {
         return Err(Refusal::new(
             reason::INVALID_INPUT,
             format!("{url} is not a public address outside this computer's own network"),
@@ -230,10 +260,10 @@ fn builder(beyond: Beyond) -> reqwest::ClientBuilder {
     builder
 }
 
-async fn sent(pool: &Pool, payload: &[u8]) -> Result<reqwest::Response, Refusal> {
+async fn sent(pool: &Pool, reach: Reach, payload: &[u8]) -> Result<reqwest::Response, Refusal> {
     let (head, body): (http::Head, Vec<u8>) = abi::decode(payload)?;
     head.check()?;
-    let url = public_url(&pool.beyond, &head.target)?;
+    let url = url_within(reach, &pool.beyond, &head.target)?;
     let client = pool.client().await?;
     let mut request = client.request(method(&head.method)?, url);
     for (name, value) in &head.headers {
@@ -254,8 +284,8 @@ fn headers_of(response: &reqwest::Response) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) async fn fetched(pool: &Pool, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
-    let response = sent(pool, payload).await?;
+pub(crate) async fn fetched(pool: &Pool, reach: Reach, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let response = sent(pool, reach, payload).await?;
     let status = response.status().as_u16();
     let headers = headers_of(&response);
     let read = response.bytes().await;
@@ -269,10 +299,11 @@ pub(crate) async fn fetched(pool: &Pool, payload: &[u8]) -> Result<Vec<u8>, Refu
 
 pub(crate) async fn opened(
     pool: &Pool,
+    reach: Reach,
     payload: &[u8],
     streams: &Streams,
 ) -> Result<Vec<u8>, Refusal> {
-    let response = sent(pool, payload).await?;
+    let response = sent(pool, reach, payload).await?;
     let status = response.status().as_u16();
     let headers = headers_of(&response);
     let stream = streams.opened.fetch_add(1, Ordering::AcqRel);

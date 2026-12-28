@@ -111,7 +111,7 @@ pub(crate) struct Host {
     unread: u64,
     accepts: Vec<Capability>,
     lacked: halo_op::Lacked,
-    description: Description,
+    describing: Telling,
     telling: Telling,
     way_moves: watch::Receiver<u64>,
     moves: bool,
@@ -199,13 +199,6 @@ impl Unrunnable {
             self.answered = None;
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Description {
-    Owed,
-    Told,
-    Refused,
 }
 
 impl Registration {
@@ -345,7 +338,7 @@ impl Host {
             unread: 0,
             accepts,
             lacked,
-            description: Description::Owed,
+            describing: Telling::new(),
             telling: Telling::new(),
             way_moves,
             moves,
@@ -439,12 +432,11 @@ impl Host {
             Moved::Codes(_) | Moved::EveryCode | Moved::Version { .. } => {}
         }
         self.reconciled = Reconciled::Owed;
-        if self.description == Description::Refused {
-            self.description = Description::Owed;
-        }
         let roles = self.served.roles.borrow().clone();
         let halo = roles.as_ref().and_then(|roles| roles.get(abi::role::HALO));
-        self.telling.moved(moved, halo.map(String::as_str));
+        for telling in [&mut self.describing, &mut self.telling] {
+            telling.moved(moved, halo.map(String::as_str));
+        }
         forget_rewritten(&mut self.unrunnable, moved);
         for unrunnable in self.unrunnable.values_mut() {
             unrunnable.moved();
@@ -491,10 +483,10 @@ impl Host {
                 "the halo could not list itself under its owner; it tries again on the next head"
             );
         }
-        let describes = *self.registration.borrow() == Registration::Held
-            && self.description == Description::Owed;
+        let describes =
+            *self.registration.borrow() == Registration::Held && self.describing.due(head.height);
         if describes {
-            self.describe().await;
+            self.describe(head.height).await;
         }
         let tells =
             *self.registration.borrow() == Registration::Held && self.telling.due(head.height);
@@ -613,7 +605,7 @@ impl Host {
             return;
         }
         self.reconciled = Reconciled::Owed;
-        self.description = Description::Owed;
+        self.describing.unlisted();
         self.telling.unlisted();
         let stands_on = was != now && !self.ends_once_off_the_list;
         if stands_on {
@@ -625,30 +617,52 @@ impl Host {
         }
     }
 
-    async fn describe(&mut self) {
-        let describe = carrier::halo::Act::Describe {
-            accepts: self.accepts.clone(),
-        };
+    async fn tell_accepted(&self, accepts: Vec<Capability>) -> std::result::Result<(), Unlanded> {
+        let describe = carrier::halo::Act::Describe { accepts };
         let op = abi::encode(&carrier::Act::Halo(describe));
         let node = self.served.node();
-        match self.served.land(&node, carrier::PROGRAM, op).await {
-            Ok(_) => {
-                self.description = Description::Told;
-                for unrunnable in self.unrunnable.values_mut() {
-                    unrunnable.answered = None;
-                }
-                self.say_lacked().await;
+        let landed = self.served.land(&node, carrier::PROGRAM, op).await;
+        landed.map(drop)
+    }
+
+    /// A network that reads no word named after its first version is told the ones it reads, and all of
+    /// them again once it may read the rest.
+    async fn describe(&mut self, height: u64) {
+        let in_full = self.tell_accepted(self.accepts.clone()).await;
+        let from_the_first = named_at_first(&self.accepts);
+        let holds_a_later_word = from_the_first != self.accepts;
+        let unread = in_full
+            .as_ref()
+            .is_err_and(Unlanded::names_what_is_not_read);
+        let (is_recorded, answer) = match unread && holds_a_later_word {
+            true => {
+                let in_part = self.tell_accepted(from_the_first).await;
+                (in_part.is_ok(), in_part.and(in_full))
             }
-            Err(unlanded) => {
-                let why = unlanded.refusal().sentence;
-                tracing::warn!(
-                    target: TARGET,
-                    event = "halo_undescribed",
-                    %why,
-                    "the chain refused the grants this computer accepts; the halo tells them again once its row, a placement or a program's code moves"
-                );
-                self.description = Description::Refused;
+            false => (in_full.is_ok(), in_full),
+        };
+        if is_recorded {
+            for unrunnable in self.unrunnable.values_mut() {
+                unrunnable.answered = None;
             }
+            self.say_lacked().await;
+        }
+        let answer = answer.map_err(|unlanded| Untaken::from(unlanded.refusal()));
+        let why = self.describing.answered(height, answer);
+        match (why, is_recorded) {
+            (None, _) => {}
+            (Some(why), true) => tracing::info!(
+                target: TARGET,
+                event = "halo_described_in_part",
+                ?why,
+                "the network does not read every grant this computer accepts yet, so the halo told it the ones it reads; it tells the rest once the network's version or its halo program moves"
+            ),
+            (Some(why), false) => tracing::warn!(
+                target: TARGET,
+                event = "halo_undescribed",
+                ?why,
+                "the chain refused the grants this computer accepts; the halo tells them again once its row, a placement or the halo program's code moves"
+            ),
         }
     }
 
@@ -1203,6 +1217,12 @@ fn grants_served(
     (accepts, lacked)
 }
 
+fn named_at_first(accepts: &[Capability]) -> Vec<Capability> {
+    (accepts.iter().copied())
+        .filter(|grant| grant.began() == abi::began::FIRST)
+        .collect()
+}
+
 fn followed(renames: Vec<(ProgramId, ProgramId)>) -> BTreeMap<ProgramId, ProgramId> {
     renames.into_iter().collect()
 }
@@ -1506,7 +1526,9 @@ fn taken(accepts: &[Capability], allowed: Option<Vec<Capability>>) -> Vec<Capabi
         Some(allowed) => (allowed.into_iter())
             .filter(|grant| accepts.contains(grant))
             .collect(),
-        None => accepts.to_vec(),
+        None => (accepts.iter().copied())
+            .filter(|grant| !grant.is_its_owners_alone())
+            .collect(),
     }
 }
 
@@ -1540,6 +1562,60 @@ mod current_tests {
         );
         assert_eq!(taken(&accepts, Some(Vec::new())), Vec::<Capability>::new());
         assert_eq!(taken(&accepts, None), accepts.to_vec());
+    }
+
+    #[test]
+    fn a_computer_takes_loopback_only_once_its_owner_gives_it() {
+        let accepts = Capability::BY_DEFAULT;
+        assert!(accepts.contains(&Capability::Loopback));
+        assert!(!taken(&accepts, None).contains(&Capability::Loopback));
+        let given = vec![Capability::Submit, Capability::Loopback];
+        assert_eq!(taken(&accepts, Some(given.clone())), given);
+    }
+
+    #[test]
+    fn a_network_from_before_a_grant_was_named_is_told_the_ones_it_reads() {
+        let told = named_at_first(&Capability::BY_DEFAULT);
+        let left_out: Vec<Capability> = (Capability::BY_DEFAULT.into_iter())
+            .filter(|grant| !told.contains(grant))
+            .collect();
+        assert_eq!(left_out, [Capability::Loopback]);
+        assert_eq!(named_at_first(&told), told);
+    }
+
+    #[test]
+    fn only_a_network_that_answered_it_reads_no_such_word_is_told_fewer() {
+        let accepts = Capability::BY_DEFAULT.to_vec();
+        let act = carrier::Act::Halo(carrier::halo::Act::Describe { accepts });
+        let read = abi::began::decode_at::<carrier::Act>(&abi::encode(&act), abi::began::FIRST);
+        let unread = read.unwrap_err();
+        assert!(Unlanded::Refused(unread.clone()).names_what_is_not_read());
+        assert!(!Unlanded::Unpooled(unread.clone()).names_what_is_not_read());
+        assert!(!Unlanded::Unknown(unread).names_what_is_not_read());
+        let stopped = Refusal::new(reason::UNAUTHORIZED, "the key is stopped");
+        assert!(!Unlanded::Refused(stopped).names_what_is_not_read());
+    }
+
+    #[test]
+    fn a_computer_told_in_part_is_told_whole_as_the_version_begins_and_a_lost_answer_is_no_answer()
+    {
+        let unread = Refusal::new(reason::PROTOCOL, "Unexpected variant tag: 10");
+        let told_in_part = || Err(Untaken::from(unread.clone()));
+        let begins = 640;
+        let mut describing = Telling::new();
+        assert!(describing.answered(1, told_in_part()).is_some());
+        assert!(!describing.due(begins));
+        describing.moved(&Moved::Version { begins }, None);
+        assert!(!describing.due(begins - 1));
+        assert!(describing.due(begins));
+        assert!(describing.answered(begins, Ok(())).is_none());
+        assert!(!describing.due(begins + 1));
+
+        let unknown = Unlanded::Unknown(Refusal::new(reason::WRONG_STATE, "the link dropped"));
+        let mut describing = Telling::new();
+        describing.answered(1, Err(Untaken::from(unknown.refusal())));
+        describing.moved(&Moved::EveryCode, None);
+        assert!(describing.due(2));
     }
 
     #[test]

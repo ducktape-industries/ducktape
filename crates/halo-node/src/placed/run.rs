@@ -550,7 +550,7 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
         PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
         | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH => Needs::Every,
-        HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http]),
+        HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http, Capability::Loopback]),
         SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
         WORKDIR => workdir_needs(&abi::decode(payload)?),
@@ -1249,6 +1249,10 @@ pub(crate) async fn held_roles(served: &Served) -> Result<abi::Roles, String> {
     roles.ok_or_else(|| "the network's roles are not held".to_owned())
 }
 
+fn reach(placed: &Placed) -> http::Reach {
+    http::Reach::of(&placed.tenancy.grants())
+}
+
 async fn answered(
     served: &Arc<Served>,
     placed: &Arc<Placed>,
@@ -1263,8 +1267,8 @@ async fn answered(
         tenancy: &placed.tenancy,
     };
     match target {
-        HTTP => http::fetched(&placed.http, payload).await,
-        HTTP_OPEN => http::opened(&placed.http, payload, own.streams).await,
+        HTTP => http::fetched(&placed.http, reach(placed), payload).await,
+        HTTP_OPEN => http::opened(&placed.http, reach(placed), payload, own.streams).await,
         HTTP_NEXT => http::next_chunk(payload, own.streams).await,
         PROCESS => process_asked(served, placed, payload, lent).await,
         WORKDIR => workdir_asked(served, placed, payload).await,
@@ -1950,6 +1954,19 @@ impl Unlanded {
             Unlanded::Refused(refusal)
             | Unlanded::Unpooled(refusal)
             | Unlanded::Unknown(refusal) => refusal,
+        }
+    }
+
+    /// Whether the network refused the op because it does not read a word the op names.
+    pub(super) fn names_what_is_not_read(&self) -> bool {
+        match self {
+            Unlanded::Refused(refusal) => {
+                matches!(
+                    refusal.reason.as_str(),
+                    reason::PROTOCOL | reason::UNSUPPORTED
+                )
+            }
+            Unlanded::Unpooled(_) | Unlanded::Unknown(_) => false,
         }
     }
 

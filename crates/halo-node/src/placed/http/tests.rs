@@ -1,5 +1,14 @@
 use super::*;
 
+const OUTSIDE: Reach = Reach {
+    beyond: true,
+    loopback: false,
+};
+const LOOPBACK: Reach = Reach {
+    beyond: false,
+    loopback: true,
+};
+
 fn beyond(seen_at: &[&str]) -> Beyond {
     let seen: Vec<IpAddr> = seen_at.iter().map(|ip| ip.parse().unwrap()).collect();
     Beyond {
@@ -80,7 +89,7 @@ fn an_address_this_computer_holds_or_is_seen_at_is_here_and_one_it_only_reaches_
     }
     assert!(!beyond.is_here("8.8.8.8".parse().unwrap()));
     assert!(!beyond.holds(router.parse().unwrap()));
-    let asked = public_url(&beyond, "http://8.8.4.4:8080/admin").unwrap_err();
+    let asked = url_within(OUTSIDE, &beyond, "http://8.8.4.4:8080/admin").unwrap_err();
     assert_eq!(asked.reason, reason::INVALID_INPUT);
     assert_eq!(
         asked.sentence,
@@ -117,10 +126,69 @@ fn a_private_literal_is_refused_before_anything_is_sent() {
         "http://[::1]/",
         "https://10.0.0.5/",
     ] {
-        let refusal = public_url(&beyond, target).unwrap_err();
+        let refusal = url_within(OUTSIDE, &beyond, target).unwrap_err();
         assert_eq!(refusal.reason, reason::INVALID_INPUT, "{target}");
     }
-    assert!(public_url(&beyond, "https://api.example.com/v1").is_ok());
+    assert!(url_within(OUTSIDE, &beyond, "https://api.example.com/v1").is_ok());
+}
+
+#[test]
+fn a_server_on_loopback_is_reached_by_the_grant_that_names_it_and_nothing_else_is() {
+    let beyond = beyond(&[]);
+    let on_loopback = [
+        "http://127.0.0.1:8080/v1/models",
+        "http://127.8.8.8:8080/",
+        "http://[::1]:8080/",
+        "http://[::ffff:127.0.0.1]:8080/",
+    ];
+    let elsewhere = [
+        "http://192.168.1.5:8080/",
+        "http://169.254.169.254/",
+        "http://0.0.0.0:8080/",
+        "http://[fe80::1]:8080/",
+    ];
+    let both = Reach::of(&[Capability::Http, Capability::Loopback]);
+    for target in on_loopback {
+        for reach in [LOOPBACK, both] {
+            assert!(url_within(reach, &beyond, target).is_ok(), "{target}");
+        }
+        let every_other: Vec<Capability> = (Capability::ALL.into_iter())
+            .filter(|grant| *grant != Capability::Loopback)
+            .collect();
+        let refused = url_within(Reach::of(&every_other), &beyond, target).unwrap_err();
+        assert_eq!(refused.reason, reason::INVALID_INPUT, "{target}");
+    }
+    for target in elsewhere {
+        let refused = url_within(LOOPBACK, &beyond, target).unwrap_err();
+        assert_eq!(refused.reason, reason::UNAUTHORIZED, "{target}");
+        let refused = url_within(both, &beyond, target).unwrap_err();
+        assert_eq!(refused.reason, reason::INVALID_INPUT, "{target}");
+    }
+    for target in ["https://1.1.1.1/", "https://api.example.com/v1"] {
+        let refused = url_within(LOOPBACK, &beyond, target).unwrap_err();
+        assert_eq!(refused.reason, reason::UNAUTHORIZED, "{target}");
+        assert!(url_within(both, &beyond, target).is_ok(), "{target}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_on_loopback_answers_a_placement_granted_it() {
+    use axum::{Router, routing::get};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route("/v1/models", get(|| async { "a model" }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let head = http::Head {
+        method: http::Method::Get,
+        target: format!("http://{address}/v1/models"),
+        headers: Vec::new(),
+    };
+    let ask = abi::encode(&(head, Vec::<u8>::new()));
+    let answered = fetched(&unasked(), LOOPBACK, &ask).await.unwrap();
+    let answer: http::Response = abi::decode(&answered).unwrap();
+    assert_eq!((answer.status, answer.body), (200, b"a model".to_vec()));
+    server.abort();
 }
 
 #[test]
@@ -188,12 +256,12 @@ async fn a_request_no_connection_opened_for_is_told_apart_from_one_cut_after_it_
         let (mut server, _) = listener.accept().await.unwrap();
         server.read_u8().await.unwrap();
     };
-    let (sent, ()) = tokio::join!(opened(&pool, &ask, &streams), cut);
+    let (sent, ()) = tokio::join!(opened(&pool, OUTSIDE, &ask, &streams), cut);
     assert_eq!(sent.unwrap_err().reason, reason::WRONG_STATE);
     let unheard = tokio::net::TcpSocket::new_v4().unwrap();
     unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let (pool, ask) = asking(unheard.local_addr().unwrap());
-    let refused = opened(&pool, &ask, &streams).await.unwrap_err();
+    let refused = opened(&pool, OUTSIDE, &ask, &streams).await.unwrap_err();
     assert_eq!(refused.reason, reason::NOT_FOUND, "{}", refused.sentence);
 }
 
@@ -416,9 +484,11 @@ async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_respons
     };
     let ask = abi::encode(&(head, Vec::<u8>::new()));
     let pool = resolving(address);
-    let first: http::Response = abi::decode(&fetched(&pool, &ask).await.unwrap()).unwrap();
+    let once = fetched(&pool, OUTSIDE, &ask).await.unwrap();
+    let first: http::Response = abi::decode(&once).unwrap();
     let run = Streams::default();
-    let second: http::Opened = abi::decode(&opened(&pool, &ask, &run).await.unwrap()).unwrap();
+    let again = opened(&pool, OUTSIDE, &ask, &run).await.unwrap();
+    let second: http::Opened = abi::decode(&again).unwrap();
     let id = abi::encode(&second.stream);
     assert!(next_chunk(&id, &Streams::default()).await.is_err());
     let mut body = Vec::new();
@@ -428,8 +498,8 @@ async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_respons
         body.extend(bytes);
     }
     assert_eq!(first.body, body);
-    let other: http::Response =
-        abi::decode(&fetched(&resolving(address), &ask).await.unwrap()).unwrap();
+    let apart = fetched(&resolving(address), OUTSIDE, &ask).await.unwrap();
+    let other: http::Response = abi::decode(&apart).unwrap();
     assert_ne!(first.body, other.body);
     server.abort();
 }
@@ -444,11 +514,11 @@ async fn both_http_calls_refuse_a_private_target_before_building_a_client() {
     };
     let ask = abi::encode(&(head, Vec::<u8>::new()));
     assert_eq!(
-        fetched(&pool, &ask).await.unwrap_err().reason,
+        fetched(&pool, OUTSIDE, &ask).await.unwrap_err().reason,
         reason::INVALID_INPUT
     );
     assert_eq!(
-        opened(&pool, &ask, &Streams::default())
+        opened(&pool, OUTSIDE, &ask, &Streams::default())
             .await
             .unwrap_err()
             .reason,
