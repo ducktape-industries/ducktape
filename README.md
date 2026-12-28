@@ -2400,12 +2400,15 @@ same at a head no lower than a height it names (`query.at`, a borsh
 its node tells until one reaches it, as a lane server answering a peer that read
 at a newer head does), or the same asked as a key `Key` made (`query.as`, a
 borsh `halo::QueryAs`, served with `secrets`: a query a program answers for
-that key's account, a name no key is kept under refused `not_found`), and `hold`
+that key's account, a name no key is kept under refused `not_found`), put a query to
+code it names, run on this computer with nothing of the network to read (`query.here`, a
+borsh `halo::QueryHere`: nothing of the query reaches the halo's node, which is asked for
+the code's bytes alone, once; a halo from before it refuses the ask `unsupported`), and `hold`
 the placement, answered once no other run of it holds it and held until the run
 ends, while the halo hands the placement no head (the next head's `since`
-covers the heights between). Each of the three queries is answered whole by the
-halo's node (`/v1/query`) in one ask, within the fuel that node gives a query
-(`--query-fuel`). A halo whose light node verifies believes no such answer: it
+covers the heights between). Each of `query`, `query.at` and `query.as` is
+answered whole by the halo's node (`/v1/query`) in one ask, within the fuel that
+node gives a query (`--query-fuel`). A halo whose light node verifies believes no such answer: it
 runs the query itself as the kernel runs it, over the roster's code and rows
 proven at the head it pins, one ask of its node for each row.
 The halo hands each head to the placements it runs

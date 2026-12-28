@@ -1196,3 +1196,11 @@ fn a_query_as_a_kept_key_needs_secrets_while_a_query_as_the_halo_needs_nothing()
     assert_eq!(needed(QUERY_AS, &[]).unwrap(), secrets);
     assert_eq!(needed(QUERY, &[]).unwrap(), Needs::Every);
 }
+
+#[test]
+fn code_asked_here_needs_nothing_and_what_it_answers_is_of_no_head() {
+    assert_eq!(needed(QUERY_HERE, &[]).unwrap(), Needs::Every);
+    assert!(!waits_on_other_than_the_node(QUERY_HERE, &[]));
+    assert!(matches!(since_answered_by(QUERY_HERE), Since::Heard));
+    assert!(matches!(since_answered_by(QUERY), Since::Now));
+}

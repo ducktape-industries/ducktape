@@ -1184,6 +1184,12 @@ pub mod role {
         pub const QUERY_AT: &str = "query.at";
         /// Answers a borsh `QueryAs` as `QUERY` does, asked as a key `Key` made; needs `Secrets`.
         pub const QUERY_AS: &str = "query.as";
+        /// Answers a borsh `QueryHere` with what the code it names answers, run on the caller's own
+        /// computer with nothing of the network to read, each read refused `unsupported`. So nothing
+        /// of the query reaches the halo's node, which is asked for the code's own bytes alone, once,
+        /// and no ask after that waits on it. A halo from before this refuses it `unsupported`;
+        /// granted to every placement.
+        pub const QUERY_HERE: &str = "query.here";
         /// Answers `()` once no other run of the caller's placement holds it; this run holds it
         /// until it ends, and meanwhile the halo hands the placement no `Head`, the next one's
         /// `since` covering every height between; granted to every placement.
@@ -1308,10 +1314,20 @@ pub mod role {
         }
 
         /// A `QUERY` ask, answered with `program`'s reply bytes at the run's head or one past it: as the
-        /// halo's node answers, or over rows proven at that head where the halo's light node verifies.
+        /// halo's node answers, which is sent the whole query, or over rows proven at that head where
+        /// the halo's light node verifies.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct QueryAsk {
             pub program: crate::ProgramId,
+            pub query: Vec<u8>,
+        }
+
+        /// A `QUERY_HERE` ask: `query`, asked by the caller of the program `program` were it running
+        /// `code`, whatever runs under that id and whether or not anything does.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct QueryHere {
+            pub program: crate::ProgramId,
+            pub code: crate::BlobId,
             pub query: Vec<u8>,
         }
 

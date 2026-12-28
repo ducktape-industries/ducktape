@@ -1,5 +1,6 @@
 //! How a query's host calls are served, whoever holds the rows and blobs it reads: the kernel over its
 //! own store, a halo over the rows it has proven and the blobs it fetched. Each says only how it reads.
+//! A query may also be put to code that has nothing to read (`alone`).
 #[cfg(test)]
 mod tests;
 
@@ -15,8 +16,8 @@ use abi::{
 use borsh::BorshSerialize;
 use runtime::{Code, Runtime};
 
-use crate::crypto;
 use crate::unit::refusal_of;
+use crate::{crypto, protocol};
 
 pub type Answer<T, F> = std::result::Result<std::result::Result<T, Refusal>, F>;
 
@@ -155,6 +156,47 @@ pub async fn answered<R: Reads>(
         Ok(Err(refusal)) => Err(refusal),
         Err(fault) => Err(refusal_of(fault)),
     })
+}
+
+/// What code answers with nothing of a chain to read: it has the query, and its own sums.
+pub async fn alone(
+    runtime: &Runtime,
+    code: &Code,
+    env: Env,
+    query: Vec<u8>,
+) -> std::result::Result<Vec<u8>, Refusal> {
+    let mut alone = Alone::default();
+    let call = ProgramCall::Query(query);
+    let invocation = Invocation { env, call };
+    let verdict = runtime.run(code, invocation, &mut alone, &mut None).await;
+    verdict.map_err(refusal_of)??;
+    Ok(alone.response)
+}
+
+#[derive(Default)]
+struct Alone {
+    response: Vec<u8>,
+}
+
+#[async_trait::async_trait]
+impl runtime::Host for Alone {
+    fn version(&self) -> u64 {
+        protocol::CURRENT
+    }
+
+    async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
+        let unread = || Refusal::new(reason::UNSUPPORTED, "code run alone has nothing to read");
+        match op {
+            HostOp::Respond(bytes) => {
+                self.response.extend(bytes);
+                HostReply::Done
+            }
+            HostOp::Crypto(op) => crypto::serve(op),
+            HostOp::Client => HostReply::Client(None),
+            HostOp::Query { .. } | HostOp::Resource { .. } => HostReply::Query(Err(unread())),
+            _ => HostReply::Refused(unread()),
+        }
+    }
 }
 
 struct Answering<'a, R: Reads> {

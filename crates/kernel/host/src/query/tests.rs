@@ -7,9 +7,10 @@ use abi::{
     ProgramId, Refusal, Roles, Root, Scan, reason,
 };
 use commonware_runtime::{Runner as _, deterministic};
-use runtime::Host as _;
+use fixture_probe::{Reply, Step};
+use runtime::{Host as _, Limits, Runtime};
 
-use super::{Answer, Answering, At, Reads, Rows, begun, served};
+use super::{Answer, Answering, At, Reads, Rows, alone, begun, served};
 
 const NEWEST: &[u8] = b"newest";
 const COMMITTED: &[u8] = b"committed";
@@ -262,4 +263,57 @@ fn a_query_acts_as_no_one_and_never_answers_twice_on_one_stack() {
     assert_eq!(env.cause, Cause::Direct);
     let again = begun(at, &stack, origin(), "chat".into()).unwrap_err();
     assert_eq!(again.reason, reason::PROTOCOL);
+}
+
+fn put_alone(steps: &[Step]) -> std::result::Result<Vec<Reply>, Refusal> {
+    let roles = Roles::default();
+    let at = At {
+        network: b"network",
+        height: 9,
+        time: 90,
+        roles: &roles,
+    };
+    let (_, env) = begun(at, &[], Origin::Program("chat".into()), "files".into()).unwrap();
+    let runtime = Runtime::new(Limits::default());
+    let code = runtime.load(fixture_wasm::PROBE).unwrap();
+    deterministic::Runner::default().start(|_| async move {
+        let answer = alone(&runtime, &code, env, abi::encode(&steps)).await?;
+        Ok(abi::decode(&answer).unwrap())
+    })
+}
+
+#[test]
+fn code_asked_alone_knows_whose_it_is_and_who_asks_and_has_nothing_to_read() {
+    let asked = HostOp::Query {
+        program: "files".into(),
+        request: b"/a".to_vec(),
+    };
+    let reads = [
+        HostOp::Get(b"row".to_vec()),
+        HostOp::Scan(Scan::prefix(b"")),
+        HostOp::BlobGet(BlobId::Sha256([7; 32])),
+        asked,
+    ];
+    let steps: Vec<Step> = [Step::Env].into_iter().chain(reads.map(Step::Op)).collect();
+    let replies = put_alone(&steps).unwrap();
+    let [Reply::Env(env), unread @ ..] = replies.as_slice() else {
+        panic!("{replies:?}");
+    };
+    assert_eq!((env.me.as_str(), env.height, env.time), ("files", 9, 90));
+    assert_eq!(env.origin, Origin::Program("chat".into()));
+    assert_eq!(unread.len(), 4);
+    for reply in unread {
+        let (Reply::Host(HostReply::Refused(refusal))
+        | Reply::Host(HostReply::Query(Err(refusal)))) = reply
+        else {
+            panic!("code asked alone read something: {reply:?}");
+        };
+        assert_eq!(refusal.reason, reason::UNSUPPORTED);
+    }
+}
+
+#[test]
+fn code_asked_alone_that_refuses_is_refused_in_its_own_words() {
+    let refused = put_alone(&[Step::Fail("no such model".into())]).unwrap_err();
+    assert_eq!(refused.sentence, "no such model");
 }

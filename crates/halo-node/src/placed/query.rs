@@ -1,6 +1,7 @@
 //! What `QUERY` answers a placed program, asked as the halo or as a key it keeps: a program's query
 //! answered whole by the node, or, where this halo's light node verifies, run here as the kernel runs
 //! it, under the id it runs under now, its code and every row it reads proven at the head it pins.
+//! What `QUERY_HERE` answers is the named code's own, run here with nothing of the network to read.
 #[cfg(test)]
 pub(super) mod tests;
 
@@ -12,7 +13,7 @@ use std::sync::{MutexGuard, PoisonError};
 
 use abi::chain::Layer;
 use abi::kernel::programs;
-use abi::role::halo::{QueryAs, QueryAsk, QueryAt, Row};
+use abi::role::halo::{QueryAs, QueryAsk, QueryAt, QueryHere, Row};
 use abi::session::Replay;
 use abi::stowed::{Readers, Stowage, Stowed};
 use abi::{
@@ -23,7 +24,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
 use host::PROGRAMS;
-use host::query::{Answer, At, Reads, Rows, begun};
+use host::query::{Answer, At, Reads, Rows, alone, begun};
 use node_client::wire::Head;
 use runtime::Code;
 use tokio::sync::{Mutex, watch};
@@ -120,6 +121,22 @@ pub(crate) async fn asked_at(
         query,
     };
     answered(reader, at, let_go, asking).await
+}
+
+pub(crate) async fn asked_here(
+    reader: Reader<'_>,
+    node: &node_client::Client,
+    at: &Env,
+    payload: &[u8],
+) -> Result<Vec<u8>, Refusal> {
+    let QueryHere {
+        program,
+        code,
+        query,
+    } = abi::decode(payload)?;
+    let code = loaded(reader, node, &program, code).await?;
+    let (_, env) = begun(as_of(at), &[], Origin::Program(at.me.clone()), program)?;
+    alone(&reader.tenancy.runtime, &code, env, query).await
 }
 
 struct Asking<'a> {
@@ -234,13 +251,7 @@ fn read<'a>(
 ) -> BoxFuture<'a, Result<Vec<u8>, Refusal>> {
     Box::pin(async move {
         let (program, code) = running(reader, at, pinned, &origin, program).await?;
-        let here = At {
-            network: &at.network,
-            height: at.height,
-            time: at.time,
-            roles: &at.roles,
-        };
-        let (stack, env) = begun(here, &stack, origin, program)?;
+        let (stack, env) = begun(as_of(at), &stack, origin, program)?;
         let reading = Reading {
             reader,
             at,
@@ -255,6 +266,15 @@ fn read<'a>(
             host::query::answered(&reading, runtime, &code, invocation, &mut None).await;
         answer
     })
+}
+
+fn as_of(at: &Env) -> At<'_> {
+    At {
+        network: &at.network,
+        height: at.height,
+        time: at.time,
+        roles: &at.roles,
+    }
 }
 
 async fn running(
@@ -313,28 +333,37 @@ async fn code_of(
     pinned: AtPin<'_>,
     program: &str,
 ) -> Result<Option<Code>, Refusal> {
-    let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
     let row = Seek {
         key: program.as_bytes().to_vec(),
         value: None,
     };
     let sought = reader.served.sought_at(pinned, PROGRAMS, &[row]).await?;
-    let compiled = &reader.tenancy.compiled;
     let Some(Sought::Written(value)) = sought.first() else {
-        compiled.forget(program);
+        reader.tenancy.compiled.forget(program);
         return Ok(None);
     };
     let id: BlobId = abi::decode(value)?;
+    loaded(reader, pinned.node, program, id).await.map(Some)
+}
+
+async fn loaded(
+    reader: Reader<'_>,
+    node: &node_client::Client,
+    program: &str,
+    id: BlobId,
+) -> Result<Code, Refusal> {
+    let unread = |why: String| Refusal::new(reason::WRONG_STATE, why);
+    let compiled = &reader.tenancy.compiled;
     if let Some(code) = compiled.running(program, &id) {
-        return Ok(Some(code));
+        return Ok(code);
     }
-    let mut read = fetched_from(reader.served, pinned.node, &[id]).await?;
+    let mut read = fetched_from(reader.served, node, &[id]).await?;
     let module = (read.pop().flatten())
         .ok_or_else(|| unread(format!("the node does not hold {program}'s code")))?;
     let code =
         (reader.tenancy.runtime.load(&module.body)).map_err(|fault| unread(fault.to_string()))?;
     compiled.keep(program, id, code.clone());
-    Ok(Some(code))
+    Ok(code)
 }
 
 #[derive(Default)]

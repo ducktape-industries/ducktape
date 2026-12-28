@@ -29,8 +29,8 @@ use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HEALTH, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, Heads, INPUT, LAND, LANE,
     LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement,
-    ProcessAsk, QUERY, QUERY_AS, QUERY_AT, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR,
-    WorkdirAsk,
+    ProcessAsk, QUERY, QUERY_AS, QUERY_AT, QUERY_HERE, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding,
+    WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -549,7 +549,7 @@ enum Needs {
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
         PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
-        | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH => Needs::Every,
+        | QUERY_HERE | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http, Capability::Loopback]),
         SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -670,7 +670,7 @@ impl Answered {
 fn since_answered_by(target: &str) -> Since {
     match target {
         HTTP | HTTP_OPEN | HTTP_NEXT | PROCESS_TAKES | WORKDIR | SCREEN | INPUT | SECRETS
-        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT => Since::Heard,
+        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE => Since::Heard,
         _ => Since::Now,
     }
 }
@@ -1304,6 +1304,7 @@ async fn answered(
         HEALTH => health::asked(served, own.node, payload).await,
         QUERY => super::query::asked(reader, at, own.let_go, payload).await,
         QUERY_AT => super::query::asked_at(reader, at, own.let_go, payload).await,
+        QUERY_HERE => super::query::asked_here(reader, own.node, at, payload).await,
         QUERY_AS => {
             let folder = placed.folder.clone();
             super::query::asked_as(reader, at, own.let_go, folder, payload).await
