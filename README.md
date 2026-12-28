@@ -3355,7 +3355,8 @@ them shares them: every run the halo starts reads and writes what the
 account's other programs and other runs keep there, and the halo does not
 clean them at the end of a run. A run reads the offer's `read` folders alone, or, where the offer names
 none, the folders the computer's own programs lie in (`sandbox::system().read`), which core names for
-each platform. Every run it accepts sees them; keep private data out of them.
+each platform. On macOS it reads beside either the developer folder its halo found (below). Every run
+it accepts sees them; keep private data out of them.
 
 The host runs each run in a folder of its own under the placement's folder
 (`compute/runs`, which it clears before the first run it starts, so a folder a
@@ -3547,7 +3548,8 @@ in its env is the name alone, never a link id. A macOS
 halo asks
 `xcode-select -p`, `xcrun --sdk macosx --show-sdk-path` and `xcrun --find clang`
 once as it starts, outside any run, and hands every run what they answered:
-`/usr/bin/cc`, `ld` and `ar` are `xcrun` shims. Using the selected toolchain
+`/usr/bin/git`, `cc`, `ld` and `ar` are `xcrun` shims for the tools in that developer
+folder, so every run reads the folder. Using the selected toolchain
 directly avoids a fresh lookup through the OS user's shared temp folder.
 A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `SDKROOT` naming another platform's. A halo that finds no Xcode logs

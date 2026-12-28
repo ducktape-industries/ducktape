@@ -574,6 +574,7 @@ fn rules(
     };
     read.extend(machine.opened.iter().cloned());
     read.extend(toolchain.map(Path::to_path_buf));
+    read.extend(machine.xcode.as_ref().map(|xcode| xcode.developer.clone()));
     if let Some(Lending { names, image }) = lent {
         read.extend([names.clone(), image.clone()]);
     }

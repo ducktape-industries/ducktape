@@ -486,6 +486,45 @@ fn a_run_reads_the_folders_its_machine_names_and_the_systems_where_it_names_none
     }
 }
 
+#[test]
+fn a_run_reads_the_developer_folder_its_env_names_whatever_its_machine_offers() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("runs/r-1");
+    let tree = dir.join(TREE);
+    let run = steps(vec![step(&["cc"])]);
+    made(&tree, &run, &[], false).unwrap();
+    let developer = root.path().join("CommandLineTools");
+    let xcode = super::super::ready::Xcode {
+        sdk: developer.join("SDKs/MacOSX.sdk"),
+        bin: developer.join("usr/bin"),
+        developer: developer.clone(),
+    };
+    for offered in [Vec::new(), vec![root.path().join("toolchains")]] {
+        let machine = Machine {
+            read: offered,
+            xcode: Some(xcode.clone()),
+            ..shell_machine(root.path())
+        };
+        let runs = Run {
+            machine: &machine,
+            dir: &dir,
+            tree: &tree,
+            steps: &run,
+            lines: &[],
+            way: &told::NONE,
+            network: None,
+        };
+        let launched = launched(&runs, &Wrapping::Bare, ruled).unwrap();
+        let named = (launched[0].get_envs())
+            .find(|(name, _)| *name == "DEVELOPER_DIR")
+            .and_then(|(_, value)| value);
+        assert_eq!(named, Some(developer.as_os_str()));
+        let (read, write) = RULED.with(|ruled| ruled.borrow_mut().pop().unwrap());
+        assert!(read.contains(&developer), "{read:?}");
+        assert!(!write.contains(&developer), "{write:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_tree_path_through_a_symlink_at_any_part_is_refused() {
