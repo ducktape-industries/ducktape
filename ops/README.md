@@ -10,7 +10,7 @@ runs for itself (its alarms, its signer, its hosts) lives with that network.
 `stable` at a core `main` commit, and a cut release is stable: nothing
 promotes it and nothing builds it again. A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
-§ Found a network). Forge pins the `main` commits of programs, app, tools and stable-codes, the list of released codes, when the stable dispatch arrives. It reuses a going or passed run only for the same inputs, so a list that moved starts a new one. Any other dispatch waits for a started stable run to end, passed or not, and of those that wait the newest goes (`supersede = "waiting"`). The `founding` check builds the pinned programs checkout's
+§ Found a network). The run takes the `main` commits of programs, app, tools and stable-codes, the list of released codes, as it goes: when the stable dispatch arrives or, where a started stable run is still going, once that one has ended, passed or not (`supersede = "waiting"`, forge-ci's README § Runs). So a program published while the run waited is in it. A going or passed run answers another dispatch only for the same inputs, so a list that moved starts a new one, and of those that wait the newest goes. The `founding` check builds the pinned programs checkout's
 founding (`make -j"$(nproc)" wasm-founding`) in the step's own target folder, taking cargo's
 sources from `CARGO_HOME`. The founding holds the released codes that the pinned list names (`CODES`, stable-codes `codes.toml`, which
 tools `publish-stable.py` writes as it releases); a program the list lacks is the one just built. The
