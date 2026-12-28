@@ -12,7 +12,7 @@ MESSAGES = "--message-format=json-render-diagnostics"
 CARGO = """#!/bin/sh
 case "$*" in
 *--no-run*) exec sh "${0%/*}/builds" ;;
-*--doc*) exec sh "${0%/*}/documents" "$@" ;;
+*"(line "*) exec sh "${0%/*}/documents" "$@" ;;
 *metadata*) exec cat "${0%/*}/packages" ;;
 esac
 exit 64
@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory() as temp:
         'echo "documents with $*"\n', options=["--locked", "--", "--quiet"],
     )
     assert code == 0 and f"in {root}/a for {root}/a with --quiet" in said, said
-    assert f"documents with test --locked {MESSAGES} --doc -- --quiet" in said, said
+    assert f"documents with test --locked {MESSAGES} -- (line  --quiet" in said, said
     print("a program runs in its crate's folder with the arguments given, and so do the documentation tests")
 
     tells = program(root, "target/debug/deps/tells", 'echo "loads from <$LD_LIBRARY_PATH>"\n')
@@ -112,6 +112,10 @@ with tempfile.TemporaryDirectory() as temp:
     costs = [line.split() for line in spent.splitlines()[1:]]
     assert [cost[2] for cost in costs] == [f"{root}/b/deps/heavy", f"{root}/a/deps/light"] and int(costs[0][0]) > 0, said
     print("the run ends with what cargo compiled last and what the test programs spent, the costliest first")
+
+    code, said = tested(root, 1, stands, stands + "echo documented\n")
+    assert code == 0 and said.count("stood") == 1 and "documented" in said, said
+    print("a program cargo names again as it tests the documentation runs once")
 
     for chosen in ("--tests", "--test=one"):
         code, said = tested(root, 1, stands, "echo documented\n", options=[chosen, "--", "--lib"])

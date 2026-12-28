@@ -366,7 +366,9 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   runs each test program as soon as cargo says it is built, `AT_ONCE` at a time beside the build, each with
   `LIBRARY` loaded. cargo builds them all first and then runs them one after another, so a red among the first
   crates built is known only once all are, and holds the changes tested behind it as long. It asks cargo for
-  the build and then, where the options choose no targets, for the documentation tests, as `cargo test` does.
+  the build and then, where the options choose no targets, for the documentation tests, as `cargo test` does:
+  the same call, whose programs run no test but one whose name tells its line, as only a documentation test's
+  does. `--doc` would also build the library of each crate that says `doctest = false`, which no test may need.
   A program runs in its crate's folder with `ARGS` and `CARGO_MANIFEST_DIR`, and loads libraries from where
   cargo would have it: the folders in the target folder that a build script says to link against (app's
   `libcef.so` lies in one), the target folder itself, the toolchain's, and what the call inherited. What else

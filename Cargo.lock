@@ -3583,6 +3583,7 @@ dependencies = [
  "hex",
  "keyscheme",
  "node-client",
+ "node-home",
  "rand 0.8.6",
  "serde",
  "serde_json",

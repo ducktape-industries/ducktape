@@ -17,6 +17,7 @@ import time
 MESSAGES = "--message-format=json-render-diagnostics"
 STILL_RUNNING = b"has been running for over"
 CHOOSES_TARGETS = {"--lib", "--bins", "--bin", "--examples", "--example", "--tests", "--test", "--benches", "--bench", "--all-targets"}
+DOCUMENTATION = "(line "
 COMPILED, STOOD_BUILT, OVER = range(3)
 YIELDS = 10
 COSTLIEST, LATEST = 10, 5
@@ -103,7 +104,7 @@ class Beside:
         self.documents = not any(option.split("=")[0] in CHOOSES_TARGETS for option in self.options)
         self.programs, self.count = queue.PriorityQueue(), itertools.count()
         self.ended, self.fell, self.cargo = [], threading.Event(), None
-        self.binaries, self.built, self.held, self.linked = None, set(), [], []
+        self.binaries, self.built, self.taken, self.held, self.linked = None, set(), set(), [], []
         self.began, self.compiled = time.monotonic(), []
         libraries = [os.environ.get("RUSTC", "rustc"), "--print", "target-libdir"]
         self.toolchain = subprocess.run(libraries, check=True, capture_output=True, text=True).stdout.strip()
@@ -123,13 +124,15 @@ class Beside:
         return self.binaries[manifest]
 
     def takes(self, message):
-        """A program of a package's tests/ may run that package's binaries, which cargo builds in no order with it: it waits for them. What a program links against is said before it is."""
+        """A program of a package's tests/ may run that package's binaries, which cargo builds in no order with it: it waits for them. What a program links against is said before it is, and the call for the documentation tests says each program again."""
         self.linked += linked_by(message)
         if message.get("reason") == "compiler-artifact" and not message["fresh"]:
             what = "its tests" if message["profile"]["test"] else " ".join(message["target"]["kind"])
             self.compiled.append((time.monotonic() - self.began, f"{message['target']['name']} ({what})"))
         if is_test_program(message):
-            self.held.append(message)
+            if message["executable"] not in self.taken:
+                self.taken.add(message["executable"])
+                self.held.append(message)
         elif binary := binary_of(message):
             self.built.add(binary)
         else:
@@ -179,7 +182,7 @@ class Beside:
         with concurrent.futures.ThreadPoolExecutor(self.at_once) as places:
             going = [places.submit(self.works) for _ in range(self.at_once)]
             try:
-                code = self.asks("--no-run") or (self.documents and self.asks("--doc", "--", *self.args))
+                code = self.asks("--no-run") or (self.documents and self.asks("--", DOCUMENTATION, *self.args))
             finally:
                 for _ in going:
                     self.put(OVER)

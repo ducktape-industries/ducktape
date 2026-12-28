@@ -60,13 +60,5 @@ async fn take_back(identity: &Identity, request: u64, begins: &str) {
 
 /// What an account lists a command's key as: the command, and the computer it runs on.
 pub fn label(command: &str) -> String {
-    let host = std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|host| !host.is_empty());
-    match host {
-        Some(host) => format!("{command} ({host})"),
-        None => command.to_owned(),
-    }
+    format!("{command} ({})", node_home::computer_name())
 }
