@@ -806,9 +806,13 @@ workspace, it is told to start the node and goes on keeping it, and a definition
 names another program than the workspace's own `bin/ducktape` is first written over
 with that one. Such a node is handed no hold, so start and install answer before it has
 taken the workspace; until it does, `nodes` says that it starts and `watch` waits for the
-process the manager runs. Any other node start runs in a session of its own, apart from
-whoever asked, so it goes on when the asker ends, until the computer restarts: one that
-has to come back by itself is one for `service install`. What start starts is the node's
+process the manager runs. The manager also starts a node by itself, after a crash or a
+program that did not run, and a start or a stop that comes then takes the process the
+manager names for the node until the node has written its own record. That record says that a
+node serves before the node answers anyone, so whoever it answers can read there that it
+does, as the app reads it when a node it lost answers again. Any other node start runs in a
+session of its own, apart from whoever asked, so it goes on when the asker ends, until the
+computer restarts: one that has to come back by itself is one for `service install`. What start starts is the node's
 keeper, `ducktape --workspace <workspace> run` on the program install would take. The
 keeper runs that same line as its child, the node, and runs it again for as long as
 that may mend it: when it ended `crashed` or `outdated` in `watch`'s words below, and

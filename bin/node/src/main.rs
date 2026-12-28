@@ -1677,6 +1677,7 @@ fn run(
         let starting = noded::run_on(
             Steady::new(context),
             workspace,
+            hold,
             logs,
             web,
             listeners,
@@ -1695,7 +1696,6 @@ fn run(
             }
         };
         println!("http {}", running.http);
-        hold.serving().sentence()?;
         let first = running.first_halo.clone();
         let base = halo_node::reachable_base(running.http);
         let stop = running.stopped(signalled);

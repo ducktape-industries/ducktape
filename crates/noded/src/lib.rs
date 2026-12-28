@@ -103,8 +103,7 @@ pub use node_home::{Pairing, Placement, Web};
 pub use node_seal::SetupCode;
 pub use node_seal::reach::Pass;
 pub use run::{
-    HaloConfig, Joining, Listen, Listeners, LoadConfig, Missed, Running, enroll, init, join, run,
-    run_on,
+    HaloConfig, Joining, Listen, Listeners, LoadConfig, Missed, Running, enroll, init, join, run_on,
 };
 pub use seating::endpoint::{Endpoint, Scheme};
 pub use server::HttpTraffic;

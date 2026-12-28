@@ -38,7 +38,7 @@ pub enum Holder {
 pub enum Phase {
     /// Started, and not serving yet.
     Starting,
-    /// Serving its HTTP.
+    /// Serving its HTTP, which answers nobody before the record says this.
     Serving,
     /// A phase this build does not know.
     #[serde(other)]
@@ -129,6 +129,17 @@ impl Holder {
 }
 
 impl Record {
+    /// Of a node that has yet to write its own.
+    pub(crate) fn starting(pid: u32) -> Record {
+        Record {
+            holder: Holder::Run,
+            pid,
+            keeper: None,
+            phase: Phase::Starting,
+            end: None,
+        }
+    }
+
     /// The process a stop goes to: the node's keeper, which outlives it, else the node.
     pub fn process(&self) -> u32 {
         self.keeper

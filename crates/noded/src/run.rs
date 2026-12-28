@@ -36,6 +36,7 @@ use halo::{Class, Halo, Lane, Seat};
 use halo_node::{Kept, Reached};
 use host::{Applied, Layer, Source};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
+use node_home::Hold;
 use node_home::adopted::{self, Due, moves};
 use tokio::sync::watch;
 
@@ -496,31 +497,13 @@ pub(crate) fn kept_source(workspace: &Workspace) -> Result<Option<Kept>> {
     kept.transpose().map_err(crate::node_halo::halo_failed)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run<'a, E: Context>(
-    context: E,
-    workspace: &'a Workspace,
-    logs: Logs,
-    web: node_home::Web,
-    listen: Listen,
-    halo: HaloConfig,
-    load: LoadConfig,
-    timeouts: Timeouts,
-) -> Boxed<'a, Result<Running<E>>> {
-    Box::pin(async move {
-        let listeners = listen.bind()?;
-        start(
-            context, workspace, logs, web, listeners, halo, load, timeouts,
-        )
-        .await
-    })
-}
-
-/// `run` on sockets the caller bound.
+/// Runs the workspace's node on sockets the caller bound. The caller's `hold` says that it serves before it answers
+/// anyone, so whoever it answers reads there that it does.
 #[allow(clippy::too_many_arguments)]
 pub fn run_on<'a, E: Context>(
     context: E,
     workspace: &'a Workspace,
+    hold: &'a Hold,
     logs: Logs,
     web: node_home::Web,
     listeners: Listeners,
@@ -529,7 +512,7 @@ pub fn run_on<'a, E: Context>(
     timeouts: Timeouts,
 ) -> Boxed<'a, Result<Running<E>>> {
     Box::pin(start(
-        context, workspace, logs, web, listeners, halo, load, timeouts,
+        context, workspace, hold, logs, web, listeners, halo, load, timeouts,
     ))
 }
 
@@ -862,6 +845,7 @@ async fn taken_back<E: Context>(
 async fn start<E: Context>(
     context: E,
     workspace: &Workspace,
+    hold: &Hold,
     logs: Logs,
     web: node_home::Web,
     listeners: Listeners,
@@ -1321,6 +1305,7 @@ async fn start<E: Context>(
         Some(socket) => Some((transport::served(socket)?, transport::acceptor()?)),
         None => None,
     };
+    hold.serving()?;
     let rpc = crate::server::Rpc::start(
         daemon.clone(),
         listeners.http,

@@ -166,10 +166,16 @@ fn watched(
 /// manager does not hand it. A node that runs apart was handed it, so none of those is on its way.
 fn on_its_way(workspace: &Workspace) -> Result<Option<u32>, String> {
     let record = workspace.written().map_err(said)?;
-    let is_awaited = record.is_some_and(|record| record.awaits_its_node());
+    match record.is_some_and(|record| record.awaits_its_node()) {
+        true => the_managers(workspace),
+        false => Ok(None),
+    }
+}
+
+/// The process the service manager runs as the workspace's node now, where it keeps it.
+fn the_managers(workspace: &Workspace) -> Result<Option<u32>, String> {
     let id = service::service_id(&service::workspace_dir(workspace.dir())?);
-    let is_the_managers = is_awaited && service::arguments(&id)?.is_some();
-    if !is_the_managers {
+    if service::arguments(&id)?.is_none() {
         return Ok(None);
     }
     Ok(match service::standing(&id)? {
@@ -364,6 +370,16 @@ fn ended(child: &Child) -> rustix::io::Result<()> {
 /// or until its keeper, which knows what its next start runs, runs it again or goes too; a record of one that is gone,
 /// where the workspace is kept, is about to be written over by whoever keeps it now.
 fn kept_by(workspace: &Workspace, turn: &Turn) -> Result<Option<Record>, String> {
+    kept_among(workspace, turn, || the_managers(workspace))
+}
+
+/// As [`kept_by`]. A node takes the workspace a moment before it writes its own record, so where the record names no
+/// process that is there, the node is the one that was started last: by a start, or by the service manager by itself.
+fn kept_among(
+    workspace: &Workspace,
+    turn: &Turn,
+    the_managers: impl Fn() -> Result<Option<u32>, String>,
+) -> Result<Option<Record>, String> {
     let dir = workspace.dir().display();
     loop {
         let record = match workspace.keeping().map_err(said)? {
@@ -373,9 +389,8 @@ fn kept_by(workspace: &Workspace, turn: &Turn) -> Result<Option<Record>, String>
         let record = record
             .ok_or_else(|| format!("{dir}: its hold is being taken and names no process yet"))?;
         let holder = record.holder;
-        let started = match holder {
-            Holder::Run if !record.is_over() => return Ok(Some(record)),
-            Holder::Run => {
+        let is_said = match holder {
+            Holder::Run if record.is_over() => {
                 let is_kept = record.keeper.is_some_and(is_there);
                 match !is_kept && is_there(record.pid) {
                     true => _ = workspace.let_go().map_err(said)?,
@@ -383,14 +398,32 @@ fn kept_by(workspace: &Workspace, turn: &Turn) -> Result<Option<Record>, String>
                 }
                 continue;
             }
-            Holder::Start => turn.started().map_err(said)?,
-            Holder::Join | Holder::Remove | Holder::Unknown => None,
+            Holder::Run => is_there(record.process()),
+            Holder::Start => false,
+            Holder::Join | Holder::Remove | Holder::Unknown => true,
         };
-        let pid = started.ok_or_else(|| {
-            let holder = holder.name();
-            format!("{dir}: {holder} keeps this workspace, not a node")
-        })?;
-        return Ok(Some(Record { pid, ..record }));
+        let started = match is_said {
+            true => None,
+            false => started_last(turn, &the_managers)?,
+        };
+        return match started {
+            Some(pid) => Ok(Some(Record::starting(pid))),
+            None if holder == Holder::Run => Ok(Some(record)),
+            None => {
+                let holder = holder.name();
+                Err(format!("{dir}: {holder} keeps this workspace, not a node"))
+            }
+        };
+    }
+}
+
+fn started_last(
+    turn: &Turn,
+    the_managers: impl Fn() -> Result<Option<u32>, String>,
+) -> Result<Option<u32>, String> {
+    match turn.started().map_err(said)? {
+        Some(pid) => Ok(Some(pid)),
+        None => the_managers(),
     }
 }
 
@@ -611,6 +644,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    use crate::names::HOLD_RECORD;
 
     fn home(program: &str) -> (tempfile::TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();
@@ -700,6 +734,40 @@ mod tests {
             watches.join().unwrap()
         });
         assert_eq!(ended.node, NodeEnded::Crashed);
+    }
+
+    /// The process of a node that is gone.
+    fn gone() -> u32 {
+        let mut ended = Command::new("true").spawn().unwrap();
+        ended.wait().unwrap();
+        ended.id()
+    }
+
+    #[test]
+    fn a_node_the_manager_ran_by_itself_is_found_from_when_it_takes_its_workspace() {
+        let (_dir, workspace) = awaiting();
+        let turn = workspace.turn().unwrap();
+        turn.starts(gone()).unwrap();
+        let its_node = std::process::id();
+        let runs = |pid| kept_among(&workspace, &turn, || Ok(pid));
+        let taken = workspace.hold(Holder::Start).unwrap();
+        assert_eq!(runs(Some(its_node)), Ok(Some(Record::starting(its_node))));
+        assert!(runs(None).is_err(), "nobody was asked to run a node");
+        let said = "the last one did not start".to_owned();
+        taken.ended(End::Failed { said }).unwrap();
+        assert_eq!(runs(Some(its_node)), Ok(Some(Record::starting(its_node))));
+        let last = Record {
+            phase: Phase::Serving,
+            ..Record::starting(gone())
+        };
+        let written = toml::to_string(&last).unwrap();
+        std::fs::write(workspace.dir().join(HOLD_RECORD), written).unwrap();
+        assert_eq!(runs(Some(its_node)), Ok(Some(Record::starting(its_node))));
+        assert_eq!(
+            runs(None),
+            Ok(Some(last)),
+            "its process is not to be seen from here"
+        );
     }
 
     #[test]
