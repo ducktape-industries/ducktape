@@ -32,7 +32,7 @@ pub use reach::{Kept, Reached, Source, Vouch, lanes_told_by, reached};
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub const HALO_STANDS: &str = node_client::wire::route::HALO_STANDS;
 pub const TAKEN_OFF: &str = "the network took this halo off its list: start it again to ask once more, under a new identity.key if its owner had claimed it";
-pub const GONE: &str = "the network took this computer off its list, so nothing runs here: add it again with a new invite, by `halo join`";
+pub const GONE: &str = "the network took this computer off its list, so nothing runs here: add it again with a new invite, by `halo join`, or in the app where one runs it";
 /// The newest protocol version this halo's light node executes.
 pub const EXECUTES: u64 = host::protocol::CURRENT;
 pub use placed::{
@@ -129,6 +129,7 @@ pub struct Service {
     /// Whether this process is a halo program of its own, which moves to the core its network
     /// adopts, not a part of a program that moves itself.
     moves: bool,
+    ends_once_off_the_list: bool,
     /// The height the run before this one was asked to start again at, which ended it.
     asked_at: Option<u64>,
 }
@@ -144,6 +145,7 @@ impl TryFrom<HaloNode> for Service {
             joined,
             local: None,
             moves: false,
+            ends_once_off_the_list: false,
             asked_at: node_home::adopted::asked_at(),
         })
     }
@@ -187,6 +189,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         run_cpus,
         local,
         moves,
+        ends_once_off_the_list,
         asked_at,
     } = service;
     let light = halo_node
@@ -220,10 +223,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let listing = Listing {
         registration: registration.subscribe(),
         key: key.public_key().as_ref().to_vec(),
-        taken_off: match moves {
-            true => GONE,
-            false => TAKEN_OFF,
-        },
+        ends_once_off_the_list,
         lacks: tokio::sync::watch::Sender::new(None),
     };
     let lacks = listing.lacks.clone();
@@ -301,6 +301,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             way_moves,
             doors,
             moves,
+            ends_once_off_the_list,
             placed::again::Again {
                 members: mesh.ways(),
                 way_in: mesh.way_in(),
@@ -351,7 +352,7 @@ async fn relayed(relay: Option<std::net::TcpListener>, relaying: halo::Relaying)
 struct Listing {
     registration: tokio::sync::watch::Receiver<Registration>,
     key: Vec<u8>,
-    taken_off: &'static str,
+    ends_once_off_the_list: bool,
     lacks: tokio::sync::watch::Sender<Option<Vec<(String, String)>>>,
 }
 
@@ -394,7 +395,10 @@ async fn answered_listed(
             let listed = node_client::wire::listed_as(&listing.key);
             return (axum::http::StatusCode::OK, listed);
         }
-        Ok(Registration::TakenOff) => listing.taken_off,
+        Ok(Registration::TakenOff) => match listing.ends_once_off_the_list {
+            true => return std::future::pending().await,
+            false => TAKEN_OFF,
+        },
         Ok(Registration::Unasked) | Err(_) => {
             "this halo hosts no placements, so it never lists itself"
         }

@@ -153,7 +153,7 @@ const ENDPOINT_LOST: u8 = 75;
 
 fn exit_of(done: &Result<(), Ended>) -> u8 {
     match done {
-        Ok(()) => 0,
+        Ok(()) | Err(Ended::Unlisted(_)) => 0,
         Err(Ended::EndpointLost | Ended::AskedAgain { .. }) => ENDPOINT_LOST,
         Err(Ended::Failed(_)) => 1,
     }
@@ -324,6 +324,8 @@ mod tests {
     #[test]
     fn a_lost_endpoint_exits_apart_from_every_other_end() {
         assert_eq!(exit_of(&Ok(())), 0);
+        let taken_off = Ended::Unlisted(halo_node::GONE.to_owned());
+        assert_eq!(exit_of(&Err(taken_off)), 0, "its service starts it no more");
         assert_eq!(exit_of(&Err(Ended::EndpointLost)), ENDPOINT_LOST);
         assert_eq!(exit_of(&Err(Ended::Failed("no owner".to_owned()))), 1);
     }

@@ -78,6 +78,8 @@ pub enum Ended {
     /// Its owner asked on the network, at this height, that it starts again: the program that runs it in its own
     /// process does, and names the height to that run (`RunBy::Host::asked_at`).
     AskedAgain { at: u64 },
+    /// Its network does not list it, and why: it runs again only once its person has it join anew.
+    Unlisted(String),
     /// It could not start, or stopped on an error, said in a sentence.
     Failed(String),
 }
@@ -87,7 +89,7 @@ impl std::fmt::Display for Ended {
         match self {
             Ended::EndpointLost => write!(f, "{}", crate::Error::EndpointLost),
             Ended::AskedAgain { at } => write!(f, "{}", crate::Error::AskedAgain { at: *at }),
-            Ended::Failed(said) => write!(f, "{said}"),
+            Ended::Unlisted(said) | Ended::Failed(said) => write!(f, "{said}"),
         }
     }
 }
@@ -103,6 +105,7 @@ impl From<crate::Error> for Ended {
         match error {
             crate::Error::EndpointLost => Ended::EndpointLost,
             crate::Error::AskedAgain { at } => Ended::AskedAgain { at },
+            crate::Error::Unlisted(why) => Ended::Unlisted(why),
             other => Ended::Failed(other.to_string()),
         }
     }
@@ -116,6 +119,7 @@ pub enum RunBy {
     Process,
     /// A program that runs it in its own process: its log takes the halo's lines.
     Host {
+        its_person_asks: bool,
         /// Stops the run, a join through `Bootstrap::join` included, once it is sent or its sender
         /// is gone.
         stop: oneshot::Receiver<()>,
@@ -153,6 +157,16 @@ impl RunBy {
             RunBy::Host { stop, vouch, .. } => (Some(stop), Some(&*vouch)),
         };
         joining(workspace, bootstrap, Held::Run(hold), stop, vouch)
+    }
+
+    fn brings_back(&self, bootstrap: &Bootstrap) -> bool {
+        let asked = match self {
+            RunBy::Process => true,
+            RunBy::Host {
+                its_person_asks, ..
+            } => *its_person_asks,
+        };
+        asked && bootstrap.join.is_some()
     }
 
     fn off_the_run_cpus(&self, service: &crate::Service) -> Result<(), Ended> {
@@ -223,8 +237,7 @@ fn joining(
     let Some(node) = bootstrap.join.clone() else {
         return Ok(Joining::Joined);
     };
-    let hosted = stop.is_some();
-    let comes_back = !hosted && workspace.unlisted().is_some();
+    let comes_back = workspace.unlisted().is_some();
     let stays = !comes_back && workspace.halo_node().map_err(said)?.is_some();
     if stays {
         return Ok(Joining::Joined);
@@ -297,7 +310,7 @@ pub fn settled(
         .enable_all()
         .build()
         .map_err(said)?;
-    let (tell, mut gone) = oneshot::channel();
+    let (tell, gone) = oneshot::channel();
     std::thread::spawn(move || {
         let _ = tell.send(node_home::service::exited(pid));
     });
@@ -309,15 +322,10 @@ pub fn settled(
             let halo = node_client::Client::new(format!("http://{at}"));
             halo.halo_stands().await.map_err(said)
         };
-        let told = tokio::select! {
+        tokio::select! {
             listed = listed => listed,
-            _ = &mut gone => return Err(ENDED.to_owned()),
-        };
-        let ends_itself = told.as_ref().is_err_and(|why| why.contains(crate::GONE));
-        if ends_itself {
-            let _ = gone.await;
+            _ = gone => Err(ENDED.to_owned()),
         }
-        told
     });
     match listed {
         Ok(stands) => Ok(Settled::Listed(stands)),
@@ -363,23 +371,22 @@ pub fn run(
     if is_a_process {
         moves::began(workspace.dir(), Role::Halo).map_err(said)?;
     }
-    let joined = runner.joining(workspace, bootstrap, hold);
-    let unlisted = workspace.unlisted().filter(|_| is_a_process);
-    let ran = match (joined, unlisted) {
-        (Ok(Joining::Joined), Some(why)) => {
-            eprintln!("halo: {why}");
-            Ok(())
-        }
-        (Ok(Joining::Joined), None) => served(
+    let stays_out = (workspace.unlisted()).filter(|_| !runner.brings_back(bootstrap));
+    let joined = match stays_out {
+        Some(why) => Err(Ended::Unlisted(why)),
+        None => runner.joining(workspace, bootstrap, hold),
+    };
+    let ran = match joined {
+        Ok(Joining::Joined) => served(
             workspace, page, flags, bootstrap, http, relay, desktop, runner, hold,
         ),
-        (Ok(Joining::Stopped), _) => Ok(()),
-        (Err(ended), _) => Err(ended),
+        Ok(Joining::Stopped) => Ok(()),
+        Err(ended) => Err(ended),
     };
     if is_a_process {
         let dir = workspace.dir();
         let kept = match &ran {
-            Ok(()) => moves::stops(dir, Role::Halo),
+            Ok(()) | Err(Ended::Unlisted(_)) => moves::stops(dir, Role::Halo),
             Err(ended) => moves::fails(dir, Role::Halo, &ended.to_string()),
         };
         kept.map_err(said)?;
@@ -427,6 +434,7 @@ fn served(
         let key = workspace.identity().map_err(said)?;
         let is_a_process = matches!(runner, RunBy::Process);
         service.moves = is_a_process;
+        service.ends_once_off_the_list = true;
         service.asked_at = runner.asked_at();
         let kept = http.try_clone().map_err(said)?;
         let home = workspace.clone();
@@ -457,7 +465,8 @@ fn served(
         let stayed = match running.await {
             Err(crate::Error::Unlisted(why)) => {
                 tracing::warn!(target: "ducktape::halo", event = "halo_ends_unlisted", "{why}");
-                return home.mark_unlisted(&why).map_err(|error| Ended::Failed(said(error)));
+                home.mark_unlisted(&why).map_err(said)?;
+                return Err(Ended::Unlisted(why));
             }
             Err(crate::Error::Outdated) => {
                 adopted::become_in_place(&home, Role::Halo, &kept, hold, node_home::was_asked)
@@ -479,7 +488,7 @@ fn served(
 
 pub fn end_of(ran: &Result<(), Ended>) -> End {
     match ran {
-        Ok(()) => End::Asked,
+        Ok(()) | Err(Ended::Unlisted(_)) => End::Asked,
         Err(ended @ (Ended::EndpointLost | Ended::AskedAgain { .. })) => End::Lost {
             said: ended.to_string(),
         },
@@ -536,6 +545,7 @@ mod tests {
             let _ = heard.send((key, http));
         });
         let runner = RunBy::Host {
+            its_person_asks: false,
             stop: stopping,
             vouch: unasked(),
             serving,
@@ -566,6 +576,7 @@ mod tests {
         };
         let (stop, stopping) = futures::channel::oneshot::channel::<()>();
         let mut runner = RunBy::Host {
+            its_person_asks: true,
             stop: stopping,
             vouch: unasked(),
             serving: Box::new(|_, _| panic!("a stopped join serves nothing")),
@@ -579,37 +590,64 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_the_network_took_off_runs_nothing_until_a_join_there_under_a_new_key_is_made() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = node_home::Workspace::at(dir.path());
-        workspace.mark_unlisted(crate::GONE).unwrap();
-        let settings = node_home::Settings::default();
-        let run = |bootstrap: &super::Bootstrap| {
-            let hold = workspace.hold(node_home::Holder::Run).unwrap();
-            let process = RunBy::Process;
-            super::run(
-                &workspace, None, &settings, bootstrap, None, None, None, process, &hold,
-            )
-        };
-        assert_eq!(run(&super::Bootstrap::default()), Ok(()));
-        let ended = super::ended(&workspace, "gone".to_owned());
-        assert_eq!(ended, Ok(super::Settled::Unlisted(crate::GONE.to_owned())));
-        for left in ["identity.key", "halo-node.toml"] {
-            std::fs::write(dir.path().join(left), b"old").unwrap();
-        }
-        let none_there = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = none_there.local_addr().unwrap();
-        drop(none_there);
-        let anew = super::Bootstrap {
+    fn a_computer_the_network_took_off_comes_back_by_a_join_its_person_asks_for_and_by_no_other_start()
+     {
+        let nobody_listens = tokio::net::TcpSocket::new_v4().unwrap();
+        nobody_listens.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let join = super::Bootstrap {
             owner: Some(21),
-            join: Some(format!("http://{address}")),
+            join: Some(format!("http://{}", nobody_listens.local_addr().unwrap())),
             ..super::Bootstrap::default()
         };
-        assert!(matches!(run(&anew), Err(Ended::Failed(_))));
-        assert!(workspace.halo_node().unwrap().is_none());
-        assert!(workspace.identity().is_ok(), "a new key is minted");
-        assert_eq!(run(&super::Bootstrap::default()), Ok(()));
-        assert_eq!(workspace.unlisted().as_deref(), Some(crate::GONE));
+        let hosts = std::cell::RefCell::new(Vec::new());
+        let hosted = |its_person_asks| {
+            let (stop, stopping) = futures::channel::oneshot::channel::<()>();
+            hosts.borrow_mut().push(stop);
+            RunBy::Host {
+                its_person_asks,
+                stop: stopping,
+                vouch: unasked(),
+                serving: Box::new(|_, _| panic!("nothing joined, so nothing serves")),
+                reach: std::sync::Arc::new(|_| panic!("nothing joined, so nothing is reached")),
+                asked_at: None,
+            }
+        };
+        type Start<'a> = &'a dyn Fn() -> (RunBy, super::Bootstrap);
+        let service_starts = || (RunBy::Process, super::Bootstrap::default());
+        let person_joins = || (RunBy::Process, join.clone());
+        let app_opens = || (hosted(false), join.clone());
+        let person_presses = || (hosted(true), join.clone());
+        let starts: [[Start; 2]; 2] = [
+            [&service_starts, &person_joins],
+            [&app_opens, &person_presses],
+        ];
+        for [by_itself, by_its_person] in starts {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = node_home::Workspace::at(dir.path());
+            let key = dir.path().join("identity.key");
+            for left in [&key, &dir.path().join("halo-node.toml")] {
+                std::fs::write(left, b"old").unwrap();
+            }
+            workspace.mark_unlisted(crate::GONE).unwrap();
+            let run = |start: Start| {
+                let (runner, bootstrap) = start();
+                let settings = node_home::Settings::default();
+                let hold = workspace.hold(node_home::Holder::Run).unwrap();
+                super::run(
+                    &workspace, None, &settings, &bootstrap, None, None, None, runner, &hold,
+                )
+            };
+            let stays_out = Err(Ended::Unlisted(crate::GONE.to_owned()));
+            assert_eq!(run(by_itself), stays_out);
+            assert_eq!(std::fs::read(&key).unwrap(), b"old");
+            let settled = super::ended(&workspace, "gone".to_owned());
+            let unlisted = super::Settled::Unlisted(crate::GONE.to_owned());
+            assert_eq!(settled, Ok(unlisted));
+            assert!(matches!(run(by_its_person), Err(Ended::Failed(_))));
+            assert!(workspace.halo_node().unwrap().is_none());
+            assert!(workspace.identity().is_ok(), "a new key is minted");
+            assert_eq!(run(by_itself), stays_out, "the join was not made");
+        }
     }
 
     #[test]
@@ -635,6 +673,8 @@ mod tests {
             matches!(again, End::Lost { .. }),
             "its host starts it again"
         );
+        let unlisted = Ended::from(crate::Error::Unlisted(crate::GONE.to_owned()));
+        assert_eq!(end_of(&Err(unlisted)), End::Asked);
         let failed = end_of(&Err(Ended::Failed("no owner".to_owned())));
         assert_eq!(
             failed,

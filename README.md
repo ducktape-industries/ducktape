@@ -1136,19 +1136,23 @@ line of JSON, `address`.
 `halo service status`, `stop` and `uninstall` act as `ducktape service`'s do.
 `GET /v1/listed` on a halo's HTTP answers 200 with the halo's key, in hex, once the halo program
 lists it as owned by, or asking, its owner, and waits until then. It answers 503 at once from a
-halo with no light node, which hosts nothing, and from one the network does not list, with what to do.
+halo with no light node, which hosts nothing. One the network took off its list ends (below), and its
+end is the answer.
 `GET /v1/halo/stands` waits the same way and answers `node_wire::HaloStands`: its key, whether the owner has
 it or is still asked, and what its computer cannot do, each grant with why.
 
-A halo in a process of its own that the network took off its list, or whose invite it refused, ends
-for good: it writes why to `<workspace>/unlisted`, says it, and exits 0, so its service does not start it
-again, and every later start says the same and ends. Where the network's answer to the invite is not
+A halo that the network took off its list, or whose invite it refused, ends for good: it writes why to
+`<workspace>/unlisted`, says it, and exits 0, so its service does not start it
+again, and every later start says the same and ends. One that another program runs in its process
+(`halo_node::process::RunBy::Host`, as the desktop app does) ends the same way and tells that program
+(`process::Ended::Unlisted`), which alone knows whether its person asks for a start: only one it runs with
+`its_person_asks` brings the computer back, by joining anew. Where the network's answer to the invite is not
 known, the halo offers it again. The next join there, by `halo join '<invite>'` or `--join`,
 starts anew: it forgets the old network, its peer book and `identity.key`, since the network stopped the
 old key, and keeps the folders its programs made. `unlisted` stays until that join is made, so a service
 left behind by one that failed still ends by itself. A halo reads that it was taken off only from a member
-that is at or past a block its row stood in, so one still behind ends nothing. A halo inside another
-process (a node's own, the app's) does not end. One whose invite was not taken asks its owner instead.
+that is at or past a block its row stood in, so one still behind ends nothing. A node's own halo does
+not end, since its node goes on. One whose invite was not taken asks its owner instead.
 One that was taken off says so until it is started again. Then it asks once more where no account had
 claimed it, and needs a new key first where one had (`identity.key` moved away; a node mints its halo
 another at the next start).
@@ -1179,7 +1183,7 @@ seated, its current socket takes precedence over the peer book's hints on each
 link and seating refresh. It neither publishes that route nor changes which
 validators the light node trusts. A separate
 `halo --join` needs a validator's halo address or an access text. A program that runs a halo in
-its own process (`halo_node::process::RunBy::Host`, as the desktop app does) gives it one thing
+its own process (`halo_node::process::RunBy::Host`, as the desktop app does) gives that join one thing
 more, `vouch`: the owner's account signs for the halo's key, so the member the halo joins through
 lets that key in before any account holds it, with no invite. Joining so by an HTTP address where
 no validator names one, the halo keeps that member, its coordinators and the account's word as it
@@ -2035,7 +2039,8 @@ with `RunBy::Host`: it stops the halo by the host's `stop`, a first join through
 `Bootstrap::join` included, gives that join its owner's word (`vouch`), hears its key and
 address there in place of stdout, hears by `reach` each time the halo reaches its
 network or is away from it and why (a halo that is away goes on waiting for a
-member to go through), and its own log takes the halo's lines. Either
+member to go through), is told how it ended (`process::Ended`), that the network took it off its list
+among them, and its own log takes the halo's lines. Either
 way the run records how it ended in its workspace's hold. Whatever program hosts
 a halo answers first, through `halo_node::child_verb`, the verbs the halo starts
 its own program with (`keep`, `confine`, `enter`, `lead`, `anchor`, the confined file call, git's
@@ -2107,8 +2112,8 @@ in the program's own words (`halo-node`'s `placed/halo_op.rs`), and waits for no
 reads its own row when it starts and each time that row moves: it sends its invite or Register
 while the row neither lists it under its owner nor asks that owner, tells the grants its computer
 accepts with `Describe`, and once the row goes, or its Register is refused because its key may not act,
-it was taken off the list: it stops what it ran and says so at `/v1/listed`, and one in a process of its
-own ends for good (above), while one inside another asks no more until it is started again. None of this
+it was taken off the list: it stops what it ran and ends for good (above), while a node's own says so at
+`/v1/listed` and asks no more until it is started again. None of this
 waits for the network's roles: a network that answers its own
 alone refuses a halo its roles, and every other follow, until the halo is claimed. The
 refusal stands: at each head the halo asks only for its own row, which anyone may, and it

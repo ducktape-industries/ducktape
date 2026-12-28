@@ -115,6 +115,7 @@ pub(crate) struct Host {
     telling: Telling,
     way_moves: watch::Receiver<u64>,
     moves: bool,
+    ends_once_off_the_list: bool,
     again: again::Again,
 }
 
@@ -300,6 +301,7 @@ impl Host {
         way_moves: watch::Receiver<u64>,
         doors: Doors,
         moves: bool,
+        ends_once_off_the_list: bool,
         again: again::Again,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
@@ -347,6 +349,7 @@ impl Host {
             telling: Telling::new(),
             way_moves,
             moves,
+            ends_once_off_the_list,
             again,
         }
     }
@@ -417,7 +420,7 @@ impl Host {
             }
             let gone = *self.registration.borrow() == Registration::TakenOff
                 && self.reconciled == Reconciled::Current;
-            let ends = gone && self.moves;
+            let ends = gone && self.ends_once_off_the_list;
             if ends {
                 let why = self.refused.take();
                 return Err(Error::Unlisted(why.unwrap_or_else(|| GONE.to_owned())));
@@ -594,7 +597,7 @@ impl Host {
             why = %said,
             "the network did not take the invite this computer joined by"
         );
-        if !self.moves {
+        if !self.ends_once_off_the_list {
             self.invited = None;
             return Err(why);
         }
@@ -612,8 +615,8 @@ impl Host {
         self.reconciled = Reconciled::Owed;
         self.description = Description::Owed;
         self.telling.unlisted();
-        let taken_off = was != now && self.refused.is_none();
-        if taken_off {
+        let stands_on = was != now && !self.ends_once_off_the_list;
+        if stands_on {
             tracing::warn!(
                 target: TARGET,
                 event = "halo_taken_off",

@@ -10,17 +10,19 @@ use crate::{
 };
 
 #[tokio::test]
-async fn listed_waits_until_the_halo_is_listed_and_names_it_or_says_why_it_is_not() {
+async fn listed_names_a_listed_halo_and_says_why_one_that_stands_on_is_not_where_an_ending_run_says_it()
+ {
     let registration = tokio::sync::watch::Sender::new(Registration::Unasked);
     let halo = node_client::wire::listed_as(&[7; 32]);
-    let answer = || {
+    let answer_of = |ends_once_off_the_list| {
         answered_listed(State(Listing {
             registration: registration.subscribe(),
             key: vec![7; 32],
-            taken_off: TAKEN_OFF,
+            ends_once_off_the_list,
             lacks: tokio::sync::watch::Sender::new(None),
         }))
     };
+    let answer = || answer_of(false);
     let waiting = answer();
     tokio::pin!(waiting);
     assert!(futures::poll!(&mut waiting).is_pending());
@@ -32,6 +34,9 @@ async fn listed_waits_until_the_halo_is_listed_and_names_it_or_says_why_it_is_no
     registration.send_replace(Registration::TakenOff);
     let taken_off = (StatusCode::SERVICE_UNAVAILABLE, TAKEN_OFF.to_owned());
     assert_eq!(answer().await, taken_off);
+    let ending = answer_of(true);
+    tokio::pin!(ending);
+    assert!(futures::poll!(&mut ending).is_pending());
 }
 
 #[tokio::test]
@@ -43,7 +48,7 @@ async fn stands_waits_for_the_list_and_the_tried_computer_and_says_its_key_its_o
         answered_stands(State(Listing {
             registration: registration.subscribe(),
             key: vec![7; 32],
-            taken_off: TAKEN_OFF,
+            ends_once_off_the_list: false,
             lacks: tried.clone(),
         }))
     };
