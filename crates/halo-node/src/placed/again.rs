@@ -57,7 +57,7 @@ impl Word {
     fn by(&mut self) -> By {
         let way_in = self.way_in.borrow_and_update();
         match way_in.through() {
-            Some(way) if *way.member() == self.member => By::WayIn,
+            Some(way) if way.member == self.member => By::WayIn,
             Some(_) | None => By::Proof,
         }
     }

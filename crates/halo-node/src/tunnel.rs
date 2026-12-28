@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Halo, Linked, Links, Plane, Refusal};
+use halo::{Class, Halo, Linked, Links, Plane, Refusal, Transport};
 use halo_lane::LANE as HALO_LANE;
 use node_client::Client;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -63,9 +63,9 @@ impl Tunnel {
         Client::over_ways(self.path.clone(), moves)
     }
 
-    pub(crate) fn serve(
+    pub(crate) fn serve<T: Transport>(
         self,
-        plane: Plane<Arc<Links>>,
+        plane: Plane<T>,
         guide: impl Guide,
     ) -> std::io::Result<AbortHandle> {
         let listener = UnixListener::from_std(self.listener)?;
@@ -204,15 +204,9 @@ impl Drop for Accepting {
 /// The links a member is reached over: another way once one of them ended, which may have cut an ask.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Way {
-    pub(crate) member: PublicKey,
-    pub(crate) since_ms: u64,
-    pub(crate) ended: u64,
-}
-
-impl Way {
-    pub fn member(&self) -> &PublicKey {
-        &self.member
-    }
+    pub member: PublicKey,
+    pub since_ms: u64,
+    pub ended: u64,
 }
 
 pub(crate) fn ways(dialing: &[PublicKey], connected: &[Linked]) -> Vec<Way> {

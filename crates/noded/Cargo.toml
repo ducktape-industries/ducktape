@@ -88,6 +88,7 @@ rustix = { workspace = true, features = ["fs", "time"] }
 commonware-actor = { workspace = true }
 commonware-parallel = { workspace = true }
 fixture-halo = { path = "../kernel/fixtures/halo" }
+halo = { workspace = true, features = ["sim"] }
 delivery = { path = "../networking/delivery" }
 ed25519-dalek = { workspace = true }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }

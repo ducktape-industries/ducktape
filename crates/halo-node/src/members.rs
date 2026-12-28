@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Halo, Links, Plane};
+use halo::{Class, Halo, Plane, Transport};
 use node_client::Client;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
@@ -17,10 +17,13 @@ use crate::tunnel::{Guide, Tunnel, Unopened, Way};
 
 pub const SOCKET: &str = node_home::names::MEMBERS;
 
+/// Serves a tunnel to one member over the plane its links are of.
+type Serving = Box<dyn Fn(Tunnel, ToOne) -> std::io::Result<AbortHandle> + Send + Sync>;
+
 pub struct Members {
     socket: PathBuf,
     dir: PathBuf,
-    plane: Plane<Arc<Links>>,
+    serving: Serving,
     asks: AtomicU64,
     order: Arc<watch::Sender<Vec<PublicKey>>>,
     linked: watch::Receiver<Vec<Way>>,
@@ -126,14 +129,12 @@ impl Drop for Members {
 
 impl Members {
     pub fn through(halo: &Halo, dir: &Path) -> std::io::Result<Members> {
-        let tunnel = Tunnel::bind(&dir.join(SOCKET), Class::Member)?;
-        let socket = tunnel.path().to_owned();
         let (order, dialing) = watch::channel(Vec::new());
         let order = Arc::new(order);
         let (linking, linked) = watch::channel(Vec::new());
-        let moves = Arc::new(watch::Sender::new(0));
+        let mut members = Members::over(halo.plane().clone(), dir, order.clone(), linked)?;
         let ordering = {
-            let (order, me) = (order.clone(), halo.me().clone());
+            let me = halo.me().clone();
             let (members, mut changed) = (halo.members().clone(), halo.membership_changed());
             async move {
                 loop {
@@ -148,6 +149,24 @@ impl Members {
             }
         };
         let linking = ways_linked(halo.peering(), dialing, linking);
+        members.tasks.extend([
+            tokio::spawn(ordering).abort_handle(),
+            tokio::spawn(linking).abort_handle(),
+        ]);
+        Ok(members)
+    }
+
+    /// Its members over any plane: `linked` says which of them hold a link now, the one asked first
+    /// leading, and whoever says it has it follow `order`, where a turn moves a member.
+    pub fn over<T: Transport>(
+        plane: Plane<T>,
+        dir: &Path,
+        order: Arc<watch::Sender<Vec<PublicKey>>>,
+        linked: watch::Receiver<Vec<Way>>,
+    ) -> std::io::Result<Members> {
+        let tunnel = Tunnel::bind(&dir.join(SOCKET), Class::Member)?;
+        let socket = tunnel.path().to_owned();
+        let moves = Arc::new(watch::Sender::new(0));
         let moving = {
             let (mut linked, moves) = (linked.clone(), moves.clone());
             async move {
@@ -156,17 +175,12 @@ impl Members {
                 }
             }
         };
-        let accepting = tunnel.serve(halo.plane().clone(), EachLinked::of(linked.clone()))?;
-        let tasks = vec![
-            tokio::spawn(ordering).abort_handle(),
-            tokio::spawn(linking).abort_handle(),
-            tokio::spawn(moving).abort_handle(),
-            accepting,
-        ];
+        let accepting = tunnel.serve(plane.clone(), EachLinked::of(linked.clone()))?;
+        let tasks = vec![tokio::spawn(moving).abort_handle(), accepting];
         Ok(Members {
             socket,
             dir: dir.to_owned(),
-            plane: halo.plane().clone(),
+            serving: Box::new(move |tunnel, guide| tunnel.serve(plane.clone(), guide)),
             asks: AtomicU64::new(0),
             order,
             linked,
@@ -190,7 +204,7 @@ impl Members {
             linked: self.linked.clone(),
             unopened: Arc::new(telling),
         };
-        let accepting = tunnel.serve(self.plane.clone(), guide)?;
+        let accepting = (self.serving)(tunnel, guide)?;
         Ok(Ask {
             member: way.member.clone(),
             socket,

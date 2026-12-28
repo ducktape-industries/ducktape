@@ -29,6 +29,10 @@ pub(crate) struct Source {
 
 impl Source {
     pub(crate) fn of(halo: &Halo, workspace: &Workspace, key: PrivateKey) -> Result<Source> {
+        Source::over(Members::through(halo, workspace.dir())?, workspace, key)
+    }
+
+    fn over(members: Members, workspace: &Workspace, key: PrivateKey) -> Result<Source> {
         let joined_at = match crate::run::kept_source(workspace)? {
             Some(Kept::Address(base)) => Some(base),
             Some(Kept::Member(_)) | None => None,
@@ -37,7 +41,6 @@ impl Source {
             .map(|base| Client::using(reqwest::Client::builder(), base, Keepalive::CHROMIUM))
             .transpose()?
             .map(|client| client.asking_as(key.clone()));
-        let members = Members::through(halo, workspace.dir())?;
         let through = members.client()?.asking_as(key.clone());
         Ok(Source {
             members: Arc::new(members),
@@ -159,7 +162,7 @@ impl Each<'_> {
                 None => members.links_past(&self.tried).await,
             }
         };
-        self.tried.retain(|tried| tried.member() != way.member());
+        self.tried.retain(|tried| tried.member != way.member);
         self.tried.push(way.clone());
         let (ask, client) = self.source.asking(&way)?;
         Ok((Some(ask), client))
@@ -257,15 +260,14 @@ pub(crate) mod tests {
     use blob::service::Source as _;
     use commonware_cryptography::Signer as _;
     use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
-    use halo::{Class, Lane, Queues, Seat};
+    use halo::sim::{SimLink, SimNet, SimStream};
+    use halo::{Class, Lane, Paced, Pacer, Plane, Queues, Seat, Streams};
     use host::Tip;
     use node::Block;
     use node_client::wire::route;
     use statesync::{Anchor, Head};
-    use tokio::io::{
-        AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
-    };
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
 
     use super::*;
@@ -279,7 +281,160 @@ pub(crate) mod tests {
         assert!(matches!(asked(false, None), Asked::AMember));
     }
 
-    pub(crate) fn member(context: &runtime::Context, seed: u64) -> (Halo, Seat) {
+    fn key(seed: u64) -> PublicKey {
+        PrivateKey::from_seed(seed).public_key()
+    }
+
+    /// The link the member of `seed` holds once `ended` of its links have ended.
+    pub(crate) fn way(seed: u64, ended: u64) -> Way {
+        Way {
+            member: key(seed),
+            since_ms: 0,
+            ended,
+        }
+    }
+
+    fn lane() -> Lane {
+        Lane {
+            name: crate::HALO_LANE.into(),
+            id: 2,
+            cap: Class::Member,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        }
+    }
+
+    /// A node and the members it asks, over halo's in-memory medium. Who holds a link to it, and when
+    /// one ends, is what the test says and nothing else.
+    pub(crate) struct Links {
+        pub(crate) source: Source,
+        own: Plane<SimLink>,
+        net: Arc<SimNet>,
+        seats: Arc<halo::Members>,
+        standing: Arc<watch::Sender<Vec<Way>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Links {
+        /// The node of seed 1 beside the members of `seeds`, none of them linked yet.
+        pub(crate) fn beside(seeds: &[u64]) -> Links {
+            let net = SimNet::new();
+            let seats: Arc<halo::Members> = Arc::default();
+            seats.seat([1].iter().chain(seeds).map(|seed| Seat {
+                key: key(*seed),
+                halo: None,
+                https: None,
+                validator: true,
+            }));
+            let own = joined(&net, &seats, 1);
+            let order: Vec<PublicKey> = seeds.iter().map(|seed| key(*seed)).collect();
+            let (order, turns) = watch::channel(order);
+            let (standing, linked) = watch::channel(Vec::new());
+            let standing = Arc::new(standing);
+            tokio::spawn(following(turns, standing.clone()));
+            let dir = tempfile::tempdir().unwrap();
+            let order = Arc::new(order);
+            let members = Members::over(own.clone(), dir.path(), order, linked).unwrap();
+            let workspace = Workspace::at(dir.path());
+            let source = Source::over(members, &workspace, PrivateKey::from_seed(1)).unwrap();
+            Links {
+                source,
+                own,
+                net,
+                seats,
+                standing,
+                _dir: dir,
+            }
+        }
+
+        /// Says who holds a link from now on, the one asked first leading, and returns once the node
+        /// was told. No connection ends by it.
+        pub(crate) async fn stand(&self, ways: impl IntoIterator<Item = Way>) {
+            let mut moves = self.source.moves();
+            let before = *moves.borrow_and_update();
+            self.standing.send_replace(ways.into_iter().collect());
+            moves.wait_for(|moves| *moves > before).await.unwrap();
+        }
+
+        /// The halo of the member of `seed`, with no node there to take what it is asked.
+        fn halo(&self, seed: u64) -> Plane<SimLink> {
+            joined(&self.net, &self.seats, seed)
+        }
+
+        pub(crate) fn member(&self, seed: u64, node: Router) -> Member {
+            let halo = self.halo(seed);
+            let backlog = crate::LoadConfig::default().halo_lane_backlog;
+            let taking = Taking(halo.streams(crate::HALO_LANE, backlog.get()).unwrap());
+            let (standing, gone) = oneshot::channel();
+            let serving = axum::serve(taking, node).with_graceful_shutdown(async move {
+                let _: std::result::Result<(), _> = gone.await;
+            });
+            Member {
+                standing,
+                serving: tokio::spawn(serving.into_future()),
+                _halo: halo,
+            }
+        }
+
+        fn refusals(&self) -> u64 {
+            self.own.traffic(None, 1).total.open_failures
+        }
+    }
+
+    fn joined(net: &Arc<SimNet>, seats: &Arc<halo::Members>, seed: u64) -> Plane<SimLink> {
+        let link = Arc::new(net.join(key(seed)));
+        let plane = Plane::new(link, seats.clone(), Pacer::unlimited());
+        plane.lanes(vec![lane()]);
+        plane
+    }
+
+    /// Has the links stand in the order the node turns its members to.
+    async fn following(
+        mut turns: watch::Receiver<Vec<PublicKey>>,
+        standing: Arc<watch::Sender<Vec<Way>>>,
+    ) {
+        while turns.changed().await.is_ok() {
+            let order = turns.borrow_and_update().clone();
+            let nth = |way: &Way| order.iter().position(|member| *member == way.member);
+            standing.send_modify(|ways| ways.sort_by_key(nth));
+        }
+    }
+
+    /// A member that serves its node until this goes.
+    pub(crate) struct Member {
+        standing: oneshot::Sender<()>,
+        serving: JoinHandle<std::io::Result<()>>,
+        _halo: Plane<SimLink>,
+    }
+
+    impl Member {
+        /// Returns once every connection it took is closed.
+        async fn gone(self) {
+            drop(self.standing);
+            self.serving.await.unwrap().unwrap();
+        }
+    }
+
+    struct Taking(Streams<SimLink>);
+
+    impl axum::serve::Listener for Taking {
+        type Io = std::pin::Pin<Box<Paced<SimStream>>>;
+        type Addr = ();
+
+        async fn accept(&mut self) -> (Self::Io, ()) {
+            let Some(inbound) = self.0.accept().await else {
+                return std::future::pending().await;
+            };
+            (Box::pin(inbound.stream), ())
+        }
+
+        fn local_addr(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn member(context: &runtime::Context, seed: u64) -> (Halo, Seat) {
         let identity = PrivateKey::from_seed(seed);
         let key = identity.public_key();
         let config = halo::Config {
@@ -290,14 +445,7 @@ pub(crate) mod tests {
             queues: Queues::default(),
             admission: None,
             connections: Arc::default(),
-            lanes: Some(vec![Lane {
-                name: crate::HALO_LANE.into(),
-                id: 2,
-                cap: Class::Member,
-                enabled: true,
-                pinned: false,
-                since: 0,
-            }]),
+            lanes: Some(vec![lane()]),
         };
         let halo = Halo::start(context, identity, config).unwrap();
         let seat = Seat {
@@ -309,15 +457,8 @@ pub(crate) mod tests {
         (halo, seat)
     }
 
-    fn answering(halo: &Halo, seed: u64) {
-        let lane = crate::halo::bind(halo, std::num::NonZeroUsize::MIN).unwrap();
-        let named = get(move || async move { seed.to_string() });
-        let router = Router::new().route("/v1/named", named);
-        tokio::spawn(crate::halo::served(lane, router));
-    }
-
-    async fn named(source: &Source) -> Option<u64> {
-        told(source.client()).await
+    fn named(seed: u64) -> Router {
+        Router::new().route("/v1/named", get(move || async move { seed.to_string() }))
     }
 
     async fn told(client: Client) -> Option<u64> {
@@ -327,161 +468,56 @@ pub(crate) mod tests {
         answer.parse().ok()
     }
 
-    async fn asked_until(source: &Source, told: impl Fn(u64) -> bool) -> u64 {
-        let mut moves = source.moves();
-        loop {
-            moves.borrow_and_update();
-            let answer = named(source).await.filter(|answer| told(*answer));
-            if let Some(answer) = answer {
-                return answer;
-            }
-            moves.changed().await.unwrap();
+    #[tokio::test]
+    async fn a_founder_asks_whichever_member_is_linked_and_the_next_once_that_one_is_gone() {
+        let links = Links::beside(&[2, 3]);
+        let [second, third] = [2, 3].map(|seed| links.member(seed, named(seed)));
+        links.stand([way(2, 0), way(3, 0)]).await;
+        assert!(links.source.reachable());
+        assert_eq!(told(links.source.client()).await, Some(2));
+        links.stand([way(3, 0)]).await;
+        second.gone().await;
+        assert_eq!(told(links.source.client()).await, Some(3));
+        links.stand([]).await;
+        third.gone().await;
+        links.source.unreachable().await;
+        let unlinked = links.source.blob(id()).await;
+        assert_eq!(unlinked, Err("no_member_linked"));
+    }
+
+    #[tokio::test]
+    async fn an_ask_made_once_the_links_moved_goes_on_no_connection_kept_from_before() {
+        let links = Links::beside(&[2, 3]);
+        let _members = [2, 3].map(|seed| links.member(seed, named(seed)));
+        links.stand([way(2, 0), way(3, 0)]).await;
+        for _ in 0..2 {
+            assert_eq!(told(links.source.client()).await, Some(2));
         }
+        links.stand([way(3, 0)]).await;
+        assert_eq!(told(links.source.client()).await, Some(3));
     }
 
-    #[test]
-    fn a_founder_asks_whichever_member_is_linked_and_the_next_once_that_one_is_gone() {
-        runtime::Runner::default().start(|context| async move {
-            let (founder, seat) = member(&context.child("founder"), 1);
-            let mut seats = vec![seat];
-            let mut others = BTreeMap::new();
-            for (label, seed) in [("second", 2), ("third", 3)] {
-                let (halo, seat) = member(&context.child(label), seed);
-                answering(&halo, seed);
-                seats.push(seat);
-                others.insert(seed, halo);
-            }
-            for halo in others.values().chain([&founder]) {
-                halo.seat(seats.clone());
-            }
-            let dir = tempfile::tempdir().unwrap();
-            let workspace = Workspace::at(dir.path());
-            let source = Source::of(&founder, &workspace, PrivateKey::from_seed(1)).unwrap();
-            let first = asked_until(&source, |_| true).await;
-            assert!(source.reachable());
-            others.remove(&first).unwrap().stopped().await;
-            let next = asked_until(&source, |answer| answer != first).await;
-            assert!(others.contains_key(&next));
-            others.remove(&next).unwrap().stopped().await;
-            source.unreachable().await;
-            assert_eq!(source.blob(id()).await, Err("no_member_linked"));
-        });
+    async fn next_told(members: &mut Each<'_>) -> Option<u64> {
+        let (_ask, client) = members.next().await.unwrap();
+        told(client).await
     }
 
-    /// Answers each ask with the number of the connection it came on.
-    fn numbering(halo: &Halo) {
-        let backlog = crate::LoadConfig::default().halo_lane_backlog;
-        let lane = crate::halo::bind(halo, backlog).unwrap();
-        tokio::spawn(async move {
-            let mut taken: u64 = 0;
-            while let Some(inbound) = lane.accept().await {
-                taken += 1;
-                tokio::spawn(numbered(BufReader::new(Box::pin(inbound.stream)), taken));
-            }
-        });
-    }
-
-    async fn numbered(
-        mut asked: impl AsyncBufRead + AsyncWrite + Unpin,
-        nth: u64,
-    ) -> std::io::Result<()> {
-        let nth = nth.to_string();
-        let answer = format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{nth}",
-            nth.len()
-        );
-        loop {
-            let mut head = String::new();
-            while !head.ends_with("\r\n\r\n") {
-                let over = asked.read_line(&mut head).await? == 0;
-                if over {
-                    return Ok(());
-                }
-            }
-            asked.write_all(answer.as_bytes()).await?;
-            asked.flush().await?;
-        }
-    }
-
-    /// The number of the connection the source keeps, once two asks went on it.
-    async fn kept(source: &Source) -> u64 {
-        let mut before = asked_until(source, |_| true).await;
-        loop {
-            let now = asked_until(source, |_| true).await;
-            if now == before {
-                return now;
-            }
-            before = now;
-        }
-    }
-
-    #[test]
-    fn an_ask_made_once_the_links_moved_goes_on_no_connection_kept_from_before() {
-        runtime::Runner::default().start(|context| async move {
-            let (own, seat) = member(&context.child("own"), 1);
-            let (second, second_seat) = member(&context.child("second"), 2);
-            numbering(&second);
-            let mut seats = vec![seat, second_seat];
-            for halo in [&own, &second] {
-                halo.seat(seats.clone());
-            }
-            let dir = tempfile::tempdir().unwrap();
-            let workspace = Workspace::at(dir.path());
-            let source = Source::of(&own, &workspace, PrivateKey::from_seed(1)).unwrap();
-            let kept = kept(&source).await;
-            let mut moves = source.moves();
-            let (third, third_seat) = member(&context.child("third"), 3);
-            seats.push(third_seat);
-            for halo in [&own, &second, &third] {
-                halo.seat(seats.clone());
-            }
-            moves.changed().await.unwrap();
-            assert_ne!(named(&source).await, Some(kept));
-            assert!(asked_until(&source, |_| true).await > kept);
-        });
-    }
-
-    async fn asked_in_turn(members: &mut Each<'_>, seed: u64) {
-        loop {
-            let (_ask, client) = members.next().await.unwrap();
-            if told(client).await == Some(seed) {
-                return;
-            }
-        }
-    }
-
-    #[test]
-    fn a_member_that_links_later_is_asked_too_and_one_that_was_asked_again_once_it_is_back() {
-        runtime::Runner::default().start(|context| async move {
-            let (own, seat) = member(&context.child("own"), 1);
-            let (second, second_seat) = member(&context.child("second"), 2);
-            answering(&second, 2);
-            let mut seats = vec![seat, second_seat];
-            for halo in [&own, &second] {
-                halo.seat(seats.clone());
-            }
-            let dir = tempfile::tempdir().unwrap();
-            let workspace = Workspace::at(dir.path());
-            let source = Source::of(&own, &workspace, PrivateKey::from_seed(1)).unwrap();
-            let mut members = source.each();
-            asked_in_turn(&mut members, 2).await;
-            let (third, third_seat) = member(&context.child("third"), 3);
-            answering(&third, 3);
-            seats.push(third_seat);
-            for halo in [&own, &second, &third] {
-                halo.seat(seats.clone());
-            }
-            asked_in_turn(&mut members, 3).await;
-            second.stopped().await;
-            let (back, back_seat) = member(&context.child("back"), 2);
-            answering(&back, 2);
-            seats[1] = back_seat;
-            for halo in [&own, &back, &third] {
-                halo.seat(seats.clone());
-            }
-            asked_in_turn(&mut members, 2).await;
-            assert_eq!(members.tried.len(), 2);
-        });
+    #[tokio::test]
+    async fn a_member_that_links_later_is_asked_too_and_one_that_was_asked_again_once_it_is_back() {
+        let links = Links::beside(&[2, 3]);
+        let second = links.member(2, named(2));
+        links.stand([way(2, 0)]).await;
+        let mut members = links.source.each();
+        assert_eq!(next_told(&mut members).await, Some(2));
+        let _third = links.member(3, named(3));
+        links.stand([way(2, 0), way(3, 0)]).await;
+        assert_eq!(next_told(&mut members).await, Some(3));
+        links.stand([way(3, 0)]).await;
+        second.gone().await;
+        let _back = links.member(2, named(2));
+        links.stand([way(2, 1), way(3, 0)]).await;
+        assert_eq!(next_told(&mut members).await, Some(2));
+        assert_eq!(members.tried.len(), 2);
     }
 
     #[test]
@@ -490,7 +526,9 @@ pub(crate) mod tests {
             let (own, seat) = member(&context.child("own"), 1);
             let (giver, given) = member(&context.child("giver"), 2);
             own.plane().lanes(Vec::new());
-            answering(&giver, 2);
+            let backlog = crate::LoadConfig::default().halo_lane_backlog;
+            let lane = crate::halo::bind(&giver, backlog).unwrap();
+            tokio::spawn(crate::halo::served(lane, named(2)));
             let joined_at = Kept::Member(given.key.clone());
             for halo in [&own, &giver] {
                 halo.seat([seat.clone(), given.clone()]);
@@ -499,7 +537,10 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let workspace = Workspace::at(dir.path());
             let source = Source::of(&own, &workspace, PrivateKey::from_seed(1)).unwrap();
-            assert_eq!(asked_until(&source, |_| true).await, 2);
+            let mut moves = source.moves();
+            while told(source.client()).await != Some(2) {
+                moves.changed().await.unwrap();
+            }
         });
     }
 
@@ -539,14 +580,12 @@ pub(crate) mod tests {
     }
 
     struct Holding {
-        halo: Halo,
-        seat: Seat,
         at: watch::Sender<u64>,
         asks: UnboundedReceiver<()>,
+        _member: Member,
     }
 
-    fn holding(context: &runtime::Context, seed: u64, answers: bool) -> Holding {
-        let (halo, seat) = member(context, seed);
+    fn holding(links: &Links, seed: u64, answers: bool) -> Holding {
         let (asked, asks) = unbounded_channel();
         let at = watch::Sender::new(4);
         let height = at.subscribe();
@@ -568,42 +607,38 @@ pub(crate) mod tests {
                 axum::body::Body::from_stream(lines)
             }
         };
-        let lane = crate::halo::bind(&halo, std::num::NonZeroUsize::MIN).unwrap();
-        let router = Router::new()
+        let node = Router::new()
             .route(route::STATUS, get(|| async { status() }))
             .route(route::SYNC_HOLD, post(hold));
-        tokio::spawn(crate::halo::served(lane, router));
         Holding {
-            halo,
-            seat,
             at,
             asks,
+            _member: links.member(seed, node),
         }
     }
 
     async fn waited(
-        context: runtime::Context,
         later_answers: bool,
         passes: fn([watch::Sender<u64>; 2]) -> watch::Sender<u64>,
     ) -> u64 {
-        let (own, seat) = member(&context.child("own"), 1);
-        let mut first = holding(&context.child("first"), 2, true);
-        let mut later = holding(&context.child("later"), 3, later_answers);
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::at(dir.path());
-        let source = Source::of(&own, &workspace, PrivateKey::from_seed(1)).unwrap();
-        let mut held = tokio::spawn(async move { source.hold(Some(4)).await });
-        let mut seats = vec![seat, first.seat.clone()];
-        for halo in [&own, &first.halo] {
-            halo.seat(seats.clone());
-        }
+        let links = Links::beside(&[2, 3]);
+        let mut first = holding(&links, 2, true);
+        let mut later = holding(&links, 3, later_answers);
+        let mut held = waiting(&links);
+        links.stand([way(2, 0)]).await;
         heard(&mut first.asks, &mut held).await;
-        seats.push(later.seat.clone());
-        for halo in [&own, &first.halo, &later.halo] {
-            halo.seat(seats.clone());
-        }
+        links.stand([way(2, 0), way(3, 0)]).await;
         heard(&mut later.asks, &mut held).await;
         passes([first.at.clone(), later.at.clone()]).send_replace(9);
+        height_of(held).await
+    }
+
+    fn waiting(links: &Links) -> JoinHandle<Result<Held>> {
+        let source = links.source.clone();
+        tokio::spawn(async move { source.hold(Some(4)).await })
+    }
+
+    async fn height_of(held: JoinHandle<Result<Held>>) -> u64 {
         let Response::Head(head) = held.await.unwrap().unwrap().head else {
             panic!("the hold gave no head");
         };
@@ -617,55 +652,37 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_node_waiting_for_a_block_hears_it_from_a_member_linked_after_one_that_stays_behind() {
-        runtime::Runner::default().start(|context| async move {
-            assert_eq!(waited(context, true, |[_, later]| later).await, 9);
-        });
+    #[tokio::test]
+    async fn a_node_waiting_for_a_block_hears_it_from_a_member_linked_after_one_that_stays_behind()
+    {
+        assert_eq!(waited(true, |[_, later]| later).await, 9);
     }
 
-    #[test]
-    fn a_node_waiting_for_a_block_hears_it_while_another_member_leaves_its_ask_unanswered() {
-        runtime::Runner::default().start(|context| async move {
-            assert_eq!(waited(context, false, |[first, _]| first).await, 9);
-        });
+    #[tokio::test]
+    async fn a_node_waiting_for_a_block_hears_it_while_another_member_leaves_its_ask_unanswered() {
+        assert_eq!(waited(false, |[first, _]| first).await, 9);
     }
 
-    #[test]
-    fn a_node_waiting_for_a_block_asks_a_member_that_refused_it_once_that_one_is_back() {
-        runtime::Runner::default().start(|context| async move {
-            let (own, seat) = member(&context.child("own"), 1);
-            let (refuses, refusing) = member(&context.child("refuses"), 2);
-            let mut behind = holding(&context.child("behind"), 3, true);
-            let dir = tempfile::tempdir().unwrap();
-            let workspace = Workspace::at(dir.path());
-            let source = Source::of(&own, &workspace, PrivateKey::from_seed(1)).unwrap();
-            let mut held = tokio::spawn(async move { source.hold(Some(4)).await });
-            let mut seats = vec![seat, behind.seat.clone()];
-            for halo in [&own, &behind.halo] {
-                halo.seat(seats.clone());
-            }
-            heard(&mut behind.asks, &mut held).await;
-            let key = refusing.key.clone();
-            seats.push(refusing);
-            for halo in [&own, &refuses] {
-                halo.seat(seats.clone());
-            }
-            own.linked(&key).await;
-            refuses.stopped().await;
-            let mut back = holding(&context.child("back"), 2, true);
-            seats.pop();
-            seats.push(back.seat.clone());
-            for halo in [&own, &back.halo] {
-                halo.seat(seats.clone());
-            }
-            heard(&mut back.asks, &mut held).await;
-            back.at.send_replace(9);
-            let Response::Head(head) = held.await.unwrap().unwrap().head else {
-                panic!("the hold gave no head");
-            };
-            assert_eq!(head.tip.height, 9);
-        });
+    #[tokio::test]
+    async fn a_node_waiting_for_a_block_asks_a_member_that_refused_it_once_that_one_is_back() {
+        let links = Links::beside(&[2, 3]);
+        let refuses = links.halo(2);
+        let mut behind = holding(&links, 3, true);
+        let mut held = waiting(&links);
+        links.stand([way(3, 0)]).await;
+        heard(&mut behind.asks, &mut held).await;
+        links.stand([way(2, 0), way(3, 0)]).await;
+        while links.refusals() == 0 {
+            assert!(!held.is_finished(), "the wait ended early");
+            tokio::task::yield_now().await;
+        }
+        links.stand([way(3, 0)]).await;
+        drop(refuses);
+        let mut back = holding(&links, 2, true);
+        links.stand([way(2, 1), way(3, 0)]).await;
+        heard(&mut back.asks, &mut held).await;
+        back.at.send_replace(9);
+        assert_eq!(height_of(held).await, 9);
     }
 
     fn id() -> BlobId {

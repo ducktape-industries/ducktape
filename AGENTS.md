@@ -371,6 +371,9 @@ what it does not decide fails by chance, and takes whatever change is staged out
   write was taken says nothing, so assert what the peer does next.
 - What a component's own task can also cause is not the test's to claim. Assert that it happened,
   not that this call was the one that did it.
+- A link over UDP comes and goes when the machine has time for it. A test of what a node does about
+  its links says itself who holds one and when it ends (`Links` in `crates/noded/src/source.rs`, over
+  `halo::sim`), and only a test of the link itself opens one over UDP.
 - One end holding a link does not say the other end has taken it. A test whose next step needs the
   far end to know waits for word the far end sends once it does (`reached_at` in
   `crates/halo-node/src/reach/tests.rs`: a coordinator says where it sees a node only over a link it

@@ -17,9 +17,8 @@ use state::{Commitment, Rows, Storage};
 use tokio::sync::Notify;
 
 use super::*;
-use crate::Workspace;
 use crate::crosspond::{self, Closed};
-use crate::source::tests::{member, status};
+use crate::source::tests::{Links, status, way};
 use crate::wire::route;
 
 const NETWORK: &str = "sample";
@@ -235,7 +234,7 @@ fn a_change_that_does_not_follow_is_not_taken_nor_any_after_it() {
 }
 
 fn gathered_beside_a_member_that_gives_nothing(answers: bool) {
-    on_a_chain(move |mut chain, context, path| async move {
+    on_a_chain(move |mut chain, _, path| async move {
         let first = trusting(0, &[1, 2, 3]);
         let seen = [
             chain.change(1, &[1, 2, 3]).await,
@@ -257,32 +256,20 @@ fn gathered_beside_a_member_that_gives_nothing(answers: bool) {
             let KeptAfter { after, limit } = abi::decode(&asked).unwrap();
             abi::encode(&kept.told(after, limit).unwrap())
         });
-        let (joiner, own) = member(&context.child("joiner"), 1);
-        let (bare, second) = member(&context.child("bare"), 2);
-        let (holder, third) = member(&context.child("holder"), 3);
-        for (halo, answer) in [(&bare, nothing), (&holder, told)] {
-            let lane = crate::halo::bind(halo, std::num::NonZeroUsize::MIN).unwrap();
-            let router = Router::new()
+        let links = Links::beside(&[2, 3]);
+        let _members = [(2, nothing), (3, told)].map(|(seed, answer)| {
+            let node = Router::new()
                 .route(route::STATUS, get(|| async { status() }))
                 .route(route::KEPT_CHANGES, answer);
-            tokio::spawn(crate::halo::served(lane, router));
-        }
-        let two = vec![own, second];
-        for halo in [&joiner, &bare] {
-            halo.seat(two.clone());
-        }
-        let workspace = Workspace::at(&path);
-        let key = ed25519::PrivateKey::from_seed(1);
-        let source = Source::of(&joiner, &workspace, key).unwrap();
-        let mut gathering = std::pin::pin!(gathered(&history, &first, &source));
+            links.member(seed, node)
+        });
+        links.stand([way(2, 0)]).await;
+        let mut gathering = std::pin::pin!(gathered(&history, &first, &links.source));
         tokio::select! {
             () = heard.notified() => {}
             ended = &mut gathering => panic!("the gathering ended before it asked: {ended:?}"),
         }
-        let all = [two, vec![third]].concat();
-        for halo in [&joiner, &bare, &holder] {
-            halo.seat(all.clone());
-        }
+        links.stand([way(2, 0), way(3, 0)]).await;
         gathering.await.unwrap();
         assert_eq!(epochs(&history), [1, 3, 6]);
         assert_eq!(history.parts_at(&first).unwrap(), None);
