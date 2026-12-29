@@ -899,8 +899,8 @@ says why under `unread` and hides no other. `ducktape get FOLDER` puts the relea
 checked and exchanged as `--renew` does. What other commands stand beside them is the
 release's to say: whichever its signed file names under `commands` for this platform go there
 too, by the name each has there, and no code here knows one. Today that is `ducktape-sealed`,
-which reads and writes a person's encrypted conversations and folders with their wallet key
-(programs `crates/sdk/ducktape-sealed`).
+which reads and writes a person's encrypted conversations, folders, mail and secrets with their
+wallet key (programs `crates/sdk/ducktape-sealed`).
 
 `ducktape remove` takes the workspace's node, or the halo of one that runs a halo alone, off this
 computer: it stops, the service manager lets it go, and what it wrote in the workspace is deleted,

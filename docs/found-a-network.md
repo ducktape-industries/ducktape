@@ -183,7 +183,7 @@ founder's wallet here, from your backup or from the words as above, and `URL`
 set to this node's address. The first command lists both computers' halos: set
 `HERE` to the key of this one's and `LOST` to the server's. The rest hand over
 what the founding had given the server: this computer may run what the network
-places, lets three programs do there what you allowed them on the server, runs
+places, lets two programs do there what you allowed them on the server, runs
 those and `crosspond`, speaks for the network on its links to others, and answers
 for the app catalog the agents read. For a program you had not allowed on the
 server, leave out its `allow_program` line and its name in the loop after those.
@@ -194,8 +194,7 @@ ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit"
 ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"attach\":{\"node\":\"$HERE\",\"attached\":true}}" --land
 ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/model\",\"add\":[\"http\",\"secrets\"],\"remove\":[]}}" --land
 ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/egress\",\"add\":[\"http\"],\"remove\":[]}}" --land
-ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/secrets\",\"add\":[\"secrets\"],\"remove\":[]}}" --land
-for program in ducktape-industries/model ducktape-industries/egress ducktape-industries/secrets crosspond; do
+for program in ducktape-industries/model ducktape-industries/egress crosspond; do
   ducktape --workspace "$ROOT/account" --node "$URL" encode --raw halo "{\"place_on\":{\"node\":\"$HERE\",\"program\":\"$program\"}}" |
     ducktape --workspace "$ROOT/node" vote role halo
 done
@@ -209,8 +208,11 @@ The `crosspond` vote replaces the whole list, so any other computer you had name
 there goes in it too.
 
 Then add your AI account again in the app, under Models. Its sign-in was sealed
-to the lost server, and no other computer can open it. What people kept in
-Secrets was there too, so they put it in again.
+to the lost server, and no other computer can open it. What people keep in
+Secrets opens on their own devices, so it did not go with the server. The one
+exception is a value put in on an earlier version of Secrets whose owner has not
+opened Secrets since the update: it was on the server alone, and its owner puts
+it in again.
 
 If you never claimed this computer, it does not ask for an owner yet: put
 `halo_owner = 1` in its `node.toml` before it starts, then claim it before the

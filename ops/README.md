@@ -50,7 +50,7 @@ Each platform step builds `ducktape-found`, the founding CLI (app
 `crates/found`), from the app commit Forge pinned for the whole run, the one the
 `web` check packs, and `git-remote-duck` alone from core, for a computer that only
 uses git. From the programs commit `founding` builds it takes `ducktape-sealed`,
-which reads and writes a person's encrypted conversations and folders from a
+which reads and writes a person's encrypted conversations, folders, mail and secrets from a
 terminal (programs `crates/sdk/ducktape-sealed`, in its `command` profile).
 `ducktape get` puts that one beside `ducktape` because the signed release names it
 under `commands`: another command joins by a build here and its name in the app's
