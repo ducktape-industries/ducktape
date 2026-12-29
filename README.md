@@ -2896,10 +2896,10 @@ changed address is dialed from the next block on. Both ends of a pair dial at
 once; when both dials land, both ends use the one the lower key dialed. The end that takes a dial
 speaks first, the end that dialed speaks as it keeps the link, before anything else goes over it, and
 only then does the link count at the end that took it. An end whose own dial is still on its way lets it go once the other's counts, and
-that one the other end keeps already, so the two never let go of both. A link closes with no reason
-said when a direct one takes a relayed one's place, and at an older far end that lets go a dial this
-node had counted: another stands or is being dialed, so what was being opened over it goes on over
-that one, or waits for it to land. Halo says a reason whenever it closes a link for any other cause, and
+that one the other end keeps already, so the two never let go of both. A link says `direct` as it closes
+when another takes its place, a direct one a relayed one's or either that of one whose far end is silent, and
+says no reason at an older far end that lets go a dial this node had counted: another stands or is being
+dialed, so what was being opened over it goes on over that one, or waits for it to land. Halo says a reason whenever it closes a link for any other cause, and
 what was being opened over a link that ends so fails, unless another link to the member stands. A dial to a member that
 never answers ends when QUIC's idle timeout passes. A dial that brings no link,
 because nothing answers, a hop on the way answers for the member (a reset, or
@@ -3069,6 +3069,24 @@ here is asked at once whether the far end followed, and goes on as it was when t
 is over once a direct link is up and not before, so an answer given while this end asks too says
 that it does, and a link to a coordinator made later says it without asking again. A link carries
 a word again only when it has changed, so two ends that both ask hear each other once and fall silent.
+
+A way also ends with no system saying so: a router that starts again, or is given another address,
+forgets which packets are for whom, while the computers behind it keep the addresses they had. So a
+link counts only while its far end answers. QUIC probes for what goes unanswered, and a link that
+left three probes in a row unanswered is silent (`quic::Silence`), within a second of something sent
+over it on most ways. Another is then dialed and asked for beside it as for a link left behind. The
+silent one carries on meanwhile and counts again the moment it answers, so an outage of a few
+seconds ends no stream. A dial that comes up while a link is silent asks that one once more before
+it says its first word, and is let go where the answer comes before the far end's own first word:
+neither end counts it yet, so nothing runs over it. Once it counts it stays, and so do both where
+the silent one answers after that. One that stays silent while the far end answers over another that
+counts is closed, and what was being opened over it goes on over that one. Only something sent finds
+a link silent, and one with nothing to say says a keep-alive every ten seconds. As the routes of a
+computer change, each of its links is asked at once, for a way that went and came back the same, as
+over a sleep, leaves no trace in what they say then. And as any link falls silent, those to the
+coordinators are asked, since the router on this side may be what changed, and a coordinator passes
+an introduction on only over a link that still leads here.
+
 A program placed with Lane keeps keys of its own with `LaneAsk::Keep`: the peers it
 names, each at its halo address or with none, and the coordinators those peers meet
 at, held for the placement's life and replaced whole by its next Keep. A node links to
@@ -3173,7 +3191,7 @@ or not its address moved and whether or not it holds a link to the asker: a key
 asks only while it holds none, so an app killed without a word and opened again
 is answered while its dead link still counts as open here. Where the ask comes
 from another address than the direct link's, the asker is dialed there at once,
-and the link it left carries on until it ends by itself. The key asked for asks for
+and the link it left carries on until it is found silent or ends by itself. The key asked for asks for
 nothing then, since its answer says where it is. Only an ask that is not the
 carrier's last word over again tells that a link was left: a carrier says each word
 it holds on every new link, and one of an older build holds an ask for as long as it

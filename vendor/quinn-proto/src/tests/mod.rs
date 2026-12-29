@@ -2118,6 +2118,35 @@ fn keep_alive() {
 }
 
 #[test]
+fn silence_is_told_as_the_peer_stops_answering_and_as_it_answers_again() {
+    let _guard = subscribe();
+    let told = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let hears = told.clone();
+    let mut transport = TransportConfig::default();
+    transport.silence(Arc::new(move |silent| hears.lock().unwrap().push(silent)));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(config);
+    pair.drive();
+    assert!(told.lock().unwrap().is_empty(), "the peer answered");
+
+    pair.client_conn_mut(client_ch).ping();
+    for _ in 0..100 {
+        if !told.lock().unwrap().is_empty() {
+            break;
+        }
+        pair.step();
+        pair.client.inbound.clear(); // Simulate total S->C packet loss
+    }
+    assert_eq!(*told.lock().unwrap(), vec![true]);
+
+    pair.drive();
+    assert_eq!(told.lock().unwrap().last(), Some(&false));
+    assert!(!pair.client_conn_mut(client_ch).is_closed());
+}
+
+#[test]
 fn cid_rotation() {
     let _guard = subscribe();
     const CID_TIMEOUT: Duration = Duration::from_secs(2);

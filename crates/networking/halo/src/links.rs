@@ -250,6 +250,7 @@ struct Link {
     by_door: bool,
     near: Option<IpAddr>,
     left: Option<Left>,
+    silent: quic::Silence,
     answers: mpsc::Sender<Said>,
     held: Held,
 }
@@ -257,6 +258,15 @@ struct Link {
 impl Link {
     fn open(&self) -> bool {
         self.connection.close_reason().is_none()
+    }
+
+    fn silent(&self) -> bool {
+        *self.silent.borrow()
+    }
+
+    /// Whether this node counts on it. One it does not carries on meanwhile, and another is dialed beside it.
+    fn stands(&self) -> bool {
+        self.left.is_none() && !self.silent()
     }
 }
 
@@ -648,13 +658,13 @@ impl Peer {
 
     fn best(held: &[Link]) -> Option<&Link> {
         held.iter().filter(|link| link.open()).max_by_key(|link| {
-            let stands = link.left.is_none();
+            let stands = link.stands();
             (stands, link.path == Path::Direct, stands && link.preferred)
         })
     }
 
     fn stands(&self) -> bool {
-        Peer::best(&self.held()).is_some_and(|link| link.left.is_none())
+        Peer::best(&self.held()).is_some_and(Link::stands)
     }
 
     fn left(&self, went: impl Fn(&Link) -> Option<Left>) -> Vec<quinn::Connection> {
@@ -689,7 +699,7 @@ impl Peer {
 
     fn comes_from(&self, addrs: &[SocketAddr]) -> bool {
         self.held().iter().any(|link| {
-            let stands = link.open() && link.left.is_none();
+            let stands = link.open() && link.stands();
             let direct = stands && link.path == Path::Direct;
             direct && addrs.contains(&far(&link.connection))
         })
@@ -791,14 +801,14 @@ impl Peer {
     }
 
     fn direct(&self) -> bool {
-        Peer::best(&self.held())
-            .is_some_and(|link| link.path == Path::Direct && link.left.is_none())
+        Peer::best(&self.held()).is_some_and(|link| link.path == Path::Direct && link.stands())
     }
 
     fn holds_a_direct_link_at_this_end(&self) -> bool {
         self.held().iter().any(|link| {
             let left_from_here = matches!(link.left, Some(Left::Near | Left::Beside));
-            link.open() && link.path == Path::Direct && !left_from_here
+            let direct = link.open() && link.path == Path::Direct;
+            direct && !left_from_here && !link.silent()
         })
     }
 
@@ -822,7 +832,7 @@ impl Peer {
     fn held_there(&self, link: usize) {
         let held = self.held();
         let stands = |held: &Link| {
-            let direct = held.path == Path::Direct && held.left.is_none();
+            let direct = held.path == Path::Direct && held.stands();
             direct && held.open() && held.connection.stable_id() == link
         };
         if !held.iter().any(stands) {
@@ -832,6 +842,37 @@ impl Peer {
         for outdone in held.iter().filter(over) {
             outdone.connection.close(0u32.into(), REPLACED);
         }
+    }
+
+    fn silent_links(&self) -> Vec<quic::Wire> {
+        self.held()
+            .iter()
+            .filter(|link| link.open() && link.silent())
+            .map(|link| quic::Wire {
+                connection: link.connection.clone(),
+                silent: link.silent.clone(),
+            })
+            .collect()
+    }
+
+    /// The silent links that need no other by `path` beside them if they answer after all.
+    fn enough_if_they_answer(&self, path: Path) -> Vec<quinn::Connection> {
+        let enough = |link: &&Link| {
+            let counts_again = link.open() && link.silent() && link.left.is_none();
+            counts_again && (link.path == Path::Direct || path == Path::Relayed)
+        };
+        let held = self.held();
+        let silent = held.iter().filter(enough);
+        silent.map(|link| link.connection.clone()).collect()
+    }
+
+    /// Each link neither end is known to have left.
+    fn unleft(&self) -> Vec<quinn::Connection> {
+        self.held()
+            .iter()
+            .filter(|link| link.open() && link.left.is_none())
+            .map(|link| link.connection.clone())
+            .collect()
     }
 
     fn forget(&self, connection: &quinn::Connection) {
@@ -1147,8 +1188,8 @@ impl Links {
             forget: OnceLock::new(),
             connections,
         });
-        for (endpoint, way) in links.listening() {
-            let accepting = accepting(Arc::downgrade(&links), endpoint, way);
+        for (socket, way) in links.listening() {
+            let accepting = accepting(Arc::downgrade(&links), socket, way);
             links.quic.home().runs(accepting);
         }
         links.quic.home().runs(learning(Arc::downgrade(&links)));
@@ -1421,7 +1462,7 @@ impl Links {
     /// `accepting` is told.
     fn stopped(self: &Arc<Self>) -> bool {
         let mut listening = self.listening().into_iter();
-        listening.any(|(endpoint, way)| match endpoint.accept().now_or_never() {
+        listening.any(|(socket, way)| match socket.accept().now_or_never() {
             Some(Some(incoming)) => {
                 self.arrives(incoming, way);
                 false
@@ -1431,16 +1472,16 @@ impl Links {
         })
     }
 
-    fn arrives(self: &Arc<Self>, incoming: quinn::Incoming, way: By) {
+    fn arrives(self: &Arc<Self>, incoming: quic::Coming, way: By) {
         let arriving = arriving(Arc::downgrade(self), incoming, way);
         self.quic.home().runs(arriving);
     }
 
-    fn listening(&self) -> Vec<(quinn::Endpoint, By)> {
-        let other = self.quic.door().map(|endpoint| (endpoint, Way::Door as By));
-        let both = std::iter::once((self.quic.endpoint(), Way::Main as By)).chain(other);
-        both.map(|(endpoint, way)| (endpoint.clone(), way))
-            .collect()
+    fn listening(&self) -> Vec<(quic::Socket, By)> {
+        let door = self.quic.doors_socket();
+        let other = door.map(|socket| (socket, Way::Door as By));
+        let both = std::iter::once((self.quic.main_socket(), Way::Main as By)).chain(other);
+        both.map(|(socket, way)| (socket.clone(), way)).collect()
     }
 
     fn introducing(&self, key: &PublicKey) -> Vec<PublicKey> {
@@ -1513,7 +1554,7 @@ impl Links {
     pub(crate) fn standing(&self, key: &PublicKey) -> Option<SocketAddr> {
         let peer = self.known(key)?;
         let held = peer.held();
-        let stands = |link: &&Link| link.left.is_none() && link.path == Path::Direct;
+        let stands = |link: &&Link| link.stands() && link.path == Path::Direct;
         Peer::best(&held)
             .filter(stands)
             .map(|link| far(&link.connection))
@@ -1565,9 +1606,9 @@ impl Links {
             from,
         };
         let coming = async {
-            let accepted = quic.endpoint().accept().await;
+            let accepted = quic.main_socket().accept().await;
             let incoming = accepted.ok_or(quinn::ConnectionError::LocallyClosed)?;
-            let connection = quic::coming_up(&held, incoming.into_future()).await?;
+            let connection = quic::coming_up(&held, incoming.taken()).await?;
             let Some(peer) = quic::peer_of(&connection) else {
                 connection.close(0u32.into(), b"no node key");
                 return Err(quic::Error::Io(io::ErrorKind::InvalidData.into()));
@@ -1640,9 +1681,14 @@ impl Links {
         }
     }
 
+    /// The routes changed. A way that was gone and is back the same leaves no trace in what they say now, as
+    /// after a computer slept, so each link this left is asked: one that goes nowhere falls silent at once.
     fn rerouted(self: &Arc<Self>) {
         for (key, peer) in self.all() {
             self.leaves_behind(&key, &peer);
+            for link in peer.unleft() {
+                self.asks_after(link);
+            }
         }
         let from = self.quic.from();
         let was = std::mem::replace(
@@ -1662,6 +1708,47 @@ impl Links {
             });
         }
         self.stir();
+    }
+
+    /// The far end of a link to `key` fell silent, so another is looked for beside it. Where the router here is
+    /// what changed, the links to the coordinators are as dead, and only over a new one can this be introduced.
+    fn silenced(&self, key: &PublicKey) {
+        let coordinators = self.members.coordinator_keys().into_iter();
+        for coordinator in coordinators.filter(|coordinator| coordinator != key) {
+            if let Some(link) = self.known(&coordinator).and_then(|peer| peer.live()) {
+                self.asks_after(link);
+            }
+        }
+        if let Some(peer) = self.known(key) {
+            peer.changed.send_replace(());
+            self.outlast(&peer);
+        }
+    }
+
+    fn answers_again(&self, key: &PublicKey) {
+        let Some(peer) = self.known(key) else {
+            return;
+        };
+        peer.changed.send_replace(());
+        if peer.direct() {
+            self.settled(key);
+        }
+        self.outlast(&peer);
+    }
+
+    fn asks_after(&self, link: quinn::Connection) {
+        self.quic.home().runs(async move {
+            answers(&link).await;
+        });
+    }
+
+    fn outlast(&self, peer: &Peer) {
+        let Some(standing) = peer.live().filter(|_| peer.stands()) else {
+            return;
+        };
+        for silent in peer.silent_links() {
+            self.quic.home().runs(outlasted(silent, standing.clone()));
+        }
     }
 
     fn unsay(&self, peers: &Peers<'_>, key: &PublicKey, forgotten: &Peer) {
@@ -1776,10 +1863,14 @@ impl Links {
                 async move {
                     let held = self.dialing(to, 0);
                     let near = self.quic.leaves(at);
-                    let dialed = quic::coming_up(&held, spoken_to(&self.quic, to, at)).await;
-                    let (connection, word) = dialed.inspect_err(|error| {
+                    let spoken_to = self.spoken_to(&self.quic, to, at, Path::Direct);
+                    let dialed = quic::coming_up(&held, spoken_to).await;
+                    let spoken_to = dialed.inspect_err(|error| {
                         tracing::debug!(target: "ducktape::halo", peer = %to, %at, %error, reason = "undialed", "halo's dial to one of a member's addresses failed");
                     })?;
+                    let Some((connection, word)) = spoken_to else {
+                        return Ok(());
+                    };
                     tracing::debug!(target: "ducktape::halo", peer = %to, %at, "halo dialed a member directly");
                     let way = match self.quic.by_door(&at) {
                         true => Way::Door(near),
@@ -1825,8 +1916,11 @@ impl Links {
         let pipe = quic::coming_up(&held, self.reach.relay(https)).await?;
         let session = Session::over(pipe, self.quic.home());
         let quic = self.quic.beside(session.clone())?;
-        let dialed = quic::coming_up(&held, spoken_to(&quic, key, relay::THERE));
-        let (connection, word) = session.while_it_lasts(dialed).await?;
+        let spoken_to = self.spoken_to(&quic, key, relay::THERE, Path::Relayed);
+        let dialed = quic::coming_up(&held, spoken_to);
+        let Some((connection, word)) = session.while_it_lasts(dialed).await? else {
+            return Ok(());
+        };
         let piped = Piped {
             endpoint: quic.endpoint().clone(),
             session,
@@ -1836,10 +1930,52 @@ impl Links {
         Ok(())
     }
 
+    /// Dials a halo and hears its first word, unless a silent link to it answers before that and is enough.
+    /// Neither end has opened anything over the new one by then, since the far end counts it only once this one
+    /// speaks, so it is let go at no loss.
+    async fn spoken_to(
+        &self,
+        quic: &Quic,
+        to: &PublicKey,
+        at: SocketAddr,
+        path: Path,
+    ) -> Result<Option<(quic::Wire, quinn::RecvStream)>, quic::Error> {
+        let connection = quic.dial(to, at).await?;
+        let silent = self
+            .known(to)
+            .map(|peer| peer.enough_if_they_answer(path))
+            .unwrap_or_default();
+        let asks = silent
+            .into_iter()
+            .map(|link| async move { answers(&link).await });
+        let mut asks: FuturesUnordered<_> = asks.collect();
+        let word = {
+            let answered = async {
+                while let Some(answered) = asks.next().await {
+                    if answered.is_some() {
+                        return;
+                    }
+                }
+                std::future::pending().await
+            };
+            let word = connection.accept_uni();
+            futures::pin_mut!(answered, word);
+            match futures::future::select(answered, word).await {
+                Either::Left(_) => None,
+                Either::Right((word, _)) => Some(word?),
+            }
+        };
+        if word.is_none() {
+            tracing::debug!(target: "ducktape::halo", peer = %to, %at, "halo lets a dial go, since a link that was silent answers");
+            connection.close(0u32.into(), REPLACED);
+        }
+        Ok(word.map(|word| (connection, word)))
+    }
+
     fn carry_dialed(
         self: &Arc<Self>,
         key: &PublicKey,
-        connection: quinn::Connection,
+        connection: quic::Wire,
         word: quinn::RecvStream,
         way: Way,
         held: Held,
@@ -1852,7 +1988,7 @@ impl Links {
     fn carry_accepted(
         self: &Arc<Self>,
         key: &PublicKey,
-        connection: quinn::Connection,
+        connection: quic::Wire,
         words: Words,
         way: Way,
         held: Held,
@@ -2286,12 +2422,13 @@ impl Links {
     fn carry(
         self: &Arc<Self>,
         key: &PublicKey,
-        connection: quinn::Connection,
+        wire: quic::Wire,
         side: Side,
         way: Way,
         held: Held,
         spoken: Option<quinn::SendStream>,
     ) {
+        let connection = wire.connection.clone();
         let (path, by_door, near, piped) = match way {
             Way::Main(near) => (Path::Direct, false, near, None),
             Way::Door(near) => (Path::Direct, true, near, None),
@@ -2309,6 +2446,7 @@ impl Links {
             by_door,
             near,
             left: None,
+            silent: wire.silent.clone(),
             answers: answers.clone(),
             held: held.clone(),
         };
@@ -2346,7 +2484,7 @@ impl Links {
         let carrying = carried(
             Arc::downgrade(self),
             key.clone(),
-            connection.clone(),
+            wire,
             session,
             answers,
             held,
@@ -2361,6 +2499,7 @@ impl Links {
             let (links, linked) = (Arc::downgrade(self), connection.clone());
             home.runs(judging(links, key.clone(), peer.clone(), admission, linked));
         }
+        self.outlast(&peer);
         let links = Arc::downgrade(self);
         home.runs(telling(links, key.clone(), connection, path, spoken));
         let unlearned = path == Path::Relayed && self.unlearned();
@@ -2558,16 +2697,6 @@ async fn resolved(quic: &Quic, halo: &str) -> Option<SocketAddr> {
     reached.min_by_key(SocketAddr::is_ipv6)
 }
 
-async fn spoken_to(
-    quic: &Quic,
-    to: &PublicKey,
-    at: SocketAddr,
-) -> Result<(quinn::Connection, quinn::RecvStream), quic::Error> {
-    let connection = quic.dial(to, at).await?;
-    let word = connection.accept_uni().await?;
-    Ok((connection, word))
-}
-
 enum Moved {
     Rerouted,
     Opened(Option<SocketAddr>),
@@ -2622,6 +2751,7 @@ async fn followed(links: Weak<Links>, key: PublicKey, connection: quinn::Connect
     if peer.direct() {
         links.settled(&key);
     }
+    links.outlast(&peer);
 }
 
 async fn answers(connection: &quinn::Connection) -> Option<()> {
@@ -2629,6 +2759,42 @@ async fn answers(connection: &quinn::Connection) -> Option<()> {
     asked.finish().ok()?;
     asked.stopped().await.ok()?;
     Some(())
+}
+
+/// How many times this end sent what the far end is to answer, a stream's bytes or a probe that holds them. Its
+/// own answers go out even where a file fills the link and leaves no room to ask.
+fn asked(connection: &quinn::Connection) -> u64 {
+    connection.stats().frame_tx.stream
+}
+
+/// Ends `silent` where its halo answers over `other`, a link that counts, and still not over this one: it was
+/// asked here too, which a link full of a file has room for only at its next probe, and had the time an answer
+/// takes on its own way, however short the other's is.
+async fn outlasted(silent: quic::Wire, other: quinn::Connection) {
+    let before = asked(&silent);
+    let mut probed = silent.silent.clone();
+    let lagged = answers(&silent);
+    let answered_elsewhere = async {
+        loop {
+            probed.borrow_and_update();
+            answers(&other).await?;
+            if asked(&silent) > before {
+                break;
+            }
+            probed.changed().await.ok()?;
+        }
+        let since = Instant::now();
+        while since.elapsed() < silent.answers_within() {
+            answers(&other).await?;
+        }
+        answers(&other).await
+    };
+    futures::pin_mut!(lagged, answered_elsewhere);
+    let first = futures::future::select(lagged, answered_elsewhere).await;
+    let outlasted = matches!(first, Either::Right((Some(()), _))) && silent.is_silent();
+    if outlasted {
+        silent.close(0u32.into(), REPLACED);
+    }
 }
 
 async fn keeping(links: Weak<Links>, key: PublicKey, mut changed: watch::Receiver<()>) {
@@ -2697,8 +2863,8 @@ async fn learning(links: Weak<Links>) {
     }
 }
 
-async fn accepting(links: Weak<Links>, endpoint: quinn::Endpoint, way: By) {
-    while let Some(incoming) = endpoint.accept().await {
+async fn accepting(links: Weak<Links>, socket: quic::Socket, way: By) {
+    while let Some(incoming) = socket.accept().await {
         let Some(links) = links.upgrade() else {
             return;
         };
@@ -2709,15 +2875,15 @@ async fn accepting(links: Weak<Links>, endpoint: quinn::Endpoint, way: By) {
     }
 }
 
-async fn arriving(links: Weak<Links>, incoming: quinn::Incoming, way: By) {
+async fn arriving(links: Weak<Links>, incoming: quic::Coming, way: By) {
     let taken = links.upgrade().map(|links| {
-        let (came_to, far) = (incoming.local_ip(), incoming.remote_address());
+        let (came_to, far) = (incoming.came_to(), incoming.far());
         (links.connections.open(0), links.quic.near(came_to, far))
     });
     let Some((held, near)) = taken else {
         return;
     };
-    let coming = quic::coming_up(&held, incoming.into_future());
+    let coming = quic::coming_up(&held, incoming.taken());
     let Ok(connection) = coming.await else {
         return;
     };
@@ -2768,11 +2934,15 @@ async fn begun(connection: &quinn::Connection) -> io::Result<quinn::SendStream> 
 async fn carried(
     links: Weak<Links>,
     peer: PublicKey,
-    connection: quinn::Connection,
+    wire: quic::Wire,
     session: Option<Arc<Session>>,
     answers: mpsc::Sender<Said>,
     held: Held,
 ) {
+    let quic::Wire {
+        connection,
+        mut silent,
+    } = wire;
     let counted = quic::counted(connection.clone(), held.clone());
     let streams = async {
         let open = Arc::new(AtomicU32::new(0));
@@ -2823,10 +2993,26 @@ async fn carried(
         }
         connection.close(0u32.into(), b"relay ended");
     };
-    futures::pin_mut!(counted, streams, datagrams, said, piped);
+    let silences = async {
+        let mut was = false;
+        while let Ok(now) = silent.wait_for(|now| *now != was).await.map(|now| *now) {
+            was = now;
+            tracing::debug!(target: "ducktape::halo", event = "halo_silent", %peer, silent = now, "whether a linked key's halo leaves QUIC's probes unanswered changed");
+            let Some(links) = links.upgrade() else {
+                return;
+            };
+            match now {
+                true => links.silenced(&peer),
+                false => links.answers_again(&peer),
+            }
+        }
+        std::future::pending::<()>().await
+    };
+    futures::pin_mut!(counted, streams, datagrams, said, piped, silences);
     let ended = futures::future::select(streams, datagrams);
     let ended = futures::future::select(ended, said);
     let ended = futures::future::select(ended, counted);
+    let ended = futures::future::select(ended, silences);
     futures::future::select(ended, piped).await;
     if let Some(links) = links.upgrade() {
         let why = connection.close_reason();
@@ -3993,7 +4179,7 @@ mod tests {
             let way = Way::Main(None);
             here.carry(&there.me, link.clone(), Side::Dialed, way, held, None);
             there.linked(&here.me).await;
-            link
+            link.connection
         });
         (still, other, here, there, link)
     }
@@ -4105,7 +4291,7 @@ mod tests {
         let link = here.quic.dial(far, at(there)).await.unwrap();
         let held = here.connections.open(0);
         here.carry(far, link.clone(), Side::Dialed, way, held, None);
-        link
+        link.connection
     }
 
     const ANOTHER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
@@ -4205,6 +4391,207 @@ mod tests {
                 peer.held_there(other.stable_id());
                 assert_eq!(was.close_reason().is_none(), keeps);
             }
+        });
+    }
+
+    /// A link nothing answers over any more, and the halo it led to, whose packets come from elsewhere now.
+    async fn dead(
+        context: &runtime::Context,
+        here: &Arc<Links>,
+        far: &PublicKey,
+    ) -> (quinn::Connection, Arc<Links>) {
+        let gone = started(&context.child("gone"), 2, vec![seat(here.me.clone(), 1)]);
+        let link = dialed(here, far, &gone).await;
+        answers(&link).await.unwrap();
+        let elsewhere = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        gone.quic.endpoint().rebind(elsewhere).unwrap();
+        (link, gone)
+    }
+
+    async fn linked_over(
+        path: Path,
+        here: &Arc<Links>,
+        far: &PublicKey,
+        there: &Arc<Links>,
+    ) -> quinn::Connection {
+        if path == Path::Direct {
+            return dialed(here, far, there).await;
+        }
+        let link = here.quic.dial(far, at(there)).await.unwrap();
+        let pipe = Way::Piped(Piped {
+            endpoint: here.quic.endpoint().clone(),
+            session: piped(Box::pin(futures::stream::pending())),
+            from: None,
+        });
+        let held = here.connections.open(0);
+        here.carry(far, link.clone(), Side::Dialed, pipe, held, None);
+        link.connection
+    }
+
+    #[test]
+    fn a_link_whose_far_end_stays_silent_ends_once_another_answers_whichever_came_first() {
+        runtime::Runner::default().start(|context| async move {
+            let cases = [
+                (Path::Direct, true, false),
+                (Path::Direct, false, false),
+                (Path::Relayed, false, false),
+                (Path::Direct, true, true),
+            ];
+            for (case, (path, before, full)) in cases.into_iter().enumerate() {
+                let context = context.child("one").with_attribute("case", case);
+                let far = PrivateKey::from_seed(2).public_key();
+                let here = started(&context.child("here"), 1, vec![seat(far.clone(), 1)]);
+                let (silent, _gone) = dead(&context, &here, &far).await;
+                let back = started(&context.child("back"), 2, vec![seat(here.me.clone(), 1)]);
+                if full {
+                    let mut file = silent.open_uni().await.unwrap();
+                    tokio::spawn(async move {
+                        let _ = file.write_all(&vec![0; 1 << 20]).await;
+                    });
+                }
+                let first = match before {
+                    true => Some(linked_over(path, &here, &far, &back).await),
+                    false => None,
+                };
+                let asked = silent.clone();
+                tokio::spawn(async move { answers(&asked).await });
+                let other = match first {
+                    Some(other) => other,
+                    None => {
+                        here.strayed(&far).await;
+                        linked_over(path, &here, &far, &back).await
+                    }
+                };
+                let ended = silent.closed().await;
+                assert_eq!(ended, quinn::ConnectionError::LocallyClosed, "case {case}");
+                assert!(other.close_reason().is_none(), "case {case}");
+            }
+        });
+    }
+
+    /// A halo that takes a link and never says a word over it.
+    fn mute(seed: u64, members: Members) -> (Quic, SocketAddr) {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let quic = Quic::bind(udp, &PrivateKey::from_seed(seed), Arc::new(members)).unwrap();
+        let at = quic.local().unwrap();
+        (quic, at)
+    }
+
+    async fn taken(quic: &Quic) -> quic::Wire {
+        let coming = quic.main_socket().accept().await.unwrap();
+        coming.taken().await.unwrap()
+    }
+
+    #[test]
+    fn a_dial_is_let_go_before_a_word_goes_over_it_where_a_silent_link_answers_after_all() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![seat(far.clone(), 1)]);
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let link = here.quic.dial(&far, at(&there)).await.unwrap().connection;
+            let lagged = quic::Wire {
+                connection: link.clone(),
+                silent: watch::channel(true).1,
+            };
+            let way = Way::Main(here.quic.leaves(at(&there)));
+            let held = here.connections.open(0);
+            here.carry(&far, lagged, Side::Dialed, way, held, None);
+            let (mute, mute_at) = mute(2, Members::default());
+            let dialed = here.spoken_to(&here.quic, &far, mute_at, Path::Direct);
+            let (dialed, taken) = futures::join!(dialed, taken(&mute));
+            assert!(dialed.unwrap().is_none());
+            assert!(link.close_reason().is_none());
+            let word = taken.accept_uni().await;
+            assert!(word.is_err(), "a word went over it");
+        });
+    }
+
+    #[test]
+    fn a_link_that_only_answers_was_not_asked_anything() {
+        runtime::Runner::default().start(|_| async move {
+            let me = PrivateKey::from_seed(1).public_key();
+            let members = Members::default();
+            members.link(&me);
+            let (here, here_at) = mute(1, Members::default());
+            let (there, _) = mute(2, members);
+            let (dialed, taken) = futures::join!(there.dial(&me, here_at), taken(&here));
+            let (dialed, before) = (dialed.unwrap(), taken.stats());
+            answers(&dialed).await.unwrap();
+            let after = taken.stats();
+            assert!(after.udp_tx.datagrams > before.udp_tx.datagrams);
+            assert_eq!(asked(&taken), before.frame_tx.stream);
+        });
+    }
+
+    #[test]
+    fn a_link_counts_again_with_its_streams_once_a_far_end_that_fell_silent_answers() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (still, other, here, there, _) = linked_from_a_computer_that_stands_still();
+        let (link, mut sending) = other.block_on(async {
+            let mut sending = there.connect(&here.me).await.unwrap();
+            sending.write_all(b"before ").await.unwrap();
+            there.strayed(&here.me).await;
+            let link = there.known(&here.me).and_then(|peer| peer.live());
+            (
+                link.expect("it ended before anything else was looked for"),
+                sending,
+            )
+        });
+        still.block_on(async {
+            there.direct(&here.me).await;
+            sending.write_all(b"after").await.unwrap();
+            sending.shutdown().await.unwrap();
+            let (_, mut taken) = here.accept().await.unwrap();
+            let mut heard = Vec::new();
+            taken.read_to_end(&mut heard).await.unwrap();
+            assert_eq!(heard, b"before after");
+        });
+        assert!(link.close_reason().is_none());
+    }
+
+    #[test]
+    fn as_the_routes_change_each_link_is_asked_though_they_say_what_they_said() {
+        runtime::Runner::default().start(|context| async move {
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![seat(far.clone(), 1)]);
+            let (link, _gone) = dead(&context, &here, &far).await;
+            let asked = || link.stats().frame_tx.stream;
+            let before = asked();
+            here.rerouted();
+            here.strayed(&far).await;
+            assert!(link.close_reason().is_none(), "its end alone told of it");
+            assert!(asked() > before, "it was left to a keep-alive");
+        });
+    }
+
+    #[test]
+    fn as_a_far_end_falls_silent_the_coordinators_are_asked_whether_they_still_answer() {
+        runtime::Runner::default().start(|context| async move {
+            let (_coordinator, key, meeting) = coordinated(&context);
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, vec![seat(far.clone(), 1)]);
+            meeting(&here);
+            here.linked(&key).await;
+            let coordinator = here.known(&key).and_then(|peer| peer.live()).unwrap();
+            answers(&coordinator).await.unwrap();
+            let asked = || coordinator.stats().frame_tx.stream;
+            let before = asked();
+            let (silent, _gone) = dead(&context, &here, &far).await;
+            let link = silent.clone();
+            tokio::spawn(async move { answers(&link).await });
+            let heard = async {
+                while asked() == before {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let ended = silent.closed();
+            futures::pin_mut!(heard, ended);
+            let first = futures::future::select(heard, ended).await;
+            assert!(
+                matches!(first, Either::Left(_)),
+                "it ended, and nobody was asked"
+            );
         });
     }
 
@@ -4329,7 +4716,7 @@ mod tests {
         answers(&dialed).await.unwrap();
         here.linked(&far).await;
         let taken = here.known(&far).unwrap().live().unwrap();
-        (dialed, taken)
+        (dialed.connection, taken)
     }
 
     #[test]

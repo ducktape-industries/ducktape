@@ -1560,6 +1560,9 @@ impl Connection {
         // Must be called before crypto/pto_count are clobbered
         self.detect_lost_packets(now, space, true);
 
+        if self.pto_count >= self.config.persistent_congestion_threshold {
+            self.tell_silence(false);
+        }
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
         }
@@ -1691,7 +1694,16 @@ impl Connection {
         };
         self.spaces[space].loss_probes = self.spaces[space].loss_probes.saturating_add(count);
         self.pto_count = self.pto_count.saturating_add(1);
+        if self.pto_count >= self.config.persistent_congestion_threshold {
+            self.tell_silence(true);
+        }
         self.set_loss_detection_timer(now);
+    }
+
+    fn tell_silence(&self, silent: bool) {
+        if let Some(told) = &self.config.silence {
+            told(silent);
+        }
     }
 
     fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) {

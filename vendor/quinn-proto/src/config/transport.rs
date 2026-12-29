@@ -43,6 +43,7 @@ pub struct TransportConfig {
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
 
     pub(crate) persistent_congestion_threshold: u32,
+    pub(crate) silence: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
@@ -256,6 +257,16 @@ impl TransportConfig {
         self
     }
 
+    /// Told `true` at each probe timeout from the `persistent_congestion_threshold`th in a row that
+    /// passed with no acknowledgement from the peer, and `false` once an acknowledgement comes
+    ///
+    /// It is called as the connection is driven, so it must not block. It names no connection, so
+    /// a configuration that has one is for a single connection.
+    pub fn silence(&mut self, told: Arc<dyn Fn(bool) + Send + Sync>) -> &mut Self {
+        self.silence = Some(told);
+        self
+    }
+
     /// Period of inactivity before sending a keep-alive packet
     ///
     /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out.
@@ -389,6 +400,7 @@ impl Default for TransportConfig {
             ack_frequency_config: None,
 
             persistent_congestion_threshold: 3,
+            silence: None,
             keep_alive_interval: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
@@ -425,6 +437,7 @@ impl fmt::Debug for TransportConfig {
             pad_to_mtu,
             ack_frequency_config,
             persistent_congestion_threshold,
+            silence: _,
             keep_alive_interval,
             crypto_buffer_size,
             allow_spin,

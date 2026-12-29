@@ -127,7 +127,7 @@ pub fn moves() -> Moves {
     match told::moves() {
         Ok(moves) => return moves,
         Err(error) => {
-            tracing::info!(target: "ducktape::halo", event = "routes_untold", %error, "this computer does not say when its routes change, so a link left behind by a move waits out QUIC's idle timeout");
+            tracing::info!(target: "ducktape::halo", event = "routes_untold", %error, "this computer does not say when its routes change, so a link left behind by a move is found out only as its far end falls silent");
         }
     }
     Box::pin(futures::stream::pending())

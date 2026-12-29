@@ -102,6 +102,7 @@ fn free(ports: &HashMap<SocketAddr, Port>, ip: IpAddr, wanted: u16) -> io::Resul
 pub struct Router {
     kind: Kind,
     public: Ipv4Addr,
+    inside: Ipv4Addr,
     six: Option<Ipv6Addr>,
     internet: Internet,
     opened: Mutex<HashSet<u16>>,
@@ -128,9 +129,11 @@ impl Router {
         six: Option<Ipv6Addr>,
         internet: &Internet,
     ) -> Arc<Router> {
+        let [_, network, subnet, host] = public.octets();
         Arc::new(Router {
             kind,
             public,
+            inside: Ipv4Addr::new(10, network, subnet, host),
             six,
             internet: internet.clone(),
             opened: Mutex::default(),
@@ -138,9 +141,22 @@ impl Router {
         })
     }
 
+    /// This router once it started again and was given `public`: it maps nothing yet, and a host behind it has
+    /// the address it had.
+    pub fn started_again(&self, public: Ipv4Addr) -> Arc<Router> {
+        Arc::new(Router {
+            kind: self.kind,
+            public,
+            inside: self.inside,
+            six: self.six,
+            internet: self.internet.clone(),
+            opened: Mutex::default(),
+            dropped: Arc::new(watch::channel(0).0),
+        })
+    }
+
     fn inside(&self) -> IpAddr {
-        let [_, network, subnet, host] = self.public.octets();
-        Ipv4Addr::new(10, network, subnet, host).into()
+        self.inside.into()
     }
 
     pub fn public(&self) -> IpAddr {
@@ -241,15 +257,19 @@ impl From<Arc<Host>> for Udp {
 
 impl Host {
     pub fn moves_behind(&self, router: &Arc<Router>) -> io::Result<()> {
+        self.moves_untold(router)?;
+        self.moved.send_replace(());
+        Ok(())
+    }
+
+    /// Moves it with no word of it to the host, as where its router alone changed.
+    pub fn moves_untold(&self, router: &Arc<Router>) -> io::Result<()> {
         let mut place = self.place();
         let left = std::mem::replace(&mut *place, Place::behind(router));
         for mapped in left.mappings.values() {
             left.router.internet.ports().remove(mapped);
         }
-        self.settle(&mut place)?;
-        drop(place);
-        self.moved.send_replace(());
-        Ok(())
+        self.settle(&mut place)
     }
 
     /// Its socket fails from here on, as one a system took back does.

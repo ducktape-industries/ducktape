@@ -179,7 +179,8 @@ fn placed(
         lanes: Some(vec![Lane {
             name: BULK.into(),
             id: 0,
-            cap: Class::Critical,
+            // Any key that links opens it, as a phone that is no member does.
+            cap: Class::Member,
             enabled: true,
             pinned: false,
             since: 0,
@@ -807,6 +808,37 @@ fn a_phone_or_a_home_that_moves_is_linked_to_where_it_is_before_its_old_link_end
             leads_to(far, &mover.key, there).await;
             mover.halo.direct(&far.key).await;
         }
+    });
+}
+
+#[test]
+fn a_home_or_a_phone_whose_router_started_again_untold_is_linked_to_before_its_old_link_ends() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let phone = Router::new(Kind::Cone, BOX, &web.internet);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        let met = met(&context, &phone, &home, None, &web).await;
+        links(&met).await;
+        let (phone, home) = (&met.phone, &met.home);
+        let restarts = [
+            (home, &met.homes_door, phone, OTHER_NODE),
+            (phone, &met.phones_door, home, OTHER_BOX),
+        ];
+        for (moved, door, far, public) in restarts {
+            let router = moved.router.started_again(public);
+            door.moves_untold(&router).unwrap();
+            moved.host.moves_untold(&router).unwrap();
+            for (sender, to) in [(phone, home), (home, phone)] {
+                let (bulk, to) = (sender.bulk.clone(), to.key.clone());
+                tokio::spawn(async move {
+                    let _ = bulk.open(&to, Class::Member, &PULLED.to_le_bytes()).await;
+                });
+            }
+            let there = SocketAddr::new(public.into(), moved.at.port());
+            leads_to(far, &moved.key, there).await;
+            moved.halo.direct(&far.key).await;
+        }
+        assert_eq!(pulled(phone, &home.key).await, PULLED);
     });
 }
 

@@ -390,7 +390,7 @@ mod tests {
         let accepted = async { answering.endpoint().accept().await.unwrap().await };
         let (dialed, accepted) = futures::join!(dialing.dial(&there, THERE), accepted);
         let ends = [
-            (near, dialed.unwrap(), dialing),
+            (near, dialed.unwrap().connection, dialing),
             (far, accepted.unwrap(), answering),
         ];
 

@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 
 use crate::members::Members;
 
@@ -28,6 +30,8 @@ pub const COORDINATING: &[u8] = b"ducktape-coordinator";
 const NAME: &str = "ducktape-halo";
 pub const IDLE: Duration = Duration::from_secs(30);
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// How long QUIC lets an end sit on an answer (RFC 9000, 18.2).
+const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 pub(crate) const STREAMS_A_LINK_STARTS_WITH: u32 = 100;
 pub(crate) const STREAM_WINDOW: u32 = 1_250_000;
 pub(crate) const LINK_WINDOW: u32 = STREAMS_A_LINK_STARTS_WITH * STREAM_WINDOW;
@@ -92,6 +96,37 @@ impl Routes for System {
 
     fn moves(&self) -> routes::Moves {
         routes::moves()
+    }
+}
+
+/// Whether a link's far end is silent: it left three of QUIC's probes in a row unanswered, the first a round
+/// trip after something was sent, and has answered nothing since. Told again at each further probe.
+pub(crate) type Silence = watch::Receiver<bool>;
+
+/// A connection a halo dialed or took, and whether its far end is silent.
+#[derive(Clone, Debug)]
+pub struct Wire {
+    pub connection: quinn::Connection,
+    pub(crate) silent: Silence,
+}
+
+impl Wire {
+    pub(crate) fn is_silent(&self) -> bool {
+        *self.silent.borrow()
+    }
+
+    /// How long after something is sent its answer may come: twice the usual round trip, and the time the far
+    /// end may sit on it.
+    pub(crate) fn answers_within(&self) -> Duration {
+        2 * self.connection.rtt() + MAX_ACK_DELAY
+    }
+}
+
+impl Deref for Wire {
+    type Target = quinn::Connection;
+
+    fn deref(&self) -> &quinn::Connection {
+        &self.connection
     }
 }
 
@@ -291,11 +326,11 @@ pub fn open_server(
     crypto.alpn_protocols = vec![alpn.to_vec()];
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server.transport_config(transport(idle, keep_alive));
+    server.transport_config(Arc::new(transport(idle, keep_alive)));
     Ok(server)
 }
 
-fn transport(idle: Duration, keep_alive: Duration) -> Arc<quinn::TransportConfig> {
+fn transport(idle: Duration, keep_alive: Duration) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     let idle = quinn::IdleTimeout::try_from(idle).expect("the idle limit fits quinn's");
     transport.max_idle_timeout(Some(idle));
@@ -304,7 +339,17 @@ fn transport(idle: Duration, keep_alive: Duration) -> Arc<quinn::TransportConfig
     transport.stream_receive_window(STREAM_WINDOW.into());
     transport.receive_window(STREAM_WINDOW.into());
     transport.send_window(STREAM_WINDOW.into());
-    Arc::new(transport)
+    transport
+}
+
+/// The transport of one connection, which says whether its far end is silent.
+fn heard() -> (Arc<quinn::TransportConfig>, Silence) {
+    let (told, silent) = watch::channel(false);
+    let mut transport = transport(IDLE, KEEP_ALIVE);
+    transport.silence(Arc::new(move |now| {
+        told.send_replace(now);
+    }));
+    (Arc::new(transport), silent)
 }
 
 /// A connection as it comes up, given up once it is let go.
@@ -362,7 +407,7 @@ fn server(
     crypto.send_tls13_tickets = 0;
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server.transport_config(transport(IDLE, KEEP_ALIVE));
+    server.transport_config(Arc::new(transport(IDLE, KEEP_ALIVE)));
     Ok(server)
 }
 
@@ -412,11 +457,52 @@ impl quinn::Runtime for Home {
     }
 }
 
+/// An endpoint and how it takes who dials it.
+#[derive(Clone)]
+pub(crate) struct Socket {
+    endpoint: quinn::Endpoint,
+    server: quinn::ServerConfig,
+}
+
+impl Socket {
+    pub(crate) async fn accept(&self) -> Option<Coming> {
+        let incoming = self.endpoint.accept().await?;
+        Some(Coming {
+            incoming,
+            server: self.server.clone(),
+        })
+    }
+}
+
+/// A connection somebody dials to a socket of this halo's.
+pub(crate) struct Coming {
+    incoming: quinn::Incoming,
+    server: quinn::ServerConfig,
+}
+
+impl Coming {
+    pub(crate) fn came_to(&self) -> Option<IpAddr> {
+        self.incoming.local_ip()
+    }
+
+    pub(crate) fn far(&self) -> SocketAddr {
+        self.incoming.remote_address()
+    }
+
+    pub(crate) async fn taken(mut self) -> Result<Wire, quinn::ConnectionError> {
+        let (transport, silent) = heard();
+        self.server.transport_config(transport);
+        let taken = self.incoming.accept_with(Arc::new(self.server))?;
+        let connection = taken.await?;
+        Ok(Wire { connection, silent })
+    }
+}
+
 fn listening(
     udp: Udp,
     server: quinn::ServerConfig,
     home: &Home,
-) -> Result<(quinn::Endpoint, Arc<dyn Routes>), Error> {
+) -> Result<(Socket, Arc<dyn Routes>), Error> {
     let runtime: Arc<dyn quinn::Runtime> = Arc::new(home.clone());
     let (socket, routes) = match udp {
         Udp::Bound(socket) => {
@@ -428,11 +514,11 @@ fn listening(
     };
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
-        Some(server),
+        Some(server.clone()),
         socket,
         runtime,
     )?;
-    Ok((endpoint, routes))
+    Ok((Socket { endpoint, server }, routes))
 }
 
 fn carries(endpoint: &quinn::Endpoint, at: &SocketAddr) -> bool {
@@ -443,8 +529,8 @@ fn carries(endpoint: &quinn::Endpoint, at: &SocketAddr) -> bool {
 }
 
 pub struct Quic {
-    endpoint: quinn::Endpoint,
-    door: Option<quinn::Endpoint>,
+    main: Socket,
+    door: Option<Socket>,
     routes: Arc<dyn Routes>,
     certified: Arc<Certified>,
     members: Arc<Members>,
@@ -490,9 +576,9 @@ impl Quic {
         server: quinn::ServerConfig,
         home: Home,
     ) -> Result<Quic, Error> {
-        let (endpoint, routes) = listening(udp, server, &home)?;
+        let (main, routes) = listening(udp, server, &home)?;
         Ok(Quic {
-            endpoint,
+            main,
             door: None,
             routes,
             certified,
@@ -521,10 +607,18 @@ impl Quic {
     }
 
     pub fn endpoint(&self) -> &quinn::Endpoint {
-        &self.endpoint
+        &self.main.endpoint
     }
 
     pub(crate) fn door(&self) -> Option<&quinn::Endpoint> {
+        self.door.as_ref().map(|door| &door.endpoint)
+    }
+
+    pub(crate) fn main_socket(&self) -> &Socket {
+        &self.main
+    }
+
+    pub(crate) fn doors_socket(&self) -> Option<&Socket> {
         self.door.as_ref()
     }
 
@@ -533,7 +627,7 @@ impl Quic {
     }
 
     pub(crate) fn endpoints(&self) -> Vec<quinn::Endpoint> {
-        let main = Some(&self.endpoint);
+        let main = Some(self.endpoint());
         main.into_iter().chain(self.door()).cloned().collect()
     }
 
@@ -544,11 +638,11 @@ impl Quic {
     }
 
     pub fn local(&self) -> std::io::Result<SocketAddr> {
-        self.endpoint.local_addr()
+        self.endpoint().local_addr()
     }
 
     fn through(&self, at: &SocketAddr) -> Option<&quinn::Endpoint> {
-        let main = Some(&self.endpoint);
+        let main = Some(self.endpoint());
         let by_turn = match at {
             SocketAddr::V4(_) => [main, self.door()],
             SocketAddr::V6(_) => [self.door(), main],
@@ -603,7 +697,7 @@ impl Quic {
         }
     }
 
-    pub async fn dial(&self, peer: &PublicKey, at: SocketAddr) -> Result<quinn::Connection, Error> {
+    pub async fn dial(&self, peer: &PublicKey, at: SocketAddr) -> Result<Wire, Error> {
         self.connect(Some(peer.clone()), at).await
     }
 
@@ -614,11 +708,7 @@ impl Quic {
         key.ok_or(Error::Unkeyed)
     }
 
-    async fn connect(
-        &self,
-        expected: Option<PublicKey>,
-        at: SocketAddr,
-    ) -> Result<quinn::Connection, Error> {
+    async fn connect(&self, expected: Option<PublicKey>, at: SocketAddr) -> Result<Wire, Error> {
         let through = self.through(&at).filter(|_| self.reaches(&at));
         let Some(endpoint) = through else {
             return Err(Error::OtherFamily);
@@ -643,9 +733,10 @@ impl Quic {
         crypto.alpn_protocols = vec![alpn.to_vec()];
         let crypto = QuicClientConfig::try_from(crypto)?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
-        client.transport_config(transport(IDLE, KEEP_ALIVE));
-        let connecting = endpoint.connect_with(client, at, NAME)?;
-        Ok(connecting.await?)
+        let (transport, silent) = heard();
+        client.transport_config(transport);
+        let connection = endpoint.connect_with(client, at, NAME)?.await?;
+        Ok(Wire { connection, silent })
     }
 }
 
