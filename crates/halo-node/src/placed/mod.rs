@@ -117,6 +117,7 @@ pub(crate) struct Host {
     /// The folder of each slot listed on this halo, whose commands hear of what moves on this computer.
     slots: watch::Sender<BTreeSet<PathBuf>>,
     running: Running,
+    earlier_loads: EarlierLoads,
     unrunnable: BTreeMap<String, Unrunnable>,
     reconciled: Reconciled,
     unread: u64,
@@ -162,6 +163,29 @@ impl Running {
 
     fn began(&self, program: String, placed: Arc<Placed>) {
         self.held().insert(program, placed);
+    }
+}
+
+/// Up to which block an earlier load of a slot may have left work half done: the first this halo
+/// heard of, as another may have run here until then, or the last before it ended the slot's runs.
+#[derive(Default)]
+struct EarlierLoads {
+    first_heard: Option<u64>,
+    ended: BTreeMap<String, u64>,
+}
+
+impl EarlierLoads {
+    fn heard(&mut self, height: u64) {
+        self.first_heard.get_or_insert(height);
+    }
+
+    fn ended(&mut self, program: &str, height: u64) {
+        self.ended.insert(program.to_owned(), height);
+    }
+
+    fn left_until<'a>(&self, names: impl Iterator<Item = &'a str>, height: u64) -> u64 {
+        let ended = names.filter_map(|name| self.ended.get(name).copied()).max();
+        ended.or(self.first_heard).unwrap_or(height)
     }
 }
 
@@ -347,6 +371,7 @@ impl Host {
             home,
             slots: watch::channel(BTreeSet::new()).0,
             running: Running::default(),
+            earlier_loads: EarlierLoads::default(),
             unrunnable: BTreeMap::new(),
             reconciled: Reconciled::Owed,
             unread: 0,
@@ -793,15 +818,14 @@ impl Host {
     }
 
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<Reconciled, String> {
+        self.earlier_loads.heard(head.height);
         let (listed, proven) = self.listed(head.height).await?;
         let mut undone = false;
         let unlisted: Vec<String> = (self.running.programs().into_iter())
             .filter(|program| proven == Reconciled::Current && !listed.contains_key(program))
             .collect();
         for program in unlisted {
-            if let Some(placed) = self.running.left(&program) {
-                placed.end().await;
-            }
+            self.ended(&program).await;
         }
         let slots = judged(&self.home, &listed)?;
         (self.slots).send_if_modified(|known| listed_since(known, &slots, proven));
@@ -830,9 +854,7 @@ impl Host {
         {
             let missing = unaccepted(&self.accepts, &placement);
             if !missing.is_empty() {
-                if let Some(refused) = self.running.left(&program) {
-                    refused.end().await;
-                }
+                self.ended(&program).await;
                 let missing: Vec<&str> = missing.into_iter().map(Capability::as_str).collect();
                 tracing::warn!(
                     target: TARGET,
@@ -854,7 +876,9 @@ impl Host {
             let held = (runs.as_ref())
                 .filter(|placed| placed.targets == targets && placed.earlier == earlier)
                 .map(|placed| &placed.placement);
-            let Some((handing, first)) = taking_over(held, &placement, head.height) else {
+            let left_until = self.left_until(&program, &earlier, head.height);
+            let taking_over = taking_over(held, &placement, head.height, left_until);
+            let Some((handing, first)) = taking_over else {
                 continue;
             };
             let (id, code) = (placement.id, placement.code);
@@ -889,9 +913,7 @@ impl Host {
                         %why,
                         "a slot's code cannot run on this halo; it stays out until its code changes"
                     );
-                    if let Some(replaced) = self.running.left(&program) {
-                        replaced.end().await;
-                    }
+                    self.ended(&program).await;
                     let unrunnable = Unrunnable {
                         code,
                         why,
@@ -953,8 +975,29 @@ impl Host {
         (processes.unapproved_stopped(self.placements_moved, slots, &approvals)).await
     }
 
+    /// Up to which block a load at `height` may find work left half done, under any name the program had.
+    fn left_until(&self, program: &str, earlier: &[String], height: u64) -> u64 {
+        let names = std::iter::once(program).chain(earlier.iter().map(String::as_str));
+        let runs_still = names.clone().any(|name| self.running.of(name).is_some());
+        match runs_still {
+            true => height,
+            false => self.earlier_loads.left_until(names, height),
+        }
+    }
+
+    async fn ended(&mut self, program: &str) {
+        let Some(placed) = self.running.left(program) else {
+            return;
+        };
+        placed.end().await;
+        let last = *self.served.newest.borrow();
+        if let Some(last) = last {
+            self.earlier_loads.ended(program, last.height);
+        }
+    }
+
     async fn kept_running(
-        &self,
+        &mut self,
         program: &str,
         placement: &Placement,
         targets: &[String],
@@ -965,8 +1008,7 @@ impl Host {
             placed.tenancy.allow(&placement.grants, targets);
             return Some(placed);
         }
-        self.running.left(program);
-        placed.end().await;
+        self.ended(program).await;
         None
     }
 
@@ -1382,12 +1424,13 @@ fn taking_over(
     held: Option<&Placement>,
     listed: &Placement,
     height: u64,
+    left_until: u64,
 ) -> Option<(Arc<Handing>, Event)> {
     if held == Some(listed) {
         return None;
     }
     let first = Event::Placed { id: listed.id };
-    Some((Arc::new(Handing::new(height)), first))
+    Some((Arc::new(Handing::new(height, left_until)), first))
 }
 
 fn forget_rewritten(unrunnable: &mut BTreeMap<String, Unrunnable>, moved: &Moved) {
@@ -1821,8 +1864,8 @@ mod current_tests {
         let running =
             |code: abi::role::halo::Code| slot.clone().running(&code, code.grants.clone());
         let held = running(code(1));
-        assert!(taking_over(Some(&held), &running(code(1)), 5).is_none());
-        assert!(taking_over(Some(&held), &running(code(2)), 5).is_some());
+        assert!(taking_over(Some(&held), &running(code(1)), 5, 5).is_none());
+        assert!(taking_over(Some(&held), &running(code(2)), 5, 5).is_some());
     }
 
     #[test]

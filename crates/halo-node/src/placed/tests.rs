@@ -1,7 +1,7 @@
 // How a halo reads its own row each time it moves (owned, it is held; asked of its owner, it waits
 // for the claim; gone, it was taken off; else it asks), keeps the newest head it heard to sign at, and
 // that a replaced placement starts as a fresh one does and one that did not load is read again.
-use abi::role::halo::Heads;
+use abi::role::halo::{FollowAsk, Heads, Seeding};
 
 use super::*;
 
@@ -168,14 +168,45 @@ fn events(handing: &Handing, tenancy: &Tenancy, height: u64) -> Vec<Event> {
 fn a_replacement_is_placed_afresh_from_its_load_and_the_running_one_is_left_alone() {
     let old = placed(3, "model", b"old");
     let new = placed(4, "model", b"new");
-    assert!(taking_over(Some(&old), &old, 45).is_none());
-    let (swapped, first) = taking_over(Some(&old), &new, 45).unwrap();
+    assert!(taking_over(Some(&old), &old, 45, 45).is_none());
+    let (swapped, first) = taking_over(Some(&old), &new, 45, 45).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });
     let tenancy = Tenancy::new(&[], &[]);
     assert_eq!(events(&swapped, &tenancy, 46), heads(46, 45));
-    let (fresh, first) = taking_over(None, &new, 47).unwrap();
+    let (fresh, first) = taking_over(None, &new, 47, 2).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });
     assert_eq!(events(&fresh, &tenancy, 48), heads(48, 47));
+}
+
+#[test]
+fn what_a_slot_was_assigned_while_it_waited_for_its_first_load_here_is_new_to_it() {
+    let egress = placed(1, "ducktape-industries/egress", b"code");
+    let assigned = FollowAsk {
+        id: 0,
+        program: egress.program.clone(),
+        prefixes: vec![b"a/".to_vec()],
+    };
+    let left_until = |earlier: &EarlierLoads, loaded| {
+        let names = ["ducktape-industries/egress", "egress"].into_iter();
+        let left_until = earlier.left_until(names, loaded);
+        let (handing, _) = taking_over(None, &egress, loaded, left_until).unwrap();
+        let window = handing.window(&assigned);
+        assert_eq!(window.after, Seeding::Load);
+        window.since
+    };
+
+    let mut running = EarlierLoads::default();
+    running.heard(2);
+    running.heard(14);
+    assert_eq!(left_until(&running, 15), 2);
+    running.ended("model", 20);
+    assert_eq!(left_until(&running, 22), 2);
+    running.ended("egress", 20);
+    assert_eq!(left_until(&running, 22), 20);
+
+    let mut started_again = EarlierLoads::default();
+    started_again.heard(30);
+    assert_eq!(left_until(&started_again, 30), 30);
 }
 
 #[test]

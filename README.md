@@ -2338,9 +2338,13 @@ new code's. Each
 follow the new code asks, by program and prefixes, opens `Seeding::Cut` at the
 block the old code was last handed it, so what the old code was handed is
 neither handed again nor read as lost; a follow the old code never had opens
-`Seeding::Load` at the new code's load, as on a halo that just started. Code
-that does not load yet leaves the old code running until it does; code that
-cannot run on the halo ends the old placement.
+`Seeding::Load` at the new code's load. Where no code ran in the slot before, a
+load's seed names in `since` the last block an earlier load may have left work
+of: the first this halo heard of, since another halo may have run here until
+then, or the last before this one ended the slot's runs. What was written after
+it, while the slot was placed and its code loaded, is new to it. Code that does
+not load yet leaves the old code running until it does; code that cannot run on
+the halo ends the old placement.
 
 Work a slot was handed stays open until a run over it ended well, whichever
 code ran it (`crates/halo-node/src/placed/tenancy.rs`). A run handed the load,

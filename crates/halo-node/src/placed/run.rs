@@ -236,8 +236,10 @@ impl Placed {
     }
 }
 
+/// What a load of a slot's code is handed. A follow's rows are new to it from after `left_until`, the
+/// last block an earlier load may have left work of; heads are, from after the one it loaded at.
 pub(crate) struct Handing {
-    loaded: u64,
+    left_until: u64,
     handed: AtomicU64,
     hold: Arc<Mutex<()>>,
     gate: std::sync::Mutex<Gate>,
@@ -269,9 +271,9 @@ impl Gate {
 pub(crate) type Holding = Mutex<Option<OwnedMutexGuard<()>>>;
 
 impl Handing {
-    pub(crate) fn new(loaded: u64) -> Handing {
+    pub(crate) fn new(loaded: u64, left_until: u64) -> Handing {
         Handing {
-            loaded,
+            left_until,
             handed: AtomicU64::new(loaded),
             hold: Arc::default(),
             gate: std::sync::Mutex::default(),
@@ -302,7 +304,7 @@ impl Handing {
     pub(crate) fn window(&self, ask: &FollowAsk) -> Window {
         let mut gate = self.gate.lock().expect("the gate lock is never poisoned");
         let load = Window {
-            since: self.loaded,
+            since: self.left_until,
             after: Seeding::Load,
         };
         let follow = Follow::of(ask);

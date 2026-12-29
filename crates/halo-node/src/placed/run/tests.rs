@@ -178,7 +178,7 @@ fn stopped() -> String {
 #[tokio::test]
 async fn a_held_placement_is_handed_nothing_and_the_next_head_covers_the_heights_between() {
     let tenancy = Tenancy::new(&[], &[]);
-    let handing = Handing::new(3);
+    let handing = Handing::new(3, 3);
     assert_eq!(events(&handing, &tenancy, 5), head(5, 3));
     let holding = Holding::default();
     handing.held(&holding).await;
@@ -203,7 +203,7 @@ async fn a_held_placement_is_handed_nothing_and_the_next_head_covers_the_heights
 #[test]
 fn code_that_takes_no_heads_starts_no_run_at_a_quiet_block_and_is_handed_what_stays_open() {
     let tenancy = Tenancy::new(&[], &[]);
-    let handing = Handing::new(3);
+    let handing = Handing::new(3, 3);
     let runs = |heads| {
         (4..=103)
             .map(|height| handing.hand(&tenancy, &[], heads, height).len())
@@ -271,7 +271,7 @@ async fn a_lane_run_whose_op_is_lost_leaves_the_block_it_ran_at_and_one_that_onl
 
 #[tokio::test]
 async fn a_second_run_holds_once_the_first_ended() {
-    let handing = Handing::new(0);
+    let handing = Handing::new(0, 0);
     let first = Holding::default();
     handing.held(&first).await;
     let second = Holding::default();
@@ -1114,7 +1114,7 @@ fn followed_by(prefix: &[u8]) -> FollowAsk {
 #[test]
 fn a_successors_follow_opens_cut_where_its_predecessor_was_last_handed_it() {
     let queue = followed_by(b"q/");
-    let predecessor = Handing::new(3);
+    let predecessor = Handing::new(3, 3);
     let load = Window {
         since: 3,
         after: Seeding::Load,
@@ -1127,7 +1127,7 @@ fn a_successors_follow_opens_cut_where_its_predecessor_was_last_handed_it() {
     let mut open = predecessor.open().expect("a running placement is open");
     open.passed(&queue, Some(handed));
     drop(open);
-    let successor = Handing::new(12);
+    let successor = Handing::new(12, 12);
     drop(predecessor.retire(&successor));
     assert!(
         predecessor.open().is_none(),
@@ -1144,12 +1144,12 @@ fn a_successors_follow_opens_cut_where_its_predecessor_was_last_handed_it() {
 #[test]
 fn a_follow_its_predecessor_opened_and_never_handed_loads_from_the_predecessors_load() {
     let queue = followed_by(b"q/");
-    let predecessor = Handing::new(3);
+    let predecessor = Handing::new(3, 3);
     let load = predecessor.window(&queue);
-    let successor = Handing::new(12);
+    let successor = Handing::new(12, 12);
     drop(predecessor.retire(&successor));
     assert_eq!(successor.window(&queue), load);
-    let next = Handing::new(20);
+    let next = Handing::new(20, 20);
     drop(successor.retire(&next));
     assert_eq!(
         next.window(&queue),
@@ -1161,9 +1161,9 @@ fn a_follow_its_predecessor_opened_and_never_handed_loads_from_the_predecessors_
 #[test]
 fn what_a_replaced_code_left_open_and_the_heads_it_was_never_handed_go_to_the_code_after_it() {
     let tenancy = Tenancy::new(&[], &[]);
-    let replaced = Handing::new(3);
+    let replaced = Handing::new(3, 3);
     assert_eq!(events(&replaced, &tenancy, 5), head(5, 3));
-    let successor = Handing::new(9);
+    let successor = Handing::new(9, 9);
     drop(replaced.retire(&successor));
     tenancy.leave(Left::window(3, 5), stopped());
     let unfinished = Event::Unfinished {
