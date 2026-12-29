@@ -1701,7 +1701,12 @@ as its last frame, of a height from the block before the epoch's first up to
 its parent: its proposer stamps the newest height it has applied, without
 waiting for execution, and each validator admits it once its own root at that
 height agrees. Votes never wait on execution; a slow apply only makes the
-stamped height older. The record is no frame: nothing runs it.
+stamped height older. The record is no frame: nothing runs it. A validator that
+starts inside an epoch lacks the root that epoch opened on, and stamps nothing
+until the next one opens (`Opening::stamps`). The others stamp meanwhile. A
+network of one validator has no others, so for up to an epoch after each start
+`/v1/prove` answers for no height past the start and a close can't be pinned, and
+a packet for a linked network waits that long.
 
 A block's time is its proposer's clock, never earlier than its parent's time.
 A validator votes for a block once its own clock has reached the block's time,
