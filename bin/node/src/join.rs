@@ -2,7 +2,7 @@
 //! running and the computer lent to the account the invite is for, told at the terminal in sentences. Where no service
 //! manager answers, the node runs as `ducktape start` runs it, until the computer restarts. Said again there, it starts
 //! the node afresh, or the copy over where that was cut off.
-use halo_node::process::{self, Bootstrap, ByHand, KeptBy, Lent, Settled};
+use halo_node::process::{self, Bootstrap, ByHand, KeptBy, Lent, Settled, Unjoined};
 use node_home::service::{self, Refused};
 use node_home::{Holder, Workspace, lifetime};
 use noded::{Joining, Settings, Source};
@@ -52,11 +52,13 @@ fn copied(
     gives_way(workspace)?;
     let was_here = workspace.dir().exists();
     let hold = workspace.hold(Holder::Join).sentence()?;
-    if let Err(why) = lent(workspace, invite, through) {
-        if !was_here {
+    let lent = lent(workspace, &sources, invite, through)?;
+    if let Err(unjoined) = lent {
+        let leaves_nothing = !was_here && !unjoined.is_taken;
+        if leaves_nothing {
             std::fs::remove_dir_all(workspace.dir()).sentence()?;
         }
-        return Err(why);
+        return Err(unjoined.why);
     }
     let join = JoinArgs {
         invite: Some(node_invite.to_owned()),
@@ -104,9 +106,25 @@ fn gives_way(workspace: &Workspace) -> Result<(), String> {
     }
 }
 
-fn lent(workspace: &Workspace, invite: &str, through: Vec<String>) -> Result<(), String> {
+/// Whether the halo here goes on: a link's invite took its key as it joined, or as it began to.
+fn goes_on(joined: Option<&str>, sources: &[Source]) -> bool {
+    sources.iter().any(|source| match joined {
+        Some(network) => source.leads_to(network),
+        None => matches!(source, Source::Network(_)),
+    })
+}
+
+fn lent(
+    workspace: &Workspace,
+    sources: &[Source],
+    invite: &str,
+    through: Vec<String>,
+) -> Result<Result<(), Unjoined>, String> {
     let halo = workspace.halo();
-    if halo.dir().exists() {
+    let joined = halo.listed_halo_node().sentence()?;
+    let joined = joined.as_ref().map(|joined| joined.chain_id.as_str());
+    let starts_over = halo.dir().exists() && !goes_on(joined, sources);
+    if starts_over {
         std::fs::remove_dir_all(halo.dir()).sentence()?;
     }
     let bootstrap = Bootstrap {
@@ -114,7 +132,7 @@ fn lent(workspace: &Workspace, invite: &str, through: Vec<String>) -> Result<(),
         through,
         ..Bootstrap::default()
     };
-    process::joined(&halo, &bootstrap)
+    Ok(process::joined(&halo, &bootstrap))
 }
 
 /// Has the node run on, and answers what its person does to start it again, where no service manager does.
@@ -188,6 +206,21 @@ mod tests {
             assert!(refused.contains(why), "{invite}: {refused}");
         }
         assert!(!workspace.dir().exists());
+    }
+
+    #[test]
+    fn a_line_said_again_goes_on_with_the_halo_its_link_let_in() {
+        let link = Source::handed("duck://home-01020304", &[]).unwrap();
+        let address = Source::handed("http://127.0.0.1:1", &[]).unwrap();
+        for (joined, sources, stays) in [
+            (Some("home"), &link, true),
+            (None, &link, true),
+            (Some("office"), &link, false),
+            (Some("home"), &address, false),
+            (None, &address, false),
+        ] {
+            assert_eq!(goes_on(joined, sources), stays, "{joined:?}");
+        }
     }
 
     #[test]

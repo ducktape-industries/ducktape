@@ -1,0 +1,17 @@
+[package]
+name = "header-fixture"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+chain-frame = { workspace = true }
+commonware-codec = { workspace = true }
+commonware-consensus = { workspace = true }
+commonware-cryptography = { workspace = true }
+commonware-runtime = { workspace = true }
+commonware-utils = { workspace = true }
+state = { workspace = true }
+state-proof = { workspace = true }
+tempfile = { workspace = true }

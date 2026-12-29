@@ -1,7 +1,10 @@
 //! The code a node prints before it is founded and, in `channel`, the setup channel it keys, where an
 //! ask is taken once and an answer opens only over its ask; and, in `reach`, what a client holds to
-//! reach a node from anywhere and the proof its device key carries for the node to admit it.
+//! reach a node from anywhere and the proof its device key carries for the node to admit it; and, in
+//! `invite`, the secret of an invite.
 use std::fmt;
+
+use ducklink::letters;
 
 #[cfg(feature = "reach")]
 use sha2::{Digest, Sha256};
@@ -10,7 +13,6 @@ use sha2::{Digest, Sha256};
 const SETUP: &[u8] = b"ducktape setup";
 #[cfg(feature = "reach")]
 const PROVES: &[u8] = b"ducktape setup proves a device";
-const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const CODE_BYTES: usize = 20;
 const GROUP: usize = 4;
 
@@ -29,7 +31,7 @@ impl SetupCode {
     }
 
     pub fn parse(text: &str) -> Result<SetupCode, Unsealed> {
-        let bytes = read_letters(text).ok_or(Unsealed::Code)?;
+        let bytes = letters::read(text).ok_or(Unsealed::Code)?;
         let whole: [u8; CODE_BYTES] = bytes.try_into().map_err(|_| Unsealed::Code)?;
         Ok(SetupCode(whole))
     }
@@ -70,7 +72,7 @@ impl SetupCode {
 
 impl fmt::Display for SetupCode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let letters = write_letters(&self.0);
+        let letters = letters::write(&self.0);
         let groups: Vec<&str> = letters
             .as_bytes()
             .chunks(GROUP)
@@ -80,47 +82,9 @@ impl fmt::Display for SetupCode {
     }
 }
 
-pub(crate) fn write_letters(bytes: &[u8]) -> String {
-    let mut letters = String::new();
-    let (mut held, mut bits) = (0u32, 0u32);
-    for byte in bytes {
-        held = (held << 8) | u32::from(*byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            letters.push(char::from(LETTERS[((held >> bits) & 31) as usize]));
-        }
-        held &= (1 << bits) - 1;
-    }
-    if bits > 0 {
-        letters.push(char::from(LETTERS[((held << (5 - bits)) & 31) as usize]));
-    }
-    letters
-}
-
-pub(crate) fn read_letters(text: &str) -> Option<Vec<u8>> {
-    let letters = text
-        .chars()
-        .filter(|letter| !matches!(letter, '-' | ' ' | '\n' | '\r'))
-        .map(|letter| letter.to_ascii_uppercase());
-    let mut bytes = Vec::new();
-    let (mut held, mut bits) = (0u32, 0u32);
-    for letter in letters {
-        let value = LETTERS
-            .iter()
-            .position(|known| char::from(*known) == letter)? as u32;
-        held = (held << 5) | value;
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((held >> bits) as u8);
-            held &= (1 << bits) - 1;
-        }
-    }
-    Some(bytes)
-}
-
 pub mod channel;
+#[cfg(feature = "reach")]
+pub mod invite;
 #[cfg(feature = "reach")]
 pub mod reach;
 

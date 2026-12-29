@@ -63,24 +63,27 @@ impl Introduced {
             .and_then(|proof| proof.invite(&self.node, &self.device));
         let holder = voucher.map(|(_, key)| Read::Account(key.to_vec()));
         let invite = invite.map(|invite| Read::Invite(invite.to_vec()));
-        let own = Read::Account(self.device.clone());
-        holder.into_iter().chain([own]).chain(invite).collect()
+        let own = [
+            Read::ReadsAs(self.device.clone()),
+            Read::Account(self.device.clone()),
+        ];
+        holder.into_iter().chain(own).chain(invite).collect()
     }
 }
 
-/// What one answer of identity, or none, says of the key it was asked about.
-pub fn verdict(answer: Option<&Answer>) -> Verdict {
-    match answer {
-        Some(Answer::Account(Some(_)) | Answer::Invited(Some(_))) => Verdict::Admitted,
-        Some(Answer::Account(None) | Answer::Invited(None)) => Verdict::Refused,
-        None => Verdict::Unread,
+/// What one answer of identity, or none, says of the key it was asked about. An identity from before
+/// reader keys knows no [`Read::ReadsAs`], and says by the next what it knows.
+pub fn verdict(asked: &Read, answer: Option<&Answer>) -> Verdict {
+    match (asked, answer) {
+        (_, Some(Answer::Account(Some(_)) | Answer::Invited(Some(_)))) => Verdict::Admitted,
+        (_, Some(Answer::Account(None) | Answer::Invited(None))) => Verdict::Refused,
+        (Read::ReadsAs(_), None) => Verdict::Refused,
+        (_, None) => Verdict::Unread,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::slice::from_ref;
-
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
 
@@ -123,17 +126,37 @@ mod tests {
         let asked = |proof: Option<&[u8]>, vouched| {
             Introduced::new(node.as_ref(), &device, proof).asked(vouched)
         };
-        let own = Read::Account(device.as_ref().to_vec());
-        assert_eq!(asked(None, false), from_ref(&own));
+        let own = [
+            Read::ReadsAs(device.as_ref().to_vec()),
+            Read::Account(device.as_ref().to_vec()),
+        ];
+        let then = |more: Read| own.iter().cloned().chain([more]).collect::<Vec<_>>();
+        assert_eq!(asked(None, false), own);
         let word = vouch(&account, &node, &device);
         let holder = Read::Account(account.public_key().as_ref().to_vec());
-        assert_eq!(asked(Some(&word), true), [holder, own.clone()]);
-        assert_eq!(asked(Some(&word), false), from_ref(&own));
+        let vouched = asked(Some(&word), true);
+        assert_eq!((&vouched[0], &vouched[1..]), (&holder, own.as_slice()));
+        assert_eq!(asked(Some(&word), false), own);
         let invite = key(5);
         let invited = Proof::invited(&invite, node.as_ref(), device.as_ref()).write();
         let held = Read::Invite(invite.public_key().as_ref().to_vec());
-        assert_eq!(asked(Some(&invited), false), [own.clone(), held]);
+        assert_eq!(asked(Some(&invited), false), then(held));
         let elsewhere = Proof::invited(&invite, node.as_ref(), node.as_ref()).write();
-        assert_eq!(asked(Some(&elsewhere), false), [own]);
+        assert_eq!(asked(Some(&elsewhere), false), own);
+    }
+
+    #[test]
+    fn a_key_that_only_reads_as_an_account_is_let_in_and_an_identity_without_reader_keys_is_no_fault()
+     {
+        let key = vec![7; 32];
+        let (reads, acts) = (Read::ReadsAs(key.clone()), Read::Account(key));
+        let someone = Answer::Account(Some(12));
+        assert_eq!(verdict(&reads, Some(&someone)), Verdict::Admitted);
+        assert_eq!(verdict(&reads, None), Verdict::Refused);
+        assert_eq!(verdict(&acts, None), Verdict::Unread);
+        assert_eq!(
+            verdict(&acts, Some(&Answer::Account(None))),
+            Verdict::Refused
+        );
     }
 }

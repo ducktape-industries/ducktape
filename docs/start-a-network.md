@@ -32,7 +32,7 @@ ducktape --version
 
 ## 2. Start the node
 
-Two computers behind home routers, or a phone away from home, find each other through a coordinator: a small server that tells each one where the other is reached. It sees each one's key and outside address, and nothing the two say to each other. A network founded from this release starts with the coordinator its publisher runs, `relay.ducktape.industries:9100`, so finding each other rests on that one server. Tell the person so. To start with another, or with none, write `$ROOT/node/coordinators.toml` before the founding; the network then starts with exactly what the file lists, and an empty file lists none. The release's own list reads:
+Two computers behind home routers, or a phone away from home, find each other through a coordinator: a small server that tells each one where the other is reached, and that finds the network for a device that has only its link. It sees each one's key and outside address, and nothing the two say to each other. A network founded from this release starts with the coordinator its publisher runs, `relay.ducktape.industries:9100`, so finding each other rests on that one server. Tell the person so. To start with another, or with none, write `$ROOT/node/coordinators.toml` before the founding; the network then starts with exactly what the file lists, and an empty file lists none. The release's own list reads:
 
 ```toml
 sequence = 1
@@ -42,7 +42,7 @@ key = "7458c2f335802a05f970e628ede14294c1ee2ee6ad87ac5bac1284b4b069d01d"
 at = "relay.ducktape.industries:9100"
 ```
 
-That gets most devices to each other. A phone on a carrier that hides it behind one shared address often needs one thing more, a way in at home, so the node asks the home router for one: a single UDP port to this computer, borrowed two hours at a time by UPnP or NAT-PMP and given back when the node stops. Tell the person this too, since it opens a port in their router. Only a key this network knows gets in there: a device its coordinator introduced whose account or invite the node recognised, and the computers of the network. Anyone else is turned away before a connection exists and reads nothing. Once the network is founded, `ducktape --workspace "$ROOT/node" status` says whether the router opened the port and which, or why not; a router that refuses changes nothing else. To have the node ask the router nothing, write `router_port = false` in `$ROOT/node/node.toml` before starting it. The person can then still forward the port `status` names, by hand, to this computer. Where both sides have IPv6, neither is needed.
+That gets most devices to each other. A phone on a carrier that hides it behind one shared address often needs one thing more, a way in at home, so the node asks the home router for one: a single UDP port to this computer, borrowed two hours at a time by UPnP or NAT-PMP and given back when the node stops. Tell the person this too, since it opens a port in their router. Only a key this network knows gets in there: a device its coordinator introduced whose account the node recognised, and the computers of the network. Somebody with an invitation is brought in first, over a link the coordinator carries, and only then told where the node is. Anyone else is turned away before a connection exists and reads nothing. Once the network is founded, `ducktape --workspace "$ROOT/node" status` says whether the router opened the port and which, or why not; a router that refuses changes nothing else. To have the node ask the router nothing, write `router_port = false` in `$ROOT/node/node.toml` before starting it. The person can then still forward the port `status` names, by hand, to this computer. Where both sides have IPv6, neither is needed.
 
 README § Reach a node says how a computer with an address runs one of your own. In a network that starts with none, another computer or a phone joins only at an address of this one that it can dial. After founding, the validators' vote changes the list.
 
@@ -192,33 +192,33 @@ ducktape --workspace "$ROOT/node" invite
 The line works once, and the first computer that runs it becomes the founder's, so hand it over privately. The invite seats one node and is good for 72 hours. In a terminal on the second computer, paste the line with the invite in quotes at its end:
 
 ```sh
-curl -fsSL https://ducktape.industries/join | sh -s -- 'duck://#<LETTERS>' '<invite>'
+curl -fsSL https://ducktape.industries/join | sh -s -- 'duck://<NETWORK>#<LETTERS>' '<invite>'
 ```
 
-It downloads the release, joins, copies the network and keeps the node running, and says in sentences what came of each. Where the release is there already, as after step 1, `ducktape join 'duck://#<LETTERS>' '<invite>'` does the same. Run the same line again where it was cut off, or to start the node afresh. Where nothing on the computer starts programs by itself, such as a container, the node runs until the computer restarts, and the line ends with the command that starts it again. From there the computer follows the chain, and nothing else runs on it: the founder says what may, by a switch on its page in the app's Nodes or by approving the request chief makes of them, so ask chief for it where there is no app. The team then runs commands on it as on the first one, if it has what that needs (below); the line says what is missing. Without the invite at its end the line adds the computer all the same, and it may work for the network alike but keeps no copy of it. Such a line does not end where nothing starts programs by itself: the computer stays connected until you close that terminal or press Ctrl-C.
+It downloads the release, joins, copies the network and keeps the node running, and says in sentences what came of each. Where the release is there already, as after step 1, `ducktape join 'duck://<NETWORK>#<LETTERS>' '<invite>'` does the same. Run the same line again where it was cut off, or to start the node afresh. Where nothing on the computer starts programs by itself, such as a container, the node runs until the computer restarts, and the line ends with the command that starts it again. From there the computer follows the chain, and nothing else runs on it: the founder says what may, by a switch on its page in the app's Nodes or by approving the request chief makes of them, so ask chief for it where there is no app. The team then runs commands on it as on the first one, if it has what that needs (below); the line says what is missing. Without the invite at its end the line adds the computer all the same, and it may work for the network alike but keeps no copy of it. Such a line does not end where nothing starts programs by itself: the computer stays connected until you close that terminal or press Ctrl-C.
 
-If it cannot reach the first computer it ends, naming for each coordinator what failed: the coordinator did not answer, it holds no link to the first computer, which may be off, the first computer turned this one away, or it introduced the two and no path opened. Inside one network, such as one home's, the first computer did not answer there: its firewall, or a Wi-Fi that keeps its devices apart, is the place to look. Between two networks, neither router let the other in. Some routers and offices never do; then one of the two needs a way in: IPv6 on both sides, the port `status` names on the first computer opened in its router, or an address the other can dial (README § Reach a node), such as an HTTPS tunnel. A first computer that is registered at a `wss://` address tells it to the other by itself. Once the two are linked it says how long the network may take to give it a seat, since a seat comes as an epoch begins.
+If it cannot reach the first computer it ends, naming for each coordinator what failed: the coordinator did not answer, it knows no such network, it holds no link to the first computer, which may be asleep or off, or it introduced the two and no path opened. Inside one network, such as one home's, the first computer did not answer there: its firewall, or a Wi-Fi that keeps its devices apart, is the place to look. Between two networks, neither router let the other in. Some routers and offices never do; then one of the two needs a way in: IPv6 on both sides, the port `status` names on the first computer opened in its router, or an address the other can dial (README § Reach a node), such as an HTTPS tunnel. A first computer that is registered at a `wss://` address tells it to the other by itself. Once the two are linked it says how long the network may take to give it a seat, since a seat comes as an epoch begins.
 
 ### Let another person in
 
-A person who has the app needs only the `duck://#` link that `access` prints: their app opens it at a press, or takes it in its Connect screen, and makes their account. The app copies the same kind of link for a device it invites, and shows it as a QR code. Whoever holds it may reach this node and make one account here, so hand it over privately. A person without the app joins with a computer of their own, which takes an invite for its node beside the link:
+A person who has the app needs only the link that `link --invite` prints: the network's own link, `duck://` and its name and eight digits, with an invitation in letters after a `#`. Their app opens it at a press, or takes it in its Connect screen, and makes their account. The app makes the same link and shows it as a QR code. Whoever holds the letters may make one account here, so hand it over privately. Without them the link is no secret, and it is all a person who is on the network needs to open it again. A person without the app joins with a computer of their own, which takes an invite for its node beside the link:
 
 ```sh
-ducktape --workspace "$ROOT/account" --node "$URL" access
+ducktape --workspace "$ROOT/account" --node "$URL" link --invite
 ducktape --workspace "$ROOT/node" invite
 ```
 
-On their computer they install the release as in step 1 and join once in the foreground, with `ACCESS` and `INVITE` set to the two:
+On their computer they install the release as in step 1 and join once in the foreground, with `LINK` and `INVITE` set to the two:
 
 ```sh
-ducktape --workspace "$ROOT/node" run --join "$ACCESS" --invite "$INVITE"
+ducktape --workspace "$ROOT/node" run --join "$LINK" --invite "$INVITE"
 ```
 
-It ends as above where it cannot reach the first computer. A link whose invite already made an account opens nothing more: the first computer turns it away and the join ends saying so, so print a new one. Otherwise it receives the network's state and says `This computer has joined`, the network and the block. Stop it (Ctrl-C) and keep it running with `ducktape --workspace "$ROOT/node" service install`, which needs neither text again. Then they make their account on that computer, with a wallet of their own, `URL` set to the `address` that command printed and `ACCESS` still the `duck://#` text it joined by, whose invite the account uses up:
+It ends as above where it cannot reach the first computer. Otherwise it receives the network's state and says `This computer has joined`, the network and the block. Stop it (Ctrl-C) and keep it running with `ducktape --workspace "$ROOT/node" service install`, which needs neither text again. Then they make their account on that computer, with a wallet of their own, `URL` set to the `address` that command printed and `LINK` still the link it joined by, whose invite the account uses up. An invite that already made an account makes no other, so print a new link for each person:
 
 ```sh
 ducktape --workspace "$ROOT/account" wallet new me
-ducktape --workspace "$ROOT/account" --node "$URL" account "<their name>" --access "$ACCESS"
+ducktape --workspace "$ROOT/account" --node "$URL" account "<their name>" --access "$LINK"
 ```
 
 `wallet new` prints the key's 24 recovery words once, the only way back to the account if the folder or its password is lost. `account` prints the account's number, by which others write to it and list it.

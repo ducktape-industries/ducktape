@@ -5,6 +5,8 @@
 //! whoever runs it: a program asks its host, a process computes. It also makes a network's id from
 //! what the network says it was founded with.
 use abi::ProgramRoot;
+#[cfg(feature = "local")]
+use abi::chain::Tip;
 use abi::protocol::Beginning;
 pub use abi::prove::{CertificateKind, Header, NETWORK, StateProof};
 use abi::prove::{SETTLED, validators_key};
@@ -17,8 +19,20 @@ use keyscheme::KeyScheme;
 
 pub use state_proof::roots;
 
+#[cfg(feature = "local")]
+mod walking;
+
+#[cfg(feature = "local")]
+pub use walking::{Walk, Walking};
+
 const FINALIZE: &[u8] = b"_FINALIZE";
 const SIGNATURE: usize = 64;
+const GOES_BY: &[u8] = b"ducktape goes by";
+
+/// What a set of validators goes by, at whatever epoch: whoever holds it knows the set once shown it.
+/// It is cut to 16 bytes, for a person copies it in a link: another set of the same digest takes 2^128
+/// tries to find.
+pub type SetDigest = [u8; 16];
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Trust {
@@ -26,6 +40,13 @@ pub struct Trust {
     pub epoch_length: u64,
     pub epoch: u64,
     pub validators: Vec<Vec<u8>>,
+}
+
+/// The round a validator set last showed itself at, the later one the greater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
+pub struct Stood {
+    pub epoch: u64,
+    pub view: u64,
 }
 
 /// The two checks a header needs of where it is read.
@@ -111,6 +132,21 @@ fn forged(sentence: impl Into<String>) -> Refused {
 
 impl Trust {
     #[cfg(feature = "local")]
+    pub fn set(&self) -> SetDigest {
+        self.set_by(&Local)
+    }
+
+    pub fn set_by(&self, checks: &impl Checks) -> SetDigest {
+        let mut validators = self.validators.clone();
+        validators.sort();
+        let named = abi::encode(&(&self.network, self.epoch_length, validators));
+        let digest = checks.sha256(&[GOES_BY, &named].concat());
+        let (set, _) = digest.split_at(size_of::<SetDigest>());
+        set.try_into()
+            .expect("a digest is longer than what is cut from it")
+    }
+
+    #[cfg(feature = "local")]
     pub fn accept(&self, header: &Header) -> Result<(Trust, Accepted), Refused> {
         self.accept_by(&Local, header)
     }
@@ -140,6 +176,65 @@ impl Trust {
                 Ok(self.carried(&validators, &finalized.signers).is_ok())
             }
         }
+    }
+
+    /// Until which round these validators stood, by a certificate of theirs alone. It says nothing of
+    /// the block it finalizes.
+    pub fn stood(
+        &self,
+        checks: &impl Checks,
+        kind: CertificateKind,
+        certificate: &[u8],
+    ) -> Result<Stood, Refused> {
+        match kind {
+            CertificateKind::Ed25519SimplexFinalize => {
+                let validators = seated(&self.validators)?;
+                let finalized = Finalized::read(certificate, validators.len())?;
+                if finalized.epoch < self.epoch {
+                    return Err(Refused::Earlier {
+                        trusted: self.epoch,
+                        header: finalized.epoch,
+                    });
+                }
+                self.finalized_by(checks, &validators, &finalized)?;
+                Ok(Stood {
+                    epoch: finalized.epoch,
+                    view: finalized.view,
+                })
+            }
+        }
+    }
+
+    fn finalized_by(
+        &self,
+        checks: &impl Checks,
+        validators: &[Vec<u8>],
+        finalized: &Finalized,
+    ) -> Result<(), Refused> {
+        let epoch = finalized.epoch;
+        let quorum = validators.len() - (validators.len() - 1) / 3;
+        if finalized.signers.len() < quorum {
+            return Err(forged(format!(
+                "{} of the {} validators of epoch {epoch} signed, short of a quorum of {quorum}",
+                finalized.signers.len(),
+                validators.len()
+            )));
+        }
+        let namespace = [self.network.as_bytes(), FINALIZE].concat();
+        for (index, signature) in finalized.signers.iter().zip(&finalized.signatures) {
+            let signed = checks.ed25519(
+                &validators[*index],
+                &namespace,
+                &finalized.proposal,
+                signature,
+            );
+            if !signed {
+                return Err(forged(format!(
+                    "validator {index} of epoch {epoch} did not sign the certificate"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn carried(&self, validators: &[Vec<u8>], signers: &[usize]) -> Result<(), Refused> {
@@ -220,28 +315,7 @@ impl Trust {
                 "the proof does not hold the validators of epoch {epoch} under the {NETWORK} root"
             )));
         }
-        let quorum = validators.len() - (validators.len() - 1) / 3;
-        if finalized.signers.len() < quorum {
-            return Err(forged(format!(
-                "{} of the {} validators of epoch {epoch} signed, short of a quorum of {quorum}",
-                finalized.signers.len(),
-                validators.len()
-            )));
-        }
-        let namespace = [self.network.as_bytes(), FINALIZE].concat();
-        for (index, signature) in finalized.signers.iter().zip(&finalized.signatures) {
-            let signed = checks.ed25519(
-                &validators[*index],
-                &namespace,
-                &finalized.proposal,
-                signature,
-            );
-            if !signed {
-                return Err(forged(format!(
-                    "validator {index} of epoch {epoch} did not sign the certificate"
-                )));
-            }
-        }
+        self.finalized_by(checks, &validators, &finalized)?;
         self.carried(&validators, &finalized.signers)?;
         let trust = Trust {
             network: self.network.clone(),
@@ -308,6 +382,15 @@ pub fn seated(validators: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Refused> {
     Ok(sorted)
 }
 
+/// The block `header` is of, as a frame signed over it names it.
+#[cfg(feature = "local")]
+pub fn tip(header: &Header) -> Result<Tip, Refused> {
+    Ok(Tip {
+        height: Block::read(&header.block)?.height,
+        id: Local.sha256(&header.block),
+    })
+}
+
 pub fn settled_height(header: &Header) -> Result<u64, Refused> {
     Ok(Block::read(&header.block)?.settled()?.height)
 }
@@ -322,6 +405,7 @@ fn root_of(roots: &[ProgramRoot], program: &str) -> Result<[u8; 32], Refused> {
 
 struct Finalized {
     epoch: u64,
+    view: u64,
     proposal: Vec<u8>,
     payload: [u8; 32],
     signers: Vec<usize>,
@@ -332,7 +416,7 @@ impl Finalized {
     fn read(bytes: &[u8], seats: usize) -> Result<Finalized, Refused> {
         let mut rest = bytes;
         let epoch = uint(&mut rest)?;
-        uint(&mut rest)?;
+        let view = uint(&mut rest)?;
         uint(&mut rest)?;
         let payload = array(&mut rest)?;
         let proposal = bytes[..bytes.len() - rest.len()].to_vec();
@@ -368,6 +452,7 @@ impl Finalized {
         }
         Ok(Finalized {
             epoch,
+            view,
             proposal,
             payload,
             signers,

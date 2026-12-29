@@ -8,6 +8,7 @@ mod json;
 #[cfg(unix)]
 mod lifetime;
 mod lineage;
+mod link;
 mod mcp;
 mod sealed;
 #[cfg(unix)]
@@ -45,6 +46,7 @@ use keyscheme::Signer;
 use node::{Frame, Preconfirm, Signing as _, Steady};
 use node_home::adopted::{self, Role, Stayed, moves};
 use node_home::{End, Hold, Holder, out};
+use node_seal::invite::Invite as Invited;
 use noded::signalled;
 use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted};
 use noded::{
@@ -477,12 +479,30 @@ enum Verb {
         hours: u64,
     },
     #[command(
-        about = "print the text a phone, an app or another computer reaches this node with from \
-                 anywhere, a router between them or not, with a new invite in it that the active \
-                 wallet's account makes: whoever holds the text may knock and make one account \
-                 here, until that account is made or the invite is withdrawn"
+        about = "print the link this network opens by from anywhere, a router between or not: a \
+                 device a member uses goes straight in by it, and a new one asks another device of \
+                 theirs"
+    )]
+    Link {
+        #[arg(
+            long,
+            help = "put a new invite in the link, made by the active wallet's account: whoever \
+                    holds it may make one account here, until that account is made or the invite \
+                    is withdrawn"
+        )]
+        invite: bool,
+    },
+    #[command(
+        about = "print the text an app from before networks opened by their link reaches this node \
+                 with, with a new invite in it as `link --invite` makes one"
     )]
     Access,
+    #[command(
+        about = "print this network's card in hex, as `halo introduce` takes it: which computers run \
+                 the network, signed by this one. An introducer's operator needs it once for a \
+                 network whose first block names no computers; every other registers itself"
+    )]
+    Card,
     #[command(
         about = "print the line that adds a computer to this network, to paste at that computer's \
                  terminal, with an invite in it that the active wallet's account makes. A line a \
@@ -502,12 +522,13 @@ enum Verb {
     #[command(
         about = "make the active wallet key an account of this network and print the account's \
                  number. A network that answers its own accounts alone takes a new one by \
-                 invite: --access is the text `access` printed there, whose invite this uses up"
+                 invite: --access is the link `link --invite` printed there, or an app copied, \
+                 whose invite this uses up"
     )]
     Account {
         name: String,
-        #[arg(long, value_name = "TEXT", value_parser = access_text)]
-        access: Option<Pass>,
+        #[arg(long, value_name = "LINK", value_parser = link::invite_in)]
+        access: Option<Invited>,
     },
     #[command(
         subcommand,
@@ -617,8 +638,8 @@ struct JoinArgs {
     #[arg(
         long = "join",
         value_name = "SOURCE",
-        help = "a running node, by its URL or by the access text its app or `ducktape access` \
-                shows, which reaches one behind a router: a workspace that joined no network \
+        help = "a running node by its URL, or its network by the link `ducktape link --invite` \
+                or an app shows, which reaches one behind a router: a workspace that joined no network \
                 enrolls this node there and syncs its state from it, then runs; a joined \
                 workspace runs as it is"
     )]
@@ -2123,6 +2144,27 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             );
             Ok(())
         }
+        Verb::Card => {
+            let card = client.card().await.sentence()?;
+            println!("{}", hex::encode(abi::encode(&card)));
+            Ok(())
+        }
+        Verb::Link { invite } => {
+            let invite = invite.then(Invited::mint);
+            let card = link::card(client).await?;
+            let link = link::written(&card, invite)?;
+            let status = client.status().await.sentence()?;
+            if let Some(invite) = invite {
+                let op = serde_json::json!({ "invite": { "key": hex::encode(invite.key()) } });
+                identity_landed(workspace, client, &status, &op).await?;
+            }
+            println!("{link}");
+            let reader = reader(workspace)?;
+            if !link::leads_here(client, &*reader, &status, &card).await? {
+                eprintln!("{}", link::leads_nowhere(&card));
+            }
+            Ok(())
+        }
         Verb::Access => {
             let pass = Pass::read(&client.access().await.sentence()?).sentence()?;
             let pass = Pass::inviting(pass.signed);
@@ -2149,15 +2191,18 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                         .to_owned(),
                 );
             }
-            let pass = Pass::inviting(pass.signed);
-            let invite = pass.invite_key().ok_or("a new invite holds no key")?;
+            let invite = Invited::mint();
             let status = client.status().await.sentence()?;
-            let named = serde_json::json!({ "key": hex::encode(invite), "owner": owner });
+            let reader = reader(workspace)?;
+            let access = pass.signed;
+            let text =
+                link::for_a_computer(workspace, client, &*reader, &status, access, invite).await?;
+            let named = serde_json::json!({ "key": hex::encode(invite.key()), "owner": owner });
             let op = serde_json::json!({ "invite_node": named });
             let made = identity_landed(workspace, client, &status, &op).await?;
             let join = made["returned"]["join"].as_str();
             let join = join.ok_or_else(|| format!("identity answered no command: {made}"))?;
-            println!("{join} '{}'", pass.linked());
+            println!("{join} '{text}'");
             eprintln!(
                 "Paste this at the terminal of the computer to add. It works once, for the first \
                  computer that runs it, so give it to nobody but whoever sits there."
@@ -2167,7 +2212,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         Verb::Account { name, access } => {
             let status = client.status().await.sentence()?;
             let key = signer(workspace)?;
-            let op = json::account(&key, &status.network, &name, access.as_ref())?;
+            let op = json::account(&key, &status.network, &name, access);
             let landed = identity_landed(workspace, client, &status, &op).await?;
             println!("{}", landed["returned"]);
             Ok(())
@@ -3023,10 +3068,6 @@ fn programs_of(programs: Option<PathBuf>) -> Result<noded::Programs, String> {
 
 fn halo_bound(bound: SocketAddr) -> Option<String> {
     registered_halo(&bound.to_string()).ok()
-}
-
-fn access_text(text: &str) -> Result<Pass, String> {
-    Pass::read(text).sentence()
 }
 
 fn decode_invite(text: &str) -> Result<Invite, String> {

@@ -2,7 +2,8 @@
 //! it is reached, else QUIC in a WebSocket on its HTTPS address, which the chain or its own
 //! introduction tells; a dial stays in flight to each kept key with no direct link, and again once
 //! either end is elsewhere. A coordinator passes introductions on at the address it saw the asker at
-//! and those it names of its own.
+//! and those it names of its own; one that finds networks also carries a link, as a WebSocket would,
+//! to a computer that will not yet say where it is.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -23,6 +24,7 @@ use commonware_runtime::Metrics;
 use commonware_runtime::telemetry::metrics::Registered;
 use commonware_runtime::telemetry::metrics::raw::Counter;
 use connections::{Connections, Held, Kept, Owner};
+use finding::Answer;
 use futures::future::Either;
 use futures::stream::{self, FuturesUnordered};
 use futures::{FutureExt as _, Stream, StreamExt as _};
@@ -31,6 +33,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
+use crate::asking::{self, Asking, Unasked};
 use crate::control::{self, Place, Said};
 use crate::door::Door;
 use crate::members::{Addresses, Members};
@@ -72,6 +75,18 @@ impl Default for Queues {
 pub enum Path {
     Direct,
     Relayed,
+    /// An introducer carries it, for a key the computer at one end does not know yet.
+    Introduced,
+}
+
+impl Path {
+    fn rank(self) -> u8 {
+        match self {
+            Path::Direct => 2,
+            Path::Relayed => 1,
+            Path::Introduced => 0,
+        }
+    }
 }
 
 /// A key this node holds an open link to: whether it is a seated member, the path its best link
@@ -95,10 +110,10 @@ fn unix_ms() -> u64 {
 }
 
 pub struct Carried {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
+    pub(crate) send: quinn::SendStream,
+    pub(crate) recv: quinn::RecvStream,
     link: quinn::Connection,
-    held: Held,
+    pub(crate) held: Held,
     _open: Option<Open>,
 }
 
@@ -179,9 +194,18 @@ impl Ends for Carried {
             futures::future::select(far_end_let_go, link_lost).await;
         }
     }
+
+    fn introduced(&self) -> bool {
+        self.held.introduced()
+    }
 }
 
 impl Carried {
+    /// Ends the whole link it runs over, which the far end dials anew where it keeps one.
+    pub(crate) fn hang_up(&self) {
+        self.link.close(0u32.into(), b"gave way");
+    }
+
     /// The link it is one stream of, as this computer counts it.
     pub fn held(&self) -> &Held {
         &self.held
@@ -210,6 +234,7 @@ fn preferred(me: &PublicKey, peer: &PublicKey, side: Side) -> bool {
 struct Piped {
     endpoint: quinn::Endpoint,
     session: Arc<Session>,
+    path: Path,
     from: Option<IpAddr>,
 }
 
@@ -604,6 +629,8 @@ struct Peer {
     links_ended: AtomicU64,
     changed: watch::Sender<()>,
     kept: AtomicBool,
+    /// Whether an introducer carried this node to it.
+    carried_to: AtomicBool,
     let_in: Mutex<Option<LetIn>>,
     proven: watch::Sender<Option<Vec<u8>>>,
     told: watch::Sender<Told>,
@@ -622,6 +649,7 @@ impl Default for Peer {
             links_ended: AtomicU64::new(0),
             changed: watch::channel(()).0,
             kept: AtomicBool::new(false),
+            carried_to: AtomicBool::new(false),
             let_in: Mutex::default(),
             proven: watch::channel(None).0,
             told: watch::channel(Told::default()).0,
@@ -659,7 +687,7 @@ impl Peer {
     fn best(held: &[Link]) -> Option<&Link> {
         held.iter().filter(|link| link.open()).max_by_key(|link| {
             let stands = link.stands();
-            (stands, link.path == Path::Direct, stands && link.preferred)
+            (stands, link.path.rank(), stands && link.preferred)
         })
     }
 
@@ -838,7 +866,7 @@ impl Peer {
         if !held.iter().any(stands) {
             return;
         }
-        let over = |held: &&Link| held.path == Path::Relayed || held.left == Some(Left::Near);
+        let over = |held: &&Link| held.path != Path::Direct || held.left == Some(Left::Near);
         for outdone in held.iter().filter(over) {
             outdone.connection.close(0u32.into(), REPLACED);
         }
@@ -859,7 +887,7 @@ impl Peer {
     fn enough_if_they_answer(&self, path: Path) -> Vec<quinn::Connection> {
         let enough = |link: &&Link| {
             let counts_again = link.open() && link.silent() && link.left.is_none();
-            counts_again && (link.path == Path::Direct || path == Path::Relayed)
+            counts_again && link.path.rank() >= path.rank()
         };
         let held = self.held();
         let silent = held.iter().filter(enough);
@@ -950,6 +978,25 @@ impl Peer {
 
     fn unmet(&self, by: &PublicKey, step: Unmet) -> bool {
         self.tell(|told| told.unmet.insert(by.clone(), step) != Some(step))
+    }
+
+    fn turned_down_through(&self) -> Vec<PublicKey> {
+        let told = self.told.borrow();
+        let declined = told
+            .unmet
+            .iter()
+            .filter(|(_, step)| **step == Unmet::Declined);
+        declined
+            .map(|(coordinator, _)| coordinator.clone())
+            .collect()
+    }
+
+    fn is_asked_anew(&self) {
+        self.tell(|told| {
+            let held = told.unmet.len();
+            told.unmet.retain(|_, step| *step != Unmet::Declined);
+            told.unmet.len() < held
+        });
     }
 
     fn tell(&self, change: impl FnOnce(&mut Told) -> bool) -> bool {
@@ -1056,7 +1103,7 @@ pub struct Links {
     datagrams: tokio::sync::Mutex<mpsc::Receiver<(PublicKey, Bytes)>>,
     opened: Registered<Counter>,
     lost: watch::Sender<bool>,
-    coordinator: bool,
+    older: Option<Older>,
     admission: Option<Arc<dyn Admission>>,
     proofs: Mutex<HashMap<PublicKey, Vec<u8>>>,
     named: watch::Sender<u64>,
@@ -1065,6 +1112,18 @@ pub struct Links {
 }
 
 type Forget = Box<dyn Fn(&PublicKey) + Send + Sync>;
+
+/// What a key does at a coordinator only by a build from before introducers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Old {
+    /// It links offering the coordinator's protocol alone.
+    Links,
+    /// It asks to be introduced with a proof of who it is.
+    Proves,
+}
+
+/// Hears of each, for whoever runs a coordinator to learn when no key does either any more.
+pub type Older = Box<dyn Fn(Old, &PublicKey) + Send + Sync>;
 
 /// The keys this node knows, held. A key is taken in under one hold and forgotten under one, with all
 /// that is said of it, so one that asks while it is being forgotten is known anew and never by half.
@@ -1100,7 +1159,7 @@ impl Links {
             quic,
             queues,
             reach,
-            false,
+            None,
             admission,
             connections,
         );
@@ -1118,10 +1177,12 @@ impl Links {
         context: &E,
         identity: PrivateKey,
         udp: Udp,
+        carries: usize,
         reach: Arc<dyn Reach>,
+        older: Older,
     ) -> Result<Arc<Links>, quic::Error> {
         let members = Arc::new(Members::default());
-        let quic = Quic::coordinating(udp, &identity, members.clone())?;
+        let quic = Quic::coordinating(udp, &identity, members.clone(), carries)?;
         let queues = Queues::default();
         let links = Links::over(
             context,
@@ -1130,7 +1191,7 @@ impl Links {
             quic,
             queues,
             reach,
-            true,
+            Some(older),
             None,
             Arc::default(),
         );
@@ -1145,7 +1206,7 @@ impl Links {
         quic: Quic,
         queues: Queues,
         reach: Arc<dyn Reach>,
-        coordinator: bool,
+        older: Option<Older>,
         admission: Option<Arc<dyn Admission>>,
         connections: Arc<Connections>,
     ) -> Arc<Links> {
@@ -1157,7 +1218,7 @@ impl Links {
             Counter::default(),
         );
         let seeing = Seeing {
-            own: quic.own().filter(|_| !coordinator),
+            own: quic.own().filter(|_| older.is_none()),
             ..Seeing::default()
         };
         let links = Arc::new(Links {
@@ -1181,7 +1242,7 @@ impl Links {
             datagrams: tokio::sync::Mutex::new(datagrams),
             opened,
             lost: watch::channel(false).0,
-            coordinator,
+            older,
             admission,
             proofs: Mutex::default(),
             named: watch::channel(0).0,
@@ -1194,6 +1255,16 @@ impl Links {
         }
         links.quic.home().runs(learning(Arc::downgrade(&links)));
         links
+    }
+
+    fn coordinates(&self) -> bool {
+        self.older.is_some()
+    }
+
+    fn older(&self, old: Old, key: &PublicKey) {
+        if let Some(older) = &self.older {
+            older(old, key);
+        }
     }
 
     pub fn prove(&self, key: &PublicKey, proof: Option<Vec<u8>>) {
@@ -1214,6 +1285,14 @@ impl Links {
 
     pub fn names_itself(&self) {
         self.named.send_modify(|times| *times += 1);
+        for (key, peer) in self.all() {
+            for coordinator in peer.turned_down_through() {
+                if let Some(carrying) = self.known(&coordinator) {
+                    carrying.settle(&key);
+                }
+            }
+            peer.is_asked_anew();
+        }
     }
 
     fn proof(&self, key: &PublicKey) -> Option<Vec<u8>> {
@@ -1406,6 +1485,22 @@ impl Links {
     /// nothing of where `key` is now. It names none once this node's own socket is gone, which is
     /// `endpoint_lost`'s to tell.
     pub async fn sought(self: &Arc<Self>, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
+        self.sought_until(key, Peer::stands).await
+    }
+
+    /// As [`Links::sought`], once `key` is linked with nobody between the two.
+    pub async fn sought_directly(
+        self: &Arc<Self>,
+        key: &PublicKey,
+    ) -> Result<(), Vec<(PublicKey, Unmet)>> {
+        self.sought_until(key, Peer::direct).await
+    }
+
+    async fn sought_until(
+        self: &Arc<Self>,
+        key: &PublicKey,
+        met: impl Fn(&Peer) -> bool,
+    ) -> Result<(), Vec<(PublicKey, Unmet)>> {
         loop {
             let Some(peer) = self.known(key) else {
                 return Err(Vec::new());
@@ -1414,7 +1509,7 @@ impl Links {
                 changes(peer.changed.subscribe()),
                 changes(peer.ended.subscribe()),
             ];
-            if peer.stands() {
+            if met(&peer) {
                 return Ok(());
             }
             if !self.members.dialable(key) {
@@ -1598,11 +1693,22 @@ impl Links {
         held: Held,
         from: Option<IpAddr>,
     ) -> Result<PublicKey, quic::Error> {
+        self.arrived_over(pipe, held, Path::Relayed, from).await
+    }
+
+    async fn arrived_over(
+        self: &Arc<Self>,
+        pipe: Pipe,
+        held: Held,
+        path: Path,
+        from: Option<IpAddr>,
+    ) -> Result<PublicKey, quic::Error> {
         let session = Session::over(pipe, self.quic.home());
         let quic = self.quic.beside(session.clone())?;
         let piped = Piped {
             endpoint: quic.endpoint().clone(),
             session: session.clone(),
+            path,
             from,
         };
         let coming = async {
@@ -1613,6 +1719,11 @@ impl Links {
                 connection.close(0u32.into(), b"no node key");
                 return Err(quic::Error::Io(io::ErrorKind::InvalidData.into()));
             };
+            let unwelcome = self.unwelcome(&peer).filter(|_| path == Path::Introduced);
+            if let Some(why) = unwelcome {
+                connection.close(0u32.into(), why);
+                return Err(quic::Error::Io(io::ErrorKind::PermissionDenied.into()));
+            }
             let words = exchanged(&held, &connection).await?;
             Ok((peer, connection, words))
         };
@@ -1914,9 +2025,19 @@ impl Links {
     async fn relay(self: &Arc<Self>, key: &PublicKey, https: &str) -> Result<(), quic::Error> {
         let held = self.dialing(key, 1);
         let pipe = quic::coming_up(&held, self.reach.relay(https)).await?;
+        self.dial_over(key, pipe, held, Path::Relayed).await
+    }
+
+    async fn dial_over(
+        self: &Arc<Self>,
+        key: &PublicKey,
+        pipe: Pipe,
+        held: Held,
+        path: Path,
+    ) -> Result<(), quic::Error> {
         let session = Session::over(pipe, self.quic.home());
         let quic = self.quic.beside(session.clone())?;
-        let spoken_to = self.spoken_to(&quic, key, relay::THERE, Path::Relayed);
+        let spoken_to = self.spoken_to(&quic, key, relay::THERE, path);
         let dialed = quic::coming_up(&held, spoken_to);
         let Some((connection, word)) = session.while_it_lasts(dialed).await? else {
             return Ok(());
@@ -1924,10 +2045,70 @@ impl Links {
         let piped = Piped {
             endpoint: quic.endpoint().clone(),
             session,
+            path,
             from: None,
         };
         self.carry_dialed(key, connection, word, Way::Piped(piped), held);
         Ok(())
+    }
+
+    /// A stream to an introducer this node links to, to ask it things over.
+    pub async fn asking(self: &Arc<Self>, introducer: &PublicKey) -> Result<Asking, Unasked> {
+        let stream = self.connect(introducer).await?;
+        match quic::introduces(&stream.link) {
+            true => Ok(Asking::over(stream)),
+            false => Err(Unasked::Older),
+        }
+    }
+
+    /// Links to a computer of `network` over the introducer it handed its card to. The computer
+    /// answers over it as it answers whoever has the network's link alone, and once it lets this key
+    /// in it says where it is, so the link gives way to a direct one.
+    pub async fn introduced_by(
+        self: &Arc<Self>,
+        introducer: &PublicKey,
+        network: [u8; 32],
+        computer: &PublicKey,
+    ) -> Result<(), Unasked> {
+        let mut asking = self.asking(introducer).await?;
+        let carry = finding::Ask::Carry {
+            network,
+            computer: computer.as_ref().to_vec(),
+        };
+        match asking.ask(&carry).await? {
+            Answer::Carrying => {}
+            Answer::Not(turned) => return Err(turned.into()),
+            _ => return Err(Unasked::Older),
+        }
+        let held = self.connections.open_introduced();
+        let pipe = asking.into_pipe();
+        self.dial_over(computer, pipe, held, Path::Introduced)
+            .await?;
+        Ok(())
+    }
+
+    /// A stream to a key over the link it holds here, which is dialed for nobody.
+    pub(crate) async fn open_if_linked(&self, to: &PublicKey) -> Option<Carried> {
+        let peer = self.known(to)?;
+        let connection = peer.live()?;
+        self.open_on(&peer, connection).await
+    }
+
+    async fn open_on(&self, peer: &Peer, connection: quinn::Connection) -> Option<Carried> {
+        let held = peer.counted(&connection)?;
+        let (send, recv) = connection.open_bi().await.ok()?;
+        self.opened.inc();
+        Some(Carried {
+            send,
+            recv,
+            link: connection,
+            held,
+            _open: None,
+        })
+    }
+
+    pub(crate) fn runs(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.quic.home().runs(work);
     }
 
     /// Dials a halo and hears its first word, unless a silent link to it answers before that and is enough.
@@ -2127,12 +2308,15 @@ impl Links {
         proof: Option<Vec<u8>>,
     ) -> Option<Said> {
         let to = PublicKey::decode(Copying(to)).ok()?;
+        if proof.is_some() {
+            self.older(Old::Proves, from);
+        }
         let peers = self.peers();
         let (connection, over, answers) = peers.get(from)?.over(link)?;
         let passed = to != self.me && self.members.dialable(&to);
         let carried = peers.get(&to).filter(|_| passed);
         let named = Place::read(&addrs);
-        let place = match self.coordinator {
+        let place = match self.coordinates() {
             false => named,
             true if over == Path::Direct => {
                 let udp = named.udp.into_iter().map(canonical).collect();
@@ -2144,7 +2328,7 @@ impl Links {
             true => return None,
         };
         let linked = carried.is_some_and(|carried| carried.live().is_some());
-        let unlinked = self.coordinator && !linked;
+        let unlinked = self.coordinates() && !linked;
         let answer = unlinked.then(|| Said::Unlinked {
             to: to.as_ref().to_vec(),
         });
@@ -2154,7 +2338,7 @@ impl Links {
             proof,
         };
         let mut askers = self.askers();
-        let stands = self.coordinator && to != self.me && (reply || carried.is_some());
+        let stands = self.coordinates() && to != self.me && (reply || carried.is_some());
         let anew =
             stands && askers.first_heard_over(link, from, &to, introduction.clone(), answers);
         let Some(carried) = carried else {
@@ -2247,9 +2431,12 @@ impl Links {
         }
     }
 
-    /// Whether this node lets `peer` learn where it is, by a word or by a dial that comes from there.
+    /// Whether this node lets `peer` learn where it is, by a word or by a dial that comes from there. One
+    /// an introducer carried it to learns that once this node keeps it: it knows no key of this node's
+    /// before, so it would turn an introduction down.
     fn shows_itself(&self, kept: bool, peer: &Peer) -> bool {
-        kept || self.admission.is_none() || peer.let_in().is_some()
+        let asks_nobody = self.admission.is_none() && !peer.carried_to.load(Ordering::Acquire);
+        kept || asks_nobody || peer.let_in().is_some()
     }
 
     fn admitted(
@@ -2432,10 +2619,13 @@ impl Links {
         let (path, by_door, near, piped) = match way {
             Way::Main(near) => (Path::Direct, false, near, None),
             Way::Door(near) => (Path::Direct, true, near, None),
-            Way::Piped(piped) => (Path::Relayed, false, None, Some(piped)),
+            Way::Piped(piped) => (piped.path, false, None, Some(piped)),
         };
         let session = piped.as_ref().map(|piped| piped.session.clone());
         let relayed_from = piped.as_ref().and_then(|piped| piped.from);
+        if !quic::introduces(&connection) {
+            self.older(Old::Links, key);
+        }
         let (answers, answered) = mpsc::channel(1);
         let link = Link {
             connection: connection.clone(),
@@ -2451,18 +2641,22 @@ impl Links {
             held: held.clone(),
         };
         let mut peers = self.peers();
-        let undialed = side == Side::Dialed && !self.members.dialable(key);
-        if undialed {
+        let comes_unseated = side == Side::Accepted || path == Path::Introduced;
+        if comes_unseated {
+            self.members.link(key);
+        }
+        if !self.members.dialable(key) {
             drop(peers);
             connection.close(0u32.into(), b"unseated");
             return;
         }
-        if side == Side::Accepted {
-            self.members.link(key);
-        }
         let called = !self.members.kept(key);
         let spoken = spoken.or_else(|| begun(&connection).now_or_never()?.ok());
         let peer = peers.entry(key.clone()).or_default().clone();
+        let carried_there = side == Side::Dialed && path == Path::Introduced;
+        if carried_there {
+            peer.carried_to.store(true, Ordering::Release);
+        }
         peer.adopt(link);
         for (asker, introduction) in self.askers().standing_asks(key) {
             self.carriers().hold(asker, key);
@@ -2537,7 +2731,10 @@ impl Links {
             }
             peer.live().is_none()
         });
-        let stranded = peers.get(key).is_some_and(|peer| peer.stranded());
+        let stranded = peers.get(key).is_some_and(|peer| {
+            let shown = self.shows_itself(self.members.kept(key), peer);
+            peer.stranded() || (unlinked && !shown)
+        });
         if stranded {
             self.members.unlink(key);
         }
@@ -2632,6 +2829,9 @@ impl Links {
         };
         if peer.direct() {
             *tries = 0;
+            return Next::Wait;
+        }
+        if !self.shows_itself(self.members.kept(key), &peer) {
             return Next::Wait;
         }
         self.introduce(key, &peer);
@@ -2952,7 +3152,8 @@ async fn carried(
                 return;
             };
             let (kept, open_now) = Open::counted(&open, &held);
-            if let Some(wider) = widened(open_now, allowed) {
+            let wider = widened(open_now, allowed).filter(|_| !links.coordinates());
+            if let Some(wider) = wider {
                 allowed = wider;
                 connection.set_max_concurrent_bi_streams(wider.into());
             }
@@ -2963,6 +3164,10 @@ async fn carried(
                 held: held.clone(),
                 _open: Some(kept),
             };
+            if links.members.coordinating(&peer) {
+                links.runs(introduced(Arc::downgrade(&links), carried));
+                continue;
+            }
             let _ = links.inbound.send((peer.clone(), carried)).await;
         }
     };
@@ -2972,6 +3177,9 @@ async fn carried(
                 return;
             };
             held.moved();
+            if held.introduced() {
+                continue;
+            }
             let _ = links.received.try_send((peer.clone(), datagram));
         }
     };
@@ -3019,6 +3227,27 @@ async fn carried(
         let relay = session.as_deref().and_then(Session::end);
         tracing::info!(target: "ducktape::halo", %peer, reason = ?why, ?relay, "halo lost a link to a member");
         links.lost(&peer, &connection);
+    }
+}
+
+/// A stream an introducer opened here: a link of somebody it carries.
+async fn introduced(links: Weak<Links>, mut stream: Carried) {
+    let ask = async {
+        let length = asking::length(&mut stream).await.ok()??;
+        asking::said::<finding::Ask>(&mut stream, length)
+            .await
+            .ok()?
+    };
+    let Some(finding::Ask::Carried) = ask.await else {
+        return;
+    };
+    let Some(links) = links.upgrade() else {
+        return;
+    };
+    let held = links.connections.open_introduced();
+    let arrived = links.arrived_over(asking::pipe(stream), held, Path::Introduced, None);
+    if let Err(error) = arrived.await {
+        tracing::debug!(target: "ducktape::halo", event = "halo_unintroduced", %error, "a link an introducer carried here did not come up");
     }
 }
 
@@ -3328,18 +3557,10 @@ impl Transport for Arc<Links> {
     async fn connect(&self, to: &PublicKey) -> Result<Carried, Error> {
         let mut connection = self.connection(to).await?;
         loop {
-            let counted = self.known(to).and_then(|peer| peer.counted(&connection));
-            if let Some(held) = counted
-                && let Ok((send, recv)) = connection.open_bi().await
+            if let Some(peer) = self.known(to)
+                && let Some(stream) = self.open_on(&peer, connection.clone()).await
             {
-                self.opened.inc();
-                return Ok(Carried {
-                    send,
-                    recv,
-                    link: connection,
-                    held,
-                    _open: None,
-                });
+                return Ok(stream);
             }
             connection = self.instead(to, &connection).await?;
         }
@@ -4421,6 +4642,7 @@ mod tests {
         let pipe = Way::Piped(Piped {
             endpoint: here.quic.endpoint().clone(),
             session: piped(Box::pin(futures::stream::pending())),
+            path,
             from: None,
         });
         let held = here.connections.open(0);
@@ -5105,7 +5327,9 @@ mod tests {
                 &context.child("coordinator"),
                 coordinating,
                 udp.into(),
+                1,
                 crate::reach::Https::shared(),
+                Box::new(|_, _| {}),
             )
             .unwrap();
             let port = coordinator.udp().unwrap().port();
@@ -5483,7 +5707,9 @@ mod tests {
             &context.child("coordinator"),
             coordinating,
             udp.into(),
+            1,
             crate::reach::Https::shared(),
+            Box::new(|_, _| {}),
         )
         .unwrap();
         let port = coordinator.udp().unwrap().port();
@@ -5493,6 +5719,80 @@ mod tests {
             node.seated(changed);
         };
         (coordinator, key, meeting)
+    }
+
+    #[test]
+    fn a_coordinator_from_before_introducers_is_asked_for_no_network() {
+        runtime::Runner::default().start(|context| async move {
+            let coordinating = PrivateKey::from_seed(9);
+            let key = coordinating.public_key();
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let members = Arc::new(Members::default());
+            let quic = Quic::before_introducers(udp.into(), &coordinating, members.clone());
+            let coordinator = Links::over(
+                &context.child("coordinator"),
+                coordinating,
+                members,
+                quic.unwrap(),
+                Queues::default(),
+                crate::reach::Https::shared(),
+                Some(Box::new(|_, _| {})),
+                None,
+                Arc::default(),
+            );
+            let port = coordinator.udp().unwrap().port();
+            let node = started(&context.child("node"), 1, Vec::new());
+            node.seated(node.members.coordinate([seat(key.clone(), port)]));
+            let asking = node.asking(&key).await;
+            assert!(matches!(asking, Err(Unasked::Older)));
+            coordinator.linked(&node.me).await;
+            assert_eq!(coordinator.path(&node.me), Some(Path::Direct));
+        });
+    }
+
+    #[test]
+    fn a_computer_from_before_introducers_meets_at_one_and_is_heard_of_as_older() {
+        runtime::Runner::default().start(|context| async move {
+            let (heard, mut hearing) = mpsc::unbounded_channel();
+            let coordinator = Links::coordinate(
+                &context.child("coordinator"),
+                PrivateKey::from_seed(9),
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+                1,
+                crate::reach::Https::shared(),
+                Box::new(move |old, key| {
+                    let _ = heard.send((old, key.clone()));
+                }),
+            )
+            .unwrap();
+            let at = coordinator.udp().unwrap();
+            let newer = started(&context.child("newer"), 1, Vec::new());
+            let listed = seat(coordinator.me.clone(), at.port());
+            newer.seated(newer.members.coordinate([listed]));
+            newer.linked(&coordinator.me).await;
+            let computer = PrivateKey::from_seed(2);
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let members = Arc::new(Members::default());
+            let older = Quic::before_introducers(udp.into(), &computer, members).unwrap();
+            let link = older.dial(&coordinator.me, at).await.unwrap();
+            let mut stream = begun(&link).await.unwrap();
+            coordinator.linked(&computer.public_key()).await;
+            assert_eq!(
+                hearing.recv().await,
+                Some((Old::Links, computer.public_key()))
+            );
+            let proven = Said::IntroduceProven {
+                to: newer.me.as_ref().to_vec(),
+                addrs: vec!["198.51.100.2:4433".into()],
+                reply: true,
+                proof: b"proof".to_vec(),
+            };
+            control::write(&mut stream, &proven).await.unwrap();
+            assert_eq!(
+                hearing.recv().await,
+                Some((Old::Proves, computer.public_key()))
+            );
+        });
     }
 
     #[test]
@@ -5565,7 +5865,9 @@ mod tests {
                 &context.child("coordinator"),
                 PrivateKey::from_seed(9),
                 behind(Kind::Open, 9).into(),
+                1,
                 crate::reach::Https::shared(),
+                Box::new(|_, _| {}),
             )
             .unwrap();
             let listed = Seat {
@@ -5609,6 +5911,46 @@ mod tests {
             let [first, again, anew] = [&over[0], &over[0], &over[1]].map(passed);
             assert_eq!(first, again, "one ask is passed on once");
             assert_ne!(again, anew, "the device opened again asks for itself");
+        });
+    }
+
+    #[test]
+    fn whoever_an_introducer_carries_this_node_to_learns_where_it_is_once_this_node_keeps_it() {
+        runtime::Runner::default().start(|context| async move {
+            let (_coordinator, key, meeting) = coordinated(&context);
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, Vec::new());
+            let there = started(&context.child("there"), 2, vec![seat(here.me.clone(), 1)]);
+            meeting(&here);
+            here.linked(&key).await;
+            let introducer = here.peer(&key);
+            let link = introducer.live().unwrap().stable_id();
+            here.saw(&key, link, "203.0.113.7:9100".to_owned());
+            let introduced = || Said::Introduced {
+                from: far.as_ref().to_vec(),
+                addrs: control::written(&["203.0.113.2:9100".parse().unwrap()]),
+                reply: true,
+            };
+
+            let carried = linked_over(Path::Introduced, &here, &far, &there).await;
+            say(&here, &key, introduced());
+            assert!(introducer.said().is_empty());
+            let mut changed = here.peer(&far).changed.subscribe();
+            carried.close(0u32.into(), b"gone");
+            while here.known(&far).is_some() {
+                changed.changed().await.unwrap();
+            }
+
+            let _carried = linked_over(Path::Introduced, &here, &far, &there).await;
+            say(&here, &key, introduced());
+            assert!(introducer.said().is_empty());
+            let mut posted = introducer.posted.subscribe();
+            let holder = here.members.holder();
+            here.peered(here.members.peer(holder, [seat(far.clone(), 1)]));
+            while introducer.said().is_empty() {
+                posted.changed().await.unwrap();
+            }
+            assert!(!here.peer(&far).told.borrow().introduced.is_empty());
         });
     }
 
@@ -5767,7 +6109,9 @@ mod tests {
                 &context.child("coordinator"),
                 PrivateKey::from_seed(9),
                 router(Kind::Open, 9).behind(9100).unwrap().into(),
+                1,
                 crate::reach::Https::shared(),
+                Box::new(|_, _| {}),
             )
             .unwrap();
             let listed = Seat {
@@ -6554,6 +6898,7 @@ mod tests {
             let pipe = Way::Piped(Piped {
                 endpoint: here.quic.endpoint().clone(),
                 session: piped(Box::pin(futures::stream::pending())),
+                path: Path::Relayed,
                 from: None,
             });
             let held = here.connections.open(0);

@@ -927,6 +927,11 @@ impl Client {
         self.text(route::METRICS).await
     }
 
+    /// The network's card, signed by the node that answers.
+    pub async fn card(&self) -> Result<finding::Signed> {
+        self.fetch(route::CARD).await
+    }
+
     /// The node's access text, with no invite.
     pub async fn access(&self) -> Result<String> {
         self.text(route::ACCESS).await

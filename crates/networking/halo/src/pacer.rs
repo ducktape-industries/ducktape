@@ -176,6 +176,10 @@ impl<S: Ends> Ends for Paced<S> {
     fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
         self.inner.ended()
     }
+
+    fn introduced(&self) -> bool {
+        self.inner.introduced()
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Paced<S> {

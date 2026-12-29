@@ -1,5 +1,5 @@
 //! Whom this node's halo tells where it is and dials, of the keys it keeps no link to, as one is
-//! introduced by a coordinator or links in: once founded, a key an account holds or signed for, or a
+//! introduced by a coordinator or links in: once founded, a key an account holds, reads by or signed for, or a
 //! device a standing identity invite vouches for (`seating::introduced`); before founding, a device
 //! proven with the setup code this node printed. A key is refused only on what the chain answered.
 use std::sync::Arc;
@@ -62,7 +62,7 @@ async fn judged<E: Context>(
 fn answered<E: Context>(views: &Views<E>, asked: Vec<identity::Read>) -> Verdict {
     let mut verdicts = asked
         .into_iter()
-        .map(|read| verdict(answer_of(views, read).as_ref()));
+        .map(|read| verdict(&read, answer_of(views, read.clone()).as_ref()));
     let settled = verdicts.find(|verdict| *verdict != Verdict::Refused);
     settled.unwrap_or(Verdict::Refused)
 }

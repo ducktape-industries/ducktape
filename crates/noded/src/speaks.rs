@@ -1,13 +1,14 @@
 // What this node tells of itself in its own valset member record: at each epoch, that it reads stated
-// frames, naming to the mesh every member that says the same; and what it runs, once it did its work
-// here, with the block it had caught up to: once, and again each time the network waits for that word
-// to seat it as a validator. What the validators program does not answer is said once, and again when
-// its answer changes.
+// frames, naming to the mesh every member that says the same; that the network's link finds it, for as
+// long as a coordinator the network lists takes its card; and what it runs, once it did its work here,
+// with the block it had caught up to: once, and again each time the network waits for that word to seat it
+// as a validator. What the validators program does not answer is said once, and again when its answer
+// changes.
 
 use std::sync::Arc;
 
 use abi::carrier::Runs;
-use abi::carrier::valset::{Act, Answer, Read};
+use abi::carrier::valset::{Act, Answer, FOUND_BY_LINK, Read};
 use abi::open::Open;
 use abi::{Origin, Refusal, carrier, reason};
 use commonware_codec::{Copying, DecodeExt as _};
@@ -22,7 +23,7 @@ use crate::{Context, Daemon, Result, Workspace, offload};
 
 const TARGET: &str = "ducktape::speaks";
 
-pub(crate) const STATED: &str = "stated-frames";
+const STATED: &str = "stated-frames";
 
 type Speaking = Vec<(Vec<u8>, Vec<String>)>;
 
@@ -41,22 +42,34 @@ fn unsaid(said: &mut Option<Refusal>, refusal: Refusal) -> Option<&Refusal> {
 #[derive(Debug, PartialEq, Eq)]
 struct Heard {
     speakers: Vec<PublicKey>,
-    declares: bool,
+    declares: Option<Vec<String>>,
 }
 
-fn heard(speaking: &Speaking, me: &[u8]) -> Heard {
+/// What this node is to declare, or none where its record says it already. That a link finds the network
+/// stays as it was declared until the coordinators have said, and a name of a later build goes.
+fn undeclared(told: &[String], found: Option<bool>) -> Option<Vec<String>> {
+    let is_told = |name: &str| told.iter().any(|told| told == name);
+    let finds = found.unwrap_or_else(|| is_told(FOUND_BY_LINK));
+    let speaks = match finds {
+        true => vec![FOUND_BY_LINK, STATED],
+        false => vec![STATED],
+    };
+    let is_declared = told.len() == speaks.len() && speaks.iter().all(|name| is_told(name));
+    (!is_declared).then(|| speaks.into_iter().map(str::to_owned).collect())
+}
+
+fn heard(speaking: &Speaking, me: &[u8], found: Option<bool>) -> Heard {
     let stated = |speaks: &[String]| speaks.iter().any(|name| name == STATED);
     let speakers = speaking
         .iter()
         .filter(|(_, speaks)| stated(speaks))
         .filter_map(|(key, _)| PublicKey::decode(Copying(key.as_slice())).ok())
         .collect();
-    let declared = speaking
-        .iter()
-        .any(|(key, speaks)| key.as_slice() == me && stated(speaks));
+    let mine = speaking.iter().find(|(key, _)| key.as_slice() == me);
+    let told = mine.map(|(_, speaks)| speaks.as_slice());
     Heard {
         speakers,
-        declares: !declared,
+        declares: undeclared(told.unwrap_or_default(), found),
     }
 }
 
@@ -102,28 +115,30 @@ pub(crate) async fn speaking<E: Context>(
     }
     let mut tips = daemon.tips.subscribe();
     let mut leaves = daemon.leaves.subscribe();
+    let mut found = daemon.found.subscribe();
     let mut votes = daemon.votes.changes();
     let mut work = Work {
         opened_at: *tips.borrow(),
         is_validator: true,
         done: false,
     };
-    let mut epoch = None;
+    let mut heard_at = None;
     let mut says = Says::default();
     let mut told = None;
     let mut unanswered = Unanswered::default();
     loop {
         let tip = *tips.borrow_and_update();
+        let is_found = *found.borrow_and_update();
         votes.mark_unchanged();
         let is_signed = daemon.votes.a_quorum_signed(tip);
         let awaited = daemon.awaited().unwrap_or(says.awaited);
         says = says.next(tip, *leaves.borrow_and_update(), awaited, is_signed);
         let now = daemon.network.epoch_after(tip);
-        let is_a_new_epoch = epoch != Some(now);
-        if is_a_new_epoch {
-            epoch = Some(now);
+        let is_to_hear = heard_at != Some((now, is_found));
+        if is_to_hear {
+            heard_at = Some((now, is_found));
             told = None;
-            hear(&daemon, &declared, &mut unanswered.speaking).await;
+            hear(&daemon, &declared, is_found, &mut unanswered.speaking).await;
             work.is_validator = daemon.validates(now).unwrap_or(true);
         }
         let just_did_its_work = work.is_done_now(&daemon, tip);
@@ -139,6 +154,7 @@ pub(crate) async fn speaking<E: Context>(
         let ended = tokio::select! {
             moved = tips.changed() => moved.is_err(),
             moved = leaves.changed() => moved.is_err(),
+            moved = found.changed() => moved.is_err(),
             moved = votes.changed(), if listens => moved.is_err(),
         };
         if ended {
@@ -185,6 +201,7 @@ fn keeps_that_it_works(workspace: &Workspace) {
 async fn hear<E: Context>(
     daemon: &Daemon<E>,
     declared: &Declared<PublicKey>,
+    found: Option<bool>,
     said: &mut Option<Refusal>,
 ) {
     let speaking = match read(daemon, Read::Speaking).await {
@@ -217,16 +234,10 @@ async fn hear<E: Context>(
         }
     };
     *said = None;
-    let Heard { speakers, declares } = heard(&speaking, &daemon.identity);
+    let Heard { speakers, declares } = heard(&speaking, &daemon.identity, found);
     declared.declare(speakers);
-    if declares {
-        tell(
-            daemon,
-            Act::Declare {
-                speaks: vec![STATED.to_owned()],
-            },
-        )
-        .await;
+    if let Some(speaks) = declares {
+        tell(daemon, Act::Declare { speaks }).await;
     }
 }
 
@@ -415,10 +426,10 @@ mod tests {
             (vec![7; 3], vec![STATED.to_owned()]),
         ];
         assert_eq!(
-            heard(&speaking, me.as_ref()),
+            heard(&speaking, me.as_ref(), None),
             Heard {
                 speakers: vec![key(1)],
-                declares: true,
+                declares: Some(vec![STATED.to_owned()]),
             }
         );
     }
@@ -476,15 +487,20 @@ mod tests {
     }
 
     #[test]
-    fn a_node_whose_record_declares_stated_frames_declares_nothing_more() {
-        let me = key(0);
-        let speaking = vec![(me.as_ref().to_vec(), vec![STATED.to_owned()])];
-        assert_eq!(
-            heard(&speaking, me.as_ref()),
-            Heard {
-                speakers: vec![me],
-                declares: false,
-            }
-        );
+    fn a_node_declares_what_its_record_does_not_say_and_nothing_more() {
+        let of = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| n.to_owned()).collect() };
+        let both = [FOUND_BY_LINK, STATED];
+        for (told, found, declares) in [
+            (of(&[]), None, Some(of(&[STATED]))),
+            (of(&[STATED]), None, None),
+            (of(&[STATED]), Some(false), None),
+            (of(&[STATED]), Some(true), Some(of(&both))),
+            (of(&both), Some(true), None),
+            (of(&both), None, None),
+            (of(&both), Some(false), Some(of(&[STATED]))),
+            (of(&[STATED, "of-a-later-build"]), None, Some(of(&[STATED]))),
+        ] {
+            assert_eq!(undeclared(&told, found), declares, "{told:?}");
+        }
     }
 }

@@ -9,13 +9,27 @@ use abi::kernel::identity::{INVITE_NAMESPACE, InviteUse};
 use abi::role;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use light::Trust;
 use node_client::Client;
 use node_home::{HaloNode, Hold, Invited, LightSettings, Place, Workspace};
 use node_seal::reach::Pass;
 use serde_json::{Value, json};
 
-use crate::reach::{self, Meeting, Source, Tried, Vouch};
+use crate::by_link::{Joined, Taken};
+use crate::mesh::book::{Book, Entry};
+use crate::reach::{self, Holds, Kept, Meeting, Source, Tried, Vouch};
 use crate::{Error, Result, Service};
+
+/// Who lets a halo in, and who hears of it.
+pub struct By<'a> {
+    /// The account that owns the halo, where whoever runs it names one.
+    pub owner: Option<u64>,
+    pub vouch: Option<&'a Vouch>,
+    /// Asked where the network does not know the halo's key and its link holds no invite.
+    pub holds: Option<&'a Holds>,
+    /// Hears once the network took the halo's key.
+    pub told: &'a dyn Fn(Taken),
+}
 
 /// Joins through the first of `sources` that is reached, each a node of one network.
 pub async fn joined_through_any<E: commonware_runtime::Metrics>(
@@ -23,13 +37,12 @@ pub async fn joined_through_any<E: commonware_runtime::Metrics>(
     workspace: &Workspace,
     key: &PrivateKey,
     sources: &[Source],
-    owner: Option<u64>,
     hold: &Hold,
-    vouch: Option<&Vouch>,
+    by: &By<'_>,
 ) -> Result<HaloNode> {
     let mut tried = Tried::default();
     for source in sources {
-        let joined = joined(context, workspace, key, source, owner, hold, vouch).await;
+        let joined = joined(context, workspace, key, source, hold, by).await;
         if let Some(ended) = tried.ended(joined) {
             return ended;
         }
@@ -42,10 +55,10 @@ pub async fn joined<E: commonware_runtime::Metrics>(
     workspace: &Workspace,
     key: &PrivateKey,
     source: &Source,
-    owner: Option<u64>,
     hold: &Hold,
-    vouch: Option<&Vouch>,
+    by: &By<'_>,
 ) -> Result<HaloNode> {
+    let By { owner, vouch, .. } = *by;
     match source {
         Source::Address(base) => {
             let owner = owner.ok_or_else(|| {
@@ -57,7 +70,7 @@ pub async fn joined<E: commonware_runtime::Metrics>(
             let client = Client::new(base.clone());
             let without_an_address = vouch.map_or(Unaddressed::No, Unaddressed::Vouched);
             let by = Owner::named(owner);
-            join(workspace, key, &client, by, hold, without_an_address).await
+            join(workspace, key, &client, by, hold, without_an_address, None).await
         }
         Source::Access { pass, https } => {
             let meeting = Meeting::vouched(pass, &key.public_key(), vouch).await?;
@@ -72,7 +85,32 @@ pub async fn joined<E: commonware_runtime::Metrics>(
                 },
             };
             meeting.keep(workspace.dir());
-            join(workspace, key, client, owner, hold, Unaddressed::Introduced).await
+            let introduced = Unaddressed::Introduced;
+            join(workspace, key, client, owner, hold, introduced, None).await
+        }
+        Source::Network(way) => {
+            let dir = workspace.dir();
+            let Joined { reached, owner } = way.joined(context, key, by, dir).await?;
+            if let Kept::Member(node) = reached.kept() {
+                let entry = Entry {
+                    key: node.clone(),
+                    proof: None,
+                };
+                Book::open(dir).entered(&entry, &seating::coordinator_seats(reached.listed()));
+            }
+            let owner = Owner::named(owner);
+            let introduced = Unaddressed::Introduced;
+            let trust = reached.seated.clone();
+            join(
+                workspace,
+                key,
+                &reached.client,
+                owner,
+                hold,
+                introduced,
+                trust,
+            )
+            .await
         }
     }
 }
@@ -214,6 +252,7 @@ impl LocalMember<'_> {
             Owner::named(owner),
             hold,
             Unaddressed::Beside(self),
+            None,
         )
         .await
     }
@@ -237,6 +276,8 @@ impl LocalMember<'_> {
     }
 }
 
+/// Joins on what the node of `client` says, but for the computers it trusts at first, which are
+/// `trust`'s where the way here named them.
 async fn join(
     workspace: &Workspace,
     key: &PrivateKey,
@@ -244,6 +285,7 @@ async fn join(
     owner: Owner<'_>,
     _hold: &Hold,
     without_an_address: Unaddressed<'_>,
+    trust: Option<Trust>,
 ) -> Result<HaloNode> {
     let status = client.status().await?;
     let seating = seating::seating(client, key, &status).await?;
@@ -254,7 +296,10 @@ async fn join(
             .finds(dir, key, client, &status.network)
             .await?;
     }
-    let trust = node_client::recorded(client, key, &status, status.epoch).await?;
+    let trust = match trust {
+        Some(trust) => trust,
+        None => node_client::recorded(client, key, &status, status.epoch).await?,
+    };
     let light = LightSettings {
         network: trust.network,
         epoch_length: trust.epoch_length,

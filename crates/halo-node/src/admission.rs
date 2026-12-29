@@ -62,10 +62,11 @@ async fn judged(
 ) -> node_client::Result<Verdict> {
     let status = client.status().await?;
     for read in introduced.asked(introduced.vouched()) {
-        let answer = carrier::identity(client, own, &status, read).await?;
-        let judged = verdict(Some(&answer));
-        if judged != Verdict::Refused {
-            return Ok(judged);
+        let answer = carrier::identity(client, own, &status, read.clone()).await;
+        match (verdict(&read, answer.as_ref().ok()), answer) {
+            (Verdict::Refused, _) => {}
+            (Verdict::Unread, Err(error)) => return Err(error),
+            (judged, _) => return Ok(judged),
         }
     }
     Ok(Verdict::Refused)

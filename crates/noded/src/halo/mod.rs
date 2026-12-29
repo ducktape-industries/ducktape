@@ -1,7 +1,8 @@
 //! The halo lane: a halo node, or an app that reached this node through a coordinator, speaks to it
 //! only over halo, so this node serves its API (`server::api`) on the `ducktape/halo` lane, each halo
 //! stream one HTTP connection, without what `server::router` adds at the node's own address. What it
-//! holds is its link's.
+//! holds is its link's, and a link an introducer carried is told by its connection
+//! (`Held::introduced`): `server` keeps from it what names this node, and `readers` judges the rest.
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ pub(crate) type Lane = Arc<::halo::Streams<Arc<::halo::Links>>>;
 type Stream = Pin<Box<::halo::Paced<<Arc<::halo::Links> as Transport>::Stream>>>;
 
 pub(crate) fn bind<T: Transport>(plane: &Plane<T>) -> Result<Arc<::halo::Streams<T>>> {
-    Ok(Arc::new(plane.streams_however_many_wait(LANE)?))
+    Ok(Arc::new(plane.streams_taking_introduced(LANE)?))
 }
 
 struct LaneDoor(Lane);

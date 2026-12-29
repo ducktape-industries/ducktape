@@ -13,7 +13,8 @@ use stored::Stored;
 use crate::config::{LightSettings, Settings, cpu_list};
 use crate::names::{
     ANCHOR, COORDINATORS, COORDINATORS_LISTED as LISTED, DESCRIPTOR, FOUNDING, HALO, HALO_NODE,
-    HTTP, IDENTITY, KNOWN_NETWORK, NODE, OWNER, PROGRAMS, RUNTIME, SETUP_CODE, SOURCE, UNLISTED,
+    HTTP, IDENTITY, INTRODUCED, KNOWN_NETWORK, NODE, OLDER_WAYS, OWNER, PROGRAMS, RUNTIME,
+    SETUP_CODE, SOURCE, UNLISTED,
 };
 use crate::{CpuList, Error, On as _, Place, Result, whole};
 
@@ -566,6 +567,49 @@ impl Workspace {
 
     pub fn write_known_network<T: Stored>(&self, network: &T) -> Result<()> {
         self.write_record(KNOWN_NETWORK, network)
+    }
+
+    /// The networks this workspace's coordinator knows, each a file of its own under its name.
+    pub fn introduced<T: Stored>(&self) -> Result<Vec<T>> {
+        let folder = self.dir.join(INTRODUCED);
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(Error::io(folder.display(), error)),
+        };
+        let mut networks = Vec::new();
+        for entry in entries {
+            let path = entry.on(folder.display())?.path();
+            let half_written = path.extension().is_some();
+            if half_written {
+                continue;
+            }
+            let kept = std::fs::read(&path).on(path.display())?;
+            match read(&kept) {
+                Ok(network) => networks.push(network),
+                Err(error) => {
+                    tracing::error!(event = "introduced_unread", path = %path.display(), %error, "a network this coordinator knew does not read, so it registers or is entered again");
+                }
+            }
+        }
+        Ok(networks)
+    }
+
+    pub fn keep_introduced<T: Stored>(&self, name: &str, network: &T) -> Result<()> {
+        let folder = self.dir.join(INTRODUCED);
+        std::fs::create_dir_all(&folder).on(folder.display())?;
+        whole::replace(&folder.join(name), &stored::encode(network))
+    }
+
+    pub fn drop_introduced(&self, name: &str) -> Result<()> {
+        removed([self.dir.join(INTRODUCED).join(name)].into_iter())
+    }
+
+    /// Which key went `way` last, a way only an older build goes, in a file whose date says when.
+    pub fn went_older_way(&self, way: &str, key: &str) -> Result<()> {
+        let folder = self.dir.join(OLDER_WAYS);
+        std::fs::create_dir_all(&folder).on(folder.display())?;
+        whole::replace(&folder.join(way), format!("{key}\n").as_bytes())
     }
 
     pub fn clear_unfounded(&self, left: &[&str]) -> Result<()> {

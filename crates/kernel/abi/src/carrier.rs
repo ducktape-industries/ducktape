@@ -244,6 +244,10 @@ pub mod valset {
     use crate::open::Open;
     use crate::{BorshDeserialize, BorshSchema, BorshSerialize};
 
+    /// What a node declares for as long as a coordinator the network lists takes its card: whoever holds
+    /// the network's link finds it.
+    pub const FOUND_BY_LINK: &str = "found-by-link";
+
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[non_exhaustive]
     pub enum Act {

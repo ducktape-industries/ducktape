@@ -285,7 +285,7 @@ impl Asks {
         }
     }
 
-    fn for_anyone(&self) -> [Read<'_>; 6] {
+    fn for_anyone(&self) -> [Read<'_>; 7] {
         [
             Asks::of_the_network(&self.validators),
             Read::Query {
@@ -298,11 +298,12 @@ impl Asks {
             },
             Read::proven(&self.met),
             Read::Blobs(&self.interface),
+            Read::Sections(&self.interface),
             Read::Frame,
         ]
     }
 
-    fn for_its_own(&self) -> [Read<'_>; 12] {
+    fn for_its_own(&self) -> [Read<'_>; 13] {
         [
             Asks::of_the_network(&self.bounds),
             Asks::of_the_network(&self.all_from_the_validators_on),
@@ -325,6 +326,7 @@ impl Asks {
             Read::Program(self.probe),
             Read::proven(&self.unmet),
             Read::Blobs(&self.codes),
+            Read::Sections(&self.codes),
             Read::Blob,
             Read::Chain,
             Read::Lane,
@@ -358,13 +360,31 @@ async fn foreseeing(founded: &mut Founded, newcomer: &[u8]) -> Judging {
     }
 }
 
-async fn answered(newest: &Judging, key: &[u8], reads: &[Read<'_>]) -> Vec<bool> {
-    let mut answered = Vec::new();
-    for read in reads {
-        let judged = admitted(newest, key, TIME, read).await.unwrap();
-        answered.push(judged.is_ok());
+fn linked(key: &[u8]) -> Whom<'_> {
+    Whom {
+        key,
+        introduced: false,
     }
-    answered
+}
+
+fn introduced_by_its_link(key: &[u8]) -> Whom<'_> {
+    Whom {
+        key,
+        introduced: true,
+    }
+}
+
+async fn answered(newest: &Judging, key: &[u8], reads: &[Read<'_>]) -> Vec<bool> {
+    told(newest, linked(key), reads).await
+}
+
+async fn told(newest: &Judging, whom: Whom<'_>, reads: &[Read<'_>]) -> Vec<bool> {
+    let mut told = Vec::new();
+    for read in reads {
+        let judged = admitted(newest, whom, TIME, read).await.unwrap();
+        told.push(judged.is_ok());
+    }
+    told
 }
 
 fn public(key: &PrivateKey) -> Vec<u8> {
@@ -378,17 +398,17 @@ fn a_closed_network_answers_its_accounts_and_computers_and_anyone_what_lets_them
         |founded| async move {
             let (asks, newest) = (Asks::of(&founded), newest(&founded));
             for own in [person(), reader(), founded.key.clone()].map(|key| public(&key)) {
-                assert_eq!(answered(&newest, &own, &asks.for_anyone()).await, [true; 6]);
+                assert_eq!(answered(&newest, &own, &asks.for_anyone()).await, [true; 7]);
                 assert_eq!(
                     answered(&newest, &own, &asks.for_its_own()).await,
-                    [true; 12]
+                    [true; 13]
                 );
             }
             for stranger in [public(&PrivateKey::from_seed(9)), Vec::new()] {
                 let anyone = answered(&newest, &stranger, &asks.for_anyone()).await;
-                assert_eq!(anyone, [true; 6]);
+                assert_eq!(anyone, [true; 7]);
                 let own = answered(&newest, &stranger, &asks.for_its_own()).await;
-                assert_eq!(own, [false; 12]);
+                assert_eq!(own, [false; 13]);
             }
             let unread = asked_by_nobody(&newest).unwrap();
             assert!(unread.iter().any(|program| program == "valset"));
@@ -433,8 +453,8 @@ fn what_anyone_may_ask_of_a_program_is_answered_by_an_id_it_had_before_too() {
         declared_by_the_probe(QueryPolicy::Closed),
         Vec::new(),
         |anyone, own| {
-            assert_eq!(anyone, [true; 6]);
-            assert_eq!(own, [false; 12]);
+            assert_eq!(anyone, [true; 7]);
+            assert_eq!(own, [false; 13]);
         },
     );
 }
@@ -449,7 +469,7 @@ fn a_read_list_keeps_a_program_from_whoever_asks_by_an_id_it_had_before() {
         declared_by_the_probe(QueryPolicy::Signed),
         vec![("access", abi::encode(&nobody))],
         |anyone, own| {
-            assert_eq!(anyone, [true, false, true, false, true, true]);
+            assert_eq!(anyone, [true, false, true, false, true, true, true]);
             assert_eq!(own[2..4], [false; 2]);
             assert_eq!(own[6..8], [false; 2]);
         },
@@ -463,10 +483,61 @@ fn a_network_that_is_not_closed_answers_any_key() {
             let asks = Asks::of(&founded);
             let stranger = public(&PrivateKey::from_seed(9));
             let own = answered(&newest(&founded), &stranger, &asks.for_its_own()).await;
-            assert_eq!(own, [true; 12]);
+            assert_eq!(own, [true; 13]);
             assert!(founded.next.read_by_everyone());
         });
     }
+}
+
+#[test]
+fn over_an_introducers_link_a_stranger_is_told_how_to_come_in_and_no_address_on_any_network() {
+    let policies = [QueryPolicy::Open, QueryPolicy::Signed, QueryPolicy::Closed];
+    for policy in policies {
+        founded_on(declared_by_the_probe(policy), |mut founded| async move {
+            let (asks, before) = (Asks::of(&founded), newest(&founded));
+            let stranger = public(&PrivateKey::from_seed(9));
+            let whom = introduced_by_its_link(&stranger);
+            let [
+                validators,
+                declared,
+                members,
+                rows,
+                interface,
+                shapes,
+                frame,
+            ] = asks.for_anyone().map(|read| [read]);
+            for told_it in [validators, declared, shapes, frame] {
+                assert_eq!(told(&before, whom, &told_it).await, [true]);
+            }
+            for kept in [members, rows, interface] {
+                assert_eq!(told(&before, whom, &kept).await, [false]);
+            }
+            assert_eq!(told(&before, whom, &asks.for_its_own()).await, [false; 13]);
+            assert!(stands_outside(&before, whom, TIME).await.unwrap());
+            for own in [person(), reader(), founded.key.clone()].map(|key| public(&key)) {
+                let own = told(&before, introduced_by_its_link(&own), &asks.for_its_own()).await;
+                assert_eq!(own, [true; 13]);
+            }
+            let after = foreseeing(&mut founded, &stranger).await;
+            assert_eq!(told(&after, whom, &asks.for_its_own()).await, [true; 13]);
+        });
+    }
+}
+
+#[test]
+fn a_stranger_is_told_of_each_program_that_answers_anyone_over_an_introducers_link_too() {
+    let closed = declared_by_the_probe(QueryPolicy::Closed);
+    founded_on(closed, |founded| async move {
+        let newest = newest(&founded);
+        let introduced = Judged::Introduced {
+            keep_computers: vec!["probe".to_owned()],
+        };
+        for judged in [Judged::Outside, introduced] {
+            let unread = unread_by(&newest, judged).unwrap();
+            assert!(unread.iter().any(|program| program == "valset"));
+            assert!(unread.iter().all(|program| program != "probe"));
+        }
+    });
 }
 
 #[test]
@@ -509,20 +580,20 @@ fn a_key_is_outside_a_closed_network_until_an_answer_foresaw_its_account() {
         |mut founded| async move {
             let newcomer = public(&PrivateKey::from_seed(9));
             for own in [person(), founded.key.clone()].map(|key| public(&key)) {
-                let own = stands_outside(&newest(&founded), &own, TIME).await;
+                let own = stands_outside(&newest(&founded), linked(&own), TIME).await;
                 assert!(!own.unwrap());
             }
-            let before = stands_outside(&newest(&founded), &newcomer, TIME).await;
+            let before = stands_outside(&newest(&founded), linked(&newcomer), TIME).await;
             assert!(before.unwrap());
             let foreseeing = foreseeing(&mut founded, &newcomer).await;
-            let foreseen = stands_outside(&foreseeing, &newcomer, TIME).await;
+            let foreseen = stands_outside(&foreseeing, linked(&newcomer), TIME).await;
             assert!(!foreseen.unwrap());
         },
     );
     for policy in [QueryPolicy::Signed, QueryPolicy::Open] {
         founded_on(declared_by_the_probe(policy), |founded| async move {
             let stranger = public(&PrivateKey::from_seed(9));
-            let outside = stands_outside(&newest(&founded), &stranger, TIME).await;
+            let outside = stands_outside(&newest(&founded), linked(&stranger), TIME).await;
             assert!(!outside.unwrap());
         });
     }
@@ -536,10 +607,10 @@ fn an_account_reads_from_the_answer_that_foresaw_it_and_is_kept_once_a_block_hol
             let (asks, newest) = (Asks::of(&founded), newest(&founded));
             let newcomer = public(&PrivateKey::from_seed(9));
             let before = answered(&newest, &newcomer, &asks.for_its_own()).await;
-            assert_eq!(before, [false; 12]);
+            assert_eq!(before, [false; 13]);
             let newest = foreseeing(&mut founded, &newcomer).await;
             let after = answered(&newest, &newcomer, &asks.for_its_own()).await;
-            assert_eq!(after, [true; 12]);
+            assert_eq!(after, [true; 13]);
             assert!(newest.recognised().accounts.load().by_key.is_empty());
         },
     );

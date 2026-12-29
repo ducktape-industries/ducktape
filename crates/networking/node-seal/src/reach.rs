@@ -7,7 +7,7 @@ use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey, Signature};
 use commonware_cryptography::{Signer as _, Verifier as _};
 
-use crate::{read_letters, write_letters};
+use ducklink::letters;
 
 const ACCESS: &[u8] = b"ducktape access";
 const INVITED: &[u8] = b"ducktape invite admits a device";
@@ -225,7 +225,7 @@ impl Pass {
                 (PREFIX, written(&text))
             }
         };
-        (prefix, write_letters(&bytes))
+        (prefix, letters::write(&bytes))
     }
 
     pub fn write(&self) -> String {
@@ -266,7 +266,7 @@ impl Pass {
 
     fn written_in(text: &str) -> Result<Pass, Unread> {
         let letters = letters_in(text).ok_or(Unread::Prefix)?;
-        let bytes = read_letters(&letters).ok_or(Unread::Letters)?;
+        let bytes = letters::read(&letters).ok_or(Unread::Letters)?;
         let pass = Pass::strict(&bytes).or_else(|| Pass::told(&bytes));
         pass.ok_or(Unread::Shape)
     }

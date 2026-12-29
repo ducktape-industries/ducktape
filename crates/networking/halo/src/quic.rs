@@ -1,6 +1,7 @@
-//! halo over QUIC: an endpoint that offers `ducktape-halo`, or `ducktape-coordinator` toward and as a
-//! coordinator, by a certificate made from its ed25519 node key. The main socket takes any key, the door
-//! only one it is to know; a dial takes only the key it meant to reach, IPv6's from the door.
+//! halo over QUIC: an endpoint that offers `ducktape-halo`, or toward and as a coordinator
+//! `ducktape-introducer`, else the `ducktape-coordinator` of a build that finds no networks, by a
+//! certificate made from its ed25519 node key. The main socket takes any key, the door only one it is
+//! to know; a dial takes only the key it meant to reach, IPv6's from the door.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -13,7 +14,9 @@ use commonware_codec::{Copying, DecodeExt as _, Encode as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use connections::Held;
 use futures::future::Either;
-use quinn::crypto::rustls::{NoInitialCipherSuite, QuicClientConfig, QuicServerConfig};
+use quinn::crypto::rustls::{
+    HandshakeData, NoInitialCipherSuite, QuicClientConfig, QuicServerConfig,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -26,6 +29,15 @@ use crate::members::Members;
 
 pub const NO_ROOM: &[u8] = b"no room";
 pub const COORDINATING: &[u8] = b"ducktape-coordinator";
+/// A coordinator that reads streams too, and so is asked for networks and carries links.
+pub const INTRODUCING: &[u8] = b"ducktape-introducer";
+const TOWARD_A_COORDINATOR: &[&[u8]] = &[INTRODUCING, COORDINATING];
+const HALO: &[&[u8]] = &[NAME.as_bytes()];
+/// As many streams as somebody asking to be let in opens at an introducer: to look a network up, to be
+/// carried to it, and as often again.
+const STREAMS_AT_AN_INTRODUCER: u32 = 4;
+/// How much of one stream an introducer holds unread.
+const STREAM_WINDOW_AT_AN_INTRODUCER: u32 = 128 << 10;
 
 const NAME: &str = "ducktape-halo";
 pub const IDLE: Duration = Duration::from_secs(30);
@@ -215,7 +227,7 @@ impl Admit {
         let taken = match &self.takes {
             Takes::Any => true,
             Takes::Known => self.members.dialable(&key),
-            Takes::Only(dialed) => *dialed == key && self.members.dialable(&key),
+            Takes::Only(dialed) => *dialed == key,
         };
         if !taken {
             return Err(rustls::Error::General(
@@ -326,26 +338,56 @@ pub fn open_server(
     crypto.alpn_protocols = vec![alpn.to_vec()];
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server.transport_config(Arc::new(transport(idle, keep_alive)));
+    server.transport_config(Arc::new(transport(idle, keep_alive, Room::OF_A_LINK)));
     Ok(server)
 }
 
-fn transport(idle: Duration, keep_alive: Duration) -> quinn::TransportConfig {
+/// What the far end of a link may open and send before this one reads it.
+#[derive(Clone, Copy)]
+struct Room {
+    /// As many of each kind at once.
+    streams: u32,
+    stream: u32,
+    link: u32,
+}
+
+impl Room {
+    const OF_A_LINK: Room = Room {
+        streams: STREAMS_A_LINK_STARTS_WITH,
+        stream: STREAM_WINDOW,
+        link: STREAM_WINDOW,
+    };
+
+    /// Every stream of the link has room of its own, those the introducer opens to carry links among
+    /// them: one that nobody reads keeps no other waiting.
+    fn at_an_introducer(carries: usize) -> Room {
+        let opened_here = u32::try_from(carries).unwrap_or(u32::MAX);
+        let opened = opened_here.saturating_add(2 * STREAMS_AT_AN_INTRODUCER);
+        Room {
+            streams: STREAMS_AT_AN_INTRODUCER,
+            stream: STREAM_WINDOW_AT_AN_INTRODUCER,
+            link: opened.saturating_mul(STREAM_WINDOW_AT_AN_INTRODUCER),
+        }
+    }
+}
+
+fn transport(idle: Duration, keep_alive: Duration, room: Room) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     let idle = quinn::IdleTimeout::try_from(idle).expect("the idle limit fits quinn's");
     transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(Some(keep_alive));
-    transport.max_concurrent_bidi_streams(STREAMS_A_LINK_STARTS_WITH.into());
-    transport.stream_receive_window(STREAM_WINDOW.into());
-    transport.receive_window(STREAM_WINDOW.into());
+    transport.max_concurrent_bidi_streams(room.streams.into());
+    transport.max_concurrent_uni_streams(room.streams.into());
+    transport.stream_receive_window(room.stream.into());
+    transport.receive_window(room.link.into());
     transport.send_window(STREAM_WINDOW.into());
     transport
 }
 
 /// The transport of one connection, which says whether its far end is silent.
-fn heard() -> (Arc<quinn::TransportConfig>, Silence) {
+fn heard(room: Room) -> (Arc<quinn::TransportConfig>, Silence) {
     let (told, silent) = watch::channel(false);
-    let mut transport = transport(IDLE, KEEP_ALIVE);
+    let mut transport = transport(IDLE, KEEP_ALIVE, room);
     transport.silence(Arc::new(move |now| {
         told.send_replace(now);
     }));
@@ -389,7 +431,7 @@ fn server(
     certified: &Certified,
     members: &Arc<Members>,
     takes: Takes,
-    alpn: &[u8],
+    alpn: &[&[u8]],
 ) -> Result<quinn::ServerConfig, Error> {
     let admit = Admit {
         members: members.clone(),
@@ -403,11 +445,11 @@ fn server(
             vec![certified.cert.clone()],
             PrivateKeyDer::Pkcs8(certified.key.clone_key()),
         )?;
-    crypto.alpn_protocols = vec![alpn.to_vec()];
+    crypto.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
     crypto.send_tls13_tickets = 0;
     let crypto = QuicServerConfig::try_from(crypto)?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server.transport_config(Arc::new(transport(IDLE, KEEP_ALIVE)));
+    server.transport_config(Arc::new(transport(IDLE, KEEP_ALIVE, Room::OF_A_LINK)));
     Ok(server)
 }
 
@@ -462,6 +504,7 @@ impl quinn::Runtime for Home {
 pub(crate) struct Socket {
     endpoint: quinn::Endpoint,
     server: quinn::ServerConfig,
+    room: Room,
 }
 
 impl Socket {
@@ -470,6 +513,7 @@ impl Socket {
         Some(Coming {
             incoming,
             server: self.server.clone(),
+            room: self.room,
         })
     }
 }
@@ -478,6 +522,7 @@ impl Socket {
 pub(crate) struct Coming {
     incoming: quinn::Incoming,
     server: quinn::ServerConfig,
+    room: Room,
 }
 
 impl Coming {
@@ -490,7 +535,7 @@ impl Coming {
     }
 
     pub(crate) async fn taken(mut self) -> Result<Wire, quinn::ConnectionError> {
-        let (transport, silent) = heard();
+        let (transport, silent) = heard(self.room);
         self.server.transport_config(transport);
         let taken = self.incoming.accept_with(Arc::new(self.server))?;
         let connection = taken.await?;
@@ -501,6 +546,7 @@ impl Coming {
 fn listening(
     udp: Udp,
     server: quinn::ServerConfig,
+    room: Room,
     home: &Home,
 ) -> Result<(Socket, Arc<dyn Routes>), Error> {
     let runtime: Arc<dyn quinn::Runtime> = Arc::new(home.clone());
@@ -518,7 +564,12 @@ fn listening(
         socket,
         runtime,
     )?;
-    Ok((Socket { endpoint, server }, routes))
+    let taking = Socket {
+        endpoint,
+        server,
+        room,
+    };
+    Ok((taking, routes))
 }
 
 fn carries(endpoint: &quinn::Endpoint, at: &SocketAddr) -> bool {
@@ -534,8 +585,15 @@ pub struct Quic {
     routes: Arc<dyn Routes>,
     certified: Arc<Certified>,
     members: Arc<Members>,
-    alpn: &'static [u8],
+    alpn: &'static [&'static [u8]],
     home: Home,
+}
+
+/// Whether the far end of a link to a coordinator finds networks and carries links.
+pub(crate) fn introduces(connection: &quinn::Connection) -> bool {
+    let told = connection.handshake_data();
+    let told = told.and_then(|told| told.downcast::<HandshakeData>().ok());
+    told.is_some_and(|told| told.protocol.as_deref() == Some(INTRODUCING))
 }
 
 impl Quic {
@@ -545,38 +603,57 @@ impl Quic {
         members: Arc<Members>,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        let server = server(&certified, &members, Takes::Any, NAME.as_bytes())?;
-        let alpn = NAME.as_bytes();
-        Quic::on(udp.into(), certified, members, alpn, server, Home::here()?)
+        let server = server(&certified, &members, Takes::Any, HALO)?;
+        let room = Room::OF_A_LINK;
+        let home = Home::here()?;
+        Quic::on(udp.into(), certified, members, HALO, server, room, home)
     }
 
+    /// A coordinator's end, which carries as many links at once.
     pub fn coordinating(
         udp: impl Into<Udp>,
         identity: &PrivateKey,
         members: Arc<Members>,
+        carries: usize,
+    ) -> Result<Quic, Error> {
+        let room = Room::at_an_introducer(carries);
+        Quic::meeting(udp.into(), identity, members, TOWARD_A_COORDINATOR, room)
+    }
+
+    /// A coordinator, or a computer at one, of a build from before introducers.
+    #[cfg(test)]
+    pub(crate) fn before_introducers(
+        udp: Udp,
+        identity: &PrivateKey,
+        members: Arc<Members>,
+    ) -> Result<Quic, Error> {
+        Quic::meeting(udp, identity, members, &[COORDINATING], Room::OF_A_LINK)
+    }
+
+    fn meeting(
+        udp: Udp,
+        identity: &PrivateKey,
+        members: Arc<Members>,
+        alpn: &'static [&'static [u8]],
+        room: Room,
     ) -> Result<Quic, Error> {
         let certified = Arc::new(certified(identity)?);
-        let mut server = server(&certified, &members, Takes::Any, COORDINATING)?;
+        let mut server = server(&certified, &members, Takes::Any, alpn)?;
         server.migration(false);
-        Quic::on(
-            udp.into(),
-            certified,
-            members,
-            COORDINATING,
-            server,
-            Home::here()?,
-        )
+        let home = Home::here()?;
+        Quic::on(udp, certified, members, alpn, server, room, home)
     }
 
     fn on(
         udp: Udp,
         certified: Arc<Certified>,
         members: Arc<Members>,
-        alpn: &'static [u8],
+        alpn: &'static [&'static [u8]],
         server: quinn::ServerConfig,
+        room: Room,
         home: Home,
     ) -> Result<Quic, Error> {
-        let (main, routes) = listening(udp, server, &home)?;
+        let (main, routes) = listening(udp, server, room, &home)?;
         Ok(Quic {
             main,
             door: None,
@@ -590,7 +667,7 @@ impl Quic {
 
     pub(crate) fn with_door(mut self, udp: Udp) -> Result<Quic, Error> {
         let server = server(&self.certified, &self.members, Takes::Known, self.alpn)?;
-        let (door, _) = listening(udp, server, &self.home)?;
+        let (door, _) = listening(udp, server, Room::OF_A_LINK, &self.home)?;
         self.door = Some(door);
         Ok(self)
     }
@@ -602,6 +679,7 @@ impl Quic {
             self.members.clone(),
             self.alpn,
             server(&self.certified, &self.members, Takes::Any, self.alpn)?,
+            Room::OF_A_LINK,
             self.home.clone(),
         )
     }
@@ -714,7 +792,7 @@ impl Quic {
             return Err(Error::OtherFamily);
         };
         let alpn = match &expected {
-            Some(key) if self.members.coordinating(key) => COORDINATING,
+            Some(key) if self.members.coordinating(key) => TOWARD_A_COORDINATOR,
             _ => self.alpn,
         };
         let admit = Admit {
@@ -730,10 +808,10 @@ impl Quic {
                 vec![self.certified.cert.clone()],
                 PrivateKeyDer::Pkcs8(self.certified.key.clone_key()),
             )?;
-        crypto.alpn_protocols = vec![alpn.to_vec()];
+        crypto.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
         let crypto = QuicClientConfig::try_from(crypto)?;
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
-        let (transport, silent) = heard();
+        let (transport, silent) = heard(Room::OF_A_LINK);
         client.transport_config(transport);
         let connection = endpoint.connect_with(client, at, NAME)?.await?;
         Ok(Wire { connection, silent })
@@ -744,8 +822,10 @@ impl Quic {
 mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_runtime::{Runner as _, tokio as runtime};
+    use futures::FutureExt as _;
 
     use super::*;
+    use crate::members::Seat;
 
     fn admit(members: &Arc<Members>, takes: Takes) -> Admit {
         Admit {
@@ -760,9 +840,56 @@ mod tests {
     }
 
     #[test]
-    fn a_dial_takes_only_the_seated_key_it_dialed_the_door_any_known_and_the_main_socket_any() {
+    fn a_stream_nobody_reads_at_an_introducer_keeps_no_other_waiting() {
+        const CARRIED: usize = 3;
+        runtime::Runner::default().start(|_context| async move {
+            let udp = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let identity = PrivateKey::from_seed(9);
+            let introducer = Quic::coordinating(udp(), &identity, Arc::default(), CARRIED).unwrap();
+            let at = introducer.local().unwrap();
+            let key = identity.public_key();
+            let members = Arc::new(Members::default());
+            members.coordinate([Seat {
+                key: key.clone(),
+                halo: Some(at.to_string()),
+                https: None,
+                validator: false,
+            }]);
+            let home = Quic::bind(udp(), &PrivateKey::from_seed(1), members).unwrap();
+            let accepted = async {
+                let coming = introducer.main_socket().accept().await.unwrap();
+                coming.taken().await
+            };
+            let (home, met) = futures::join!(home.dial(&key, at), accepted);
+            let (home, met) = (home.unwrap(), met.unwrap());
+
+            let all_it_may = vec![0; STREAM_WINDOW as usize];
+            let mut unread = Vec::new();
+            for carried in 0..CARRIED {
+                let (mut asks, answers) = met.open_bi().await.unwrap();
+                asks.write_all(b"asks").await.unwrap();
+                let (mut fills, _asked) = home.accept_bi().await.unwrap();
+                let took = fills.write(&all_it_may).now_or_never();
+                assert!(
+                    took.is_some(),
+                    "stream {carried} waits for the ones before it"
+                );
+                fills.finish().unwrap();
+                assert_eq!(fills.stopped().await.unwrap(), None);
+                unread.push((asks, answers));
+            }
+            let (mut card, _answer) = home.open_bi().await.unwrap();
+            card.write_all(b"card").await.unwrap();
+            card.finish().unwrap();
+            let (_answers, mut asked) = met.accept_bi().await.unwrap();
+            assert_eq!(asked.read_to_end(4).await.unwrap(), b"card");
+        });
+    }
+
+    #[test]
+    fn a_dial_takes_only_the_key_it_dialed_the_door_any_known_and_the_main_socket_any() {
         let members = Arc::new(Members::default());
-        members.seat([crate::members::Seat {
+        members.seat([Seat {
             key: PrivateKey::from_seed(1).public_key(),
             halo: None,
             https: None,
@@ -775,9 +902,9 @@ mod tests {
             dialing.admitted(&cert(2)).is_err(),
             "another key than the one dialed"
         );
-        let unseated = admit(&members, only(3));
+        let introduced = admit(&members, only(3));
         assert!(
-            unseated.admitted(&cert(3)).is_err(),
+            introduced.admitted(&cert(3)).is_ok(),
             "a key no member holds"
         );
         let door = admit(&members, Takes::Known);

@@ -41,6 +41,10 @@ pub enum Ended {
     Unreceived(String),
     #[error("the relay failed to send: {0}")]
     Unsent(String),
+    #[error(
+        "the introducer let the link go: it took as many bytes as one may, or gave way to a later one"
+    )]
+    LetGo,
 }
 
 #[cfg(feature = "sim")]

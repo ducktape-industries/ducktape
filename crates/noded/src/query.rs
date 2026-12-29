@@ -7,7 +7,7 @@ use host::{Layer, Source, Submission, Tip};
 use tokio::sync::watch;
 
 use crate::Context;
-use crate::readers::Read;
+use crate::readers::{Read, Whom};
 use crate::turns::Asker;
 use crate::view::{Current, Newest, Reading, View};
 use crate::wire::MOST_LISTED;
@@ -138,11 +138,14 @@ pub(crate) async fn answer<E: Context>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let hears = prepared.judging.asking.of(asker.by(), Way::Once);
+    let introduced = asker.introduced();
     let prepared = std::sync::Arc::new(prepared);
     let in_turn = |asking| asker.offload(asking);
     let answered = crate::placing::with_bodies(blobs, in_turn, |lent| {
         let (prepared, hears) = (prepared.clone(), hears.clone());
-        move || tokio::runtime::Handle::current().block_on(asked(&prepared, &lent, &hears))
+        move || {
+            tokio::runtime::Handle::current().block_on(asked(&prepared, &lent, &hears, introduced))
+        }
     });
     Ok(answered.await?.and_then(|answer| answer))
 }
@@ -158,6 +161,7 @@ pub(crate) async fn scan<E: Context>(
         Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    let introduced = asker.introduced();
     let scanning = asker.offload(move || {
         let Prepared {
             reading,
@@ -167,7 +171,8 @@ pub(crate) async fn scan<E: Context>(
             time,
         } = prepared;
         let source = reading.source();
-        tokio::runtime::Handle::current().block_on(scanned(&source, &judging, layer, asking, time))
+        tokio::runtime::Handle::current()
+            .block_on(scanned(&source, &judging, layer, asking, time, introduced))
     });
     scanning.await?.map_err(crate::Error::from)
 }
@@ -196,6 +201,7 @@ async fn asked<E: Context>(
     prepared: &Prepared<E>,
     lent: &blob::Stage,
     hears: &crate::census::Asking,
+    introduced: bool,
 ) -> host::Result<Result<(ProgramId, host::Queried), Refusal>> {
     let Prepared {
         reading,
@@ -218,7 +224,11 @@ async fn asked<E: Context>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let read = Read::asked(&reached, &payload);
-    if let Err(refusal) = crate::readers::admitted(judging, &reader, time, &read).await? {
+    let whom = Whom {
+        key: &reader,
+        introduced,
+    };
+    if let Err(refusal) = crate::readers::admitted(judging, whom, time, &read).await? {
         return Ok(Err(refusal));
     }
     let origin = Origin::External(reader);
@@ -234,6 +244,7 @@ async fn scanned<E: Context>(
     layer: Layer,
     ask: VerifiedAsk,
     time: u64,
+    introduced: bool,
 ) -> host::Result<Result<Vec<Entry>, Refusal>> {
     let Asking {
         reader,
@@ -251,7 +262,11 @@ async fn scanned<E: Context>(
         program: &target,
         scan: &asked,
     };
-    if let Err(refusal) = crate::readers::admitted(judging, &reader, time, &read).await? {
+    let whom = Whom {
+        key: &reader,
+        introduced,
+    };
+    if let Err(refusal) = crate::readers::admitted(judging, whom, time, &read).await? {
         return Ok(Err(refusal));
     }
     let scan = listed(asked);

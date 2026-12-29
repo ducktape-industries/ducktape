@@ -118,7 +118,7 @@ impl OwnApi {
         Way(match (network.closed, (self.path_in)()) {
             (true, _) => self.lent().or(public),
             (false, Some(Path::Direct)) => own.or(public),
-            (false, Some(Path::Relayed) | None) => public.or(own),
+            (false, Some(Path::Relayed | Path::Introduced) | None) => public.or(own),
         })
     }
 

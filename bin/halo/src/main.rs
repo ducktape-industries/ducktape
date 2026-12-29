@@ -80,8 +80,8 @@ struct Cli {
     owner: Option<u64>,
     #[arg(
         long,
-        help = "a member node to join its network through, by its HTTP address or by the access \
-                text its app or `ducktape access` shows, when this workspace has joined none: it \
+        help = "the network to join when this workspace has joined none, by its link with the \
+                invite made for this computer, or a member node of it by its HTTP address: it \
                 keeps the peers, chain id, owner (--owner) and the validators its light node \
                 trusts in halo-node.toml"
     )]
@@ -125,9 +125,43 @@ enum Verb {
     #[command(
         about = "run as a coordinator on the UDP address --halo names, under the workspace's key: \
                  any network's nodes link to it, it tells each where it sees it and passes their \
-                 introductions on with that address; it joins no network and carries no traffic"
+                 introductions on with that address. It finds a network by its short link, and \
+                 carries a device's first link to it until a computer there lets the device in; it \
+                 joins no network and reads nothing it carries"
     )]
-    Coordinate,
+    Coordinate {
+        #[arg(
+            long,
+            value_name = "LINKS",
+            default_value_t = 256,
+            help = "how many such links it carries at once: past that many, the one it carried \
+                    longest gives way. 0 carries none"
+        )]
+        carries: usize,
+        #[arg(
+            long,
+            value_name = "NETWORKS",
+            default_value_t = 256,
+            help = "how many networks that registered themselves it keeps, each in at most 1 MiB: \
+                    past that many, a new one takes the place of the last that came. Those \
+                    `halo introduce` entered are kept beside them"
+        )]
+        keeps: usize,
+    },
+    #[command(
+        about = "enter a network whose first block names no computers into this workspace's \
+                 coordinator, which then finds it by its short link: such a network cannot \
+                 register itself. The coordinator is stopped first, and started again after"
+    )]
+    Introduce {
+        #[arg(
+            value_name = "CARD",
+            help = "the network's card, as `ducktape card` prints it on a computer that runs the \
+                    network. Take it from the people of that network: the computers it names are \
+                    the network's from then on"
+        )]
+        card: String,
+    },
     #[command(
         name = adopted::TAKES_OVER,
         hide = true,
@@ -228,7 +262,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
     };
     let joins_first = cli.verb.is_some() && bootstrap.join.is_some();
     if joins_first {
-        halo_node::process::joined(&workspace, &bootstrap)?;
+        halo_node::process::joined(&workspace, &bootstrap).map_err(|unjoined| unjoined.why)?;
     }
     match cli.verb {
         Some(Verb::Join { through, invite }) => {
@@ -243,9 +277,16 @@ fn execute(cli: Cli) -> Result<(), Ended> {
             verb,
         )?),
         Some(Verb::TakesOver { .. }) => unreachable!("answered before the workspace is found"),
-        Some(Verb::Coordinate) => {
+        Some(Verb::Coordinate { carries, keeps }) => {
             let hold = workspace.hold(Holder::Run).map_err(said)?;
-            halo_node::process::coordinate(&workspace, &flags, &hold)
+            let carries = halo_node::introducing::carries(carries);
+            halo_node::process::coordinate(&workspace, &flags, carries, keeps, &hold)
+        }
+        Some(Verb::Introduce { card }) => {
+            let _stopped = workspace.hold(Holder::Run).map_err(said)?;
+            let entered = halo_node::introducing::enter(&workspace, &card)?;
+            println!("{entered}");
+            Ok(())
         }
         None => {
             let handed = service::handed()?;

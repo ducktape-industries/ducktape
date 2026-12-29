@@ -99,7 +99,7 @@ fn a_node_writes_the_access_info_every_installed_app_reads() {
     let bytes = borsh::to_vec(&(&access, signature.as_ref().to_vec(), None::<[u8; 32]>)).unwrap();
     let text = format!(
         "ducktape-access:{}",
-        write_letters(&bytes).to_ascii_lowercase()
+        letters::write(&bytes).to_ascii_lowercase()
     );
     let pass = Pass {
         signed: access.sign(&node),
@@ -138,7 +138,7 @@ fn access_info_a_later_build_grew_is_read_for_what_this_build_knows_and_kept_who
     let text = [frame(told), frame(signature), vec![0], vec![5; 9]].concat();
     let text = format!(
         "ducktape-home:{}",
-        write_letters(&text).to_ascii_lowercase()
+        letters::write(&text).to_ascii_lowercase()
     );
     let pass = Pass::read(&text).unwrap();
     assert_eq!(pass.signed.access, access);

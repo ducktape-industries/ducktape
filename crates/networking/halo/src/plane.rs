@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use crate::class::{Class, capped, claimed};
 use crate::members::Members;
 use crate::pacer::{Paced, Pacer};
-use crate::transport::{Error, Transport};
+use crate::transport::{Ends as _, Error, Transport};
 use crate::{Lane, LaneId, UNNUMBERED};
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +25,8 @@ pub struct Taken(pub String);
 pub struct Inbound<S> {
     pub from: PublicKey,
     pub relayed: bool,
+    /// An introducer carried it here ([`Ends::introduced`]).
+    pub introduced: bool,
     pub class: Class,
     pub meta: Vec<u8>,
     pub stream: Paced<S>,
@@ -111,7 +113,14 @@ type Backlog<S> = mpsc::Sender<Inbound<S>>;
 
 struct Binding<S> {
     backlog: Backlog<S>,
-    takes_relayed: bool,
+    takes: Takes,
+}
+
+/// What a binding takes beside the streams a linked key opens for itself.
+#[derive(Clone, Copy, Debug, Default)]
+struct Takes {
+    relayed: bool,
+    introduced: bool,
 }
 
 const TAKEN: u8 = 0;
@@ -131,6 +140,8 @@ pub enum Refusal {
     Unrelayed = 5,
     #[error("it has no class by the byte the stream asked for")]
     NoClass = 6,
+    #[error("the lane's binding there takes no stream an introducer carried")]
+    Introduced = 7,
 }
 
 impl Refusal {
@@ -142,6 +153,7 @@ impl Refusal {
             Refusal::BacklogFull,
             Refusal::Unrelayed,
             Refusal::NoClass,
+            Refusal::Introduced,
         ]
         .into_iter()
         .find(|refusal| *refusal as u8 == byte)
@@ -155,6 +167,7 @@ impl Refusal {
             Refusal::BacklogFull => "backlog_full",
             Refusal::Unrelayed => "unrelayed",
             Refusal::NoClass => "no_class",
+            Refusal::Introduced => "introduced",
         }
     }
 }
@@ -376,20 +389,34 @@ impl<T: Transport> Plane<T> {
     /// Binds the streams of the lane `name`, at any time: it is served while the table lists it
     /// enabled. A relayed stream on it is refused.
     pub fn streams(&self, name: &str, backlog: usize) -> Result<Streams<T>, Taken> {
-        self.bind(name, backlog, false)
+        self.bind(name, backlog, Takes::default())
     }
 
     pub fn streams_however_many_wait(&self, name: &str) -> Result<Streams<T>, Taken> {
-        self.bind(name, tokio::sync::Semaphore::MAX_PERMITS, false)
+        self.bind(name, tokio::sync::Semaphore::MAX_PERMITS, Takes::default())
+    }
+
+    /// Binds the streams of the lane `name`, however many wait and those an introducer carried here
+    /// too: for the one handler that answers whoever only has the network's link.
+    pub fn streams_taking_introduced(&self, name: &str) -> Result<Streams<T>, Taken> {
+        let takes = Takes {
+            introduced: true,
+            ..Takes::default()
+        };
+        self.bind(name, tokio::sync::Semaphore::MAX_PERMITS, takes)
     }
 
     /// Binds the streams of the lane `name` as [`Plane::streams`] does, relayed streams taken too:
     /// for a handler that judges what a stream carries, never who opened it.
     pub fn streams_taking_relayed(&self, name: &str, backlog: usize) -> Result<Streams<T>, Taken> {
-        self.bind(name, backlog, true)
+        let takes = Takes {
+            relayed: true,
+            ..Takes::default()
+        };
+        self.bind(name, backlog, takes)
     }
 
-    fn bind(&self, name: &str, backlog: usize, takes_relayed: bool) -> Result<Streams<T>, Taken> {
+    fn bind(&self, name: &str, backlog: usize, takes: Takes) -> Result<Streams<T>, Taken> {
         let mut bound = self
             .shared
             .streams
@@ -403,7 +430,7 @@ impl<T: Transport> Plane<T> {
         let (queue, inbound) = mpsc::channel(backlog.max(1));
         let binding = Binding {
             backlog: queue,
-            takes_relayed,
+            takes,
         };
         bound.insert(name.to_owned(), binding);
         Ok(Streams {
@@ -510,14 +537,16 @@ async fn arrived<T: Transport>(shared: Arc<Shared<T>>, from: PublicKey, mut stre
     if !taken {
         return;
     }
-    let (lane, asked, backlog) = match admitted(&shared, &from, &hello) {
+    let introduced = stream.introduced();
+    let (lane, asked, backlog) = match admitted(&shared, &from, &hello, introduced) {
         Ok(admitted) => admitted,
         Err(refusal) => return refuse(stream, &from, &hello.lane, refusal).await,
     };
     let Ok(room) = backlog.try_reserve() else {
         return refuse(stream, &from, &hello.lane, Refusal::BacklogFull).await;
     };
-    let validator = !hello.relayed && shared.members.validator(&from);
+    let own = !hello.relayed && !introduced;
+    let validator = own && shared.members.validator(&from);
     let class = capped(claimed(asked, validator), lane.cap);
     let taken = async {
         stream.write_u8(TAKEN).await?;
@@ -530,6 +559,7 @@ async fn arrived<T: Transport>(shared: Arc<Shared<T>>, from: PublicKey, mut stre
     room.send(Inbound {
         from: from.clone(),
         relayed: hello.relayed,
+        introduced,
         class,
         meta: hello.meta,
         stream: shared
@@ -543,10 +573,12 @@ fn admitted<T: Transport>(
     shared: &Shared<T>,
     from: &PublicKey,
     hello: &Hello,
+    introduced: bool,
 ) -> Result<(Lane, Class, Backlog<T::Stream>), Refusal> {
     let lane = shared.called(&hello.lane).ok_or(Refusal::NoLane)?;
     let class = hello.class.map_err(|_| Refusal::NoClass)?;
-    let seated = !hello.relayed && shared.members.seated(from);
+    let own = !hello.relayed && !introduced;
+    let seated = own && shared.members.seated(from);
     let open = lane.cap != Class::Critical || seated;
     if !open {
         return Err(Refusal::CriticalUnseated);
@@ -556,9 +588,13 @@ fn admitted<T: Transport>(
         .lock()
         .expect("the streams lock is never poisoned");
     let binding = bound.get(&lane.name).ok_or(Refusal::Unbound)?;
-    let unrelayed = hello.relayed && !binding.takes_relayed;
+    let unrelayed = hello.relayed && !binding.takes.relayed;
     if unrelayed {
         return Err(Refusal::Unrelayed);
+    }
+    let unintroduced = introduced && !binding.takes.introduced;
+    if unintroduced {
+        return Err(Refusal::Introduced);
     }
     Ok((lane, class, binding.backlog.clone()))
 }

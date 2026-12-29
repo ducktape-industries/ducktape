@@ -1,0 +1,22 @@
+[package]
+name = "finding"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+testkit = ["dep:header-fixture"]
+
+[dependencies]
+abi = { workspace = true }
+borsh = { workspace = true }
+commonware-codec = { workspace = true }
+commonware-cryptography = { workspace = true }
+ducklink = { workspace = true }
+header-fixture = { workspace = true, optional = true }
+light = { workspace = true }
+stored = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+header-fixture = { workspace = true }

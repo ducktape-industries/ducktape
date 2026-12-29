@@ -15,6 +15,7 @@ futures = { workspace = true }
 hex = "0.4"
 http = "1"
 keyscheme = { workspace = true }
+finding = { workspace = true }
 light = { workspace = true }
 live-wire = { workspace = true }
 node-wire = { workspace = true }

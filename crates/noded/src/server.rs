@@ -252,6 +252,7 @@ fn outward(routes: Router, http: HttpLog, spending: Arc<Spending>) -> Router {
 
 fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
     let routes = answered_to_anyone::<E>()
+        .merge(but_over_an_introduced_link(to_whoever_is_linked_with()))
         .merge(judged_by_what_they_name())
         .merge(judged_as_blobs(daemon, blob_reads()))
         .merge(judged_as_the_chain(daemon, chain_reads()));
@@ -260,7 +261,7 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
         None => routes,
     };
     let routes = match daemon.forked() {
-        true => routes.merge(fork_steps()),
+        true => routes.merge(but_over_an_introduced_link(fork_steps())),
         false => routes.merge(judged_as_the_chain(daemon, copies())),
     };
     routes
@@ -272,7 +273,7 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
             daemon.loans.clone(),
             crate::loans::lent,
         ))
-        .merge(uploads())
+        .merge(but_over_an_introduced_link(uploads()))
         .layer(axum::middleware::from_fn(connections::http::whole))
 }
 
@@ -300,18 +301,24 @@ fn answered_to_anyone<E: Context>() -> Router<Arc<Daemon<E>>> {
     Router::new()
         .route(route::STATUS, get(status::<E>))
         .route(route::CAPABILITIES, get(capabilities))
+        .route(route::CONSENT, post(consent::<E>))
+        .route(route::SUBMIT, post(submit::<E>))
+        .route(route::HEADS, get(heads::<E>))
+        .route(route::ACCESS, get(access::<E>))
+        .route(route::CARD, get(card::<E>))
+}
+
+/// What says where this node is or keeps a connection for long: for whoever reaches it by itself.
+fn to_whoever_is_linked_with<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new()
         .route(route::NETWORK, get(network::<E>))
         .route(tells::Network::ROUTE, post(network::<E>))
         .route(route::HALO_SELF, get(halo_self::<E>))
         .route(route::HALO_DOOR, get(halo_door::<E>))
         .route(route::LISTED, get(listed::<E>))
         .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
-        .route(route::CONSENT, post(consent::<E>))
         .route(route::ADMIN, post(admin::<E>))
-        .route(route::SUBMIT, post(submit::<E>))
-        .route(route::HEADS, get(heads::<E>))
         .route(route::P2P, get(p2p::<E>))
-        .route(route::ACCESS, get(access::<E>))
         .route(live_wire::PORT_ROUTE, get(live_port::<E>))
         .route(live_wire::ROUTE, get(live_socket::<E>))
 }
@@ -494,6 +501,26 @@ async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response 
     (StatusCode::NOT_FOUND, sentence).into_response()
 }
 
+/// Such a link is carried for whoever holds the network's link, a few megabytes and no longer than it
+/// takes to be let in.
+fn but_over_an_introduced_link<S>(routes: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    routes.route_layer(axum::middleware::from_fn(not_introduced))
+}
+
+async fn not_introduced(
+    caller: Caller,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match caller.held().introduced() {
+        true => Reply::<()>::Refused(crate::readers::introduced()).into_response(),
+        false => next.run(request).await,
+    }
+}
+
 async fn chain_read<E: Context>(
     ctx: Ctx<E>,
     pass: Pass,
@@ -546,6 +573,14 @@ async fn admitted<E: Context, T: Send + 'static>(
 
 fn whole(program: &ProgramId) -> Reading<'_> {
     Reading::Program(program)
+}
+
+fn of_blobs(ids: &[BlobId]) -> Reading<'_> {
+    Reading::Blobs(ids)
+}
+
+fn of_sections(ids: &[BlobId]) -> Reading<'_> {
+    Reading::Sections(ids)
 }
 
 fn rows(asked: &light::Prove) -> Reading<'_> {
@@ -802,6 +837,13 @@ async fn capabilities() -> Reply<Vec<String>> {
 
 async fn access<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> String {
     ctx.access(crate::access::after(query.as_deref())).await
+}
+
+async fn card<E: Context>(ctx: Ctx<E>) -> Reply<finding::Signed> {
+    match ctx.card() {
+        Ok(card) => Reply::Answered(card),
+        Err(refusal) => Reply::Refused(refusal),
+    }
 }
 
 async fn network<E: Context>(ctx: Ctx<E>, pass: Pass) -> Told<tells::Network> {
@@ -1130,7 +1172,7 @@ async fn ranges_read<E: Context>(
         (id, Part::Range { offset, len, kept })
     });
     let record = move |read| ranged(records.of(read));
-    parts_read(ctx, pass, asked.collect(), record).await
+    parts_read(ctx, pass, asked.collect(), of_blobs, record).await
 }
 
 async fn blobs_sections<E: Context>(ctx: Ctx<E>, pass: Pass, Capped(body): Capped) -> Response {
@@ -1143,7 +1185,7 @@ async fn blobs_sections<E: Context>(ctx: Ctx<E>, pass: Pass, Capped(body): Cappe
         let (name, kept) = (name.into(), kept.clone());
         (id, Part::Section { name, kept })
     });
-    match parts_read(ctx, pass, asked.collect(), encoded).await {
+    match parts_read(ctx, pass, asked.collect(), of_sections, encoded).await {
         Ok(records) => (StatusCode::OK, Body::from_stream(parts(records))).into_response(),
         Err(refused) => refused,
     }
@@ -1155,7 +1197,7 @@ async fn blobs_sizes<E: Context>(ctx: Ctx<E>, pass: Pass, Capped(body): Capped) 
         Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
     };
     let asked = ids.into_iter().map(|id| (id, Part::Size));
-    match parts_read(ctx, pass, asked.collect(), encoded).await {
+    match parts_read(ctx, pass, asked.collect(), of_blobs, encoded).await {
         Ok(records) => (StatusCode::OK, Body::from_stream(parts(records))).into_response(),
         Err(refused) => refused,
     }
@@ -1166,11 +1208,12 @@ async fn parts_read<E: Context>(
     ctx: Ctx<E>,
     Pass { reader, asker }: Pass,
     asked: Vec<(BlobId, Part)>,
+    read: for<'a> fn(&'a [BlobId]) -> Reading<'a>,
     record: impl Fn(node_client::wire::Served) -> Vec<Bytes> + Clone + Send + 'static,
 ) -> Result<impl futures::Stream<Item = crate::Result<Vec<Bytes>>> + Send + 'static, Response> {
     let ctx = ctx.asked_by(asker);
     let ids: Vec<BlobId> = asked.iter().map(|(id, _)| *id).collect();
-    admitted(&ctx, reader, ids, |ids| Reading::Blobs(ids)).await?;
+    admitted(&ctx, reader, ids, move |ids| read(ids)).await?;
     let view = ctx
         .view()
         .map_err(|error| failed::<()>(error).into_response())?;
@@ -3265,6 +3308,27 @@ mod tests {
             }
         }
         assert_eq!(streamed, abi::encode(&page));
+    }
+
+    #[tokio::test]
+    async fn over_an_introduced_link_a_route_for_whoever_is_linked_with_directly_is_refused() {
+        use tower::ServiceExt as _;
+
+        let direct = Router::new().route("/where", get(async || "here"));
+        let routes = Router::new()
+            .route("/card", get(async || "pond"))
+            .merge(but_over_an_introduced_link(direct));
+        let connections = Arc::new(connections::Connections::default());
+        let asked = async |route: &str, held: connections::Held| {
+            let mut request = Request::new(Body::empty());
+            *request.uri_mut() = route.parse().unwrap();
+            Caller::of(held, None).asks(request.extensions_mut());
+            routes.clone().oneshot(request).await.unwrap().status()
+        };
+        let introduced = || connections.open_introduced();
+        assert_eq!(asked("/card", introduced()).await, StatusCode::OK);
+        assert_eq!(asked("/where", introduced()).await, StatusCode::BAD_REQUEST);
+        assert_eq!(asked("/where", connections.open(0)).await, StatusCode::OK);
     }
 
     const PAST_AXUM_DEFAULT_LIMIT: usize = (2 << 20) + 1;

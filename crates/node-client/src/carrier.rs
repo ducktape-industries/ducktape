@@ -64,10 +64,21 @@ pub async fn listed(
     status: &Status,
     node: Vec<u8>,
 ) -> Result<bool> {
+    let computer = computer(client, key, status, node).await?;
+    Ok(computer.is_some())
+}
+
+/// How the network's halo program lists `node`, or none where it does not.
+pub async fn computer(
+    client: &Client,
+    key: &PrivateKey,
+    status: &Status,
+    node: Vec<u8>,
+) -> Result<Option<halo::Listed>> {
     let read = carrier::Read::Halo(halo::Read::Node { key: node });
     let answer = ask(client, key, status, read).await?;
     match abi::decode(&answer).map_err(Error::Decode)? {
-        carrier::Answer::Halo(halo::Answer::Node(node)) => Ok(node.is_some()),
+        carrier::Answer::Halo(halo::Answer::Node(node)) => Ok(node),
         _ => Err(Error::corrupt(
             "the halo role answered Node with another answer",
         )),

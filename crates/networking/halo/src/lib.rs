@@ -1,12 +1,16 @@
 //! halo: the network between members, off consensus. It carries lanes over QUIC to and from any
 //! key that links, a lane capped `Critical` from seated members alone, keeping links to seated
 //! members, held peers and coordinators; a key a coordinator introduces that it keeps no link to is
-//! dialed once the host's `Admission` lets it in. A `Coordinator` serves introductions, no lane.
+//! dialed once the host's `Admission` lets it in. A `Coordinator` serves introductions, no lane, and
+//! as an introducer finds networks and carries a link to a computer that does not know its key yet.
 
+mod asking;
 pub mod class;
 mod control;
 pub mod door;
+pub mod introducer;
 pub mod links;
+mod lookup;
 pub mod members;
 #[cfg(feature = "sim")]
 pub mod nat;
@@ -30,11 +34,16 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::Metrics;
 use connections::{Connections, Held};
+use finding::Sought;
 
 pub use abi::role::halo::{Lane, LaneId, UNNUMBERED};
+pub use asking::{Asking, Unasked};
 pub use class::Class;
 pub use door::Door;
-pub use links::{Carried, Linked, Links, Path, Queues, Unintroduced, Unmet};
+use introducer::Desk;
+pub use introducer::{Carries, Introducer, Keep};
+pub use links::{Carried, Linked, Links, Old, Older, Path, Queues, Unintroduced, Unmet};
+pub use lookup::{Located, Unfound};
 pub use members::{Members, Seat, Seated};
 pub use pacer::{Paced, Pacer};
 pub use plane::{Datagrams, Inbound, Plane, Refusal, Streams, Taken, tells};
@@ -261,7 +270,8 @@ impl Halo {
         self.links.prove(key, proof);
     }
 
-    /// Has each key this one is linked with ask again whom it is, as once an account holds it.
+    /// Has each key this one is linked with ask again whom it is, as once an account holds it, and asks
+    /// anew for each that turned it down.
     pub fn names_itself(&self) {
         self.links.names_itself();
     }
@@ -288,6 +298,10 @@ impl Halo {
 
     pub async fn sought(&self, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
         self.links.sought(key).await
+    }
+
+    pub async fn sought_directly(&self, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
+        self.links.sought_directly(key).await
     }
 
     pub async fn unlinked(&self, key: &PublicKey) {
@@ -369,6 +383,34 @@ impl Halo {
         self.links.endpoint_lost()
     }
 
+    /// A stream to one of this node's coordinators, to ask it things over.
+    pub async fn asking(&self, introducer: &PublicKey) -> Result<Asking, Unasked> {
+        self.links.asking(introducer).await
+    }
+
+    /// Asks each of `introducers` at once for the network `sought` names, and answers with the first
+    /// one whose card opens it, else with what became of the ask at each.
+    pub async fn look_up(
+        &self,
+        introducers: &[PublicKey],
+        sought: &Sought,
+    ) -> Result<Located, Vec<(PublicKey, Unfound)>> {
+        lookup::look_up(&self.links, introducers, sought).await
+    }
+
+    /// Links to a computer of `network` over the introducer it handed its card to
+    /// ([`Links::introduced_by`]).
+    pub async fn introduced_by(
+        &self,
+        introducer: &PublicKey,
+        network: [u8; 32],
+        computer: &PublicKey,
+    ) -> Result<(), Unasked> {
+        self.links
+            .introduced_by(introducer, network, computer)
+            .await
+    }
+
     pub async fn introduce(&self, at: &str) -> Result<PublicKey, Unintroduced> {
         self.links.key_at(at).await
     }
@@ -380,6 +422,13 @@ impl Halo {
 
 pub struct Coordinator {
     links: Arc<Links>,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
 }
 
 impl Coordinator {
@@ -387,9 +436,25 @@ impl Coordinator {
         context: &E,
         identity: PrivateKey,
         udp: Udp,
+        introducer: Introducer,
     ) -> Result<Coordinator, quic::Error> {
-        let links = Links::coordinate(context, identity, udp, Https::shared())?;
-        Ok(Coordinator { links })
+        let Introducer {
+            registry,
+            keep,
+            carries,
+            older,
+        } = introducer;
+        let links = Links::coordinate(
+            context,
+            identity,
+            udp,
+            carries.at_once,
+            Https::shared(),
+            older,
+        )?;
+        let desk = Desk::at(&links, registry, keep, carries);
+        let serving = tokio::spawn(desk.serving(links.clone()));
+        Ok(Coordinator { links, serving })
     }
 
     pub fn udp(&self) -> std::io::Result<SocketAddr> {

@@ -2,6 +2,7 @@ mod access;
 mod activity;
 mod admission;
 mod blocks;
+mod card;
 mod catalog;
 mod census;
 mod changes;
@@ -341,6 +342,10 @@ pub struct Daemon<E: Context> {
     pub blobs: blob::service::Service,
     halo: Arc<::halo::Halo>,
     coordinators: watch::Sender<abi::role::halo::Coordinators>,
+    anyone_joins: watch::Sender<bool>,
+    founded: Option<finding::Founding>,
+    /// Whether the network's link leads here, by what its coordinators have said since the node began.
+    found: watch::Sender<Option<bool>>,
     pub live: Arc<live::Relay<E>>,
     halo_lane: Arc<::halo::Streams<Arc<::halo::Links>>>,
     crosspond: crosspond::Closes<std::sync::Arc<crate::view::View<E>>>,

@@ -119,6 +119,9 @@ pub mod route {
     pub const SETUP: &str = "/v1/setup";
     pub const SETUP_ASK: &str = "/v1/setup/ask";
     pub const ACCESS: &str = "/v1/access";
+    /// The network's card (`finding::Signed`), by which an introducer finds it for whoever holds its
+    /// link.
+    pub const CARD: &str = "/v1/card";
     pub const SYNC: &str = "/v1/sync";
     pub const SYNC_ZSTD: &str = "/v1/sync?zstd";
     pub const SYNC_HOLD: &str = "/v1/sync/hold";

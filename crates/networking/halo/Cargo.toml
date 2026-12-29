@@ -17,7 +17,9 @@ commonware-codec = { workspace = true }
 commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
 connections = { workspace = true }
+finding = { workspace = true }
 futures = { workspace = true }
+light = { workspace = true }
 quinn = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 reqwest = { workspace = true }
@@ -31,6 +33,8 @@ tracing = { workspace = true }
 x509-parser = { workspace = true }
 
 [dev-dependencies]
+finding = { workspace = true, features = ["testkit"] }
+header-fixture = { workspace = true }
 halo = { workspace = true, features = ["http", "sim"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tracing-subscriber = "0.3"

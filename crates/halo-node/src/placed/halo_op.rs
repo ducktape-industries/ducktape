@@ -46,7 +46,7 @@ pub(super) fn lacks(lacked: &Lacked) -> Value {
     json!({ "lacks": { "grants": grants } })
 }
 
-pub(super) fn register_invited(name: &str, invited: &Invited) -> Value {
+pub(crate) fn register_invited(name: &str, invited: &Invited) -> Value {
     json!({ "register_invited": {
         "name": name,
         "invite": invited.invite,

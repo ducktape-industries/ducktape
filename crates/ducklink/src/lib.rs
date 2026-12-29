@@ -1,7 +1,12 @@
 //! the `duck://` link: `duck://<label>-<salt>/<program>/<tail…>`, `<program>` a bare id or
 //! `@<owner>/<name>`, read in one place by spelling alone (it reads no roster). The rules and
 //! examples: README.md.
+pub mod letters;
+mod network;
+
 use abi::reason::INVALID_INPUT;
+
+pub use network::{Brings, Lets, NetworkLink};
 
 const SCHEME: &str = "duck://";
 

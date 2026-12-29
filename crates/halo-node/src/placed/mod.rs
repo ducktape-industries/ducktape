@@ -24,6 +24,7 @@ pub(crate) use compute::ready::checked;
 pub use compute::wrap::{Namespaces, confine};
 pub use desktop::{Captured, Desktop};
 pub use door::routes as door_routes;
+pub(crate) use halo_op::register_invited;
 pub use lane::Doors;
 pub use sealing::{sealed_for, value_given};
 pub(crate) use state::untold;

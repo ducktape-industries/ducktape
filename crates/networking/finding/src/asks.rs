@@ -1,0 +1,76 @@
+//! What an introducer is asked over a stream of a link to it, one ask after another, and what it
+//! answers to each. A card stands while the stream it was registered over does. After `Carrying` the
+//! stream carries packets of the asker's own link to that computer, and nothing more is asked over it.
+use borsh::{BorshDeserialize, BorshSerialize};
+use light::{Header, SetDigest};
+
+use crate::card::Signed;
+use crate::goes_by::Found;
+
+/// The longest ask and the longest answer, in bytes: a step holds a whole block.
+pub const MOST_ASKED: usize = 8 << 20;
+
+/// A network as a link names it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Named {
+    /// Its name and the first bytes of its first block's digest.
+    Id { label: String, salt: Vec<u8> },
+    /// The whole digest of its first block.
+    Whole([u8; 32]),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Ask {
+    /// From a computer of a network: its card, and the headers of the changes since the set the
+    /// introducer holds.
+    Register { card: Signed, steps: Vec<Header> },
+    /// From anyone: the card of a network, and how its computers changed since the set whose digest
+    /// is given.
+    Find {
+        network: Named,
+        since: Option<SetDigest>,
+    },
+    /// From anyone: a way to a computer of a network that is connected here.
+    Carry {
+        network: [u8; 32],
+        computer: Vec<u8>,
+    },
+    /// From the introducer to that computer: what follows is a link somebody asked it to carry.
+    Carried,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum Answer {
+    Registered,
+    /// The introducer holds an earlier set, by its digest: it wants the changes since.
+    Behind {
+        set: SetDigest,
+    },
+    Found(Found),
+    Carrying,
+    Not(Turned),
+}
+
+/// Why an introducer did not do what it was asked.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, thiserror::Error)]
+pub enum Turned {
+    #[error("no network is registered by this id")]
+    Unknown,
+    #[error("none of the network's computers is connected")]
+    Away,
+    #[error("the introducer carries no links")]
+    Uncarried,
+    #[error("the network's first block names no computers, so the introducer's operator enters it")]
+    Unentered,
+    #[error("the card does not follow on from the computers held of this network")]
+    Unfollowed,
+    #[error("the card is unfit: {0}")]
+    Unfit(String),
+    #[error("the introducer could not keep the network")]
+    Unkept,
+    #[error("the introducer is older than this ask")]
+    Unread,
+}
+
+#[cfg(test)]
+mod tests;

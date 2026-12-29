@@ -1,6 +1,7 @@
 //! A halo run until its runner stops it, and how it ended, kept in its workspace's hold: the node
 //! API on its HTTP port, in a process of its own (`key <hex>`, then `http <url>`, on stdout) or in a
-//! host's process; or `halo coordinate`, a coordinator on its UDP port alone.
+//! host's process; or `halo coordinate`, a coordinator and introducer on its UDP port alone.
+use std::cell::Cell;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
@@ -13,11 +14,14 @@ use futures::future::BoxFuture;
 use node_home::adopted::{self, Role, Stayed, moves};
 use node_home::{End, HaloNode, Hold, Holder, Keeping, Logs, On as _, Settings, Workspace};
 
-use crate::HaloStands;
-use crate::reach::{Source, Vouch};
+use crate::introducing;
+use crate::join::By;
+use crate::reach::{Holds, Source, Vouch};
+use crate::{HaloStands, Taken};
 
 mod words;
 
+use words::asks;
 pub use words::{ByHand, KeptBy, Lent, words};
 
 #[derive(Clone, Debug, Default)]
@@ -128,6 +132,9 @@ pub enum RunBy {
         /// Has the owner's account vouch for the halo's key to the member it joins through, so that
         /// member lets it in before any account holds that key.
         vouch: Vouch,
+        /// Has the owner's account hold the halo's key, where it joins by a link that adds a device
+        /// of the owner's.
+        holds: Holds,
         /// Hears the halo's node key (hex) and the address it serves, once it serves.
         serving: Box<dyn FnOnce(String, String) + Send>,
         /// Hears, once it serves, each time the halo reaches its network or is away from it.
@@ -154,11 +161,19 @@ impl RunBy {
         bootstrap: &Bootstrap,
         hold: &Hold,
     ) -> Result<Joining, Ended> {
-        let (stop, vouch) = match self {
-            RunBy::Process => (None, None),
-            RunBy::Host { stop, vouch, .. } => (Some(stop), Some(&*vouch)),
+        let (stop, vouch, holds) = match self {
+            RunBy::Process => (None, None, None),
+            RunBy::Host {
+                stop, vouch, holds, ..
+            } => (Some(stop), Some(&*vouch), Some(&*holds)),
         };
-        joining(workspace, bootstrap, Held::Run(hold), stop, vouch)
+        let by = By {
+            owner: bootstrap.owner,
+            vouch,
+            holds,
+            told: &|_| {},
+        };
+        joining(workspace, bootstrap, Held::Run(hold), stop, &by)
     }
 
     fn brings_back(&self, bootstrap: &Bootstrap) -> bool {
@@ -218,11 +233,43 @@ impl RunBy {
     }
 }
 
-/// Joins by `bootstrap` alone, and ends once the workspace holds what it joined.
-pub fn joined(workspace: &Workspace, bootstrap: &Bootstrap) -> Result<(), String> {
-    joining(workspace, bootstrap, Held::Join, None, None)
-        .map(drop)
-        .map_err(|ended| ended.to_string())
+/// Why a join at a terminal ended short.
+#[derive(Debug)]
+pub struct Unjoined {
+    pub why: String,
+    /// Whether the network took the key the workspace keeps, by which the same line goes on.
+    pub is_taken: bool,
+}
+
+/// Joins by `bootstrap` alone, saying at the terminal whom it waits for, and ends once the workspace
+/// holds what it joined.
+pub fn joined(workspace: &Workspace, bootstrap: &Bootstrap) -> Result<(), Unjoined> {
+    let is_taken = Cell::new(false);
+    let told = |taken: Taken| {
+        is_taken.set(true);
+        if taken.waits {
+            let computer = node_home::computer_name();
+            for line in asks(&taken.network, &computer, &taken.key) {
+                println!("{line}");
+            }
+        }
+    };
+    let by = By {
+        owner: bootstrap.owner,
+        vouch: None,
+        holds: None,
+        told: &told,
+    };
+    let joined = joining(workspace, bootstrap, Held::Join, None, &by);
+    let is_taken = is_taken.get();
+    let why = |ended: Ended| match is_taken {
+        true => format!("{ended}. Run this line again to go on"),
+        false => ended.to_string(),
+    };
+    joined.map(drop).map_err(|ended| Unjoined {
+        why: why(ended),
+        is_taken,
+    })
 }
 
 fn joining(
@@ -230,7 +277,7 @@ fn joining(
     bootstrap: &Bootstrap,
     held: Held,
     stop: Option<&mut oneshot::Receiver<()>>,
-    vouch: Option<&Vouch>,
+    by: &By<'_>,
 ) -> Result<Joining, Ended> {
     let Some(node) = bootstrap.join.clone() else {
         return Ok(Joining::Joined);
@@ -249,7 +296,6 @@ fn joining(
             )));
         }
     }
-    let owner = bootstrap.owner;
     let taken;
     let hold = match held {
         Held::Run(hold) => hold,
@@ -265,9 +311,8 @@ fn joining(
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {
         let key = workspace.identity_or_create(&mut context).map_err(said)?;
-        let joining = crate::join::joined_through_any(
-            &context, &workspace, &key, &sources, owner, hold, vouch,
-        );
+        let joining =
+            crate::join::joined_through_any(&context, &workspace, &key, &sources, hold, by);
         let joined = match stop {
             None => joining.await,
             Some(stop) => tokio::select! {
@@ -521,13 +566,26 @@ pub fn end_of(ran: &Result<(), Ended>) -> End {
     }
 }
 
-pub fn coordinate(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
-    let ran = coordinated(workspace, flags, hold);
+pub fn coordinate(
+    workspace: &Workspace,
+    flags: &Settings,
+    carries: halo::Carries,
+    keeps: usize,
+    hold: &Hold,
+) -> Result<(), Ended> {
+    let ran = coordinated(workspace, flags, carries, keeps, hold);
     hold.ended(end_of(&ran)).map_err(said)?;
     ran
 }
 
-fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(), Ended> {
+fn coordinated(
+    workspace: &Workspace,
+    flags: &Settings,
+    carries: halo::Carries,
+    keeps: usize,
+    hold: &Hold,
+) -> Result<(), Ended> {
+    let introducer = introducing::introducer(workspace, carries, keeps).map_err(said)?;
     let (_, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let halo = halo.at();
     let udp = named("--halo", halo, UdpSocket::bind(halo))?;
@@ -542,8 +600,8 @@ fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(
         Logs::install(Some(&log))?;
         let signalled = node_home::signalled().map_err(said)?;
         let key = workspace.identity_or_create(&mut context).map_err(said)?;
-        let coordinator =
-            halo::Coordinator::start(&context, key.clone(), udp.into()).map_err(said)?;
+        let coordinator = halo::Coordinator::start(&context, key.clone(), udp.into(), introducer)
+            .map_err(said)?;
         println!("key {}", abi::hex(key.public_key().as_ref()));
         println!("halo {}", coordinator.udp().map_err(said)?);
         hold.serving().map_err(said)?;
@@ -562,6 +620,10 @@ mod tests {
         std::sync::Arc::new(|_, _| panic!("nothing asked for the account's word"))
     }
 
+    fn unheld() -> crate::Holds {
+        std::sync::Arc::new(|_| panic!("nothing asked the account to hold a key"))
+    }
+
     #[test]
     fn a_hosted_run_tells_its_host_it_serves_and_stops_once_the_host_lets_it_go() {
         let (stop, stopping) = futures::channel::oneshot::channel::<()>();
@@ -573,6 +635,7 @@ mod tests {
             its_person_asks: false,
             stop: stopping,
             vouch: unasked(),
+            holds: unheld(),
             serving,
             reach: std::sync::Arc::new(|_| {}),
             asked_at: Some(91),
@@ -604,6 +667,7 @@ mod tests {
             its_person_asks: true,
             stop: stopping,
             vouch: unasked(),
+            holds: unheld(),
             serving: Box::new(|_, _| panic!("a stopped join serves nothing")),
             reach: std::sync::Arc::new(|_| panic!("a stopped join reaches nothing")),
             asked_at: None,
@@ -632,6 +696,7 @@ mod tests {
                 its_person_asks,
                 stop: stopping,
                 vouch: unasked(),
+                holds: unheld(),
                 serving: Box::new(|_, _| panic!("nothing joined, so nothing serves")),
                 reach: std::sync::Arc::new(|_| panic!("nothing joined, so nothing is reached")),
                 asked_at: None,
@@ -780,7 +845,7 @@ mod tests {
             ..super::Bootstrap::default()
         };
         let refused = super::joined(&workspace, &bootstrap).unwrap_err();
-        assert!(refused.contains("neither an invite nor"), "{refused}");
+        assert!(refused.why.contains("neither an invite nor"), "{refused:?}");
         assert!(!dir.path().join("identity.key").exists());
     }
 

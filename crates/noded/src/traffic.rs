@@ -107,7 +107,7 @@ fn peers(
                         .into_iter()
                         .map(|path| match path {
                             halo::Path::Direct => PeerPath::Direct,
-                            halo::Path::Relayed => PeerPath::Relayed,
+                            halo::Path::Relayed | halo::Path::Introduced => PeerPath::Relayed,
                         })
                         .collect()
                 });

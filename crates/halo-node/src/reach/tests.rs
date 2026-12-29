@@ -11,10 +11,14 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use super::*;
 
 const CHAIN: &str = "home-1";
-const HALO: u16 = 9100;
-const MEETING: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
-const HOME: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
-const OTHER_HOME: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+pub(crate) const HALO: u16 = 9100;
+pub(crate) const MEETING: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+pub(crate) const HOME: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+const NOTHING: halo::Carries = halo::Carries {
+    at_once: 0,
+    bytes_each: 0,
+};
+pub(crate) const OTHER_HOME: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
 
 /// Lets in a device whose proof `node` takes: of an invite it wrote, or of an account it knows.
 struct Vouching {
@@ -65,7 +69,7 @@ fn udp() -> Udp {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().into()
 }
 
-fn behind(kind: Kind, public: Ipv4Addr, internet: &Internet) -> Udp {
+pub(crate) fn behind(kind: Kind, public: Ipv4Addr, internet: &Internet) -> Udp {
     let router = Router::new(kind, public, internet);
     router.behind(HALO).unwrap().into()
 }
@@ -81,7 +85,7 @@ fn lanes() -> Vec<Lane> {
     }]
 }
 
-fn started(
+pub(crate) fn started(
     context: &runtime::Context,
     identity: &PrivateKey,
     udp: Udp,
@@ -172,6 +176,7 @@ async fn reached_from_another_home(
         &context.child("meeting"),
         meeting.clone(),
         behind(Kind::Open, MEETING, &internet),
+        halo::Introducer::unkept(NOTHING),
     )
     .unwrap();
     let listed = Coordinator {
@@ -258,7 +263,7 @@ fn a_node_behind_a_router_is_reached_with_no_invite_by_the_word_of_an_account_it
         reached.await.unwrap();
     });
     let refused = [
-        (None, "print a new one"),
+        (None, "no account there holds this computer's key"),
         (
             Some(word_of(&PrivateKey::from_seed(5))),
             "no account there holds the key",
@@ -422,21 +427,22 @@ fn a_source_whose_link_goes_fails_the_request_it_had_taken() {
 
 #[test]
 fn a_kept_source_is_an_address_or_the_nodes_key_and_reads_back() {
-    let given = |text: &str| Source::read(text).map(|source| source.kept().unwrap());
     let url = "https://a.example.org";
-    let address = given(&format!(" {url}\n")).unwrap();
+    let Ok(Source::Address(address)) = Source::read(&format!(" {url}\n")) else {
+        panic!("an address reads as one");
+    };
+    let address = Reached::at(&address).kept().clone();
     assert_eq!(address, Kept::Address(url.to_owned()));
     assert_eq!(address.to_string(), url);
     let node = PrivateKey::from_seed(2);
-    let shown = Pass::inviting(access(&node, Vec::new())).write();
-    let member = given(&shown).unwrap();
-    assert_eq!(member, Kept::Member(node.public_key()));
+    let member = Kept::Member(node.public_key());
     for kept in [address, member] {
         assert_eq!(Kept::read(&kept.to_string()).unwrap(), kept);
     }
     assert!(Kept::read("halo:00").is_err());
+    let shown = Pass::inviting(access(&node, Vec::new())).write();
     let cut = &shown[..shown.len() - 4];
-    assert!(given(cut).is_err(), "a cut text is no address");
+    assert!(Source::read(cut).is_err(), "a cut text is no address");
 }
 
 #[test]
@@ -473,7 +479,7 @@ fn a_line_leads_to_the_members_it_names_and_then_to_the_others_of_its_text() {
         let sources = Source::handed(&leading_nowhere(), named).unwrap();
         let ways = sources.into_iter().map(|source| match source {
             Source::Access { pass, https } => (node_of(&pass).unwrap(), https),
-            Source::Address(at) => panic!("an invite leads to no address alone: {at}"),
+            Source::Address(_) | Source::Network(_) => panic!("an access text leads to its nodes"),
         });
         ways.collect()
     };
@@ -521,8 +527,8 @@ fn a_node_is_reached_at_the_web_address_its_line_names_with_no_coordinator_betwe
         let sources = Source::handed(&leading_nowhere(), &[on_a_line(&node, &at)]).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let reached = reached_any(&context, &joining, &sources, dir.path());
-        let (reached, source) = reached.await.unwrap();
-        assert_eq!(source.kept().unwrap(), Kept::Member(node.public_key()));
+        let reached = reached.await.unwrap();
+        assert_eq!(reached.kept(), &Kept::Member(node.public_key()));
         assert_eq!(said(&reached.client).await, "there");
     });
 }

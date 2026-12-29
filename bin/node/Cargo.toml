@@ -18,7 +18,9 @@ commonware-runtime = { workspace = true }
 delivery = { path = "../../crates/networking/delivery" }
 device-code = { workspace = true }
 dialoguer = { version = "0.12", default-features = false, features = ["password"] }
+ducklink = { workspace = true }
 ducktape-home = { workspace = true }
+finding = { workspace = true }
 futures = { workspace = true }
 hex = "0.4"
 host = { workspace = true }
@@ -30,6 +32,7 @@ halo-node = { workspace = true }
 noded = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
+node-seal = { path = "../../crates/networking/node-seal", features = ["reach"] }
 program-client = { workspace = true }
 rand = { version = "0.10", features = ["sys_rng"] }
 rand_core = { workspace = true }
@@ -47,8 +50,8 @@ tikv-jemallocator = { workspace = true }
 [dev-dependencies]
 borsh = { workspace = true }
 commonware-codec = { workspace = true }
+finding = { workspace = true, features = ["testkit"] }
 fixture-wasm = { workspace = true }
-node-seal = { path = "../../crates/networking/node-seal", features = ["reach"] }
 stored = { workspace = true }
 tempfile = { workspace = true }
 wat = "1"

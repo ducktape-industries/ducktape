@@ -71,6 +71,7 @@ struct Entry {
 }
 
 struct Connection {
+    introduced: bool,
     moved: AtomicU64,
     owner: watch::Sender<Owner>,
     over: CancellationToken,
@@ -151,8 +152,18 @@ impl Connections {
 
     /// A stranger's, until it proves whose it is, and `files` of this process's.
     pub fn open(self: &Arc<Self>, files: u64) -> Held {
+        self.opened(files, false)
+    }
+
+    /// One an introducer carries, whose far end came by a network's link alone, whatever key it shows.
+    pub fn open_introduced(self: &Arc<Self>) -> Held {
+        self.opened(0, true)
+    }
+
+    fn opened(self: &Arc<Self>, files: u64, introduced: bool) -> Held {
         let moved = self.moves.fetch_add(1, Ordering::Relaxed);
         let connection = Arc::new(Connection {
+            introduced,
             moved: AtomicU64::new(moved),
             owner: watch::channel(Owner::Stranger).0,
             over: CancellationToken::new(),
@@ -284,6 +295,11 @@ impl Held {
         let number = self.0.number;
         let left = self.0.connections.change(|open| open.take(number));
         drop(left);
+    }
+
+    /// Whether an introducer carries it ([`Connections::open_introduced`]).
+    pub fn introduced(&self) -> bool {
+        self.0.connection.introduced
     }
 
     /// Whose it is, once it has proved it.

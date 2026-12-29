@@ -1,0 +1,42 @@
+# finding
+
+How a network is found by its link, and how a device tells it from a look-alike.
+No I/O: halo's introducer serves it, a node hands its card in by it, and an app
+looks a network up by it.
+
+A network's id is its name and the first four bytes of its first block's digest
+(`ducklink::ChainId`). A laptop makes another network with the same id in
+minutes, so an id finds a network and proves nothing. Three things prove one:
+
+- **`Founding`**, what the first block is the digest of. Nobody makes another that
+  digests to the same 32 bytes. Since protocol version `Rooted` it names the
+  computers the network began with; the first block of an older network names
+  none.
+- **`Card`**, signed by one computer of the network: its founding, the computers
+  that run it now with a certificate of theirs, whether anyone may join, and its
+  coordinators. It names no address. `Signed::read` says that it holds together,
+  never that its computers are the network's.
+- **`GoesBy`**, what a device goes by: the whole digest and the digest of a set of
+  computers it has reason to trust, from an invitation or from having been there.
+  A card opens only where it names that set, or where each change since was signed
+  by the computers before it (`light::Trust::accept`). A device that holds the id
+  alone takes the set the introducer names, and nothing it signs there counts on
+  the real network, since it signs over a block those computers finalized. `Sought`
+  is which of the two a device has: a link says it (`ducklink::NetworkLink`), and a
+  device that has been there says `Known::goes_by`.
+
+`Registry` is what an introducer knows. A network registers itself by the
+computers its first block names and keeps its place by following each change on
+from the set held, so computers that left it cannot sign a false history back in.
+One whose first block names no computers is entered by the introducer's operator
+(`enter`), as is one whose computers were all replaced in one step. Two networks
+with one id are both kept, by their whole digests; the id opens the one entered
+last, else the one that came first. It keeps as many that registered themselves as
+its operator says, beside those entered: past that many a new one takes the place of
+the last that came, connected or not, so whoever floods an introducer drives out its
+own and nobody who came before. A place is as large for each (`MOST_KEPT`), and a
+network that outgrows it forgets its own earliest sets, never another's, so nobody
+grows an introducer past what its operator gave it.
+
+`Ask` and `Answer` are what crosses the wire, each in an `abi::open::Open`, so a
+later ask is one an older introducer answers `Unread`.

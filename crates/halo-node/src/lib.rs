@@ -3,7 +3,9 @@
 //! runs the approved code placed on it, within the grants its computer accepts and its owner allows.
 mod admission;
 mod attached;
+mod by_link;
 mod cpus;
+pub mod introducing;
 mod join;
 mod light;
 mod members;
@@ -24,11 +26,12 @@ use connections::http::{Caller, Listening, Port, carried};
 use connections::{Connections, Sizes};
 use node_home::{CpuList, HaloNode, Workspace};
 
+pub use by_link::{Taken, joins_by_link};
 pub use join::LocalMember;
 pub use light::{LightNode, Seek, Sought};
 pub use members::{Ask, Members};
 pub use node_client::wire::HaloStands;
-pub use reach::{Kept, Reached, Source, Vouch, lanes_told_by, reached_any};
+pub use reach::{Holds, Kept, Reached, Source, Unread, Vouch, lanes_told_by, reached_any};
 
 pub const LISTED: &str = node_client::wire::route::LISTED;
 pub const HALO_STANDS: &str = node_client::wire::route::HALO_STANDS;

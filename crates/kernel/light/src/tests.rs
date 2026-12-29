@@ -1,39 +1,10 @@
-use std::collections::BTreeMap;
-
-use abi::prove::{CertificateKind, Header, StateProof};
+use abi::Root;
 use abi::version::Version;
-use abi::{ProgramRoot, Root};
-use commonware_codec::Encode as _;
-use commonware_consensus::simplex::scheme::ed25519::Scheme as Simplex;
-use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
-use commonware_consensus::types::{Epoch, Round, View};
-use commonware_cryptography::certificate::Signers;
-use commonware_cryptography::ed25519::certificate::Certificate;
-use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
-use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-use commonware_utils::ordered::Set;
-use node::{Block, Settled as Sealed};
-use state::{Commitment, RowAt, Rows, Slot, Storage};
+use commonware_cryptography::Digestible as _;
+use header_fixture::{EPOCH_LENGTH, HIDDEN, NAME, PROGRAM, Signed, proved, seat_keys, stamped};
+use node::Block;
 
 use super::*;
-
-const NAME: &str = "pond";
-const EPOCH_LENGTH: u64 = 4;
-const PROGRAM: &str = "egress";
-const KEY: &[u8] = b"sender/1";
-const VALUE: &[u8] = &[18, 0, 0, 0, 0, 0, 0, 0];
-const HIDDEN: &str = "files";
-
-fn key(seed: u64) -> ed25519::PrivateKey {
-    ed25519::PrivateKey::from_seed(seed)
-}
-
-fn seat_keys(seeds: &[u64]) -> Vec<Vec<u8>> {
-    seeds
-        .iter()
-        .map(|seed| key(*seed).public_key().encode().to_vec())
-        .collect()
-}
 
 fn trusting(epoch: u64, seeds: &[u64]) -> Trust {
     Trust {
@@ -42,162 +13,6 @@ fn trusting(epoch: u64, seeds: &[u64]) -> Trust {
         epoch,
         validators: seated(&seat_keys(seeds)).unwrap(),
     }
-}
-
-struct Signed<'a> {
-    name: &'a str,
-    epoch: u64,
-    validators: &'a [u64],
-    signers: &'a [u64],
-}
-
-impl Signed<'static> {
-    fn by(epoch: u64, validators: &'static [u64]) -> Signed<'static> {
-        Signed {
-            name: NAME,
-            epoch,
-            validators,
-            signers: validators,
-        }
-    }
-}
-
-fn certificate(signed: &Signed<'_>, block: &Block) -> Vec<u8> {
-    let set = Set::try_from(
-        signed
-            .validators
-            .iter()
-            .map(|seed| key(*seed).public_key())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let proposal = Proposal::new(
-        Round::new(Epoch::new(signed.epoch), View::new(signed.epoch * 8 + 1)),
-        View::new(signed.epoch * 8),
-        block.digest(),
-    );
-    let mut votes: Vec<Finalize<Simplex, node::Digest>> = signed
-        .signers
-        .iter()
-        .map(|seed| {
-            let roster =
-                consensus::Roster::new(signed.name.as_bytes().to_vec(), Some(key(*seed)), |_| None);
-            roster.seat(signed.epoch, set.clone());
-            let scheme = roster.scheme(signed.epoch).expect("the signer is seated");
-            Finalize::sign(&scheme, proposal.clone()).expect("a seated signer signs")
-        })
-        .collect();
-    votes.sort_by_key(|vote| vote.attestation.signer);
-    let seats = u32::try_from(set.len()).unwrap();
-    let signers = Signers::new(seats, votes.iter().map(|vote| vote.attestation.signer)).unwrap();
-    let signatures = votes
-        .into_iter()
-        .map(|vote| vote.attestation.signature)
-        .collect();
-    let finalization: chain_frame::finalized::Certificate = Finalization {
-        proposal,
-        certificate: Certificate {
-            signers,
-            signatures,
-        },
-    };
-    finalization.encode().to_vec()
-}
-
-fn written(read: RowAt) -> Found {
-    let RowAt::Written { value, proof } = read else {
-        panic!("the row reads as {read:?}");
-    };
-    Found::Written {
-        value,
-        proof: StateProof {
-            location: proof.location,
-            proof: proof.proof,
-        },
-    }
-}
-
-fn proved(signed: Signed<'static>) -> Proved {
-    let first = signed.epoch * EPOCH_LENGTH;
-    stamped(signed, first, first - 1)
-}
-
-fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
-    let seated = abi::encode(&seat_keys(signed.validators));
-    deterministic::Runner::default().start(|context| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::open(dir.path()).unwrap();
-        let opened = async |context, name| {
-            let opened = Commitment::reopen(context, name, Rows::of(&storage, name));
-            opened.await.unwrap().0
-        };
-        let mut network = opened(context.child("network"), "network").await;
-        let mut egress = opened(context.child("egress"), "egress").await;
-        let validators_key = format!("validators/{}", signed.epoch).into_bytes();
-        let seats: BTreeMap<Vec<u8>, Slot> =
-            [(validators_key.clone(), Some(seated.clone()))].into();
-        network.apply(settles, &seats).await.unwrap();
-        let rows: BTreeMap<Vec<u8>, Slot> = [(KEY.to_vec(), Some(VALUE.to_vec()))].into();
-        egress.apply(settles, &rows).await.unwrap();
-        let programs = vec![
-            ProgramRoot {
-                program: NETWORK.into(),
-                root: network.root().unwrap(),
-                size: network.size().unwrap(),
-            },
-            ProgramRoot {
-                program: PROGRAM.into(),
-                root: egress.root().unwrap(),
-                size: egress.size().unwrap(),
-            },
-            ProgramRoot {
-                program: HIDDEN.into(),
-                root: Root([9; 32]),
-                size: 3,
-            },
-        ];
-        let (roots, roots_proof) = roots::open(&programs, &[NETWORK, PROGRAM]).unwrap();
-        let mut block = Block {
-            height,
-            parent: Sha256::hash(&[b"the block before".as_slice()]),
-            time: 1_000 + height,
-            frames: vec![b"a frame".to_vec().into()],
-        };
-        block.settle(Sealed {
-            height: settles,
-            root: roots::root(&programs).0,
-        });
-        let seated_log = network.log();
-        let validators_read =
-            seated_log.row_at(seated_log.size(), &validators_key, None, None, None);
-        let Found::Written {
-            proof: validators_proof,
-            ..
-        } = written(validators_read.await.unwrap())
-        else {
-            unreachable!()
-        };
-        let egress_log = egress.log();
-        let read = egress_log
-            .row_at(egress_log.size(), KEY, None, None, None)
-            .await
-            .unwrap();
-        Proved {
-            header: Header {
-                kind: CertificateKind::Ed25519SimplexFinalize,
-                block: block.encode().to_vec(),
-                certificate: certificate(&signed, &block),
-                roots,
-                roots_proof,
-                validators: seat_keys(signed.validators),
-                validators_proof,
-            },
-            rows: vec![Proven {
-                key: KEY.to_vec(),
-                found: written(read),
-            }],
-        }
-    })
 }
 
 fn forged_with(refused: Result<(Trust, Accepted), Refused>, sentence: &str) {
@@ -414,6 +229,33 @@ fn a_block_past_its_epoch_is_refused() {
     let signed = Signed::by(1, &[1, 2, 3, 4]);
     let refused = trust.read(PROGRAM, &stamped(signed, next, next - 1));
     forged_with(refused, "outside epoch 1");
+}
+
+#[test]
+fn a_certificate_alone_shows_until_which_round_its_validators_stood() {
+    let trust = trusting(2, &[1, 2, 3, 4]);
+    let stood = |trust: &Trust, signed: Signed<'static>| {
+        let header = proved(signed).header;
+        trust.stood(&Local, header.kind, &header.certificate)
+    };
+    let by = |epoch| stood(&trust, Signed::by(epoch, &[1, 2, 3, 4]));
+    let earlier = by(2).unwrap();
+    assert_eq!(earlier.epoch, 2);
+    assert!(by(3).unwrap() > earlier);
+    assert_eq!(
+        by(1),
+        Err(Refused::Earlier {
+            trusted: 2,
+            header: 1
+        })
+    );
+    let short = Signed {
+        signers: &[1, 2],
+        ..Signed::by(2, &[1, 2, 3, 4])
+    };
+    assert!(stood(&trust, short).is_err());
+    let others = trusting(2, &[1, 2, 3, 5]);
+    assert!(stood(&others, Signed::by(2, &[1, 2, 3, 4])).is_err());
 }
 
 fn beginning(version: Version, validators: &[u64]) -> Beginning {

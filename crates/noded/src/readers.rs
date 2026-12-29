@@ -1,6 +1,8 @@
 // Who reads what this node answers, judged here for every read by the network's query policy, the read
 // lists of the access role and the account the reader's key reads as. A network that answers its own
 // alone tells anyone else what its programs let anyone ask, and those programs' code, which says how.
+// Any network tells no more to whoever came by its link alone, and neither that code nor where its
+// computers are.
 // Under read lists anyone is still told what became of an op, the code of every program that declares
 // something, since a list guards what its program answers and never its code, and the rows a program
 // declares, unless its list keeps the reader from it.
@@ -58,6 +60,16 @@ pub(crate) enum Read<'a> {
     Chain,
     Blob,
     Blobs(&'a [BlobId]),
+    /// A custom section of each, like the shapes a program is asked in.
+    Sections(&'a [BlobId]),
+}
+
+/// Whoever asks for a read: the key it is signed by, empty where it is not, and whether it came over
+/// a link an introducer carried.
+#[derive(Clone, Copy)]
+pub(crate) struct Whom<'a> {
+    pub(crate) key: &'a [u8],
+    pub(crate) introduced: bool,
 }
 
 /// Whose code says what anyone may ask of it: a program's, or this one where a program runs it.
@@ -103,7 +115,12 @@ impl<'a> Read<'a> {
                 program: source.id_now(program),
                 rows,
             },
-            Read::Frame | Read::Lane | Read::Chain | Read::Blob | Read::Blobs(_) => self,
+            Read::Frame
+            | Read::Lane
+            | Read::Chain
+            | Read::Blob
+            | Read::Blobs(_)
+            | Read::Sections(_) => self,
         }
     }
 }
@@ -164,6 +181,11 @@ pub(crate) enum Judged {
     },
     /// Neither an account's key nor a member's, on a network that answers its own alone.
     Outside,
+    /// Neither, over a link an introducer carried, on any network. The programs that keep where its
+    /// computers are answer it nothing they are asked by name.
+    Introduced {
+        keep_computers: Vec<ProgramId>,
+    },
 }
 
 impl Judged {
@@ -191,12 +213,19 @@ impl Judged {
                             || unread.is_empty()
                             || (!keeps_out(program) && for_anyone(read, declared)?)
                     }
-                    Read::Blob | Read::Blobs(_) => *own || for_anyone(read, declared)?,
+                    Read::Blob | Read::Blobs(_) | Read::Sections(_) => {
+                        *own || for_anyone(read, declared)?
+                    }
                     Read::Frame | Read::Lane => true,
                 };
                 (admitted, unlisted(read))
             }
             Judged::Outside => (for_anyone(read, declared)?, outside()),
+            Judged::Introduced { keep_computers } => {
+                let told =
+                    !names_its_computers(read, keep_computers) && for_anyone(read, declared)?;
+                (told, introduced())
+            }
         };
         match admitted {
             true => Ok(Ok(())),
@@ -219,7 +248,7 @@ fn for_anyone(
             let declared = declared(Of::Program(program))?;
             rows.iter().all(|row| declared.rows.contains(&row.key))
         }
-        Read::Blobs(ids) => {
+        Read::Blobs(ids) | Read::Sections(ids) => {
             for id in *ids {
                 let asked_by_nobody = *declared(Of::Code(id))? == Anyone::default();
                 if asked_by_nobody {
@@ -234,6 +263,35 @@ fn for_anyone(
         Read::Frame => true,
         Read::Program(_) | Read::Lane | Read::Chain | Read::Blob => false,
     })
+}
+
+/// Whether an answer may say where the network's computers are, or is a program's code, which is long.
+/// Neither is for whoever holds the network's link alone.
+fn names_its_computers(read: &Read<'_>, keep_computers: &[ProgramId]) -> bool {
+    match read {
+        Read::Carried { read, .. } => matches!(
+            read,
+            carrier::Read::Valset(carrier::valset::Read::Members)
+                | carrier::Read::Halo(carrier::halo::Read::Node { .. })
+        ),
+        Read::Rows { program, .. } => *program != prove::NETWORK,
+        Read::Query { program, .. } => keep_computers.iter().any(|keeps| keeps == program),
+        Read::Blobs(_) => true,
+        Read::Scan { .. }
+        | Read::Sections(_)
+        | Read::Frame
+        | Read::Program(_)
+        | Read::Lane
+        | Read::Chain
+        | Read::Blob => false,
+    }
+}
+
+pub(crate) fn introduced() -> Refusal {
+    Refusal::new(
+        reason::UNAUTHORIZED,
+        "over a link an introducer carried, this network answers what a device needs to be let in, and more once it is linked with directly",
+    )
 }
 
 fn outside() -> Refusal {
@@ -252,16 +310,34 @@ fn unlisted(read: &Read<'_>) -> Refusal {
             format!("{program} is read only by the readers its read list admits")
         }
         Read::Rows { .. } | Read::Frame | Read::Lane | Read::Chain => "blocks, transactions, proofs and the node's records are read only by a member or by a reader every read list admits".to_owned(),
-        Read::Blob | Read::Blobs(_) => "blobs are read only by a member or by a reader whose key acts as an account, save the code of a program that answers anyone".to_owned(),
+        Read::Blob | Read::Blobs(_) | Read::Sections(_) => "blobs are read only by a member or by a reader whose key acts as an account, save the code of a program that answers anyone".to_owned(),
     };
     Refusal::new(reason::UNAUTHORIZED, sentence)
 }
 
+/// Whether a key that came over an introducer's link is an account's or a member's.
+async fn is_its_own<E: Context>(newest: &Newest<E>, key: &[u8], time: u64) -> host::Result<bool> {
+    if account(newest, key, time).await?.is_some() {
+        return Ok(true);
+    }
+    let members = members(&newest.source(), time).await?;
+    Ok(members.is_ok_and(|members| members.iter().any(|member| member == key)))
+}
+
 async fn judged<E: Context>(
     newest: &Newest<E>,
-    key: &[u8],
+    whom: Whom<'_>,
     time: u64,
 ) -> host::Result<Result<Judged, Refusal>> {
+    let Whom { key, introduced } = whom;
+    let unknown = introduced && !is_its_own(newest, key, time).await?;
+    if unknown {
+        let source = newest.source();
+        let keep = [role::VALIDATORS, role::HALO, role::CROSSPOND];
+        let keep = keep.into_iter().filter_map(|role| source.role(role).ok());
+        let keep_computers = keep.cloned().collect();
+        return Ok(Ok(Judged::Introduced { keep_computers }));
+    }
     let readers = match newest.readers(time).await? {
         Ok(readers) => readers,
         Err(refusal) => return Ok(Err(refusal)),
@@ -295,11 +371,11 @@ async fn judged<E: Context>(
 
 pub(crate) async fn admitted<E: Context>(
     newest: &Newest<E>,
-    key: &[u8],
+    whom: Whom<'_>,
     time: u64,
     read: &Read<'_>,
 ) -> host::Result<Result<(), Refusal>> {
-    let judged = match judged(newest, key, time).await? {
+    let judged = match judged(newest, whom, time).await? {
         Ok(judged) => judged,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -340,11 +416,17 @@ pub(crate) async fn admit<E: Context, T: Send + 'static>(
     asked: T,
     read: impl for<'a> FnOnce(&'a T) -> Read<'a> + Send + 'static,
 ) -> crate::Result<Result<T, Refusal>> {
-    if newest.read_by_everyone() {
+    let introduced = asker.introduced();
+    let everyones = newest.read_by_everyone() && !introduced;
+    if everyones {
         return Ok(Ok(asked));
     }
     let judging = move || {
-        let judging = async { admitted(&newest, &key, time, &read(&asked)).await };
+        let whom = Whom {
+            key: &key,
+            introduced,
+        };
+        let judging = async { admitted(&newest, whom, time, &read(&asked)).await };
         let judged = tokio::runtime::Handle::current().block_on(judging)?;
         Ok::<_, host::Error>(judged.map(|()| asked))
     };
@@ -357,34 +439,52 @@ pub(crate) async fn unread<E: Context>(
     key: Vec<u8>,
     time: u64,
 ) -> crate::Result<Result<Vec<ProgramId>, Refusal>> {
+    let introduced = asker.introduced();
     let unread = move || {
-        let judging = judged(&newest, &key, time);
+        let whom = Whom {
+            key: &key,
+            introduced,
+        };
+        let judging = judged(&newest, whom, time);
         let judged = match tokio::runtime::Handle::current().block_on(judging)? {
             Ok(judged) => judged,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        Ok::<_, host::Error>(Ok(match judged {
-            Judged::Open => Vec::new(),
-            Judged::Listed { unread, .. } => unread,
-            Judged::Outside => asked_by_nobody(&newest)?,
-        }))
+        Ok::<_, host::Error>(Ok(unread_by(&newest, judged)?))
     };
     asker.offload(unread).await?.map_err(crate::Error::from)
 }
 
-/// Whether `key` is neither an account's nor a member's, on a network that answers its own alone. No
-/// key is where the network cannot say whom it answers: what a frame may do is the programs' to say.
+/// The programs whoever is judged so is not told of. A program that answers anyone is listed to whoever
+/// asks, since a computer that joins reads there which of them to ask.
+fn unread_by<E: Context>(view: &View<E>, judged: Judged) -> host::Result<Vec<ProgramId>> {
+    match judged {
+        Judged::Open => Ok(Vec::new()),
+        Judged::Listed { unread, .. } => Ok(unread),
+        Judged::Outside | Judged::Introduced { .. } => asked_by_nobody(view),
+    }
+}
+
+/// Whether `key` is neither an account's nor a member's, on a network that answers its own alone or
+/// over a link an introducer carried. No key is where the network cannot say whom it answers: what a
+/// frame may do is the programs' to say.
 pub(crate) async fn is_outside<E: Context>(
     asker: &Asker,
     newest: Newest<E>,
     key: Vec<u8>,
     time: u64,
 ) -> crate::Result<bool> {
-    if newest.read_by_everyone() {
+    let introduced = asker.introduced();
+    let everyones = newest.read_by_everyone() && !introduced;
+    if everyones {
         return Ok(false);
     }
     let judging = move || {
-        let judging = stands_outside(&newest, &key, time);
+        let whom = Whom {
+            key: &key,
+            introduced,
+        };
+        let judging = stands_outside(&newest, whom, time);
         tokio::runtime::Handle::current().block_on(judging)
     };
     asker.offload(judging).await?.map_err(crate::Error::from)
@@ -392,11 +492,14 @@ pub(crate) async fn is_outside<E: Context>(
 
 async fn stands_outside<E: Context>(
     newest: &Newest<E>,
-    key: &[u8],
+    whom: Whom<'_>,
     time: u64,
 ) -> host::Result<bool> {
-    let judged = judged(newest, key, time).await?;
-    Ok(matches!(judged, Ok(Judged::Outside)))
+    let judged = judged(newest, whom, time).await?;
+    Ok(matches!(
+        judged,
+        Ok(Judged::Outside | Judged::Introduced { .. })
+    ))
 }
 
 fn asked_by_nobody<E: Context>(view: &View<E>) -> host::Result<Vec<ProgramId>> {

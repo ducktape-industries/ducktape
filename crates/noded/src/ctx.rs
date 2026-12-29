@@ -553,6 +553,11 @@ impl<E: Context> Ctx<E> {
         crate::access::answered(&daemon.key, &daemon.descriptor.network, held, after).await
     }
 
+    pub(crate) fn card(&self) -> std::result::Result<finding::Signed, Refusal> {
+        let card = self.daemon.card()?;
+        Ok(card.sign(&self.daemon.key))
+    }
+
     pub(crate) fn halo_self(&self) -> crate::wire::HaloSelf {
         self.daemon.halo_self.borrow().clone()
     }

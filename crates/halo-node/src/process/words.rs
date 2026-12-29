@@ -140,6 +140,17 @@ pub fn words(
     lines
 }
 
+/// What a computer says while its join waits for whoever the invite is for.
+pub fn asks(network: &str, computer: &str, key: &[u8]) -> Vec<String> {
+    let key = short(key);
+    vec![
+        format!("{computer} asks {network} to be the computer of whoever the invite is for."),
+        format!(
+            "Its key is {key}. Once they say yes to that key in {network}, this goes on by itself."
+        ),
+    ]
+}
+
 /// A key as the network's own pages show it, to compare by eye.
 fn short(key: &[u8]) -> String {
     let hex = abi::hex(key);
@@ -225,6 +236,17 @@ mod tests {
         assert_eq!(
             words("home", "shed", Lent::Before, &by_service(), &asking)[2],
             "shed is in home, and waits for the account it asked to take it."
+        );
+    }
+
+    #[test]
+    fn a_computer_that_waits_to_be_let_in_says_who_lets_it_in_and_by_what_key() {
+        assert_eq!(
+            asks("home", "shed", &[0xab; 32]),
+            [
+                "shed asks home to be the computer of whoever the invite is for.",
+                "Its key is abababab…abab. Once they say yes to that key in home, this goes on by itself.",
+            ]
         );
     }
 

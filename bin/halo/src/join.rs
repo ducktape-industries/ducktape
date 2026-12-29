@@ -75,13 +75,14 @@ fn joined(workspace: &Workspace, invite: &str, through: Vec<String>) -> Result<(
         through,
         ..Bootstrap::default()
     };
-    let Err(why) = process::joined(workspace, &bootstrap) else {
+    let Err(unjoined) = process::joined(workspace, &bootstrap) else {
         return Ok(());
     };
-    if !was_here {
+    let leaves_nothing = !was_here && !unjoined.is_taken;
+    if leaves_nothing {
         std::fs::remove_dir_all(workspace.dir()).map_err(said)?;
     }
-    Err(why)
+    Err(unjoined.why)
 }
 
 fn kept_running(

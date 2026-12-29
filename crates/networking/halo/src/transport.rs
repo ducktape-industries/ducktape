@@ -35,6 +35,12 @@ pub enum Error {
 /// Ended once its far end lets it go before this end finishes it, or its link is lost.
 pub trait Ends {
     fn ended(&self) -> impl Future<Output = ()> + Send + 'static;
+
+    /// Whether an introducer carries its link: whoever is at the far end came by the network's link
+    /// alone, whatever key it shows.
+    fn introduced(&self) -> bool {
+        false
+    }
 }
 
 pub trait Transport: Send + Sync + 'static {

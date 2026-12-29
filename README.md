@@ -1147,8 +1147,18 @@ the motion the vote names, for whoever asks from a command line or a script.
 `halo join '<invite>'` makes the computer it is said on one of an account's computers, whole: it joins
 the network of the invite, gives the halo a service of its own and starts it, waits until the network
 lists it, and says in sentences what came of each, whose the computer is and what it cannot do yet, and
-why. `<invite>` is the access text (`duck://#…`) of an invite made for a computer: the nodes to reach the
-network through and the invite's secret. An invite is an op of the network's identity program
+why. `<invite>` is the network's link with an invite made for a computer in it
+(`duck://tls-65e87242#…`, "A network's own link" in `crates/ducklink/README.md`). An introducer the link names
+leads there: it tells which computers run the network now, and carries a first link to one of them, over which
+that computer says nothing of where it is. The join has the invite bring in the halo's key
+over that link (`halo-node`'s `by_link.rs`), then links with the computer directly. Where the invite says that somebody is to say
+yes first, the join says at the terminal whom it waits for and goes on once they do, since until then the
+network knows no such key and tells it no address. From the moment the network took the key the
+workspace stays, whatever ends the join, so the same line said again goes on by that key; the invite brings
+in no other. A key the network knows already joins by the same line with no word of the invite.
+
+`<invite>` may also be an access text (`duck://#…`), which is what a line held before networks opened by their
+link: the nodes to reach the network through and the invite's secret. An invite is an op of the network's identity program
 (`InviteNode`), so any account makes one with neither an app nor this binary: sent with no key of its
 own, the op answers the whole line, whose text no node signed and which names each validator. The join
 tries those in turn until one is reached, ends at the first that turns it away, and where none is
@@ -1159,8 +1169,9 @@ whether or not a coordinator answers: the key is what tells the node, whoever ho
 the invite takes the computer in at any of them. The command the op answers may carry it, so that every
 line made with that command does. A name in it that does not read is passed over. A text no node signed does
 nothing else: an app that reads one to reach a network by refuses it. `ducktape invite-computer`, like an
-app, makes the secret on this side instead, puts it in the text a node signs and prints the line, which
-begins with the command that op answers (`--owner <account>` for somebody else's computer). The join asks the
+app, makes the secret on this side instead and prints the line with the network's link, or with the text its
+node signs where the network's programs bring in no computer by the link yet, no introducer finds the network
+by it yet, or that node does not run the network. The line begins with the command that op answers (`--owner <account>` for somebody else's computer). A join by an access text asks the
 network whose computer the invite makes this, in the name of the halo's key, since a network may answer
 only who signs; an identity program that knows no invite for a computer says whose invite it is. It
 signs with that secret, once, that the invite is for this halo's key, and keeps the signature and the
@@ -1184,15 +1195,15 @@ service install` end a halo that runs in another terminal once the way is clear 
 whose process is a halo and nothing else, which it says by naming itself in the workspace's `turn`; a
 program that hosts its halo, an app or a node, is named and left running.
 
-A join that is refused leaves no workspace it made. The network's halo program names what was refused of
+A join that is refused before the network took its key leaves no workspace it made. The network's halo program names what was refused of
 the invite after it: used by another computer first, withdrawn, made for a person. The halo then ends as
 one that was taken off does (below). It refuses a folder that holds a node, whose own halo lends the
 computer.
 
 Each part of it is a verb or a flag too: `halo --workspace <workspace> --join <member> --owner <account>
-service install`. `<member>` is a member node's HTTP address, or the access text its app or
+service install`. `<member>` is the network's link, a member node's HTTP address, or the access text its app or
 `ducktape access` shows, which reaches a member behind a router (see "Any node joins
-through a running one" below): from an access text the halo also keeps the network's
+through a running one" below): from a link or an access text the halo also keeps the network's
 coordinators and that member with its proof of the invite, so it finds the network
 again at every start with no address in it. `--join` reads the member's status and seating, as a ducktape Join
 does, and keeps the validators' halo and wss addresses as peers (a validator's halo address that
@@ -1255,9 +1266,11 @@ seated, its current socket takes precedence over the peer book's hints on each
 link and seating refresh. It neither publishes that route nor changes which
 validators the light node trusts. A separate
 `halo --join` needs a validator's halo address or an access text. A program that runs a halo in
-its own process (`halo_node::process::RunBy::Host`, as the desktop app does) gives that join one thing
-more, `vouch`: the owner's account signs for the halo's key, so the member the halo joins through
-lets that key in before any account holds it, with no invite. Joining so by an HTTP address where
+its own process (`halo_node::process::RunBy::Host`, as the desktop app does) gives that join two things
+more, so that it needs no invite. By `holds` the owner's account holds the halo's key, where the halo
+joins by the link that adds a device of the owner's: every computer of the network then knows that key.
+By `vouch` it signs for the halo's key to the one member an access text or an address names, which
+lets that key in before any account holds it. Joining so by an HTTP address where
 no validator names one, the halo keeps that member, its coordinators and the account's word as it
 does from an access text, and finds the network by them at every start.
 
@@ -1502,11 +1515,13 @@ Any node joins through a running one: `ducktape run --join <source>` on a
 workspace that joined no network keeps in `node.toml` a socket for each of `listen`,
 `http` and `halo` that neither a flag nor the file names, as setup does, then signs an
 enrollment with the node's key and
-sends it to the program in the validators role. The source is a member's HTTP
-address, or its access text (`duck://#…`), which `ducktape access` prints and the app
-shows as a link and a QR code: the member's key, its network's coordinators and an
-invite. Where the network names no coordinator the text leads nobody here, which
-`ducktape access` says on stderr beside it. With a text the joining node opens a halo of its own, proves the invite
+sends it to the program in the validators role. The source is the network's link, which
+`ducktape link --invite` prints and the app shows as a QR code too, a member's HTTP
+address, or a member's access text (`duck://#…`, `ducktape access`): the member's key, its network's
+coordinators and an invite. Where the network names no coordinator neither the link nor the text leads
+anybody here, which both commands say on stderr, and `ducktape link` says so too while no coordinator finds the
+network by its link yet. By the link the node enrolls over the link an introducer
+carries and goes on over a direct one once the network lists it. With a text the joining node opens a halo of its own, proves the invite
 to the member, and the coordinators introduce the two, so neither needs an
 address; everything the join then asks of the member's HTTP crosses that link.
 A halo opens only the lanes its own table lists, so this one first takes the table
@@ -1645,7 +1660,7 @@ runs no node (an egress halo node, below).
 ```sh
 ducktape run --join https://a.example.org --halo-address b.example.org:9100 --invite <hex> \
   --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100
-ducktape run --join 'duck://#<LETTERS>' --invite <hex>   # both behind routers
+ducktape run --join 'duck://<NETWORK>#<LETTERS>' --invite <hex>   # both behind routers
 ```
 
 `ducktape join '<invite>' '<node invite>'` does all of it on a computer an account adds, and keeps the
@@ -2134,7 +2149,7 @@ On stdout it says `key <hex>` (its node key) and then `http <url>` (the address
 it serves), a line each, for whatever runs it. A program may run
 a halo in its own process instead, through the same `halo_node::process::run`
 with `RunBy::Host`: it stops the halo by the host's `stop`, a first join through
-`Bootstrap::join` included, gives that join its owner's word (`vouch`), hears its key and
+`Bootstrap::join` included, gives that join its owner's word (`holds` and `vouch`), hears its key and
 address there in place of stdout, hears by `reach` each time the halo reaches its
 network or is away from it and why (a halo that is away goes on waiting for a
 member to go through), is told how it ended (`process::Ended`), that the network took it off its list
@@ -2237,9 +2252,10 @@ program's grants row.
 Coordinators: the network's list of coordinators, each a key and the address it answers UDP
 at, with a sequence, which only the validators' vote sets (`Op::Coordinators`) and a founding
 seeds from what follows `Genesis` in halo's params, the founder's `coordinators.toml` or else its pack's, so the
-sequence an app already holds goes on. A coordinator (`halo coordinate`) carries no traffic: it
+sequence an app already holds goes on. A coordinator (`halo coordinate`)
 tells each key linked to it the outside address it sees it at and passes an introduction to the
-key asked for. A node links to every listed coordinator and dials a key one introduces only where
+key asked for. It is also the introducer a network is found at by its link ("A network opened by its link"
+below), and what it carries for one is its only traffic. A node links to every listed coordinator and dials a key one introduces only where
 its admission takes it: a key an account holds, a halo key an account key signed for over this
 node (`node_seal::reach::Proof::Account`, since a device's account key may be ML-DSA or SLH-DSA and a halo
 key is Ed25519), or a device a standing identity invite vouches for (before founding, a key
@@ -2259,7 +2275,8 @@ serves anyone at that address, whose authority is signatures and read lists, not
 `GET /v1/access` answers its access info (`node_seal::reach`): its key, the
 name of its network (`setup` before its founding) and the coordinators with their
 sequence, signed by the node, as one `ducktape-access:` text; `?after=<sequence>` waits until the list is newer. That text is fixed.
-What a person copies, sends or scans is one link (`Pass::linked`): `duck://#` and the text's letters in
+It is the way in for an app from before networks opened by their own link, and for a node not founded yet.
+What a person copies, sends or scans of it is one link (`Pass::linked`): `duck://#` and the text's letters in
 capitals, which a QR code writes short. It names no page, so nobody serves anything for it to open; a device
 opens it once it has the app. The letters say by their shape which text they are, so the link carries no prefix.
 `Pass::read` takes it, and refuses the text a network makes to add a computer by, which no node signed.
@@ -2275,6 +2292,37 @@ no address of the node asks its coordinators for an introduction and speaks the 
 the `ducktape/halo` lane, which serves the same routes as the node's own HTTP, less the relay
 and seen routes that need a socket address and the HTTP doors of its halo's lanes, which are for a
 plain HTTP client.
+
+**A network opened by its link.** `duck://tls-65e87242` opens a network for a device that knows nothing else of it. The
+crate `finding` says what proves a network and `crates/ducklink/README.md` how the link reads; this is how the
+two ends meet. Each node that runs the network signs a card of it (`GET /v1/card`: how the network began, which
+computers run it now, whether anyone may join, its coordinators, and no address) and hands it to every coordinator the
+network lists, over a stream of its link there that it keeps open; it hands in another when those computers
+or who may join change (`noded`'s `card/registering.rs`). For as long as a coordinator the network lists takes its
+card, the node declares `found-by-link` in its member record (`carrier::valset::FOUND_BY_LINK`), beside the frames it
+reads (above), so a program that writes a link knows whether it leads anywhere; it takes the word back once each has
+said that it took none. A card stands while that stream does. The
+coordinator, here an introducer, keeps each network it learned in `introduced/` in its workspace, so
+a network that is away is told from one nobody ever registered (`halo-node`'s `introducing.rs`). It keeps as many as
+`halo coordinate --keeps` says, 256 unless the operator says otherwise; the crate `finding` says which gives way. One
+whose first block names no computers is entered once by its operator with `halo introduce <CARD>`, the text
+`ducktape card` prints on a computer that runs the network.
+
+Whoever has the link asks an introducer for the network (`Halo::look_up`) and takes the card only as `finding` says
+it may, then asks to be carried to the computer the card names (`Halo::introduced_by`). The introducer joins a stream
+of the asker's link with one of the computer's, and the two make a halo link of their own over it, so it reads nothing
+of what it carries and either end tells no address. It carries so many at once
+(`halo coordinate --carries`, 256 unless the operator says otherwise), each up to
+`introducer::BYTES_A_LINK`; past the first number the one it carried longest gives way, and a link that took its
+bytes ends. Each stream at an introducer has room of its own for what is sent and not read yet (`quic.rs`'s
+`Room::at_an_introducer`), so somebody who stops reading holds up no other. A carried link opens the lane
+`ducktape/halo` alone, and everything that answers it knows that it was introduced
+(`connections::Held::introduced`): the computer answers what a device needs to be let in and no more
+("Anyone else is told only how to come in", below). A device tells the computer it was carried to where it is only
+once it keeps that computer (`Halo::peer`), since a computer that knows no key of its would turn it down. So once an
+account holds its key, the device says again who it is (`Halo::names_itself`, which also asks anew whoever turned it
+down) and keeps the computer; the two tell each other where they are as any two do and link directly
+(`Halo::sought_directly`), and the introduced link gives way.
 
 When a Set changes a slot's code, the halo loads the new code before it lets
 the old go, and retires the old placement rather than stopping it: the old code
@@ -2589,8 +2637,9 @@ on the node left half done.
 Every node records a close at each block that closes an epoch, whatever programs
 its network runs: the proofs built from it are how a reader follows the
 validators from an epoch it trusts, a computer that slept through their change
-included. With the crosspond role bound, it also remembers each block's close
-until a later block stamps one of those heights. A close is
+included. It also remembers each block's close
+until a later block stamps one of those heights, so on every network whoever opens it by its link can check the block
+it signs over against the computers it goes by. A close is
 the program roots, the commitments' log sizes and the validators of the epoch
 after it. It keeps that close, and the block whose record names it, its
 opening, with that block's certificate, in its block history (`history/` in the
@@ -3027,7 +3076,8 @@ coordinator (`halo coordinate`: the same binary under its workspace's key,
 joining no network) takes any key's link, passes an ask on with the address it
 saw the link the ask came over at in place of the written one, keeping beside it only the
 written private addresses, one other port at that same address, one IPv6 address of the
-internet's and the asker's web address, and carries no traffic. One key may hold several links, one for each
+internet's and the asker's web address, and carries nothing but the first link of a device that opens a
+network by its link (above). One key may hold several links, one for each
 network its device reaches, so an ask never takes another link's address. It lets go of a link
 whose far end moves to another address, and the key links again and learns where it is seen now. A node writes to a
 coordinator, beside the addresses it is reached at, the inside address its link
@@ -4046,7 +4096,8 @@ ducktape decode identity 0a0b...        # an op's bytes, as hex, printed as the 
 ducktape changes ducktape-industries/files  # follow a program's confirmed writes
 ducktape query ducktape-industries/files '"head"'  # a signed read-only call, written and answered as JSON
 ducktape query ping --raw request.bin   # the same with borsh bytes, from a file or stdin
-ducktape account Ada --access 'duck://#…'  # the active key an account of this network, by the invite in the text `ducktape access` printed, which it uses up; prints its number. An open network takes one without --access
+ducktape link                           # the link this network opens by from anywhere; --invite puts a new invite in it, for one person who is not on the network
+ducktape account Ada --access 'duck://tls-65e87242#…'  # the active key an account of this network, by the invite in the link `ducktape link --invite` printed, which it uses up; prints its number. An open network takes one without --access
 ducktape invite-computer                # the line to paste on a computer, which adds it as the active account's; --owner <account> for somebody else's, who is asked
 ducktape device join                    # the active key onto an account you have: shows a code of 8 letters, waits until you type it on a device of that account and prints the account's number
 ducktape device add KQ4M-9XPT           # the device that shows this code, in a terminal or an app, onto the active key's account: says which key asks and signs once you agree; --fingerprint "1A2B 3C4D" agrees to that key alone, without asking
@@ -4225,7 +4276,7 @@ the program that runs now (`readers::Read::of_what_runs`).
 
 Anyone else is told only how to come in, on a closed network too: what a node says of
 itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`,
-`/v1/tells/network`, `/v1/access`, `/v1/listed`, `/v1/heads`), what the kernel itself needs of a computer that joins
+`/v1/tells/network`, `/v1/access`, `/v1/card`, `/v1/listed`, `/v1/heads`), what the kernel itself needs of a computer that joins
 (`carrier::Read::for_anyone`: the members, the lanes, the coordinators, how its own
 key stands), the validators the state records for each epoch, where that computer's
 trust begins (`prove::scans_validators_alone`), what became of an op it holds the hash of (`/v1/tx/find`), and what a
@@ -4234,7 +4285,11 @@ program declares for anyone in its code's `ducktape.anyone` section
 whole key, which is how another network meets this one. The code of a program that
 declares something is itself served (`/v1/blobs` and the routes under it that read one) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
-lets its bearer join and read nothing before. `/v1/submit` takes a frame of any key, since the
+lets its bearer join and read nothing before. Over a link an introducer carried, any network tells a key it does not
+know this much and less: neither where its computers are (the members, a computer's row, what the programs that
+fill the validators, halo and crosspond roles are asked by name) nor a program's whole code, whose custom
+sections still say how it is asked. The routes that say where the node is, hold a connection for long, step
+a fork or take an upload are for whoever is linked with it directly (`server::but_over_an_introduced_link`). `/v1/submit` takes a frame of any key, since the
 programs judge it, and holds one from outside only once it would apply (Client commands). An
 upload is taken from whoever may read a blob,
 judged by the key that signed its put before a byte of it is on the disk. A lane this node would
@@ -5446,7 +5501,7 @@ core that worked on a store last, the roots it keeps from before a cut and the h
 of a pack of its op logs, history's block summaries, closes, openings, set changes
 and first protocol decision, the activity index's frames and refusals, the workspace's
 `network`, `anchor`, `protocol`, `open-founding`, `coordinators` and
-`known-network` files, the light node's trust, the lanes table in a halo's peer
+`known-network` files, each network an introducer keeps (`introduced/`), the light node's trust, the lanes table in a halo's peer
 book, which cores the workspace ran and accepted (`core/node.moves`,
 `core/halo.moves`, `core/accepted`) and a confined run's `asked` and `ended`. A
 record of layout 1 is its bare borsh bytes; a later

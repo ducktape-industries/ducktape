@@ -12,7 +12,8 @@
 #                        network's state); fixtures/ is its own workspace of
 #                        wasm32 test programs, which fixture-wasm compiles,
 #                        with the interfaces they declare packed, for the
-#                        test suites
+#                        test suites; header-fixture: signed headers, for the
+#                        tests of whoever reads one
 #   crates/disk/       — how much room the disk has, what a failed read says of
 #                        it, and the database of rows a node lays again when its
 #                        own checks fail
@@ -24,6 +25,8 @@
 #                        more than it has left; halo: the network between
 #                        members, off consensus (QUIC links, the egress pacer
 #                        and its classes);
+#                        finding: how a network is found by its link, what its
+#                        computers say of it and the networks an introducer knows;
 #                        live-wire: the types a client and a node speak
 #                        live tracks in; delivery: age ephemeral request,
 #                        seal and accept, the one way a secret reaches a
@@ -71,6 +74,7 @@ members = [
     "crates/kernel/state",
     "crates/kernel/state-proof",
     "crates/kernel/stored",
+    "crates/kernel/header-fixture",
     "crates/kernel/host",
     "crates/kernel/node",
     "crates/kernel/consensus",
@@ -91,6 +95,7 @@ members = [
     "crates/program-client",
     "crates/networking/connections",
     "crates/networking/halo",
+    "crates/networking/finding",
     "crates/networking/live-wire",
     "crates/networking/delivery",
     "crates/networking/node-seal",
@@ -218,6 +223,7 @@ session = { path = "crates/kernel/session" }
 state = { path = "crates/kernel/state" }
 state-proof = { path = "crates/kernel/state-proof" }
 stored = { path = "crates/kernel/stored" }
+header-fixture = { path = "crates/kernel/header-fixture" }
 host = { path = "crates/kernel/host" }
 node = { path = "crates/kernel/node" }
 consensus = { path = "crates/kernel/consensus" }
@@ -238,6 +244,7 @@ halo-node = { path = "crates/halo-node" }
 git-remote-duck = { path = "crates/git-remote-duck" }
 connections = { path = "crates/networking/connections" }
 halo = { path = "crates/networking/halo" }
+finding = { path = "crates/networking/finding" }
 halo-lane = { path = "crates/networking/halo-lane" }
 # who halo seats, read from the chain through a client: for a node and a halo node, never a client.
 seating = { path = "crates/networking/seating" }

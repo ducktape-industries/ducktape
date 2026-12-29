@@ -35,12 +35,33 @@ anything: `A` and `a` in a tail segment are two names. A network's name is its c
 reads a label by it, founding and a node's start refuse a name it refuses, and the app checks a
 name by it as it is typed. `ChainId::of` answers `None` for any other name.
 
+## A network's own link
+
+```text
+duck://tls-65e87242
+duck://tls-65e87242#<letters>
+```
+
+The chain id alone opens a network: whoever is on it goes in, and whoever holds a link to a page or a
+room of it has the same id in that. It finds the network at an introducer and proves nothing, since
+anyone makes another network with the same eight digits. `NetworkLink` reads and writes it, in any
+case.
+
+**What stands after the `#` is one thing, `Brings`**, for a device that was never there. It says whom
+the link lets in (`Lets`: whoever holds an invitation's secret, or another device of whoever shows it),
+and by what the device tells the network from a look-alike: the rest of the first block's digest, and
+what the validators its maker knew go by (`light::SetDigest`). It names introducers only where the
+reader would not ask them by itself. It is borsh in the letters `letters` writes, and grows as
+`docs/growing-shapes.md` says: a field at the end is passed over by an earlier reader, and a kind of
+`Lets` it has no name for asks for an update.
+
 - `Link::parse` and `Display` round-trip; `Link::new` builds one from its parts by the same rules.
 - `mint(chain, program, tail)`: a link from a session's chain id text; `minter(chain, program)`
   mints many on one chain and program, reading the chain once.
 - `path(program, tail)` and `on_chain(chain, path)`: a path on the reader's own chain, for a
   program, which can't name its chain (`@o/forge/programs/213`).
 - `tail(path)`, `number(segment)`: a tail read alone, and a segment's one spelling of a number.
+- `letters`: bytes in the letters A to Z and the digits 2 to 7, which a QR code writes short.
 - `bare_end(run)`: the length of a link typed in prose, less the sentence's punctuation.
 
 ## Repository overview

@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 use abi::Outcome;
 use abi::carrier::valset::Invite;
 use abi::carrier::{self, valset};
+use abi::kernel::validators::QueryPolicy;
 use abi::role;
 use blob::contract::Bundle;
 use blob::service::Fetched;
@@ -40,6 +41,7 @@ use node_home::Hold;
 use node_home::adopted::{self, Due, moves};
 use tokio::sync::watch;
 
+use crate::card::registering::registering;
 use crate::census::Asking;
 use crate::changes::Changes;
 use crate::exchange::Synced;
@@ -449,10 +451,13 @@ pub fn enroll<'a, E: Context>(
 ) -> Boxed<'a, Result<()>> {
     Box::pin(async move {
         let identity = workspace.identity_or_create(&mut context)?;
-        let (reached, _) = sourced(&context, workspace, std::slice::from_ref(&source)).await?;
+        let sources = std::slice::from_ref(&source);
+        let mut reached = sourced(&context, workspace, sources).await?;
+        let source = &reached.client;
+        let pause = block_time(&source.status().await?);
+        enrolled(&context, &identity, source, pause, None, halo, invite).await?;
+        let_in(&mut reached, &identity).await?;
         let member = reached.client.clone();
-        let pause = block_time(&member.status().await?);
-        enrolled(&context, &identity, &member, pause, None, halo, invite).await?;
         let key = identity.public_key();
         let ask = || newcomer::seated(&member, key.as_ref());
         newcomer::until_answered(&context, pause, ask).await?;
@@ -460,17 +465,25 @@ pub fn enroll<'a, E: Context>(
     })
 }
 
-async fn sourced<'a, E: Context>(
+async fn sourced<E: Context>(
     context: &E,
     workspace: &Workspace,
-    sources: &'a [halo_node::Source],
-) -> Result<(Reached, &'a halo_node::Source)> {
+    sources: &[halo_node::Source],
+) -> Result<Reached> {
     let identity = workspace.identity()?;
     let context = context.child("source");
     let reached = halo_node::reached_any(&context, &identity, sources, workspace.dir()).await;
-    let (mut reached, source) = reached.map_err(crate::node_halo::halo_failed)?;
+    let mut reached = reached.map_err(crate::node_halo::halo_failed)?;
     reached.client = reached.client.asking_as(identity);
-    Ok((reached, source))
+    Ok(reached)
+}
+
+/// Goes on with a node of the network that enrolled `identity`.
+async fn let_in(reached: &mut Reached, identity: &PrivateKey) -> Result<()> {
+    let let_in = reached.let_in().await;
+    let_in.map_err(crate::node_halo::halo_failed)?;
+    reached.client = reached.client.clone().asking_as(identity.clone());
+    Ok(())
 }
 
 pub(crate) fn listed_before(workspace: &Workspace) -> abi::role::halo::Coordinators {
@@ -554,28 +567,29 @@ async fn adopt<E: Context>(
     told: impl Fn(Joining) + Send,
 ) -> Result<()> {
     let identity = workspace.identity_or_create(&mut context)?;
-    let (reached, source) = sourced(&context, workspace, &sources).await?;
-    let member = reached.client.clone();
-    let asked = member.status().await?;
+    let mut reached = sourced(&context, workspace, &sources).await?;
+    let asked = reached.client.status().await?;
     let pause = block_time(&asked);
     told(Joining::Seating {
         network: asked.network,
         within: Duration::from_millis(asked.block_time_ms.saturating_mul(asked.epoch_length)),
     });
-    let status = enrolled(&context, &identity, &member, pause, address, halo, invite).await?;
+    let source = &reached.client;
+    let status = enrolled(&context, &identity, source, pause, address, halo, invite).await?;
+    let_in(&mut reached, &identity).await?;
+    let member = reached.client.clone();
     told(Joining::Receiving);
     let descriptor = Descriptor {
         network: status.network,
         time: status.time,
         block_time_ms: status.block_time_ms,
     };
-    let kept = source.kept().map_err(crate::node_halo::halo_failed)?;
-    let listed = source.listed();
+    let (kept, listed) = (reached.kept(), reached.listed());
     let place = || Placing::new(member.clone(), workspace.dir(), workspace.runtime_dir());
     let source = Synced::at(member.clone(), identity.clone(), workspace, status.time);
     let joined =
         newcomer::joined(context, workspace, &descriptor, &identity, source, place).await?;
-    newcomer::marked(workspace, &descriptor, &kept, &listed, &joined)?;
+    newcomer::marked(workspace, &descriptor, kept, listed, &joined)?;
     told(Joining::Joined {
         network: descriptor.network,
         height: joined.node.tip()?.height,
@@ -905,6 +919,9 @@ async fn start<E: Context>(
     current.views.store(Some(base.clone()));
     let (coordinators, _) = watch::channel(abi::role::halo::Coordinators::default());
     coordinate_halo(&halo, workspace, &this.node, tip.height, &coordinators).await;
+    let anyone_joins = watch::Sender::new(false);
+    read_who_joins(&this.node, tip.height, &anyone_joins).await;
+    let founded = crate::card::began(&this.node, &this.descriptor)?;
     let source = match this.solo {
         true => None,
         false => Some(source::Source::of(&halo, workspace, this.identity.clone())?),
@@ -1142,6 +1159,9 @@ async fn start<E: Context>(
     crosspond.hold_reopened(&node);
     let daemon = Arc::new(Daemon {
         coordinators,
+        anyone_joins,
+        founded,
+        found: watch::Sender::new(None),
         context: context.child("daemon"),
         current,
         readers,
@@ -1368,12 +1388,20 @@ async fn start<E: Context>(
         };
         move |_| crate::node_halo::running(daemon, kept)
     });
+    let registering = context.child("registering").spawn({
+        let daemon = daemon.clone();
+        move |_| async move {
+            let listed = daemon.coordinators.subscribe();
+            let tips = daemon.tips.subscribe();
+            registering(&*daemon, &daemon.halo, listed, tips).await;
+        }
+    });
     let page = context.child("page").spawn({
         let daemon = daemon.clone();
         let voted = daemon.voted_page.subscribe();
         move |_| crate::page::following(daemon.web.clone(), voted, daemon)
     });
-    let mut tasks = vec![leading, dialing, node_halo, page];
+    let mut tasks = vec![leading, dialing, node_halo, registering, page];
     tasks.extend(relayed);
     tasks.extend(preparing);
     if let Some((open, record)) = founding_open {
@@ -1533,7 +1561,7 @@ fn epoch_at_tip<E: Context>(node: &Node<E>, network: &Network, height: u64) -> R
     })
 }
 
-fn trust_of(
+pub(crate) fn trust_of(
     descriptor: &Descriptor,
     network: &Network,
     epoch: u64,
@@ -1826,7 +1854,11 @@ async fn coordinate_halo<E: Context>(
                     "a sync that finds no state reaches its source through the coordinators listed before"
                 );
             }
-            held.send_replace(listed);
+            held.send_if_modified(|held| {
+                let moved = *held != listed;
+                *held = listed;
+                moved
+            });
         }
         Err(error) => tracing::warn!(
             target: "ducktape::halo",
@@ -1835,6 +1867,29 @@ async fn coordinate_halo<E: Context>(
             %error,
             reason = "coordinators_unread",
             "halo keeps the coordinators it has: the node could not read the halo program's coordinators"
+        ),
+    }
+}
+
+/// Whether anyone may join, as the validators program's read policy says at `height`: a network that
+/// answers its own alone makes no account without an invitation.
+async fn read_who_joins<E: Context>(node: &Node<E>, height: u64, held: &watch::Sender<bool>) {
+    let read = carrier::Read::Valset(valset::Read::QueryPolicy);
+    let policy = role_read(node, read, |answer| match answer {
+        carrier::Answer::Valset(valset::Answer::QueryPolicy(policy)) => Some(policy),
+        _ => None,
+    });
+    match policy.await {
+        Ok(policy) => {
+            let anyone_joins = policy != QueryPolicy::Closed;
+            held.send_if_modified(|held| std::mem::replace(held, anyone_joins) != anyone_joins);
+        }
+        Err(error) => tracing::warn!(
+            target: "ducktape::node",
+            event = "policy_unread",
+            height,
+            %error,
+            "the network's card goes on saying what it said of who may join"
         ),
     }
 }
@@ -3444,6 +3499,7 @@ async fn readopted<E: Context>(
         "the block reads a blob that no member gave and the source no longer serves; the node re-adopted the state at the source's head and goes on from there"
     );
     retable_halo(&daemon, node, tip.height, known).await;
+    read_who_joins(node, tip.height, &daemon.anyone_joins).await;
     let consenting = consensus.is_some();
     if consenting {
         reseat_halo(&daemon, node, tip.height, known).await;
@@ -3700,19 +3756,26 @@ async fn applied<E: Context>(
         Some(Anchor::Genesis(_)) | None => None,
     };
     let closes = daemon.network.closes_an_epoch(block.height);
-    let (members_written, lanes_written) = match &sequenced {
+    let (members_written, joining_written, lanes_written) = match &sequenced {
         Sequenced::Applied { applied, .. } => {
             let validators = node.host().role(role::VALIDATORS)?;
             let members_written = applied
                 .wrote(validators)
                 .is_some_and(|writes| !writes.is_empty());
             let halo = node.host().role(role::HALO)?;
-            (members_written, rewrites(applied, halo))
+            (
+                members_written,
+                rewrites(applied, validators),
+                rewrites(applied, halo),
+            )
         }
-        Sequenced::Replayed => (false, false),
+        Sequenced::Replayed => (false, false, false),
     };
     if lanes_written {
         retable_halo(daemon, node, block.height, known).await;
+    }
+    if joining_written {
+        read_who_joins(node, block.height, &daemon.anyone_joins).await;
     }
     let reseats = consenting && (members_written || closes);
     if reseats {
@@ -3720,7 +3783,6 @@ async fn applied<E: Context>(
     }
     let replayed = matches!(sequenced, Sequenced::Replayed);
     let opens_an_epoch = !replayed && closes;
-    let linked = node.host().role(role::CROSSPOND).is_ok();
     let state_view = viewed(node, daemon, anchor.clone());
     let protocol_close = consenting && closes && node.tip()?.height == block.height;
     if protocol_close {
@@ -3731,9 +3793,7 @@ async fn applied<E: Context>(
     }
     if closes {
         record_close(daemon, node, block.height, state_view.clone())?;
-    }
-    let stamped_only = linked && !closes;
-    if stamped_only {
+    } else {
         remember_close(daemon, node, block.height, state_view.clone())?;
     }
     let opening = daemon.network.opens_an_epoch(block.height);

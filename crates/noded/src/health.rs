@@ -104,6 +104,7 @@ fn halo_linked(linked: ::halo::Linked) -> HaloLinked {
         path: match linked.path {
             ::halo::Path::Direct => "direct",
             ::halo::Path::Relayed => "relayed",
+            ::halo::Path::Introduced => "introduced",
         }
         .to_owned(),
         since_ms: linked.since_ms,

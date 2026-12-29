@@ -19,7 +19,7 @@ use host::{Hears as _, Layer, ReadSet, Submission, Written};
 
 use crate::changes::{Merged, Pull, Told, Watched, Writing};
 use crate::query::{Chain, judged_at};
-use crate::readers::Read;
+use crate::readers::{Read, Whom};
 use crate::turns::Asker;
 use crate::view::{Newest, Reading};
 use crate::wire::health::Way;
@@ -851,7 +851,11 @@ fn run<E: Context>(
         Err(refusal) => return Ran::refused(refusal, of_the_roles()),
     };
     let read = Read::asked(&reached, &asked.payload);
-    let judging = crate::readers::admitted(newest, &asked.signer, time, &read);
+    let whom = Whom {
+        key: &asked.signer,
+        introduced: asked.asker.introduced(),
+    };
+    let judging = crate::readers::admitted(newest, whom, time, &read);
     match tokio::runtime::Handle::current().block_on(judging) {
         Ok(Ok(())) => {}
         Ok(Err(refusal)) => {

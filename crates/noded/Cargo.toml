@@ -35,6 +35,7 @@ disk = { workspace = true, features = ["table"] }
 fluent31 = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
+finding = { workspace = true }
 halo = { workspace = true, features = ["http"] }
 hex = "0.4"
 keyscheme = { workspace = true }
@@ -88,7 +89,9 @@ rustix = { workspace = true, features = ["fs", "time"] }
 commonware-actor = { workspace = true }
 commonware-parallel = { workspace = true }
 fixture-halo = { path = "../kernel/fixtures/halo" }
+finding = { workspace = true, features = ["testkit"] }
 halo = { workspace = true, features = ["sim"] }
+header-fixture = { workspace = true }
 delivery = { path = "../networking/delivery" }
 ed25519-dalek = { workspace = true }
 fixture-access = { path = "../kernel/fixtures/access" }

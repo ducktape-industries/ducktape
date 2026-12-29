@@ -1,28 +1,34 @@
 // Source lint: every route the node's own router serves is in one of the lists that say who it
-// answers, but a founding's channel, which only its setup code opens. What answers anyone is named
-// here too, so it is widened on purpose. A handler judged by what its request names, or by who
-// signed the put it opens with, asks the judge, itself or in a function of the server it hands the
-// whole ask to. Every tell has a route, which reads its ask alone, so a client that carries one
-// unread has the node do nothing but answer.
+// answers, but a founding's channel, which only its setup code opens. What answers anyone, and what
+// answers whoever is linked with the node by itself, is named here too, so it is widened on purpose. A
+// handler judged by what its request names, or by who signed the put it opens with, asks the judge,
+// itself or in a function of the server it hands the whole ask to. Every tell has a route, which reads
+// its ask alone, so a client that carries one unread has the node do nothing but answer.
 
-const ANYONE: [(&str, &[&str]); 3] = [
+const ANYONE: [(&str, &[&str]); 4] = [
     (
         "answered_to_anyone",
         &[
             "route::STATUS",
             "route::CAPABILITIES",
+            "route::CONSENT",
+            "route::SUBMIT",
+            "route::HEADS",
+            "route::ACCESS",
+            "route::CARD",
+        ],
+    ),
+    (
+        "to_whoever_is_linked_with",
+        &[
             "route::NETWORK",
             "tells::Network::ROUTE",
             "route::HALO_SELF",
             "route::HALO_DOOR",
             "route::LISTED",
             "route::BLOBS_HOLD",
-            "route::CONSENT",
             "route::ADMIN",
-            "route::SUBMIT",
-            "route::HEADS",
             "route::P2P",
-            "route::ACCESS",
             "live_wire::PORT_ROUTE",
             "live_wire::ROUTE",
         ],

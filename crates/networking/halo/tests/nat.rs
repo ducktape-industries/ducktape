@@ -16,8 +16,8 @@ use futures::future::BoxFuture;
 use halo::nat::{Host, Internet, Kind, Router};
 use halo::quic::Quic;
 use halo::{
-    Admission, Class, Config, Coordinator, Door, Halo, Lane, Links, Members, Path, Pipe, Queues,
-    Reach, Reached, Seat, Streams, Verdict,
+    Admission, Carries, Class, Config, Coordinator, Door, Halo, Introducer, Lane, Links, Members,
+    Path, Pipe, Queues, Reach, Reached, Seat, Streams, Verdict,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
@@ -27,6 +27,10 @@ type Context = runtime::Context;
 const BULK: &str = "bulk";
 const PULLED: u64 = 1 << 20;
 const NOWHERE: &str = "127.0.0.9:9";
+const NOTHING: Carries = Carries {
+    at_once: 0,
+    bytes_each: 0,
+};
 
 #[derive(Clone)]
 struct Web {
@@ -662,7 +666,13 @@ async fn met(
     let meeting = coordinating.public_key();
     let met_at = Router::new(Kind::Open, MEETING, &web.internet);
     let udp = met_at.behind(9100).unwrap().into();
-    let coordinator = Coordinator::start(&context.child("meeting"), coordinating, udp).unwrap();
+    let coordinator = Coordinator::start(
+        &context.child("meeting"),
+        coordinating,
+        udp,
+        Introducer::unkept(NOTHING),
+    )
+    .unwrap();
     let (homes_door, entrance) = door(home);
     let entrance = Door { opened, ..entrance };
     let admission = Some(Arc::new(LetsIn) as Arc<dyn Admission>);
@@ -894,6 +904,7 @@ async fn a_coordinator_lets_go_of_the_link_of_a_caller_that_moved_to_another_rou
         behind(Kind::Open, NODE),
         &coordinating,
         Arc::new(Members::default()),
+        0,
     )
     .unwrap();
     let phone = behind(Kind::Cone, BOX);
@@ -952,7 +963,7 @@ async fn a_dial_whose_first_packets_are_lost_links_by_itself_once_they_pass() {
     let passed = async {
         tokio::time::sleep(Duration::from_secs(10)).await;
         let node = behind(NODE);
-        let node = Quic::coordinating(node, &called, Arc::new(Members::default())).unwrap();
+        let node = Quic::coordinating(node, &called, Arc::new(Members::default()), 0).unwrap();
         let answered = node.endpoint().accept().await.unwrap().await;
         (node, answered.unwrap())
     };

@@ -319,6 +319,11 @@ impl Asker {
         self.connection.as_ref()
     }
 
+    /// Whether an introducer carries the connection it came over.
+    pub(crate) fn introduced(&self) -> bool {
+        self.connection.as_ref().is_some_and(Held::introduced)
+    }
+
     /// Whoever asks has just proved it, so what their connection holds is counted as theirs. Only a proof
     /// nobody else could have brought says so: a frame off the chain is anybody's to send again.
     pub(crate) fn recognised(&self) {
