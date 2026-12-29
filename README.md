@@ -5208,7 +5208,8 @@ queries cost it and the requests it is answering is public on other routes alrea
 sends borsh `Watch` frames: `Ask { id, frame }`, with a query frame signed as
 `/v1/query` takes it (under `ducktape:query`: an op's signature is refused, so
 no standing ask is also a transaction), and `Drop { id }`. The node checks the frame and its
-anchor once, runs the query on the confirmed layer as the frame's signer and
+anchor once, by the blocks it has applied as `/v1/query` does whatever layer the
+socket watches, runs the query on the confirmed layer as the frame's signer and
 answers `Pushed::Answer { id, height, outcome }`. What the program refuses, or the
 judging of who may read it, stands as an answer does, on what the refusal was read
 from, and is told as a block tells it: in the `answers` of a `Pushed::Block`, or a

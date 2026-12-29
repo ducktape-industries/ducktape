@@ -3,7 +3,7 @@
 // asker's turn.
 
 use abi::{Entry, Origin, ProgramId, Refusal, Scan, reason};
-use host::{Layer, Source, Submission};
+use host::{Layer, Source, Submission, Tip};
 use tokio::sync::watch;
 
 use crate::Context;
@@ -98,15 +98,21 @@ async fn judging<E: Context>(
     chain: Chain<'_, E>,
     asking: &VerifiedAsk,
 ) -> crate::Result<Newest<E>> {
-    let current = chain.current;
     match asking {
-        VerifiedAsk::Signed(submission) => {
-            let anchored = submission.anchor.height;
-            let applied = current.for_anchor(chain.tips, chain.finalized, anchored);
-            Ok(current.foreseeing(applied.await?))
-        }
-        VerifiedAsk::Unsigned { .. } => current.newest(),
+        VerifiedAsk::Signed(submission) => judged_at(chain, submission.anchor).await,
+        VerifiedAsk::Unsigned { .. } => chain.current.newest(),
     }
+}
+
+/// What judges a frame anchored at `anchor`: the newest applied view, once that block is applied. A layer over
+/// the applied blocks may be read a block behind them, and knows nothing yet of the head this node tells.
+pub(crate) async fn judged_at<E: Context>(
+    chain: Chain<'_, E>,
+    anchor: Tip,
+) -> crate::Result<Newest<E>> {
+    let current = chain.current;
+    let applied = current.for_anchor(chain.tips, chain.finalized, anchor.height);
+    Ok(current.foreseeing(applied.await?))
 }
 
 fn pinned<E: Context>(view: std::sync::Arc<View<E>>, layer: Layer) -> Result<Reading<E>, Refusal> {

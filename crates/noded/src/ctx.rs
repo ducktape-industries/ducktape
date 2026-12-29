@@ -223,7 +223,7 @@ impl<E: Context> Ctx<E> {
         };
         let (blobs, layer) = (&self.daemon.blobs, query.layer);
         let now = || self.now();
-        let answering = crate::query::answer(blobs, self.chain(), layer, asked, &asker, now);
+        let answering = crate::query::answer(blobs, self.daemon.chain(), layer, asked, &asker, now);
         Ok(told(answering.await?, &asker))
     }
 
@@ -235,17 +235,9 @@ impl<E: Context> Ctx<E> {
             Ok(verified) => verified,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let at = crate::query::At::Newest(self.chain());
+        let at = crate::query::At::Newest(self.daemon.chain());
         let scanning = crate::query::scan(at, query.layer, asked, &asker, || self.now());
         Ok(told(scanning.await?, &asker))
-    }
-
-    fn chain(&self) -> crate::query::Chain<'_, E> {
-        crate::query::Chain {
-            current: &self.daemon.current,
-            tips: self.tips(),
-            finalized: &self.daemon.finalized,
-        }
     }
 
     pub(crate) async fn pin(&self) -> PinAnswer<E> {
@@ -292,7 +284,7 @@ impl<E: Context> Ctx<E> {
             Ok(verified) => verified,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let chain = self.chain();
+        let chain = self.daemon.chain();
         let at = crate::query::At::Pinned { chain, view };
         let scanning = crate::query::scan(at, layer, asked, &asker, || self.now());
         Ok(told(scanning.await?, &asker))

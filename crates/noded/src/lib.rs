@@ -385,6 +385,14 @@ impl<E: Context> Daemon<E> {
         self.current.newest()
     }
 
+    pub(crate) fn chain(&self) -> query::Chain<'_, E> {
+        query::Chain {
+            current: &self.current,
+            tips: self.tips.subscribe(),
+            finalized: &self.finalized,
+        }
+    }
+
     pub(crate) fn block_time(&self) -> Duration {
         let founded = || self.descriptor.block_time(None);
         self.view()

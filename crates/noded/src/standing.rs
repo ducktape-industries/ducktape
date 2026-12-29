@@ -18,6 +18,7 @@ use futures::{SinkExt as _, Stream, StreamExt as _, pin_mut};
 use host::{Hears as _, Layer, ReadSet, Submission, Written};
 
 use crate::changes::{Merged, Pull, Told, Watched, Writing};
+use crate::query::{Chain, judged_at};
 use crate::readers::Read;
 use crate::turns::Asker;
 use crate::view::{Newest, Reading};
@@ -560,16 +561,13 @@ impl<E: Context, L: Line> Following<E, L> {
         let Ok(reading) = self.daemon.current.reading(layer) else {
             return Flow::Over(Over::Stopped);
         };
-        let Ok(newest) = self.daemon.newest() else {
-            return Flow::Over(Over::Stopped);
-        };
         let height = reading.height();
         let step = reading.step();
         let told = reading.told();
         let first = match self.queries.room(frame.len()) {
             Ok(()) => {
                 let asker = self.asker.asks(frame.len());
-                asked_first(&self.daemon, asker, newest, reading, layer, frame).await
+                asked_first(&self.daemon, asker, reading, layer, frame).await
             }
             Err(refusal) => Ok(Err(refusal)),
         };
@@ -788,23 +786,35 @@ impl Queries {
 async fn asked_first<E: Context>(
     daemon: &Daemon<E>,
     asker: Asker,
-    newest: Newest<E>,
     reading: Reading<E>,
     layer: Layer,
     frame: Vec<u8>,
 ) -> crate::Result<Result<(Asked, Ran), Refusal>> {
     let check = |frame: Bytes, network: &[u8]| node::verify_query(&frame, network);
-    let (submission, asker) = match daemon.proven(&asker, frame.into(), check).await? {
-        Ok(proven) => proven,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
-    let fresh = reading.source().fresh(submission.anchor, &submission.id());
+    match daemon.proven(&asker, frame.into(), check).await? {
+        Ok((submission, asker)) => {
+            let (chain, now) = (daemon.chain(), || daemon.now());
+            ran_first(chain, submission, asker, reading, layer, now).await
+        }
+        Err(refusal) => Ok(Err(refusal)),
+    }
+}
+
+async fn ran_first<E: Context>(
+    chain: Chain<'_, E>,
+    submission: Submission,
+    asker: Asker,
+    reading: Reading<E>,
+    layer: Layer,
+    now: impl FnOnce() -> u64 + Send,
+) -> crate::Result<Result<(Asked, Ran), Refusal>> {
+    let newest = judged_at(chain, submission.anchor).await?;
+    let fresh = newest.source().fresh(submission.anchor, &submission.id());
     let asked = Asked::of(submission, asker);
     let ran = match fresh {
         Ok(Ok(())) => {
             asked.asker.recognised();
-            let (time, first) = (daemon.now(), Way::Standing);
-            run_in_turn(newest, reading, layer, time, asked.clone(), first).await
+            run_in_turn(newest, reading, layer, now(), asked.clone(), Way::Standing).await
         }
         Ok(Err(refusal)) => return Ok(Err(refusal)),
         Err(_) => Ran::Moved(None),
@@ -945,10 +955,14 @@ fn ping(height: u64) -> Message {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     use abi::{Refusal, reason};
+    use fixture_probe::Step;
     use host::query::Rows;
-    use host::{ReadSet, Written};
+    use host::{Layer, ReadSet, Written};
+    use node::{Frame, Signing as _};
+    use tokio::sync::watch;
 
     use abi::Entry;
     use axum::extract::ws::Message;
@@ -957,10 +971,13 @@ mod tests {
 
     use super::{
         Asked, Follow, Line as _, MOST_LISTED, Next, Owes, Queries, Ran, SUBMIT_BODY_BYTES, Said,
-        Seed, Shared, Standing, after_page, first_said, heard, owes, past,
+        Seed, Sent, Shared, Standing, after_page, first_said, heard, owes, past, ran_first,
     };
     use crate::changes::Told;
+    use crate::query::Chain;
     use crate::turns::tests::stranger;
+    use crate::view::tests::{NETWORK, TIME, founded};
+    use crate::view::{Current, Reading, Speculative};
     use crate::wire::{self, Outcome, Pushed, Watch, Writes};
 
     type E = node::Steady<commonware_runtime::tokio::Context>;
@@ -1033,6 +1050,32 @@ mod tests {
             Next::Ended
         ));
         assert!(matches!(heard::<E>(None), Next::Ended));
+    }
+
+    #[test]
+    fn a_query_anchored_at_the_newest_tip_stands_over_a_layer_a_block_behind() {
+        founded(|founded| async move {
+            let anchor = founded.next.tip();
+            let asked = abi::encode(&vec![Step::Env]);
+            let frame = Frame::sign_query(&founded.key, NETWORK, anchor, "probe", asked);
+            let submission = node::verify_query(&frame.encode(), NETWORK).unwrap();
+            let current = Current::new();
+            current.views.store(Some(founded.next.clone()));
+            let (_tips, tips) = watch::channel(anchor.height);
+            let (_finalized, finalized) = watch::channel(anchor.height);
+            let chain = Chain {
+                current: &current,
+                tips,
+                finalized: &finalized,
+            };
+            let behind = Speculative::over(founded.first.clone(), founded.first.snapshot(), 1);
+            let reading = Reading::Preconfirmed(Arc::new(behind));
+            let (layer, now) = (Layer::Flushed, || TIME);
+            let first = ran_first(chain, submission, stranger(), reading, layer, now).await;
+            let Ok(Ok((_, Ran::Said(Sent::Answered(_), ..)))) = first else {
+                panic!("the node refused a query anchored at its own head");
+            };
+        });
     }
 
     fn standing() -> Standing {
