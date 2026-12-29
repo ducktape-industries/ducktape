@@ -38,15 +38,15 @@
 //! uses nor evicts the OS page cache, so it reads cached data from the device again. It first
 //! waits for dirty data in its superset to be written back, and the kernel may retry it on an
 //! io-wq worker, for example while the range has dirty pages or a buffered write to the file is
-//! in progress. Some filesystems accept `O_DIRECT` but serve these reads from memory or through
-//! buffered I/O internally.
+//! in progress. Other filesystems accept `O_DIRECT` too, but a direct read there may miss a
+//! buffered write that completed before it, so blobs on them are read buffered.
 //!
 //! An uncached read is buffered, with the `RWF_DONTCACHE` hint, when its superset is not
 //! representable, when the kernel rejects its direct read, or when the direct read reads nothing or
-//! ends short of the range at an unaligned length. Once the filesystem rejects `O_DIRECT` for an
-//! open, every uncached read of that open is buffered. While opening the descriptor fails for
-//! another reason, such as a permission change or the descriptor limit, every uncached read repeats
-//! the blocking open before it reads buffered.
+//! ends short of the range at an unaligned length. Where the filesystem is neither XFS nor ext4,
+//! or once it rejects `O_DIRECT` for an open, every uncached read of that open is buffered. While
+//! opening the descriptor fails for another reason, such as a permission change or the descriptor
+//! limit, every uncached read repeats the blocking open before it reads buffered.
 //!
 //! ## Memory Safety
 //!
@@ -323,9 +323,9 @@ pub struct Blob {
 /// next open of the blob to establish before that open returns.
 pub(crate) struct Shared {
     /// The `O_DIRECT` descriptor on `file`'s inode, memoized by [super::open_direct]. Empty until
-    /// an open succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this
-    /// open. Declared before `file` so both descriptors close before the directory hold is
-    /// released.
+    /// that is settled, and `None` once the filesystem rejected direct I/O for this open or is not
+    /// one that storage reads directly. Declared before `file` so both descriptors close before the
+    /// directory hold is released.
     direct: OnceCell<Option<File>>,
     file: Held,
     pub(crate) tracker: Tracker,
@@ -579,8 +579,8 @@ impl Blob {
     /// Return the direct descriptor for an uncached read that has bytes to read, opening it on
     /// first use.
     ///
-    /// `None` for any other read, when the filesystem rejected direct I/O for this open, or when
-    /// opening the descriptor failed.
+    /// `None` for any other read, when the filesystem rejected direct I/O for this open or is not
+    /// one that storage reads directly, or when opening the descriptor failed.
     fn direct_fd(&self, options: ReadOptions, reads_bytes: bool) -> Option<RawFd> {
         (reads_bytes && options.contains(ReadOptions::DONT_CACHE))
             .then(|| self.shared.open_direct())

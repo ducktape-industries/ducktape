@@ -371,10 +371,10 @@ fn read_positioned_each(
 
 /// Run one submission on the calling (blocking) thread.
 fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSender<Completion>) {
-    // Without a direct descriptor (the filesystem rejects direct I/O, or a transient open
-    // failure) or a context (for example, the kernel's request limit is exhausted), the
-    // submission is served by one buffered positioned read per range, each on its own
-    // blocking task.
+    // Without a direct descriptor (the filesystem rejects direct I/O or is not one storage
+    // reads directly, or a transient open failure) or a context (for example, the kernel's
+    // request limit is exhausted), the submission is served by one buffered positioned read per
+    // range, each on its own blocking task.
     let Some(direct) = direct(file) else {
         return read_positioned_each(file, reads, tx);
     };
@@ -395,10 +395,9 @@ fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSe
 ///
 /// Every [NR_EVENTS] reads run on one blocking task through one AIO context, so the device
 /// sees them all at once and no thread blocks per read. The reads use direct I/O on every
-/// Linux kernel, so they do not read data the OS page cache holds. Their concurrency assumes
-/// filesystem-native direct I/O (such as ext4 or XFS): a filesystem that serves direct I/O
-/// through a buffered fallback stays correct but completes each submission's reads one at a
-/// time.
+/// Linux kernel, so they do not read data the OS page cache holds. A blob without a direct
+/// descriptor (see [`crate::storage::open_direct`]) is read with one buffered positioned read
+/// per range instead, each on its own blocking task.
 pub(super) fn read_many(
     file: &Arc<Shared>,
     data_offset: u64,
@@ -456,17 +455,14 @@ mod tests {
         time::Duration,
     };
 
-    /// Open a blob holding `data` in a fresh directory that supports direct I/O.
+    /// Open a blob holding `data` in a fresh directory, to be read directly.
     async fn direct_blob(label: &str, data: Vec<u8>) -> (Storage, Blob, PathBuf) {
         let directory =
             std::env::temp_dir().join(format!("storage_tokio_aio_{label}_{}", std::process::id()));
         let storage = Storage::new(Config::new(directory.clone(), Layout::ALL));
         let (blob, _) = storage.open("partition", b"blob").await.unwrap();
         blob.write_at(0, data, WriteOptions::SYNC).await.unwrap();
-        assert!(
-            direct(&blob.shared).is_some(),
-            "temporary directory must support O_DIRECT"
-        );
+        blob.shared.read_directly();
         (storage, blob, directory)
     }
 

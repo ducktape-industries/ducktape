@@ -88,8 +88,8 @@ struct Shared {
     dont_cache_supported: AtomicBool,
     /// Read-only `O_DIRECT` descriptor on the same inode, opened through
     /// [crate::storage::open_direct] by the first uncached read that needs it and kept for the life
-    /// of the open. `None` once the filesystem has rejected direct I/O on this file, and empty
-    /// until an open succeeds or is rejected.
+    /// of the open. `None` once the filesystem has rejected direct I/O on this file or is not one
+    /// that storage reads directly, and empty until that is settled.
     #[cfg(target_os = "linux")]
     direct: once_cell::sync::OnceCell<Option<File>>,
     #[cfg(test)]
@@ -128,6 +128,17 @@ impl Shared {
             let _ = entered.send(());
             let _ = release.recv();
         }
+    }
+
+    /// Have uncached reads use direct I/O whatever filesystem holds the file.
+    #[cfg(target_os = "linux")]
+    fn read_directly(&self) {
+        let direct = crate::storage::reopen_direct(self).unwrap();
+        assert!(
+            direct.is_some(),
+            "temporary directory must support O_DIRECT"
+        );
+        assert!(self.direct.set(direct).is_ok());
     }
 }
 
@@ -1455,10 +1466,7 @@ mod tests {
     async fn test_read_many_beyond_single_read_limit() {
         let (storage, directory) = storage_for_reopen_test("read_many_large", Layout::ALL);
         let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-        assert!(
-            aio::direct(&blob.shared).is_some(),
-            "temporary directory must support O_DIRECT"
-        );
+        blob.shared.read_directly();
 
         // Linux returns at most just under 2 GiB from one read, so the direct read of this
         // range completes short.
@@ -1515,10 +1523,7 @@ mod tests {
                 layout..=layout,
             );
             let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-            assert!(
-                aio::direct(&blob.shared).is_some(),
-                "temporary directory must support O_DIRECT"
-            );
+            blob.shared.read_directly();
             blob.write_at(0, data.clone(), WriteOptions::default())
                 .await
                 .unwrap();
@@ -1573,10 +1578,7 @@ mod tests {
     async fn test_read_many_sees_unsynced_buffered_writes() {
         let (storage, directory) = storage_for_reopen_test("read_many_coherent", Layout::ALL);
         let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-        assert!(
-            aio::direct(&blob.shared).is_some(),
-            "temporary directory must support O_DIRECT"
-        );
+        blob.shared.read_directly();
 
         const BLOCK: usize = 4096;
         const RANGES: [(u64, usize); 3] =
@@ -1643,10 +1645,7 @@ mod tests {
         // One open has a direct descriptor and the other has none, as after a rejected open. Their
         // uncached batches would read through native AIO and positioned reads respectively.
         let (with_direct, _) = storage.open("partition", b"direct").await.unwrap();
-        assert!(
-            aio::direct(&with_direct.shared).is_some(),
-            "temporary directory must support O_DIRECT"
-        );
+        with_direct.shared.read_directly();
         let (without_direct, _) = storage.open("partition", b"buffered").await.unwrap();
         assert!(without_direct.shared.direct.set(None).is_ok());
 

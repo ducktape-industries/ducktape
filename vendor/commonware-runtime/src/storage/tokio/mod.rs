@@ -47,7 +47,9 @@ impl Config {
 /// allocation.
 ///
 /// A read that cannot use direct I/O falls back to a buffered read with the `RWF_DONTCACHE` hint.
-/// An open stops trying direct I/O once its filesystem rejects `O_DIRECT`. While opening the
+/// Writes go through the page cache, so an open reads directly only on XFS and ext4, whose direct
+/// reads see every buffered write that completed before them. On any other filesystem, and once
+/// its filesystem rejects `O_DIRECT`, all of an open's reads are buffered. While opening the
 /// descriptor fails for another reason, such as the descriptor limit, uncached reads keep retrying
 /// the open on their blocking threads before reading buffered.
 #[derive(Clone)]

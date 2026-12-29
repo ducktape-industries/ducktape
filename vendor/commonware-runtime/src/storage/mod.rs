@@ -27,29 +27,67 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             /// Return the `O_DIRECT` descriptor memoized in `direct` for `file`, opening it on
             /// first use.
             ///
-            /// The descriptor reopens `file` through `/proc/self/fd` read only with `O_DIRECT`, so
-            /// it reaches the same inode after the name is removed or reused. The open blocks the
-            /// caller. When the filesystem rejects direct I/O for this file, `direct` remembers the
-            /// rejection and every call returns `None`. Any other failure, such as a descriptor
-            /// limit or a permission change, returns `None` and leaves `direct` empty for the next
-            /// call to try again.
+            /// The descriptor is [reopen_direct]'s, and opening it blocks the caller. When the
+            /// filesystem rejects direct I/O for this file, or is not one whose direct reads are
+            /// known to see buffered writes ([sees_buffered_writes]), `direct` remembers that and
+            /// every call returns `None`. Any other failure, such as a descriptor limit or a
+            /// permission change, returns `None` and leaves `direct` empty for the next call to
+            /// try again.
             pub(crate) fn open_direct<'a>(
                 direct: &'a OnceCell<Option<File>>,
                 file: &File,
             ) -> Option<&'a File> {
                 direct
-                    .get_or_try_init(|| {
-                        match std::fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_DIRECT)
-                            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                        {
-                            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
-                            result => result.map(Some),
+                    .get_or_try_init(|| match reopen_direct(file)? {
+                        Some(opened) if sees_buffered_writes(filesystem(&opened)?) => {
+                            Ok(Some(opened))
                         }
+                        _ => Ok::<_, io::Error>(None),
                     })
                     .ok()?
                     .as_ref()
+            }
+
+            /// Reopen `file` through `/proc/self/fd` read only with `O_DIRECT`, which reaches the
+            /// same inode after the name is removed or reused. `None` when the filesystem rejects
+            /// direct I/O for this file.
+            pub(crate) fn reopen_direct(file: &File) -> io::Result<Option<File>> {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECT)
+                    .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                {
+                    Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(None),
+                    result => result.map(Some),
+                }
+            }
+
+            /// Whether a direct read on a filesystem of type `kind` (`f_type` of `statfs(2)`) sees
+            /// every buffered write that completed before it.
+            ///
+            /// Storage writes a blob through the page cache, so a direct read that misses such a
+            /// write returns bytes the blob no longer holds, and the page they belong to fails its
+            /// checksum. `open(2)` promises coherence for no filesystem. XFS and ext4 write a
+            /// range's dirty pages back before a direct read of it. btrfs means to, but from Linux
+            /// 6.13 until a fix in 7.3.8 a direct read can miss data that is still being compressed
+            /// and return zeros in its place. Blobs on any filesystem not named here are read
+            /// buffered.
+            const fn sees_buffered_writes(kind: i64) -> bool {
+                const EXT4: i64 = 0xEF53;
+                const XFS: i64 = 0x5846_5342;
+                matches!(kind, EXT4 | XFS)
+            }
+
+            /// The type of the filesystem that holds `file`.
+            fn filesystem(file: &File) -> io::Result<i64> {
+                let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+                // SAFETY: `file` owns a valid fd that lives across the call, and `stat` has room
+                // for the one struct the kernel writes.
+                if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: a successful `fstatfs` filled the struct.
+                Ok(unsafe { stat.assume_init() }.f_type as i64)
             }
 
             /// Make what a prior process wrote crash-durable before any storage structure reads by
@@ -209,6 +247,31 @@ pub(crate) mod tests {
     };
     use futures::FutureExt;
     use std::sync::Arc;
+
+    /// A filesystem that takes `O_DIRECT` is not read directly for that alone. The file here is
+    /// tmpfs's, which takes it since Linux 6.6 and is none of those whose direct reads are known
+    /// to see every buffered write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_direct_reads_only_where_they_see_buffered_writes() {
+        use std::{fs::File, os::fd::FromRawFd as _};
+
+        // SAFETY: `memfd_create` takes a valid C string and returns a new descriptor or -1.
+        let fd = unsafe { libc::memfd_create(c"blob".as_ptr(), libc::MFD_CLOEXEC) };
+        assert_ne!(fd, -1);
+        // SAFETY: nothing else owns the new descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let direct = once_cell::sync::OnceCell::new();
+        assert!(super::open_direct(&direct, &file).is_none());
+        assert!(matches!(direct.get(), Some(None)), "the answer is settled");
+        assert_eq!(super::filesystem(&file).unwrap(), 0x0102_1994);
+
+        const EXT4: i64 = 0xEF53;
+        const XFS: i64 = 0x5846_5342;
+        const BTRFS: i64 = 0x9123_683E;
+        assert!([EXT4, XFS].into_iter().all(super::sees_buffered_writes));
+        assert!(!super::sees_buffered_writes(BTRFS));
+    }
 
     /// Runs the full suite of tests on the provided storage implementation.
     pub(crate) async fn run_storage_tests<S>(context: impl Spawner, storage: S)

@@ -60,11 +60,15 @@ fn the_app_ends_as_what_it_runs_ends() {
 
 #[test]
 fn a_stop_the_app_is_sent_is_for_what_it_runs_which_alone_has_what_the_app_was_handed() {
+    // `sh` can forget a stop that comes while it ends the trap of the one before, so the trap only counts.
     let runs = "exec 3<&-\n\
-                sleep 1000 &\n\
-                trap 'trap \"kill $!; exit 3\" TERM; echo asked' TERM\n\
+                stops=0\n\
+                trap 'stops=$((stops + 1))' TERM\n\
                 echo runs\n\
-                until wait; do :; done";
+                until [ $stops -ge 1 ]; do sleep 0.01; done\n\
+                echo asked\n\
+                until [ $stops -ge 2 ]; do sleep 0.01; done\n\
+                exit 3";
     let (mut reads, handed) = std::io::pipe().unwrap();
     let mut app = Command::new("sh");
     app.args(["-c", "exec \"$0\" answer-for sh -c \"$1\" 3<&0 0</dev/null"])
