@@ -12,12 +12,12 @@ use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::telemetry::metrics::Counter;
-use halo::{Carried, Class, Halo, Inbound, Links, Paced};
+use halo::{Class, Datagrams, Ends, Halo, Inbound, Medium, Paced, Streams};
 use live_wire::{
     Alias, DatagramHeader, FORWARD_BYTES, Forward, GROUP_COMPLETE, GroupHeader, Heard, LANE,
     LaneMeta, MAX_STREAM_OBJECT, Speaker, TAKEN,
 };
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -33,10 +33,6 @@ const ATTEMPTS_PER_LINE: u32 = 10;
 fn worth_a_line(attempts: u32) -> bool {
     attempts == 1 || attempts.is_multiple_of(ATTEMPTS_PER_LINE)
 }
-
-type Stream = Paced<Carried>;
-type Streams = halo::Streams<Arc<Links>>;
-type Datagrams = halo::Datagrams<Arc<Links>>;
 
 /// What a step hands the lane for one peer. A control message rides the one control stream to
 /// the peer, in order; a group item goes on the group's own stream through the peer's `Groups`,
@@ -132,14 +128,22 @@ impl Writer {
     }
 }
 
-#[derive(Clone)]
-pub struct Plane {
-    streams: Arc<Streams>,
-    datagrams: Arc<Datagrams>,
+pub struct Plane<M: Medium> {
+    streams: Arc<Streams<M>>,
+    datagrams: Arc<Datagrams<M>>,
 }
 
-impl Plane {
-    pub fn open(halo: &Halo, config: &Config) -> Result<Plane, halo::Taken> {
+impl<M: Medium> Clone for Plane<M> {
+    fn clone(&self) -> Plane<M> {
+        Plane {
+            streams: self.streams.clone(),
+            datagrams: self.datagrams.clone(),
+        }
+    }
+}
+
+impl<M: Medium> Plane<M> {
+    pub fn open(halo: &Halo<M>, config: &Config) -> Result<Plane<M>, halo::Taken> {
         let plane = halo.plane();
         let streams = Arc::new(plane.streams_however_many_wait(LANE)?);
         let datagrams = Arc::new(plane.datagrams(LANE, config.lane_per_sender.get())?);
@@ -152,7 +156,7 @@ impl Plane {
     pub async fn carry<const N: usize>(
         &self,
         asks: Vec<(PublicKey, [LaneMeta; N])>,
-    ) -> Option<(Stream, Bytes)> {
+    ) -> Option<(Paced<M::Stream>, Bytes)> {
         for (key, wordings) in asks {
             for meta in wordings {
                 let opened = self
@@ -177,12 +181,12 @@ pub fn members(validators: &[Vec<u8>]) -> impl Iterator<Item = PublicKey> {
     validators.iter().filter_map(read)
 }
 
-pub struct Lanes<E: crate::Context> {
-    relay: Weak<Relay<E>>,
-    halo: Arc<Halo>,
+pub struct Lanes<E: crate::Context, M: Medium> {
+    relay: Weak<Relay<E, M>>,
+    halo: Arc<Halo<M>>,
     me: PublicKey,
-    streams: Arc<Streams>,
-    datagrams: Arc<Datagrams>,
+    streams: Arc<Streams<M>>,
+    datagrams: Arc<Datagrams<M>>,
     writers: JoinSet<()>,
     dropped: Counter,
     config: Config,
@@ -195,12 +199,12 @@ pub struct Lanes<E: crate::Context> {
     waiters: JoinSet<()>,
 }
 
-impl<E: crate::Context> Lanes<E> {
+impl<E: crate::Context, M: Medium> Lanes<E, M> {
     pub fn new(
-        relay: Weak<Relay<E>>,
-        halo: Arc<Halo>,
+        relay: Weak<Relay<E, M>>,
+        halo: Arc<Halo<M>>,
         me: PublicKey,
-        plane: Plane,
+        plane: Plane<M>,
         dropped: Counter,
         config: Config,
     ) -> Self {
@@ -331,7 +335,7 @@ impl<E: crate::Context> Lanes<E> {
         self.queue(member, Queued::Resync);
     }
 
-    pub fn halo(&self) -> Arc<Halo> {
+    pub fn halo(&self) -> Arc<Halo<M>> {
         self.halo.clone()
     }
 
@@ -357,7 +361,7 @@ impl<E: crate::Context> Lanes<E> {
         if seated {
             return true;
         }
-        let linked = self.halo.path(peer).is_some();
+        let linked = self.halo.holds_link(peer);
         if linked {
             self.watch_unlinked(peer.clone());
         }
@@ -446,7 +450,7 @@ impl<E: crate::Context> Lanes<E> {
 
 /// Reads the lane's streams and datagrams, and reconciles the writers whenever the membership
 /// or the lane's served state moves.
-pub async fn serving<E: crate::Context>(relay: Weak<Relay<E>>) {
+pub async fn serving<E: crate::Context, M: Medium>(relay: Weak<Relay<E, M>>) {
     let Some(strong) = relay.upgrade() else {
         return;
     };
@@ -480,13 +484,13 @@ pub async fn serving<E: crate::Context>(relay: Weak<Relay<E>>) {
 }
 
 /// One peer's writer task: the control stream to it.
-struct PeerLink<E: crate::Context> {
-    relay: Weak<Relay<E>>,
-    halo: Arc<Halo>,
-    streams: Arc<Streams>,
-    datagrams: Arc<Datagrams>,
+struct PeerLink<E: crate::Context, M: Medium> {
+    relay: Weak<Relay<E, M>>,
+    halo: Arc<Halo<M>>,
+    streams: Arc<Streams<M>>,
+    datagrams: Arc<Datagrams<M>>,
     to: PublicKey,
-    link: Link,
+    link: Link<M::Stream>,
     /// How the control stream is worded, and so opened: proven until a reader lets go of one it
     /// did not take, and again on every link that comes back, whose peer may run another build.
     wording: Wording,
@@ -495,7 +499,7 @@ struct PeerLink<E: crate::Context> {
 }
 
 /// The control stream to a peer, as the writer holds it.
-enum Link {
+enum Link<S> {
     /// None open: the next item, resync, or fresh stream of the peer's opens one.
     Closed,
     /// The last open found no connection to the member: when halo links it again, the stream
@@ -503,7 +507,7 @@ enum Link {
     /// failed any other way (the hello into a dying connection) leaves the link `Closed`, and
     /// waits for the next item or the peer's own fresh stream.
     Unlinked,
-    Open(Stream),
+    Open(Paced<S>),
 }
 
 /// What the writer knows of the relay that reads its control stream.
@@ -568,8 +572,8 @@ fn after(lost: Lost, wording: Wording, reader: Reader) -> (Wording, Reader, Then
 /// A control stream is reopened by an event: an item to write, a resync for a member seated or
 /// for the peer's fresh stream, the link coming back after a partition, or the loss of a stream
 /// ([`after`]).
-async fn peer_writing<E: crate::Context>(
-    mut link: PeerLink<E>,
+async fn peer_writing<E: crate::Context, M: Medium>(
+    mut link: PeerLink<E, M>,
     mut queued: mpsc::Receiver<Queued>,
     latest: Arc<Latest>,
 ) {
@@ -598,7 +602,7 @@ async fn peer_writing<E: crate::Context>(
     }
 }
 
-impl<E: crate::Context> PeerLink<E> {
+impl<E: crate::Context, M: Medium> PeerLink<E, M> {
     async fn send(&mut self, item: Queued) {
         match item {
             Queued::Said(words) => self.say(&words).await,
@@ -626,7 +630,7 @@ impl<E: crate::Context> PeerLink<E> {
         }
     }
 
-    async fn datagrams(&self, datagrams: Vec<(DatagramHeader, Bytes)>) {
+    async fn datagrams(&mut self, datagrams: Vec<(DatagramHeader, Bytes)>) {
         for (header, payload) in datagrams {
             let frame = [abi::encode(&header), payload.to_vec()].concat();
             let _ = self.datagrams.send(&self.to, &frame).await;
@@ -760,8 +764,8 @@ impl<E: crate::Context> PeerLink<E> {
 
 /// One group to a peer, as one lane stream: the header, the objects, then `GROUP_COMPLETE` and
 /// FIN when the group completes. A group abandoned or dropped short is reset.
-async fn group_writing(
-    streams: Arc<Streams>,
+async fn group_writing<M: Medium>(
+    streams: Arc<Streams<M>>,
     to: PublicKey,
     header: GroupHeader,
     mut queue: mpsc::Receiver<GroupOut>,
@@ -776,15 +780,14 @@ async fn group_writing(
         let _ = stream.write_u32_le(GROUP_COMPLETE).await;
         let _ = stream.shutdown().await;
     } else {
-        cut_short(stream);
+        stream.reset();
     }
 }
 
-fn cut_short(stream: Stream) {
-    stream.into_inner().reset();
-}
-
-async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Streams>) {
+async fn accepting<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
+    streams: Arc<Streams<M>>,
+) {
     let mut readers = JoinSet::new();
     while let Some(inbound) = streams.accept().await {
         let Some(heard) = LaneMeta::heard(&inbound.meta) else {
@@ -835,7 +838,7 @@ async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, streams: Arc<Stream
     }
 }
 
-async fn unheard(mut stream: Stream, kind: u8) {
+async fn unheard<S: AsyncWrite + Unpin>(mut stream: S, kind: u8) {
     let word = abi::encode(&Forward::Unheard { request: 0, kind });
     let _ = framed(&mut stream, &word).await;
     let _ = stream.shutdown().await;
@@ -843,11 +846,11 @@ async fn unheard(mut stream: Stream, kind: u8) {
 
 /// The next message, of a kind this build knows or of a later one, whose tag and request are read
 /// however long the rest is. One that cannot be read is passed over.
-async fn read_forward(stream: &mut Stream) -> Option<Heard<Forward>> {
+async fn read_forward<S: AsyncRead + Ends + Unpin>(stream: &mut S) -> Option<Heard<Forward>> {
     loop {
         let len = stream.read_u32_le().await.ok()?;
         let read = len.min(FORWARD_BYTES);
-        let _arriving = stream.get_ref().held().keeps(read.into());
+        let _arriving = stream.held().keeps(read.into());
         let mut bytes = vec![0u8; read as usize];
         stream.read_exact(&mut bytes).await.ok()?;
         let mut over = stream.take((len - read).into());
@@ -860,11 +863,27 @@ async fn read_forward(stream: &mut Stream) -> Option<Heard<Forward>> {
     }
 }
 
+/// Resolves once `from`, no member as its control stream was taken, is seated.
+async fn seated_since<M: Medium>(halo: &Halo<M>, from: &PublicKey) {
+    let mut membership = halo.membership_changed();
+    let taken_from_a_member = halo.members().seated(from);
+    if taken_from_a_member {
+        return std::future::pending().await;
+    }
+    while !halo.members().seated(from) {
+        if membership.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// A peer's control stream: its announces, its asks for our tracks, and its answers to ours.
-/// What it wants back is an answer a step emits, carried over our control stream to it.
-async fn control_reading<E: crate::Context>(
-    relay: Weak<Relay<E>>,
-    inbound: Inbound<Carried>,
+/// What it wants back is an answer a step emits, carried over our control stream to it. Two nodes
+/// seat each other a moment apart, and what only a member is heard in was dropped until then: the
+/// reader lets go of the stream as its peer is seated, and the peer says all of it on the next.
+async fn control_reading<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
+    inbound: Inbound<M::Stream>,
     wording: Wording,
 ) {
     let from = inbound.from;
@@ -881,8 +900,15 @@ async fn control_reading<E: crate::Context>(
     if wording == Wording::Proven {
         let _ = stream.write_u8(TAKEN).await;
     }
-    while let Some(heard) = read_forward(&mut stream).await {
-        let Some(relay) = relay.upgrade() else {
+    let seated = seated_since(&halo, &from);
+    tokio::pin!(seated);
+    loop {
+        let heard = tokio::select! {
+            biased;
+            () = &mut seated => return,
+            heard = read_forward(&mut stream) => heard,
+        };
+        let (Some(heard), Some(relay)) = (heard, relay.upgrade()) else {
             return;
         };
         let forward = match heard {
@@ -917,7 +943,10 @@ async fn control_reading<E: crate::Context>(
 /// group is complete when `GROUP_COMPLETE` ends it; an end without it is a group cut short. The
 /// objects are numbered here in the order read: a second stream for a group that ended, as a
 /// replay opens for an ask heard anew, is read as that group again from 0.
-async fn group_reading<E: crate::Context>(relay: Weak<Relay<E>>, inbound: Inbound<Carried>) {
+async fn group_reading<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
+    inbound: Inbound<M::Stream>,
+) {
     let from = inbound.from;
     let mut stream = inbound.stream;
     let mut header = [0u8; GroupHeader::LEN];
@@ -984,7 +1013,10 @@ async fn group_reading<E: crate::Context>(relay: Weak<Relay<E>>, inbound: Inboun
     relay.heard(ended).await;
 }
 
-async fn receiving<E: crate::Context>(relay: Weak<Relay<E>>, datagrams: Arc<Datagrams>) {
+async fn receiving<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
+    datagrams: Arc<Datagrams<M>>,
+) {
     loop {
         let (from, bytes) = datagrams.recv().await;
         let mut bytes = Bytes::from(bytes);

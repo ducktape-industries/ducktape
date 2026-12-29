@@ -41,7 +41,7 @@ use crate::members::{Addresses, Members};
 use crate::quic::{self, Home, Quic, Udp, canonical, far, global};
 use crate::reach::Reach;
 use crate::relay::{self, Pipe, Session};
-use crate::transport::{Ends, Error, Transport};
+use crate::transport::{self, Ends, Error, Transport};
 use crate::{Admission, Here, LaneId, UNNUMBERED, Verdict};
 
 const REPLACED: &[u8] = b"direct";
@@ -199,22 +199,20 @@ impl Ends for Carried {
     fn introduced(&self) -> bool {
         self.held.introduced()
     }
+
+    fn held(&self) -> &Held {
+        &self.held
+    }
+
+    fn reset(mut self) {
+        let _ = self.send.reset(0u32.into());
+    }
 }
 
 impl Carried {
     /// Ends the whole link it runs over, which the far end dials anew where it keeps one.
     pub(crate) fn hang_up(&self) {
         self.link.close(0u32.into(), b"gave way");
-    }
-
-    /// The link it is one stream of, as this computer counts it.
-    pub fn held(&self) -> &Held {
-        &self.held
-    }
-
-    /// Abandons the stream, so the peer reads a reset rather than a clean end.
-    pub fn reset(mut self) {
-        let _ = self.send.reset(0u32.into());
     }
 }
 
@@ -3583,7 +3581,7 @@ impl Seeing {
     }
 }
 
-fn id_told(lanes: &HashMap<String, LaneId>, name: &str) -> Option<LaneId> {
+pub(crate) fn id_told(lanes: &HashMap<String, LaneId>, name: &str) -> Option<LaneId> {
     let by_name = || lanes.values().copied().find(|id| *id == UNNUMBERED);
     lanes.get(name).copied().or_else(by_name)
 }
@@ -3802,6 +3800,40 @@ impl Transport for Arc<Links> {
                 theirs = self.peer(to).theirs.subscribe();
             }
         }
+    }
+}
+
+impl transport::Medium for Arc<Links> {
+    fn seated(&self, changed: Vec<PublicKey>) {
+        Links::seated(self, changed);
+    }
+
+    fn peered(&self, changed: Vec<PublicKey>) {
+        Links::peered(self, changed);
+    }
+
+    fn unpeered(&self, gone: Vec<PublicKey>) {
+        Links::unpeered(self, gone);
+    }
+
+    async fn linked(&self, key: &PublicKey) {
+        Links::linked(self, key).await;
+    }
+
+    async fn unlinked(&self, key: &PublicKey) {
+        Links::unlinked(self, key).await;
+    }
+
+    fn link_changes(&self, key: &PublicKey) -> watch::Receiver<()> {
+        Links::link_changes(self, key)
+    }
+
+    fn told_lanes(&self, key: &PublicKey) -> watch::Receiver<Option<HashMap<String, LaneId>>> {
+        Links::told_lanes(self, key)
+    }
+
+    fn connections(&self) -> &Arc<Connections> {
+        Links::connections(self)
     }
 }
 

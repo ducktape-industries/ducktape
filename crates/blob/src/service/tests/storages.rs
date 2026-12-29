@@ -105,10 +105,10 @@ fn lanes() -> Vec<Lane> {
 
 /// A storage's node, which answers every ask on its lane as `given` does.
 fn storage(
-    context: &runtime::Context,
+    net: &Arc<SimNet>,
     given: impl Fn(Asked) -> Given + Send + 'static,
 ) -> (Arc<Halo>, Seat) {
-    let (halo, seat) = member(context, 1);
+    let (halo, seat) = member(net, 1);
     halo.plane().lanes(lanes());
     let lane = halo.plane().streams_taking_relayed(BODIES, 8).unwrap();
     tokio::spawn(async move {
@@ -132,9 +132,10 @@ struct World {
 }
 
 /// A member beside a storage's node, before it is told what the network's state says.
-fn world(context: &runtime::Context, given: impl Fn(Asked) -> Given + Send + 'static) -> World {
-    let (storage, at) = storage(&context.child("storage"), given);
-    let (asker, asker_seat) = member(&context.child("asker"), 2);
+fn world(given: impl Fn(Asked) -> Given + Send + 'static) -> World {
+    let net = SimNet::new();
+    let (storage, at) = storage(&net, given);
+    let (asker, asker_seat) = member(&net, 2);
     asker.plane().lanes(lanes());
     for halo in [&storage, &asker] {
         halo.seat(vec![at.clone(), asker_seat.clone()]);
@@ -156,10 +157,10 @@ fn chunk(body: &[u8]) -> (abi::BlobId, Vec<u8>) {
 
 #[test]
 fn a_body_this_node_has_not_is_read_from_a_storage_and_written_nowhere_here() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let (id, framed) = chunk(b"kept elsewhere");
         let body = framed.clone();
-        let world = world(&context, move |ask| {
+        let world = world(move |ask| {
             assert_eq!(ask, Asked::Get(Held { id, since: NOW }));
             Given::Body(body.clone())
         });
@@ -178,9 +179,9 @@ fn a_body_this_node_has_not_is_read_from_a_storage_and_written_nowhere_here() {
 
 #[test]
 fn a_storage_that_gives_no_body_is_named_with_its_reason() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let (id, _) = chunk(b"kept elsewhere");
-        let world = world(&context, |_| Given::Stopped("no key".into()));
+        let world = world(|_| Given::Stopped("no key".into()));
         let state = State::new(&world.at, 1, &[(id, 14)]);
         world.service.place(Arc::new(state));
         let refused = world.service.stored(id).await.unwrap_err();
@@ -196,10 +197,10 @@ fn a_storage_that_gives_no_body_is_named_with_its_reason() {
 
 #[test]
 fn a_body_is_let_go_of_once_the_storage_has_it_and_one_it_did_not_take_stays() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let (taken, taken_framed) = chunk(b"taken");
         let (refused, refused_framed) = chunk(b"refused");
-        let world = world(&context, move |ask| {
+        let world = world(move |ask| {
             let Asked::Have { seen, blobs } = ask else {
                 panic!("nothing is over and nobody reads: {ask:?}")
             };
@@ -234,11 +235,11 @@ fn a_body_is_let_go_of_once_the_storage_has_it_and_one_it_did_not_take_stays() {
 
 #[test]
 fn a_custody_that_is_over_is_told_to_the_storage_until_it_answers() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let (id, _) = chunk(b"over");
         let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answers = works.clone();
-        let world = world(&context, move |ask| match ask {
+        let world = world(move |ask| match ask {
             _ if !answers.load(std::sync::atomic::Ordering::Acquire) => {
                 Given::Stopped("no key".into())
             }
@@ -277,11 +278,11 @@ async fn ended(jobs: &mut Jobs, service: &Service, network: &Storages) {
 
 #[test]
 fn a_storage_that_came_back_takes_what_waited_as_the_network_goes_on_and_nothing_new_came() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let (id, framed) = chunk(b"waits");
         let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answers = works.clone();
-        let world = world(&context, move |ask| match ask {
+        let world = world(move |ask| match ask {
             _ if !answers.load(std::sync::atomic::Ordering::Acquire) => {
                 Given::Stopped("no disk".into())
             }
@@ -312,7 +313,7 @@ fn a_storage_that_came_back_takes_what_waited_as_the_network_goes_on_and_nothing
 
 #[test]
 fn a_storage_that_is_away_is_asked_for_a_page_of_bodies_at_a_time_and_for_each_in_its_turn() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let bodies: BTreeMap<abi::BlobId, Vec<u8>> = (0..2 * BROUGHT_AT_ONCE as u8 + 1)
             .map(|n| chunk(&[n]))
             .collect();
@@ -320,7 +321,7 @@ fn a_storage_that_is_away_is_asked_for_a_page_of_bodies_at_a_time_and_for_each_i
         let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let asked = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
         let (answers, asks) = (works.clone(), asked.clone());
-        let world = world(&context, move |ask| {
+        let world = world(move |ask| {
             let Asked::Get(held) = ask else {
                 panic!("nothing else is due: {ask:?}")
             };
@@ -359,12 +360,12 @@ fn a_storage_that_is_away_is_asked_for_a_page_of_bodies_at_a_time_and_for_each_i
 
 #[test]
 fn a_body_this_node_is_to_have_again_lands_from_the_storage() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let (id, framed) = chunk(b"back");
         let body = framed.clone();
         let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let answers = works.clone();
-        let world = world(&context, move |ask| match ask {
+        let world = world(move |ask| match ask {
             _ if !answers.load(std::sync::atomic::Ordering::Acquire) => {
                 Given::Stopped("no disk".into())
             }
@@ -391,8 +392,9 @@ fn a_body_this_node_is_to_have_again_lands_from_the_storage() {
 
 #[test]
 fn a_validator_says_the_next_page_as_it_found_it_and_looks_anew_where_another_found_it_otherwise() {
-    runtime::Runner::default().start(|context| async move {
-        let (halo, seat) = member(&context, 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (halo, seat) = member(&net, 2);
         halo.seat(vec![seat.clone()]);
         let dir = tempfile::tempdir().unwrap();
         let store = Blobs::open(dir.path()).unwrap();
@@ -470,14 +472,13 @@ fn a_validator_says_the_next_page_as_it_found_it_and_looks_anew_where_another_fo
 
 #[test]
 fn a_member_gives_one_whose_state_is_older_what_it_let_go_of_from_the_storage() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
         let (id, framed) = chunk(b"let go of");
         let body = framed.clone();
-        let (storage, at) = storage(&context.child("storage"), move |_| {
-            Given::Body(body.clone())
-        });
-        let (knows, knows_seat) = member(&context.child("knows"), 2);
-        let (behind, behind_seat) = member(&context.child("behind"), 3);
+        let (storage, at) = storage(&net, move |_| Given::Body(body.clone()));
+        let (knows, knows_seat) = member(&net, 2);
+        let (behind, behind_seat) = member(&net, 3);
         for halo in [&knows, &behind] {
             halo.plane().lanes(lanes());
         }

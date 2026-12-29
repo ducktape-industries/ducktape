@@ -259,12 +259,14 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         true => placed::blobs::no_room,
         false => placed::blobs::disk_room,
     };
+    let door = halo::door::beside(udp.local_addr()?)?.map(halo::Door::from);
     let joining = mesh::Mesh::join(
         context,
         key.clone(),
         client.clone(),
         book,
-        udp,
+        udp.into(),
+        door,
         halo_node.peers,
         local.filter(|_| light.is_some()),
         light.clone(),

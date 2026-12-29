@@ -9,6 +9,7 @@ use abi::live::Grant;
 use bytes::Bytes;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::telemetry::metrics::Counter;
+use halo::Medium;
 use live_wire::{Account, Alias, DatagramHeader, Forward, GroupHeader, RequestId, Speaker};
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -253,9 +254,9 @@ pub(super) async fn heard(table: &mpsc::UnboundedSender<Event>, event: Event) {
     let _ = reached.await;
 }
 
-pub(super) struct Table<E: crate::Context> {
+pub(super) struct Table<E: crate::Context, M: Medium> {
     state: State,
-    lanes: Lanes<E>,
+    lanes: Lanes<E, M>,
     dirty: Dirty,
     rechecks: Arc<Notify>,
     dropped: Counter,
@@ -264,8 +265,8 @@ pub(super) struct Table<E: crate::Context> {
     unlink_gate: Option<super::tests::UnlinkGate>,
 }
 
-impl<E: crate::Context> Table<E> {
-    pub fn new(state: State, lanes: Lanes<E>, rechecks: Arc<Notify>, dropped: Counter) -> Self {
+impl<E: crate::Context, M: Medium> Table<E, M> {
+    pub fn new(state: State, lanes: Lanes<E, M>, rechecks: Arc<Notify>, dropped: Counter) -> Self {
         Table {
             state,
             lanes,

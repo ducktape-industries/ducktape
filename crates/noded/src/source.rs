@@ -254,12 +254,14 @@ impl blob::service::Source for Source {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
 
     use axum::Router;
     use axum::routing::{get, post};
     use blob::service::Source as _;
     use commonware_cryptography::Signer as _;
     use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
+    use halo::nat::{self, Internet};
     use halo::sim::{SimLink, SimNet, SimStream};
     use halo::{Class, Lane, Paced, Pacer, Plane, Queues, Seat, Streams};
     use host::Tip;
@@ -433,12 +435,14 @@ pub(crate) mod tests {
         }
     }
 
-    fn member(context: &runtime::Context, seed: u64) -> (Halo, Seat) {
-        let identity = PrivateKey::from_seed(seed);
+    fn member(context: &runtime::Context, internet: &Internet, seed: u8) -> (Halo, Seat) {
+        let identity = PrivateKey::from_seed(seed.into());
         let key = identity.public_key();
+        let public = Ipv4Addr::new(203, 0, 113, seed);
+        let udp = nat::Router::new(nat::Kind::Open, public, internet).behind(9100);
         let config = halo::Config {
             egress_bytes_per_sec: None,
-            udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+            udp: udp.unwrap().into(),
             door: None,
             reach: halo::Https::shared(),
             queues: Queues::default(),
@@ -449,7 +453,7 @@ pub(crate) mod tests {
         let halo = Halo::start(context, identity, config).unwrap();
         let seat = Seat {
             key,
-            halo: Some(format!("localhost:{}", halo.udp().unwrap().port())),
+            halo: Some(format!("{public}:9100")),
             https: None,
             validator: true,
         };
@@ -522,8 +526,9 @@ pub(crate) mod tests {
     #[test]
     fn a_node_that_kept_nothing_of_its_network_asks_its_member_over_the_lanes_it_tells() {
         runtime::Runner::default().start(|context| async move {
-            let (own, seat) = member(&context.child("own"), 1);
-            let (giver, given) = member(&context.child("giver"), 2);
+            let internet = Internet::default();
+            let (own, seat) = member(&context.child("own"), &internet, 1);
+            let (giver, given) = member(&context.child("giver"), &internet, 2);
             own.plane().lanes(Vec::new());
             let lane = crate::halo::bind(giver.plane()).unwrap();
             tokio::spawn(crate::halo::served(lane, named(2)));

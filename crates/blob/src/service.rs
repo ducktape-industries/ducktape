@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use abi::{BlobId, Refusal, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_cryptography::ed25519::PublicKey;
-use halo::{Class, Halo, Inbound, Links, Paced, Seated, Streams};
+use halo::{Class, Halo, Inbound, Links, Medium, Paced, Seated, Streams};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::{AbortHandle, JoinSet};
@@ -158,14 +158,14 @@ struct Pulls {
     generations: u64,
 }
 
-struct Owning {
-    inner: Arc<Inner>,
+struct Owning<M: Medium> {
+    inner: Arc<Inner<M>>,
     id: BlobId,
     generation: u64,
     superseded: watch::Receiver<()>,
 }
 
-impl Drop for Owning {
+impl<M: Medium> Drop for Owning<M> {
     fn drop(&mut self) {
         let mut pulls = self.inner.pulls();
         pulls.live.remove(&self.generation);
@@ -179,8 +179,8 @@ impl Drop for Owning {
     }
 }
 
-enum Turn {
-    Mine(Owning),
+enum Turn<M: Medium> {
+    Mine(Owning<M>),
     Joined(watch::Receiver<()>),
 }
 
@@ -276,9 +276,9 @@ enum Sourced {
     Lacks,
 }
 
-struct Inner {
-    halo: Arc<Halo>,
-    lane: Streams<Arc<Links>>,
+struct Inner<M: Medium> {
+    halo: Arc<Halo<M>>,
+    lane: Streams<M>,
     store: Blobs,
     places: OnceLock<Arc<dyn Places>>,
     stowing: Stowing,
@@ -311,12 +311,12 @@ struct Upload {
 
 type Uploads = HashMap<BlobId, BTreeMap<u64, Upload>>;
 
-pub struct Service {
-    inner: Arc<Inner>,
+pub struct Service<M: Medium = Arc<Links>> {
+    inner: Arc<Inner<M>>,
     tasks: Vec<AbortHandle>,
 }
 
-impl Drop for Service {
+impl<M: Medium> Drop for Service<M> {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
@@ -324,13 +324,13 @@ impl Drop for Service {
     }
 }
 
-impl Service {
+impl<M: Medium> Service<M> {
     pub fn start(
-        halo: Arc<Halo>,
+        halo: Arc<Halo<M>>,
         store: Blobs,
         bundles: impl IntoIterator<Item = (u64, Bundle)>,
         config: Config,
-    ) -> crate::Result<Service> {
+    ) -> crate::Result<Service<M>> {
         store.clear_staging()?;
         let generations = leftovers(&store, &store.partials()?)?;
         let lane = halo
@@ -514,19 +514,19 @@ impl Service {
         self.inner.posted(says, frame);
     }
 
-    pub fn posts(&self) -> Posts {
+    pub fn posts(&self) -> Posts<M> {
         Posts {
             inner: self.inner.clone(),
         }
     }
 
-    pub fn heard(&self) -> NetworkHeard {
+    pub fn heard(&self) -> NetworkHeard<M> {
         NetworkHeard {
             inner: Arc::downgrade(&self.inner),
         }
     }
 
-    pub fn fetch(&self, id: BlobId, class: Class) -> Fetching<'_, Nowhere> {
+    pub fn fetch(&self, id: BlobId, class: Class) -> Fetching<'_, Nowhere, M> {
         Fetching::begun(&self.inner, id, class, None)
     }
 
@@ -564,7 +564,7 @@ impl Service {
         id: BlobId,
         class: Class,
         source: Option<&'a S>,
-    ) -> Fetching<'a, S> {
+    ) -> Fetching<'a, S, M> {
         Fetching::begun(&self.inner, id, class, source)
     }
 
@@ -587,7 +587,7 @@ impl Service {
         page: Vec<(BlobId, Vec<u8>)>,
         named: Named,
         once_readable: Readable,
-    ) -> impl Future<Output = crate::Result<usize>> + Send + use<Readable> {
+    ) -> impl Future<Output = crate::Result<usize>> + Send + use<Readable, M> {
         let inner = self.inner.clone();
         let landing = tokio::task::spawn_blocking(move || -> crate::Result<usize> {
             let landed = inner.store.land(page, named, once_readable)?;
@@ -602,7 +602,7 @@ impl Service {
         entries: &[Entry],
         body: &mut (impl AsyncRead + Unpin),
         last_landing: u64,
-    ) -> Result<Staged, Refusal> {
+    ) -> Result<Staged<M>, Refusal> {
         let mut staging = Staging(Staged {
             inner: self.inner.clone(),
             uploads: Vec::new(),
@@ -631,7 +631,7 @@ impl Service {
         from: u64,
         body: &mut (impl AsyncRead + Unpin),
         last_landing: u64,
-    ) -> Result<Parted, Refusal> {
+    ) -> Result<Parted<M>, Refusal> {
         let total = entries
             .iter()
             .try_fold(0u64, |total, entry| total.checked_add(entry.len))
@@ -703,9 +703,12 @@ impl Service {
     }
 }
 
-pub enum Parted {
+pub enum Parted<M: Medium = Arc<Links>> {
     Held(u64),
-    Whole { staged: Staged, settling: Settling },
+    Whole {
+        staged: Staged<M>,
+        settling: Settling,
+    },
     Taken(Result<(), Refusal>),
 }
 
@@ -783,12 +786,12 @@ struct PartWriter {
     superseded: watch::Receiver<()>,
 }
 
-pub struct Staged {
-    inner: Arc<Inner>,
+pub struct Staged<M: Medium = Arc<Links>> {
+    inner: Arc<Inner<M>>,
     uploads: Vec<(BlobId, u64)>,
 }
 
-impl Staged {
+impl<M: Medium> Staged<M> {
     pub fn refused(self) {
         self.unclaim();
     }
@@ -800,7 +803,7 @@ impl Staged {
     }
 }
 
-struct Staging(Staged);
+struct Staging<M: Medium>(Staged<M>);
 
 /// Answers once this node applied the block at `height`.
 async fn reached(applied: &watch::Sender<u64>, height: u64) {
@@ -808,7 +811,7 @@ async fn reached(applied: &watch::Sender<u64>, height: u64) {
     let _ = applied.wait_for(|applied| *applied >= height).await;
 }
 
-impl Drop for Staging {
+impl<M: Medium> Drop for Staging<M> {
     fn drop(&mut self) {
         self.0.unclaim();
     }
@@ -843,11 +846,11 @@ impl Drop for Temp {
 }
 
 #[derive(Clone)]
-pub struct Posts {
-    inner: Arc<Inner>,
+pub struct Posts<M: Medium = Arc<Links>> {
+    inner: Arc<Inner<M>>,
 }
 
-impl Posts {
+impl<M: Medium> Posts<M> {
     pub fn posted(&self, says: &Says, frame: Vec<u8>) {
         self.inner.posted(says, frame);
     }
@@ -858,11 +861,11 @@ impl Posts {
 /// a storage or the source failed to answer is asked for again then: nothing of theirs need ever
 /// change.
 #[derive(Clone)]
-pub struct NetworkHeard {
-    inner: Weak<Inner>,
+pub struct NetworkHeard<M: Medium = Arc<Links>> {
+    inner: Weak<Inner<M>>,
 }
 
-impl NetworkHeard {
+impl<M: Medium> NetworkHeard<M> {
     pub fn went_on(&self) {
         if let Some(inner) = self.inner.upgrade() {
             inner.went_on();
@@ -1091,7 +1094,7 @@ fn seed(partial: &Path, generation: u64, live: &HashSet<u64>) -> std::io::Result
     Ok(mine)
 }
 
-impl Inner {
+impl<M: Medium> Inner<M> {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
@@ -1569,7 +1572,7 @@ impl Inner {
             match miss {
                 Miss::Refused(_) => {}
                 Miss::Unasked(_) => {
-                    may_yet_answer |= self.halo.path(&peer).is_some();
+                    may_yet_answer |= self.halo.holds_link(&peer);
                     unreached.insert(peer, offer_seen);
                 }
                 Miss::Unbound => {
@@ -1663,7 +1666,7 @@ impl Inner {
         self.pulls.lock().expect("the pull table is never poisoned")
     }
 
-    fn turn(self: &Arc<Self>, id: &BlobId, class: Class) -> Turn {
+    fn turn(self: &Arc<Self>, id: &BlobId, class: Class) -> Turn<M> {
         let mut pulls = self.pulls();
         if let Some(owner) = pulls.owners.get(id)
             && owner.class <= class
@@ -1701,7 +1704,7 @@ impl Inner {
         peer: &PublicKey,
         class: Class,
         ask: &Ask,
-    ) -> Result<(Answer, Paced<halo::Carried>), TransferFailure> {
+    ) -> Result<(Answer, Paced<M::Stream>), TransferFailure> {
         let opened = self.lane.open(peer, class, &abi::encode(ask)).await;
         let mut stream = opened.map_err(|error| unopened(&error))?;
         let answer = read_answer(&mut stream)
@@ -1755,7 +1758,7 @@ impl Inner {
 
     async fn owned(
         &self,
-        mut owning: Owning,
+        mut owning: Owning<M>,
         peer: &PublicKey,
         declared: Option<&Entry>,
         class: Class,
@@ -2161,7 +2164,7 @@ async fn checked(path: &Path, id: &BlobId, declared: Option<&Entry>) -> Checked 
     checked.unwrap_or(Checked::Misnamed)
 }
 
-async fn gathering(inner: Arc<Inner>) {
+async fn gathering<M: Medium>(inner: Arc<Inner<M>>) {
     loop {
         let notified = inner.work.notified();
         tokio::pin!(notified);
@@ -2193,7 +2196,7 @@ struct Heard {
     stored: watch::Receiver<()>,
 }
 
-fn heard(inner: &Arc<Inner>) -> Heard {
+fn heard<M: Medium>(inner: &Arc<Inner<M>>) -> Heard {
     Heard {
         members: inner.halo.membership_changed(),
         served: inner.lane.served_changed(),
@@ -2202,7 +2205,7 @@ fn heard(inner: &Arc<Inner>) -> Heard {
     }
 }
 
-fn hearing_offers(inner: &Arc<Inner>) -> JoinSet<()> {
+fn hearing_offers<M: Medium>(inner: &Arc<Inner<M>>) -> JoinSet<()> {
     let mut offers = JoinSet::new();
     for Seated { key: member, .. } in inner.halo.members().others(inner.halo.me()) {
         let mut link = inner.halo.link_changes(&member);
@@ -2224,7 +2227,7 @@ fn hearing_offers(inner: &Arc<Inner>) -> JoinSet<()> {
     offers
 }
 
-async fn waking(inner: Arc<Inner>, mut heard: Heard) {
+async fn waking<M: Medium>(inner: Arc<Inner<M>>, mut heard: Heard) {
     loop {
         let wake = tokio::select! {
             seated = heard.members.changed() => seated.map(|()| Wake::Members),
@@ -2252,7 +2255,7 @@ async fn waking(inner: Arc<Inner>, mut heard: Heard) {
     }
 }
 
-async fn unstaging(inner: Arc<Inner>, mut applied: watch::Receiver<u64>) {
+async fn unstaging<M: Medium>(inner: Arc<Inner<M>>, mut applied: watch::Receiver<u64>) {
     while applied.changed().await.is_ok() {
         let height = *applied.borrow_and_update();
         let unstager = inner.clone();
@@ -2260,7 +2263,7 @@ async fn unstaging(inner: Arc<Inner>, mut applied: watch::Receiver<u64>) {
     }
 }
 
-async fn serving(inner: Arc<Inner>, serving: NonZeroUsize) {
+async fn serving<M: Medium>(inner: Arc<Inner<M>>, serving: NonZeroUsize) {
     let serving = Arc::new(Semaphore::new(serving.get()));
     loop {
         let Ok(permit) = serving.clone().acquire_owned().await else {

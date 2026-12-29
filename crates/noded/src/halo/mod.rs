@@ -6,7 +6,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use ::halo::{Plane, Transport};
+use ::halo::{Ends as _, Plane, Transport};
 use ::halo_lane::LANE;
 use connections::http::{Caller, Door, Listening};
 
@@ -31,7 +31,7 @@ impl Door for LaneDoor {
         let Some(inbound) = self.0.accept().await else {
             return std::future::pending().await;
         };
-        let caller = Caller::of(inbound.stream.get_ref().held().clone(), None);
+        let caller = Caller::of(inbound.stream.held().clone(), None);
         (Box::pin(inbound.stream), caller)
     }
 }

@@ -3,9 +3,10 @@ use crate::service::{TransferCounts, Transfers};
 
 #[test]
 fn actual_service_fetch_and_serve_count_once_and_cache_hits_do_not_transfer() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -42,9 +43,10 @@ fn actual_service_fetch_and_serve_count_once_and_cache_hits_do_not_transfer() {
 
 #[test]
 fn protocol_lacks_and_local_open_failure_have_distinct_outcomes() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -103,9 +105,10 @@ fn protocol_lacks_and_local_open_failure_have_distinct_outcomes() {
 
 #[test]
 fn dropped_joiner_and_critical_supersession_follow_the_actual_attempts() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }

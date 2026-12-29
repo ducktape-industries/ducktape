@@ -28,7 +28,7 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::telemetry::metrics::raw::{Counter, Gauge};
 use connections::Held;
 use connections::http::Socket;
-use halo::Halo;
+use halo::{Halo, Links, Medium};
 use host::{Applied, Written};
 use keyscheme::KeyScheme;
 use live_wire::{
@@ -113,13 +113,13 @@ impl Network {
     }
 }
 
-pub struct Relay<E: crate::Context> {
+pub struct Relay<E: crate::Context, M: Medium = Arc<Links>> {
     context: E,
     network: Network,
     config: Config,
     grants: Arc<Grants>,
     turns: Arc<Turns>,
-    halo: Arc<Halo>,
+    halo: Arc<Halo<M>>,
     /// The QUIC door, on its own UDP socket; `None` without `run --live`, and then clients take
     /// the websocket alone.
     door: Option<quinn::Endpoint>,
@@ -127,13 +127,13 @@ pub struct Relay<E: crate::Context> {
     /// network.
     identity: PrivateKey,
     me: PublicKey,
-    plane: lane::Plane,
+    plane: lane::Plane<M>,
     table: mpsc::UnboundedSender<Event>,
     links: watch::Sender<()>,
     _tasks: JoinSet<()>,
 }
 
-impl<E: crate::Context> Relay<E> {
+impl<E: crate::Context, M: Medium> Relay<E, M> {
     pub(crate) fn chain_id(&self) -> &str {
         &self.network.id
     }
@@ -146,17 +146,17 @@ impl<E: crate::Context> Relay<E> {
         network: Network,
         chain: Arc<dyn Chain>,
         turns: Arc<Turns>,
-        halo: Arc<Halo>,
+        halo: Arc<Halo<M>>,
         door: Option<quinn::Endpoint>,
         config: Config,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<Arc<Relay<E>>, halo::Taken> {
+    ) -> Result<Arc<Relay<E, M>>, halo::Taken> {
         let me = halo.me().clone();
         let metrics = metrics(&context);
         let rechecks = Arc::new(Notify::new());
         let plane = lane::Plane::open(&halo, &config)?;
         let (begin, begun) = oneshot::channel();
-        let relay = Arc::new_cyclic(|weak: &Weak<Relay<E>>| {
+        let relay = Arc::new_cyclic(|weak: &Weak<Relay<E, M>>| {
             let (table, inbox) = mpsc::unbounded_channel();
             let lanes = lane::Lanes::new(
                 weak.clone(),
@@ -539,8 +539,8 @@ pub fn door(
     )?)
 }
 
-async fn running<E: crate::Context>(
-    relay: Weak<Relay<E>>,
+async fn running<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
     begun: oneshot::Receiver<()>,
     rechecks: Arc<Notify>,
     shutdown: watch::Receiver<bool>,
@@ -562,7 +562,7 @@ async fn running<E: crate::Context>(
     );
 }
 
-async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, door: quinn::Endpoint) {
+async fn accepting<E: crate::Context, M: Medium>(relay: Weak<Relay<E, M>>, door: quinn::Endpoint) {
     let mut sessions = JoinSet::new();
     while let Some(incoming) = door.accept().await {
         let Some(strong) = relay.upgrade() else {
@@ -579,8 +579,8 @@ async fn accepting<E: crate::Context>(relay: Weak<Relay<E>>, door: quinn::Endpoi
     }
 }
 
-async fn serve_quic<E: crate::Context>(
-    relay: Weak<Relay<E>>,
+async fn serve_quic<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
     incoming: quinn::Incoming,
     held: Held,
     pacer: halo::Pacer,
@@ -627,8 +627,8 @@ enum Handshake {
     Gone,
 }
 
-async fn next_control<E: crate::Context>(
-    relay: &Weak<Relay<E>>,
+async fn next_control<E: crate::Context, M: Medium>(
+    relay: &Weak<Relay<E, M>>,
     moves: &mut Moves,
     link: &mut Link,
 ) -> Result<Control, Handshake> {
@@ -654,8 +654,8 @@ async fn next_control<E: crate::Context>(
 /// Hello, challenge, proof: the key named in the hello signs the chain, this node, the nonce
 /// and itself. What it proves is what this node shows the others when it speaks for the client.
 /// Whoever proved it asks for the rest in its key's own turns.
-async fn proven<E: crate::Context>(
-    relay: &Weak<Relay<E>>,
+async fn proven<E: crate::Context, M: Medium>(
+    relay: &Weak<Relay<E, M>>,
     moves: &mut Moves,
     link: &mut Link,
 ) -> Result<([u8; 32], Vec<u8>, Speaker, Asker), Handshake> {
@@ -726,7 +726,10 @@ async fn left(link: &mut Link) {
     while let Some(Inbound::Later(_)) = link.inbound.recv().await {}
 }
 
-async fn handshake<E: crate::Context>(relay: &Weak<Relay<E>>, link: &mut Link) -> Handshake {
+async fn handshake<E: crate::Context, M: Medium>(
+    relay: &Weak<Relay<E, M>>,
+    link: &mut Link,
+) -> Handshake {
     let Some(strong) = relay.upgrade() else {
         return Handshake::Gone;
     };
@@ -823,7 +826,7 @@ fn going_away(link: &Link) {
 
 /// One session, from its handshake to its close. The relay is held only while a step runs, so
 /// an open client never keeps a dropped relay alive.
-async fn serve<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link) {
+async fn serve<E: crate::Context, M: Medium>(relay: Weak<Relay<E, M>>, mut link: Link) {
     if let Some(strong) = relay.upgrade() {
         link.held_open(strong.links.subscribe());
     }
@@ -842,9 +845,9 @@ async fn serve<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link) {
 /// A session a linked network's validator carries here: taken only from a key the one open link
 /// to that network trusts, and acting as the account identity issued its user over that link.
 /// `speaker` is the carrier's signature, which shows the other nodes so, when it gave one.
-pub(super) async fn guest<E: crate::Context>(
-    relay: Weak<Relay<E>>,
-    inbound: halo::Inbound<halo::Carried>,
+pub(super) async fn guest<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
+    inbound: halo::Inbound<M::Stream>,
     network: [u8; 32],
     account: Account,
     speaker: Option<Speaker>,
@@ -924,8 +927,8 @@ impl Carrying {
     }
 }
 
-async fn untrusted<E: crate::Context>(
-    relay: &Weak<Relay<E>>,
+async fn untrusted<E: crate::Context, M: Medium>(
+    relay: &Weak<Relay<E, M>>,
     mut moves: Moves,
     network: [u8; 32],
     link: abi::carrier::crosspond::LinkId,
@@ -945,8 +948,8 @@ async fn untrusted<E: crate::Context>(
     }
 }
 
-async fn disowned<E: crate::Context>(
-    relay: &Weak<Relay<E>>,
+async fn disowned<E: crate::Context, M: Medium>(
+    relay: &Weak<Relay<E, M>>,
     mut moves: Moves,
     key: &[u8],
     account: Account,
@@ -974,8 +977,8 @@ async fn disowned<E: crate::Context>(
 /// A client proved here for a linked network: its session is carried whole over the live lane
 /// to a validator the link trusts, which runs it, and this node passes frames both ways until
 /// either end closes. A client that speaks, or goes, before a validator answers is let go.
-async fn carry<E: crate::Context>(
-    relay: &Weak<Relay<E>>,
+async fn carry<E: crate::Context, M: Medium>(
+    relay: &Weak<Relay<E, M>>,
     mut link: Link,
     chain: [u8; 32],
     account: Account,
@@ -1058,7 +1061,11 @@ async fn carry<E: crate::Context>(
 }
 
 /// A welcomed session, from its registration to its close.
-async fn session<E: crate::Context>(relay: Weak<Relay<E>>, mut link: Link, acting: Acting) {
+async fn session<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
+    mut link: Link,
+    acting: Acting,
+) {
     let Acting {
         account,
         speaker,
@@ -1189,7 +1196,7 @@ fn moved(network: &Network, applied: &Applied) -> Moved {
     Moved { granted, speakers }
 }
 
-async fn rechecking<E: crate::Context>(relay: Weak<Relay<E>>, rechecks: Arc<Notify>) {
+async fn rechecking<E: crate::Context, M: Medium>(relay: Weak<Relay<E, M>>, rechecks: Arc<Notify>) {
     loop {
         rechecks.notified().await;
         let Some(relay) = relay.upgrade() else {
@@ -1205,7 +1212,7 @@ async fn rechecking<E: crate::Context>(relay: Weak<Relay<E>>, rechecks: Arc<Noti
     }
 }
 
-impl<E: crate::Context> Relay<E> {
+impl<E: crate::Context, M: Medium> Relay<E, M> {
     async fn recheck(&self, mut dirty: Dirty) -> Result<(), oneshot::error::RecvError> {
         for (room, whose) in &dirty.rooms {
             self.recheck_room(room, whose).await?;
@@ -1285,7 +1292,10 @@ impl<E: crate::Context> Relay<E> {
 /// The node is going away: in one step every session hears `GoAway`, then is closed, in that
 /// order, so the word is queued before the close the writer honors; then every handshake held
 /// for an account wakes to hear it too.
-async fn closing<E: crate::Context>(relay: Weak<Relay<E>>, mut shutdown: watch::Receiver<bool>) {
+async fn closing<E: crate::Context, M: Medium>(
+    relay: Weak<Relay<E, M>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let _ = shutdown.wait_for(|down| *down).await;
     let Some(relay) = relay.upgrade() else {
         return;

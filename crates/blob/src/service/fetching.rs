@@ -5,15 +5,15 @@
 use std::sync::Arc;
 
 use abi::BlobId;
-use halo::Class;
+use halo::{Class, Links, Medium};
 use tokio::sync::watch;
 
 use super::{Fetched, Inner, Missed, Source, Sourced};
 use crate::Blobs;
 use crate::contract::Entry;
 
-pub struct Fetching<'a, S> {
-    inner: &'a Arc<Inner>,
+pub struct Fetching<'a, S, M: Medium = Arc<Links>> {
+    inner: &'a Arc<Inner<M>>,
     id: BlobId,
     class: Class,
     declared: Option<Entry>,
@@ -25,19 +25,19 @@ pub struct Fetching<'a, S> {
     rounds: u64,
 }
 
-impl<S> Drop for Fetching<'_, S> {
+impl<S, M: Medium> Drop for Fetching<'_, S, M> {
     fn drop(&mut self) {
         self.inner.state().wanted.fetched(self.number);
     }
 }
 
-impl<'a, S: Source> Fetching<'a, S> {
+impl<'a, S: Source, M: Medium> Fetching<'a, S, M> {
     pub(super) fn begun(
-        inner: &'a Arc<Inner>,
+        inner: &'a Arc<Inner<M>>,
         id: BlobId,
         class: Class,
         source: Option<&'a S>,
-    ) -> Fetching<'a, S> {
+    ) -> Fetching<'a, S, M> {
         Fetching {
             inner,
             id,

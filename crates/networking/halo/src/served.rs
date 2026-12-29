@@ -28,7 +28,7 @@ pub struct Relaying {
 impl Halo {
     pub fn relaying(&self) -> Relaying {
         Relaying {
-            links: self.links.clone(),
+            links: (*self.links).clone(),
         }
     }
 }

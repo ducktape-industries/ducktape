@@ -6,7 +6,7 @@ use std::future::Future;
 
 use abi::BlobId;
 use blob::service::{Service, Source};
-use halo::Class;
+use halo::{Class, Medium};
 use halo_node::LightNode;
 use node_home::adopted::{self, Role};
 use tokio::sync::watch;
@@ -62,13 +62,14 @@ impl<S: Source + Sync> Source for CoreSource<S> {
 /// Goes on until a core lands, and names it where it is not the one asked for, or until the network
 /// proves that it runs none here. `runs_now` reads which core the network runs now, none for a node
 /// that runs the next height: the blocks it goes on applying tell it.
-pub(crate) async fn fetched<S, P, F>(
-    blobs: &Service,
+pub(crate) async fn fetched<M, S, P, F>(
+    blobs: &Service<M>,
     asked: BlobId,
     source: S,
     runs_now: Option<P>,
 ) -> Option<Now>
 where
+    M: Medium,
     S: Source + Sync,
     P: Fn() -> F,
     F: Future<Output = Result<Now, String>>,
@@ -176,7 +177,7 @@ mod tests {
     use blob::contract::{Entry, LANE};
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
-    use commonware_runtime::{Runner as _, tokio as runtime};
+    use halo::sim::SimNet;
 
     use super::*;
 
@@ -253,59 +254,47 @@ mod tests {
         assert!(futures::poll!(told.as_mut()).is_pending());
     }
 
-    #[test]
-    fn a_core_given_to_a_node_lands_though_its_network_stands_still_and_proves_no_close() {
-        runtime::Runner::default().start(|context| async move {
-            let config = halo::Config {
-                egress_bytes_per_sec: None,
-                udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
-                door: None,
-                reach: halo::Https::shared(),
-                queues: halo::Queues::default(),
-                admission: None,
-                connections: Arc::default(),
-                lanes: Some(vec![halo::Lane {
-                    name: LANE.into(),
-                    id: 0,
-                    cap: Class::Critical,
-                    enabled: true,
-                    pinned: false,
-                    since: 0,
-                }]),
-            };
-            let identity = PrivateKey::from_seed(1);
-            let itself = halo::Seat {
-                key: identity.public_key(),
-                halo: None,
-                https: None,
-                validator: true,
-            };
-            let alone = halo::Halo::start(&context, identity, config).unwrap();
-            alone.seat(vec![itself]);
-            let dir = tempfile::tempdir().unwrap();
-            let store = blob::Blobs::open(dir.path()).unwrap();
-            let config = blob::service::Config::default();
-            let blobs = Service::start(Arc::new(alone), store, Vec::new(), config).unwrap();
-            let framed = blob::frame("core", b"a core").unwrap();
-            let entry = Entry::of(&framed).unwrap();
-            let asked = tokio::sync::Notify::new();
-            let proves_none = || {
-                asked.notify_one();
-                std::future::pending::<Result<Now, String>>()
-            };
-            let fetched = fetched(&blobs, entry.id, Holds(None), Some(proves_none));
-            tokio::pin!(fetched);
-            tokio::select! {
-                landed = &mut fetched => panic!("nobody holds it: {landed:?}"),
-                () = asked.notified() => {}
-            }
-            let entries = [entry];
-            let mut uploaded = framed.as_slice();
-            let staged = blobs.stage(&entries, &mut uploaded, u64::MAX);
-            let (staged, landed) = tokio::join!(staged, fetched);
-            staged.unwrap();
-            assert_eq!(landed, None);
-        });
+    #[tokio::test]
+    async fn a_core_given_to_a_node_lands_though_its_network_stands_still_and_proves_no_close() {
+        let lane = halo::Lane {
+            name: LANE.into(),
+            id: 0,
+            cap: Class::Critical,
+            enabled: true,
+            pinned: false,
+            since: 0,
+        };
+        let itself = halo::Seat {
+            key: PrivateKey::from_seed(1).public_key(),
+            halo: None,
+            https: None,
+            validator: true,
+        };
+        let alone = SimNet::new().halo(itself.key.clone(), vec![lane]);
+        alone.seat(vec![itself]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = blob::Blobs::open(dir.path()).unwrap();
+        let config = blob::service::Config::default();
+        let blobs = Service::start(Arc::new(alone), store, Vec::new(), config).unwrap();
+        let framed = blob::frame("core", b"a core").unwrap();
+        let entry = Entry::of(&framed).unwrap();
+        let asked = tokio::sync::Notify::new();
+        let proves_none = || {
+            asked.notify_one();
+            std::future::pending::<Result<Now, String>>()
+        };
+        let fetched = fetched(&blobs, entry.id, Holds(None), Some(proves_none));
+        tokio::pin!(fetched);
+        tokio::select! {
+            landed = &mut fetched => panic!("nobody holds it: {landed:?}"),
+            () = asked.notified() => {}
+        }
+        let entries = [entry];
+        let mut uploaded = framed.as_slice();
+        let staged = blobs.stage(&entries, &mut uploaded, u64::MAX);
+        let (staged, landed) = tokio::join!(staged, fetched);
+        staged.unwrap();
+        assert_eq!(landed, None);
     }
 
     #[tokio::test]

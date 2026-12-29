@@ -5,10 +5,13 @@ use abi::kernel::validators::Member;
 use abi::role::halo::Class;
 use commonware_cryptography::Signer as _;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
+use halo::Udp;
+use halo::nat::Internet;
 use node_home::{LightSettings, Workspace};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
+use crate::reach::tests::{HOME, MEETING, OTHER_HOME, open};
 
 fn lane(name: &str, id: halo::LaneId, cap: Class, enabled: bool) -> halo::Lane {
     halo::Lane {
@@ -545,11 +548,15 @@ impl halo::Admission for Asked {
 fn a_halo_claimed_while_it_is_linked_is_asked_about_again() {
     runtime::Runner::default().start(|context| async move {
         let (asked, mut asks) = mpsc::unbounded_channel();
-        let udp = bound();
-        let at = udp.local_addr().unwrap().to_string();
+        let internet = Internet::default();
+        let (udp, at) = open(HOME, &internet);
         let admission = Some(Arc::new(Asked(asked)) as Arc<dyn halo::Admission>);
         let _member = admitting(&context.child("member"), 1, udp, admission);
-        let halo = Arc::new(node(&context.child("halo"), 2, bound()));
+        let halo = Arc::new(node(
+            &context.child("halo"),
+            2,
+            open(OTHER_HOME, &internet).0,
+        ));
         halo.peer([seat(1, Some(&at), None)]);
         assert_eq!(asks.recv().await, Some(None));
         let (claiming, registration) = watch::channel(Registration::Asked);
@@ -663,23 +670,19 @@ const CHAIN: &str = "home-1";
 const EPOCH_LENGTH: u64 = 64;
 const TRUSTED_EPOCH: u64 = 5;
 
-fn bound() -> std::net::UdpSocket {
-    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap()
-}
-
-fn node(context: &runtime::Context, seed: u64, udp: std::net::UdpSocket) -> Halo {
+fn node(context: &runtime::Context, seed: u64, udp: Udp) -> Halo {
     admitting(context, seed, udp, None)
 }
 
 fn admitting(
     context: &runtime::Context,
     seed: u64,
-    udp: std::net::UdpSocket,
+    udp: Udp,
     admission: Option<Arc<dyn halo::Admission>>,
 ) -> Halo {
     let config = halo::Config {
         egress_bytes_per_sec: None,
-        udp: udp.into(),
+        udp,
         door: None,
         queues: halo::Queues::default(),
         reach: halo::Https::shared(),
@@ -735,8 +738,8 @@ async fn goes_past_the_peer_that_answers_first(
     context: runtime::Context,
     first_is_at: Option<u64>,
 ) {
-    let (first_at, late_at) = (bound(), bound());
-    let peers = [&first_at, &late_at].map(|udp| udp.local_addr().unwrap().to_string());
+    let internet = Internet::default();
+    let [(first_at, first_is), (late_at, late_is)] = [MEETING, HOME].map(|at| open(at, &internet));
     let first = node(&context.child("first"), 1, first_at);
     if let Some(height) = first_is_at {
         tells_its_lanes_and_head(&first, height);
@@ -751,8 +754,9 @@ async fn goes_past_the_peer_that_answers_first(
         PrivateKey::from_seed(3),
         client.clone(),
         Book::open(dir.path()),
-        bound(),
-        peers.to_vec(),
+        open(OTHER_HOME, &internet).0,
+        None,
+        vec![first_is, late_is],
         None,
         Some(Arc::new(light(dir.path(), &client, [1, 2]))),
         tunnels,
@@ -794,9 +798,10 @@ fn a_first_start_goes_past_a_first_peer_that_tells_no_lanes_to_one_that_answers_
 fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
     let runner = runtime::Runner::default();
     runner.start(|context| async move {
-        let (behind_at, halo_at) = (bound(), bound());
-        let peers = vec![behind_at.local_addr().unwrap().to_string()];
-        let halo_seat = seat(3, Some(&halo_at.local_addr().unwrap().to_string()), None);
+        let internet = Internet::default();
+        let [(behind_at, behind_is), (halo_at, halo_is)] =
+            [MEETING, OTHER_HOME].map(|at| open(at, &internet));
+        let halo_seat = seat(3, Some(&halo_is), None);
         let behind = node(&context.child("behind"), 4, behind_at);
         let mut asks = tells_its_lanes_and_head(&behind, TRUSTED_EPOCH * EPOCH_LENGTH - 1);
         let dir = tempfile::tempdir().unwrap();
@@ -812,7 +817,8 @@ fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
             client.clone(),
             book,
             halo_at,
-            peers,
+            None,
+            vec![behind_is],
             None,
             Some(Arc::new(light(dir.path(), &client, [1, 2]))),
             tunnels,
@@ -822,7 +828,7 @@ fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
         );
         let links_late = async {
             asks.recv().await.unwrap();
-            let validator = node(&context.child("validator"), 1, bound());
+            let validator = node(&context.child("validator"), 1, open(HOME, &internet).0);
             tells_its_lanes_and_head(&validator, TRUSTED_EPOCH * EPOCH_LENGTH);
             validator.seat(vec![halo_seat]);
             validator
@@ -836,8 +842,8 @@ fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
 fn a_halo_nobody_introduces_goes_on_through_a_member_at_the_address_it_kept_of_it() {
     let runner = runtime::Runner::default();
     runner.start(|context| async move {
-        let at = bound();
-        let address = at.local_addr().unwrap().to_string();
+        let internet = Internet::default();
+        let (at, address) = open(HOME, &internet);
         let validator = node(&context.child("validator"), 1, at);
         tells_its_lanes_and_head(&validator, TRUSTED_EPOCH * EPOCH_LENGTH);
         let dir = tempfile::tempdir().unwrap();
@@ -852,7 +858,8 @@ fn a_halo_nobody_introduces_goes_on_through_a_member_at_the_address_it_kept_of_i
             PrivateKey::from_seed(3),
             client.clone(),
             book,
-            bound(),
+            open(OTHER_HOME, &internet).0,
+            None,
             Vec::new(),
             None,
             Some(Arc::new(light(dir.path(), &client, [1, 2]))),

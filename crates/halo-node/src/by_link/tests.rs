@@ -35,7 +35,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 
 use super::*;
-use crate::reach::tests::{HALO, HOME, MEETING, OTHER_HOME, behind, started};
+use crate::reach::tests::{HALO, HOME, MEETING, OTHER_HOME, behind, open, started};
 use crate::reach::{Holds, Kept, Source};
 
 type Key = Vec<u8>;
@@ -390,26 +390,32 @@ fn link(lets: Lets, introducers: Vec<Coordinator>, computers: Vec<Computer>) -> 
     NetworkLink::read(&link.to_string()).unwrap()
 }
 
-/// A home whose network lists no coordinator, on this computer's own network.
+/// A home whose network lists no coordinator, where whoever knows its address reaches it.
 struct Alone {
     network: Arc<Network>,
     halo: Halo,
+    at: String,
+    internet: Internet,
     dir: tempfile::TempDir,
 }
 
 impl Alone {
     fn of(context: &runtime::Context, held: Held) -> Alone {
         let network = Network::holding(held);
+        let internet = Internet::default();
+        let (udp, at) = open(HOME, &internet);
         let halo = started(
             &context.child("home"),
             &PrivateKey::from_seed(1),
-            at_home(),
+            udp,
             Some(network.clone() as Arc<dyn halo::Admission>),
         );
         served(&network, &halo);
         Alone {
             network,
             halo,
+            at,
+            internet,
             dir: tempfile::tempdir().unwrap(),
         }
     }
@@ -424,14 +430,10 @@ impl Alone {
     async fn reached(&self, context: &runtime::Context, way: &ByLink) -> Result<Reached> {
         let brings = way.link.brings.as_ref().unwrap();
         let (context, dir) = (context.child("joining"), self.dir.path());
-        way.beside(&context, &joining(), dir, (at_home(), None), brings)
+        let (udp, _) = open(OTHER_HOME, &self.internet);
+        way.beside(&context, &joining(), dir, (udp, None), brings)
             .await
     }
-}
-
-fn at_home() -> Udp {
-    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0));
-    udp.unwrap().into()
 }
 
 impl Home {
@@ -659,8 +661,7 @@ fn a_spent_invite_and_a_link_with_none_let_no_computer_in() {
 fn a_computer_on_the_homes_own_network_joins_by_a_link_that_names_the_home() {
     run(|context| async move {
         let home = Alone::of(&context, invite(false));
-        let at = format!("127.0.0.1:{}", home.halo.udp().unwrap().port());
-        let named = home.named_at(&["a name with no port", &at]);
+        let named = home.named_at(&["a name with no port", &home.at]);
         let way = ByLink::alone(link(invited_in(), Vec::new(), vec![named]));
         assert!(!way.leads_back());
         let reached = home.reached(&context, &way).await.unwrap();
@@ -691,8 +692,11 @@ fn a_link_that_names_a_home_leads_nowhere_from_elsewhere_or_to_another_network()
             panic!("reached a home at no address");
         };
         assert!(why.contains("a name with no port"), "{why}");
-        let at = format!("127.0.0.1:{}", home.halo.udp().unwrap().port());
-        let mut of_another = link(Lets::OwnDevice, Vec::new(), vec![home.named_at(&[&at])]);
+        let mut of_another = link(
+            Lets::OwnDevice,
+            Vec::new(),
+            vec![home.named_at(&[&home.at])],
+        );
         of_another.brings.as_mut().unwrap().genesis = [3; 32];
         let way = ByLink::alone(of_another);
         let Err(Error::Setup(why)) = home.reached(&context, &way).await else {

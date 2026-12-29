@@ -271,9 +271,11 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
     use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
+    use halo::nat::Internet;
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::reach::tests::{HOME, MEETING, OTHER_HOME, open};
 
     /// How a member answers the next time it is asked.
     enum Told {
@@ -529,10 +531,10 @@ mod tests {
         assert!(futures::poll!(Box::pin(went_on(no_epochs, 0, 5))).is_pending());
     }
 
-    fn halo(context: &runtime::Context, seed: u64) -> halo::Halo {
+    fn halo(context: &runtime::Context, seed: u64, udp: halo::Udp) -> halo::Halo {
         let config = halo::Config {
             egress_bytes_per_sec: None,
-            udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+            udp,
             door: None,
             reach: halo::Https::shared(),
             queues: halo::Queues::default(),
@@ -546,8 +548,10 @@ mod tests {
     #[test]
     fn a_member_is_relinked_once_it_holds_another_link_than_the_one_it_was_asked_over() {
         runtime::Runner::default().start(|context| async move {
-            let here = halo(&context.child("here"), 1);
-            let there = halo(&context.child("there"), 2);
+            let internet = Internet::default();
+            let [(own, _), (member, at)] = [HOME, OTHER_HOME].map(|at| open(at, &internet));
+            let here = halo(&context.child("here"), 1, own);
+            let there = halo(&context.child("there"), 2, member);
             let member_at = |member: &halo::Halo, at: Option<String>| Seat {
                 key: member.me().clone(),
                 halo: at,
@@ -555,7 +559,6 @@ mod tests {
                 validator: true,
             };
             there.seat([member_at(&here, None)]);
-            let at = format!("localhost:{}", there.udp().unwrap().port());
             here.seat([member_at(&there, Some(at))]);
             here.linked(there.me()).await;
             let peering = here.peering();
@@ -576,8 +579,11 @@ mod tests {
     #[test]
     fn a_member_is_asked_again_once_its_later_link_ended_though_the_older_one_stands() {
         runtime::Runner::default().start(|context| async move {
-            let here = halo(&context.child("here"), 1);
-            let [older, later] = ["older", "later"].map(|label| halo(&context.child(label), 2));
+            let internet = Internet::default();
+            let (own, at) = open(HOME, &internet);
+            let here = halo(&context.child("here"), 1, own);
+            let [older, later] = [("older", MEETING), ("later", OTHER_HOME)]
+                .map(|(label, public)| halo(&context.child(label), 2, open(public, &internet).0));
             let member = older.me().clone();
             let seated = |key: &PublicKey, at: Option<String>| Seat {
                 key: key.clone(),
@@ -589,7 +595,6 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let members = crate::Members::through(&here, dir.path()).unwrap();
             let mut moves = members.moves();
-            let at = format!("localhost:{}", here.udp().unwrap().port());
             older.seat([seated(here.me(), Some(at.clone()))]);
             moves.wait_for(|moves| *moves == 1).await.unwrap();
             let over = way_to(&here.peering(), &member);

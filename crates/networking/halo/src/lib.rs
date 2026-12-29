@@ -52,7 +52,7 @@ pub use reach::{Https, RELAY_ROUTE, Reach, Reached, SEEN_ROUTE};
 pub use relay::Pipe;
 #[cfg(feature = "http")]
 pub use served::Relaying;
-pub use transport::{Ends, Error, Transport};
+pub use transport::{Ends, Error, Medium, Transport};
 
 const EGRESS_BURST: u64 = 256 << 10;
 
@@ -94,18 +94,18 @@ pub enum Verdict {
 
 /// Makes keys reachable as peers, for a binding that does not own the halo.
 #[derive(Clone)]
-pub struct Peering {
-    links: Arc<Links>,
+pub struct Peering<T: Medium = Arc<Links>> {
+    links: Arc<T>,
     members: Arc<Members>,
 }
 
-pub struct Peers {
+pub struct Peers<T: Medium = Arc<Links>> {
     holder: u64,
-    links: Arc<Links>,
+    links: Arc<T>,
     members: Arc<Members>,
 }
 
-impl Peers {
+impl<T: Medium> Peers<T> {
     pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
         let changed = self.members.peer(self.holder, peers);
         self.links.peered(changed);
@@ -132,7 +132,7 @@ impl Peers {
     }
 }
 
-impl Drop for Peers {
+impl<T: Medium> Drop for Peers<T> {
     fn drop(&mut self) {
         let gone = self.members.let_go(self.holder);
         self.links.unpeered(gone);
@@ -182,11 +182,11 @@ pub struct Here {
     pub outside: Vec<SocketAddr>,
 }
 
-pub struct Halo {
-    links: Arc<Links>,
+pub struct Halo<T: Medium = Arc<Links>> {
+    links: Arc<T>,
     members: Arc<Members>,
-    plane: Plane<Arc<Links>>,
-    peers: Peers,
+    plane: Plane<T>,
+    peers: Peers<T>,
     me: PublicKey,
     membership: tokio::sync::watch::Sender<()>,
 }
@@ -216,7 +216,7 @@ impl Halo {
     ) -> Result<Halo, quic::Error> {
         let me = identity.public_key();
         let members = Arc::new(Members::default());
-        let links = Links::start(
+        let links = Arc::new(Links::start(
             context,
             identity,
             members.clone(),
@@ -226,28 +226,16 @@ impl Halo {
             config.reach,
             config.admission,
             config.connections,
-        )?;
+        )?);
         let pacer = match config.egress_bytes_per_sec {
             Some(rate) => Pacer::new(rate, EGRESS_BURST),
             None => Pacer::unlimited(),
         };
-        let plane = plane(Arc::new(links.clone()), members.clone(), pacer);
+        let plane = plane(links.clone(), members.clone(), pacer);
         if let Some(lanes) = config.lanes {
             plane.lanes(lanes);
         }
-        let peers = Peers {
-            holder: members.holder(),
-            links: links.clone(),
-            members: members.clone(),
-        };
-        Ok(Halo {
-            links,
-            members,
-            plane,
-            peers,
-            me,
-            membership: tokio::sync::watch::channel(()).0,
-        })
+        Ok(Halo::over(links, members, plane, me))
     }
 
     pub async fn hang_up(&self) {
@@ -256,31 +244,6 @@ impl Halo {
 
     pub async fn stopped(self) {
         self.hang_up().await;
-    }
-
-    pub fn seat(&self, seats: impl IntoIterator<Item = Seat>) {
-        let changed = self.members.seat(seats);
-        let moved = !changed.is_empty();
-        self.links.seated(changed);
-        // A binding that reconciles per-peer state learns the membership moved.
-        if moved {
-            let _ = self.membership.send(());
-        }
-    }
-
-    /// Fires whenever the seated members change, so a binding reconciles its per-peer state.
-    pub fn membership_changed(&self) -> tokio::sync::watch::Receiver<()> {
-        self.membership.subscribe()
-    }
-
-    pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
-        self.peers.peer(peers);
-    }
-
-    /// Peers `key` at each of the addresses `at`, tried all at once beside whatever is told of it, until
-    /// others are given.
-    pub fn peer_at(&self, key: &PublicKey, at: Vec<String>) {
-        self.peers.peer_at(key, at);
     }
 
     /// Where this computer is now, which only a key that is let in may learn.
@@ -310,10 +273,6 @@ impl Halo {
         }
     }
 
-    pub async fn linked(&self, member: &PublicKey) {
-        self.links.linked(member).await;
-    }
-
     /// Every key this node holds an open link to now, members and halo clients alike.
     pub fn connected(&self) -> Vec<Linked> {
         self.links.connected()
@@ -331,10 +290,6 @@ impl Halo {
         self.links.sought_directly(key).await
     }
 
-    pub async fn unlinked(&self, key: &PublicKey) {
-        self.links.unlinked(key).await;
-    }
-
     pub async fn strayed(&self, key: &PublicKey) {
         self.links.strayed(key).await;
     }
@@ -345,17 +300,6 @@ impl Halo {
 
     pub fn paths(&self, member: &PublicKey) -> Vec<Path> {
         self.links.paths(member)
-    }
-
-    pub fn link_changes(&self, member: &PublicKey) -> tokio::sync::watch::Receiver<()> {
-        self.links.link_changes(member)
-    }
-
-    pub fn told_lanes(
-        &self,
-        key: &PublicKey,
-    ) -> tokio::sync::watch::Receiver<Option<std::collections::HashMap<String, LaneId>>> {
-        self.links.told_lanes(key)
     }
 
     pub fn outside(&self) -> tokio::sync::watch::Receiver<Vec<IpAddr>> {
@@ -379,23 +323,6 @@ impl Halo {
         from: Option<IpAddr>,
     ) -> Result<PublicKey, quic::Error> {
         self.links.relayed(pipe, held, from).await
-    }
-
-    /// Every connection to this computer, its own links among them.
-    pub fn connections(&self) -> &Arc<Connections> {
-        self.links.connections()
-    }
-
-    pub fn members(&self) -> &Arc<Members> {
-        &self.members
-    }
-
-    pub fn me(&self) -> &PublicKey {
-        &self.me
-    }
-
-    pub fn plane(&self) -> &Plane<Arc<Links>> {
-        &self.plane
     }
 
     pub fn unlink(&self, member: &PublicKey) {
@@ -497,5 +424,89 @@ impl Coordinator {
 
     pub fn endpoint_lost(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.links.endpoint_lost()
+    }
+}
+
+impl<T: Medium> Halo<T> {
+    fn over(links: Arc<T>, members: Arc<Members>, plane: Plane<T>, me: PublicKey) -> Halo<T> {
+        let peers = Peers {
+            holder: members.holder(),
+            links: links.clone(),
+            members: members.clone(),
+        };
+        Halo {
+            links,
+            members,
+            plane,
+            peers,
+            me,
+            membership: tokio::sync::watch::channel(()).0,
+        }
+    }
+
+    pub fn seat(&self, seats: impl IntoIterator<Item = Seat>) {
+        let changed = self.members.seat(seats);
+        let moved = !changed.is_empty();
+        self.links.seated(changed);
+        // A binding that reconciles per-peer state learns the membership moved.
+        if moved {
+            let _ = self.membership.send(());
+        }
+    }
+
+    /// Fires whenever the seated members change, so a binding reconciles its per-peer state.
+    pub fn membership_changed(&self) -> tokio::sync::watch::Receiver<()> {
+        self.membership.subscribe()
+    }
+
+    pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
+        self.peers.peer(peers);
+    }
+
+    /// Peers `key` at each of the addresses `at`, tried all at once beside whatever is told of it, until
+    /// others are given.
+    pub fn peer_at(&self, key: &PublicKey, at: Vec<String>) {
+        self.peers.peer_at(key, at);
+    }
+
+    /// Whether this node holds an open link to `key` now.
+    pub fn holds_link(&self, key: &PublicKey) -> bool {
+        self.links.holds_link(key)
+    }
+
+    pub async fn linked(&self, member: &PublicKey) {
+        self.links.linked(member).await;
+    }
+
+    pub async fn unlinked(&self, key: &PublicKey) {
+        self.links.unlinked(key).await;
+    }
+
+    pub fn link_changes(&self, member: &PublicKey) -> tokio::sync::watch::Receiver<()> {
+        self.links.link_changes(member)
+    }
+
+    pub fn told_lanes(
+        &self,
+        key: &PublicKey,
+    ) -> tokio::sync::watch::Receiver<Option<std::collections::HashMap<String, LaneId>>> {
+        self.links.told_lanes(key)
+    }
+
+    /// Every connection to this computer, its own links among them.
+    pub fn connections(&self) -> &Arc<Connections> {
+        self.links.connections()
+    }
+
+    pub fn members(&self) -> &Arc<Members> {
+        &self.members
+    }
+
+    pub fn me(&self) -> &PublicKey {
+        &self.me
+    }
+
+    pub fn plane(&self) -> &Plane<T> {
+        &self.plane
     }
 }

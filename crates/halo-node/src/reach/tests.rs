@@ -66,13 +66,15 @@ impl halo::Admission for Vouching {
     }
 }
 
-fn udp() -> Udp {
-    UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().into()
-}
-
 pub(crate) fn behind(kind: Kind, public: Ipv4Addr, internet: &Internet) -> Udp {
     let router = Router::new(kind, public, internet);
     router.behind(HALO).unwrap().into()
+}
+
+/// A socket at `public`, which lets in whoever sends to it, and where that is.
+pub(crate) fn open(public: Ipv4Addr, internet: &Internet) -> (Udp, String) {
+    let udp = behind(Kind::Open, public, internet);
+    (udp, format!("{public}:{HALO}"))
 }
 
 fn lanes() -> Vec<Lane> {
@@ -297,21 +299,23 @@ fn an_account_that_does_not_vouch_ends_the_join_in_its_own_words() {
     });
 }
 
-async fn untold(context: &runtime::Context) -> (Halo, Halo, PublicKey) {
+/// A member that tells no lanes and the computer it holds a link to, with where that one is.
+async fn untold(context: &runtime::Context) -> (Halo, Halo, String) {
     let [node, joining] = [2, 3].map(PrivateKey::from_seed);
-    let member = laneless(&context.child("node"), &node, udp(), None);
-    let own = laneless(&context.child("joining"), &joining, udp(), None);
-    let at = own.udp().unwrap().to_string();
-    member.seat([seat(joining.public_key(), Some(at))]);
-    own.linked(&node.public_key()).await;
-    (member, own, node.public_key())
+    let internet = Internet::default();
+    let ((there, _), (here, at)) = (open(HOME, &internet), open(OTHER_HOME, &internet));
+    let member = laneless(&context.child("node"), &node, there, None);
+    let own = laneless(&context.child("joining"), &joining, here, None);
+    member.seat([seat(joining.public_key(), Some(at.clone()))]);
+    own.linked(member.me()).await;
+    (member, own, at)
 }
 
 #[test]
 fn a_join_waits_for_the_lanes_its_node_tells() {
     run(|context| async move {
-        let (member, own, node) = untold(&context).await;
-        let told = lanes_told(&own, &node, &[], None);
+        let (member, own, _) = untold(&context).await;
+        let told = lanes_told(&own, member.me(), &[], None);
         futures::pin_mut!(told);
         assert!(futures::poll!(told.as_mut()).is_pending());
         member.plane().lanes(lanes());
@@ -349,8 +353,8 @@ fn a_join_whose_own_socket_is_gone_says_so() {
 #[test]
 fn a_node_that_leaves_before_it_tells_its_lanes_ends_the_join() {
     run(|context| async move {
-        let (member, own, node) = untold(&context).await;
-        let told = lanes_told(&own, &node, &[], None);
+        let (member, own, _) = untold(&context).await;
+        let told = lanes_told(&own, member.me(), &[], None);
         futures::pin_mut!(told);
         assert!(futures::poll!(told.as_mut()).is_pending());
         member.seat([]);
@@ -367,33 +371,26 @@ fn a_node_that_leaves_before_it_tells_its_lanes_ends_the_join() {
 #[test]
 fn a_member_that_leaves_before_it_tells_its_lanes_is_waited_for_again() {
     run(|context| async move {
-        let (member, own, node) = untold(&context).await;
-        let told = lanes_told_by(&own, &node);
+        let (member, own, at) = untold(&context).await;
+        let told = lanes_told_by(&own, member.me());
         futures::pin_mut!(told);
         assert!(futures::poll!(told.as_mut()).is_pending());
         member.seat([]);
-        own.unlinked(&node).await;
+        own.unlinked(member.me()).await;
         assert!(futures::poll!(told.as_mut()).is_pending());
         member.plane().lanes(lanes());
-        let at = own.udp().unwrap().to_string();
         member.seat([seat(own.me().clone(), Some(at))]);
         let told = told.await.into_iter().map(|lane| lane.name);
         assert_eq!(told.collect::<Vec<_>>(), [halo_lane::LANE]);
     });
 }
 
-async fn linked(member: &Halo, joined: &PrivateKey, own: &Halo, node: &PrivateKey) {
-    let at = |halo: &Halo| Some(halo.udp().unwrap().to_string());
-    member.seat([seat(joined.public_key(), at(own))]);
-    own.seat([seat(node.public_key(), at(member))]);
-    own.linked(&node.public_key()).await;
-}
-
 #[test]
 fn a_source_that_is_away_fails_what_it_is_asked() {
     run(|context| async move {
         let [node, joined] = [2, 3].map(PrivateKey::from_seed);
-        let own = Arc::new(started(&context.child("joined"), &joined, udp(), None));
+        let (udp, _) = open(OTHER_HOME, &Internet::default());
+        let own = Arc::new(started(&context.child("joined"), &joined, udp, None));
         own.peer([seat(node.public_key(), None)]);
         let away = PrivateKey::from_seed(9).public_key();
         own.coordinate([seat(away, Some("a name with no port".to_owned()))]);
@@ -407,12 +404,16 @@ fn a_source_that_is_away_fails_what_it_is_asked() {
 fn a_source_whose_link_goes_fails_the_request_it_had_taken() {
     run(|context| async move {
         let [node, joined] = [2, 3].map(PrivateKey::from_seed);
-        let member = started(&context.child("node"), &node, udp(), None);
+        let internet = Internet::default();
+        let ((there, at), (here, _)) = (open(HOME, &internet), open(OTHER_HOME, &internet));
+        let member = started(&context.child("node"), &node, there, None);
         let Ok(lane) = member.plane().streams(halo_lane::LANE, 8) else {
             panic!("the lane is bound once");
         };
-        let own = Arc::new(started(&context.child("joined"), &joined, udp(), None));
-        linked(&member, &joined, &own, &node).await;
+        let own = Arc::new(started(&context.child("joined"), &joined, here, None));
+        member.seat([seat(joined.public_key(), None)]);
+        own.seat([seat(node.public_key(), Some(at))]);
+        own.linked(&node.public_key()).await;
         let dir = tempfile::tempdir().unwrap();
         let reached = over(own, node.public_key(), dir.path()).unwrap();
         let client = reached.client.clone();
@@ -518,7 +519,8 @@ fn a_node_is_reached_at_the_web_address_its_line_names_with_no_coordinator_betwe
             account: None,
         };
         let admission = Some(Arc::new(admission) as Arc<dyn halo::Admission>);
-        let member = started(&context.child("node"), &node, udp(), admission);
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().into();
+        let member = started(&context.child("node"), &node, udp, admission);
         answering(&member);
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
         let listener = listener.await.unwrap();

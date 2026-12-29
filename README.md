@@ -3301,7 +3301,11 @@ Each block that writes identity, a grant, the nodes, the links or the leaders
 checks every track and ask again and ends those no longer borne out, and an
 unseated key's tracks end with its last connection. A member that leaves the
 membership ends every track it held for others at once, linked or not, and
-speaks after as an unseated key, for its own account alone.
+speaks after as an unseated key, for its own account alone. Two nodes read the
+block that seats one of them a moment apart, so it may speak as a member before
+the other has seated it, and is heard as an unseated key. The other lets go of
+that control stream as it seats it, and the member says everything again on the
+one it opens next.
 
 Nodes of any two builds hear each other. A node opens its control stream to a
 peer as `LaneMeta::Proven`. A peer that reads proofs answers one byte; one that

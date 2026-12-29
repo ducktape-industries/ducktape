@@ -3,9 +3,10 @@ use crate::service::Missed;
 
 #[test]
 fn a_member_that_resets_leaves_the_source_to_say_a_blob_is_unheld() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -44,10 +45,11 @@ fn a_member_that_resets_leaves_the_source_to_say_a_blob_is_unheld() {
 
 #[test]
 fn an_explicit_lacks_after_a_reset_does_not_erase_the_failed_answer() {
-    runtime::Runner::default().start(|context| async move {
-        let (reset, reset_seat) = member(&context.child("reset"), 1);
-        let (lacking, lacking_seat) = member(&context.child("lacking"), 2);
-        let (asker, asker_seat) = member(&context.child("asker"), 3);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (reset, reset_seat) = member(&net, 1);
+        let (lacking, lacking_seat) = member(&net, 2);
+        let (asker, asker_seat) = member(&net, 3);
         for halo in [&reset, &lacking, &asker] {
             halo.seat(vec![
                 reset_seat.clone(),
@@ -107,9 +109,10 @@ fn an_explicit_lacks_after_a_reset_does_not_erase_the_failed_answer() {
 
 #[test]
 fn a_member_that_serves_no_blobs_is_asked_again_as_the_network_goes_on_only_where_it_votes() {
-    runtime::Runner::default().start(|context| async move {
-        let (serves_none, seat) = member(&context.child("serves_none"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (serves_none, seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         let fetched = tempfile::tempdir().unwrap();
         let service = Service::start(
             asker.clone(),

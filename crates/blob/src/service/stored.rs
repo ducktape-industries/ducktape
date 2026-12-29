@@ -8,7 +8,7 @@ use abi::stowed::Stowed;
 use abi::{BlobId, Refusal, reason};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
-use halo::Class;
+use halo::{Class, Medium};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -177,7 +177,7 @@ where
     }
 }
 
-impl Inner {
+impl<M: Medium> Inner<M> {
     /// Reads the network's state off the runtime.
     pub(super) async fn looked<T: Send + 'static>(
         &self,

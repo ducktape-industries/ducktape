@@ -6,19 +6,20 @@ use abi::session::Session;
 use live_wire::Speaker;
 
 use super::*;
+use crate::live::session::framed;
 
 const CHANGED: u64 = 5;
 
 /// A member running code of its own: it holds a control stream to `to` and says what it likes.
 struct Changed {
     _halo: Arc<Halo>,
-    _lane: halo::Streams<Arc<halo::Links>>,
-    control: halo::Paced<halo::Carried>,
+    _lane: halo::Streams<SimLink>,
+    control: halo::Paced<SimStream>,
 }
 
 impl Changed {
-    async fn member(context: &Context, to: &Node) -> Changed {
-        let halo = stranger(context, CHANGED, to);
+    async fn member(to: &Node) -> Changed {
+        let halo = stranger(CHANGED, to);
         to.halo.seat([
             to.seat(),
             Seat {
@@ -41,7 +42,7 @@ impl Changed {
     }
 
     async fn says(&mut self, forward: Forward) {
-        crate::live::session::framed(&mut self.control, &abi::encode(&forward))
+        framed(&mut self.control, &abi::encode(&forward))
             .await
             .unwrap();
     }
@@ -56,7 +57,7 @@ fn a_member_announces_under_no_account_but_its_own_where_the_room_names_nodes() 
         ledger.grant("room", None, Grant::all());
         let node = node(context.child("node"), 1, ledger.clone());
         ledger.names("room", 43, &[&node.key]);
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
 
@@ -80,7 +81,7 @@ fn a_word_over_the_live_lane_waits_for_its_turn_in_a_flood_and_is_heard_after_it
         ledger.grant("room", None, Grant::all());
         let turns = turns(1);
         let node = node_in(turns.clone(), GENESIS, context.child("node"), 1, ledger);
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
 
@@ -114,7 +115,7 @@ fn a_member_is_sent_no_track_its_account_may_not_hear_where_the_room_names_nodes
         for room in ["private", "open"] {
             ledger.names(room, 42, &[&node.key]);
         }
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut alice, _) = Client::open(&node, &alice).await;
         alice
             .publish(1, track("private", "voice/42"), Mode::Stream)
@@ -195,7 +196,7 @@ fn a_member_speaks_for_a_client_only_with_the_proof_that_client_made_for_it() {
         ledger.holds(&own, 50);
         ledger.grant("room", None, Grant::all());
         let node = node(context.child("node"), 1, ledger);
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
 
@@ -228,7 +229,7 @@ fn a_member_hears_for_a_client_only_what_that_client_may_hear() {
         ledger.grant("private", Some(42), Grant::all());
         ledger.grant("private", Some(43), Grant::all());
         let node = node(context.child("node"), 1, ledger);
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut alice, _) = Client::open(&node, &alice).await;
         let names = ["forged", "ungranted", "proven"];
         for (request, name) in (1..).zip(names) {
@@ -329,7 +330,7 @@ fn a_client_whose_room_names_its_nodes_is_spoken_for_and_hears_through_those_alo
         ledger.grant("private", None, Grant::all());
         ledger.names("private", 43, &[]);
         let node = node(context.child("node"), 1, ledger.clone());
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut alice, _) = Client::open(&node, &alice).await;
         alice.watch(1, namespace("private")).await;
         alice
@@ -383,7 +384,7 @@ fn a_member_that_left_ends_what_it_said_for_others_before_what_it_says_after_as_
         ledger.holds(&own, 50);
         ledger.grant("room", None, Grant::all());
         let node = node(context.child("node"), 1, ledger);
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
         let proven = client(&alice, &own.public_key(), &alice);
@@ -414,7 +415,7 @@ fn an_announce_ahead_of_its_grant_is_heard_once_the_block_that_grants_it_lands()
         ledger.grant("room", Some(43), Grant::all());
         ledger.grant("room", Some(50), Grant::all());
         let node = node(context.child("node"), 1, ledger.clone());
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
         let proven = client(&alice, &own.public_key(), &alice);
@@ -451,7 +452,7 @@ fn the_node_the_sessions_role_names_speaks_for_the_rooms_program_and_no_other_do
                 .led(Leaders::from([(room, key.as_ref().to_vec())]));
         };
         led_by(&node.key);
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
         let plainly = track("room", "plainly");
@@ -477,6 +478,65 @@ fn the_node_the_sessions_role_names_speaks_for_the_rooms_program_and_no_other_do
 }
 
 #[test]
+fn a_peers_stream_is_let_go_as_it_is_seated_for_it_to_say_again_what_only_a_member_may() {
+    runtime::Runner::default().start(|context| async move {
+        let ledger = Arc::new(Ledger::default());
+        let alice = seated(&ledger, 11, 42);
+        let bob = seated(&ledger, 12, 43);
+        let own = PrivateKey::from_seed(CHANGED);
+        ledger.holds(&own, 50);
+        ledger.grant("room", None, Grant::all());
+        let node = node(context.child("node"), 1, ledger);
+        node.halo.seat([node.seat()]);
+        let (mut bob, _) = Client::open(&node, &bob).await;
+        bob.watch(1, namespace("room")).await;
+
+        let halo = stranger(CHANGED, &node);
+        let lane = halo.plane().streams(LANE, 1).unwrap();
+        let mut control = lane
+            .open(&node.key, Class::Client, &abi::encode(&LaneMeta::Control))
+            .await
+            .unwrap();
+        let proven = client(&alice, &own.public_key(), &alice);
+        let voice = abi::encode(&announce_for("voice", proven));
+        framed(&mut control, &voice).await.unwrap();
+        announced(&mut control, track("room", "own"), 50).await;
+        assert_eq!(
+            bob.recv().await,
+            heard(track("room", "own"), 50, true),
+            "a key that is no member speaks for no client"
+        );
+
+        let peer = Seat {
+            key: own.public_key(),
+            halo: None,
+            https: None,
+            validator: false,
+        };
+        node.halo.seat([node.seat(), peer]);
+        // The first may be read as the seat lands, the second only off a stream still read.
+        for name in ["late", "later"] {
+            let word = Forward::Announce {
+                track: track("room", name),
+                by: 50,
+                mode: Mode::Stream,
+                priority: 128,
+                up: true,
+            };
+            let _ = framed(&mut control, &abi::encode(&word)).await;
+        }
+        let let_go = async { while control.read_u8().await.is_ok() {} };
+        let still_read =
+            async { while bob.recv().await != heard(track("room", "later"), 50, true) {} };
+        tokio::select! {
+            () = let_go => {}
+            () = still_read => panic!("what it said before it was seated is never asked for"),
+        }
+        node.shutdown.send_replace(true);
+    });
+}
+
+#[test]
 fn a_new_leader_has_its_own_room_read_again_and_no_other() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
@@ -486,7 +546,7 @@ fn a_new_leader_has_its_own_room_read_again_and_no_other() {
         ledger.grant("room", None, Grant::all());
         ledger.grant("other", None, Grant::all());
         let node = node(context.child("node"), 1, ledger.clone());
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
         bob.watch(2, namespace("other")).await;
@@ -536,7 +596,7 @@ fn a_member_speaks_for_a_linked_networks_user_only_by_the_word_of_a_validator_th
         ledger.grant("room", None, Grant::all());
         ledger.grant("room", Some(as_alias), Grant::all());
         let node = node(context.child("node"), 1, ledger.clone());
-        let mut changed = Changed::member(&context, &node).await;
+        let mut changed = Changed::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
 
@@ -603,7 +663,7 @@ fn a_carried_session_whose_signature_is_for_another_user_is_dropped_unread() {
         ledger.grant("room", None, Grant::all());
         let host = node(context.child("host"), 1, ledger.clone());
         host.halo.seat([host.seat()]);
-        let carrier = stranger(&context, CHANGED, &host);
+        let carrier = stranger(CHANGED, &host);
         let key = PrivateKey::from_seed(CHANGED);
         ledger.links_to(GENESIS, &key.public_key());
         let as_alias = ledger.alias_over(GENESIS, 42);

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use connections::Held;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep, sleep_until};
 
@@ -162,11 +163,7 @@ impl<S> Paced<S> {
         self.class
     }
 
-    pub fn get_ref(&self) -> &S {
-        &self.inner
-    }
-
-    /// The stream under the pacing, for what only the stream can do (a lane abandoning it).
+    /// The stream under the pacing, for what only the stream can do.
     pub fn into_inner(self) -> S {
         self.inner
     }
@@ -179,6 +176,14 @@ impl<S: Ends> Ends for Paced<S> {
 
     fn introduced(&self) -> bool {
         self.inner.introduced()
+    }
+
+    fn held(&self) -> &Held {
+        self.inner.held()
+    }
+
+    fn reset(self) {
+        self.inner.reset();
     }
 }
 

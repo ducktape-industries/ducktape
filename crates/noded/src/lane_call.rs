@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use ::halo::{Class, Halo};
+use ::halo::{Class, Halo, Medium};
 use abi::{Refusal, reason};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
@@ -14,7 +14,7 @@ use crate::wire::LaneCall;
 
 pub(crate) const ANSWER_BYTES: usize = BLOCK_BYTES;
 
-pub(crate) async fn called(halo: &Halo, call: LaneCall) -> Result<Vec<u8>, Refusal> {
+pub(crate) async fn called<M: Medium>(halo: &Halo<M>, call: LaneCall) -> Result<Vec<u8>, Refusal> {
     let to = carried(halo, &call)?;
     let LaneCall {
         lane, meta, body, ..
@@ -25,10 +25,10 @@ pub(crate) async fn called(halo: &Halo, call: LaneCall) -> Result<Vec<u8>, Refus
         .map_err(unanswered)
 }
 
-pub(crate) async fn listened(
-    halo: &Halo,
+pub(crate) async fn listened<M: Medium>(
+    halo: &Halo<M>,
     call: LaneCall,
-) -> Result<impl AsyncRead + Send + Unpin + use<>, Refusal> {
+) -> Result<impl AsyncRead + Send + Unpin + use<M>, Refusal> {
     let to = carried(halo, &call)?;
     let LaneCall {
         lane, meta, body, ..
@@ -43,7 +43,7 @@ pub(crate) async fn listened(
     opened.await.map_err(unanswered)
 }
 
-fn carried(halo: &Halo, call: &LaneCall) -> Result<PublicKey, Refusal> {
+fn carried<M: Medium>(halo: &Halo<M>, call: &LaneCall) -> Result<PublicKey, Refusal> {
     let LaneCall { node, lane, .. } = call;
     let to = PublicKey::decode(Copying(node.as_slice())).map_err(|error| {
         Refusal::new(

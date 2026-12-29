@@ -334,8 +334,8 @@ under `ops/`.
 - **Local gates decide when to merge.** When the touched
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
-  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (`ops`: the grep for one network's
-  addresses, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
+  follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (`ops`: the greps for one network's
+  addresses and for a test's halo on the machine's own UDP, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
   under `ops/`; `tests`: the workspace's tests, and the own ones of the vendored crates a change touches or that are built on one) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes), where what `lint.toml` says on the change's
@@ -347,7 +347,9 @@ under `ops/`.
   change opened or given a new head, so a macOS-only break or a test that does not
   compile shows before the change asks to merge; `compile.toml` is no required status,
   since `gates.toml` asks for the same in the merge line. A check that takes seconds is a step of a job, never a
-  job of its own: each job waits for a place. A break found after the
+  job of its own: each job waits for a place. Everyone's change waits for every round, so one that adds
+  a step, a build or a crate's whole test suite to `gates.toml` says in its body how many minutes a round
+  took before and after, both read from rounds that ended, and is refused without them. A break found after the
   merge is a new issue, not a reason to have waited.
 - **Gate what you touched, not the tree.** Run the per-crate clippy gate and
   the tests of the crates the diff changes. A whole-workspace run is for a
@@ -394,16 +396,21 @@ what it does not decide fails by chance, and takes whatever change is staged out
   write was taken says nothing, so assert what the peer does next.
 - What a component's own task can also cause is not the test's to claim. Assert that it happened,
   not that this call was the one that did it.
-- A link over UDP comes and goes when the machine has time for it. A test of what a node does about
-  its links says itself who holds one and when it ends (`Links` in `crates/noded/src/source.rs`, over
-  `halo::sim`), and only a test of the link itself opens one over UDP.
+- A link over UDP comes and goes when the machine has time for it. A test of what a node does with
+  its halo has two of them on `SimNet` (`crates/networking/halo/src/sim.rs`), linked while both are
+  there and one keeps the other, or says itself who holds a link (`Links` in
+  `crates/noded/src/source.rs`). One that has to dial an address or meet through an introducer runs on
+  the internet of `crates/networking/halo/src/nat.rs`, held in memory too (`open` in
+  `crates/halo-node/src/reach/tests.rs`). Only a test of the link itself opens one over UDP.
 - One end holding a link does not say the other end has taken it. A test whose next step needs the
   far end to know waits for word the far end sends once it does (`reached_at` in
   `crates/halo-node/src/reach/tests.rs`: a coordinator says where it sees a node only over a link it
   holds).
-- A wait has no limit, so one whose event never comes holds the line until somebody looks. Where the
-  code going wrong would keep the event away, assert inside the wait what must hold meanwhile, so
-  the test fails there (`settled` in `crates/networking/connections/tests/files.rs`).
+- A wait has no limit, so one whose event never comes holds the line until somebody looks. A change
+  that adds a test which waits names in its body what in the test itself ends each wait, and is
+  refused without it. Where the code going wrong would keep the event away, assert inside the wait
+  what must hold meanwhile, so the test fails there (`settled` in
+  `crates/networking/connections/tests/files.rs`).
 
 ## Worktree Cleanup (a merged worktree is garbage — remove it)
 

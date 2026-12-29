@@ -11,15 +11,16 @@ use std::task::{Context as Task, Waker};
 
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
-use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
-use halo::{Class, Halo, Lane, Queues, Seat};
+use commonware_runtime::{Runner as _, tokio as runtime};
+use halo::sim::{SimLink, SimNet};
+use halo::{Class, Lane, Seat};
 
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::watch;
 
 use super::{
-    Answer, Ask, Config, Due, Kept, Parted, Says, Service, Source, TransferFailure, Turn,
-    generation_path, read_answer, seed, write_answer,
+    Answer, Ask, Config, Due, Kept, Says, Source, TransferFailure, Turn, generation_path,
+    read_answer, seed, write_answer,
 };
 use crate::contract::{Bundle, Custody, Entry, LANE, bundle_key};
 use crate::{Blobs, Named, PIECE_BYTES, Tidier, frame, id_of};
@@ -28,6 +29,10 @@ mod fetching;
 mod recovery;
 mod storages;
 mod transfers;
+
+type Halo = halo::Halo<SimLink>;
+type Service = super::Service<SimLink>;
+type Parted = super::Parted<SimLink>;
 
 /// Answers from the store alone, as a node of a network that lists no storage.
 async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -48,27 +53,16 @@ fn blobs_lane() -> Lane {
     }
 }
 
-fn member(context: &runtime::Context, seed: u64) -> (Arc<Halo>, Seat) {
-    let identity = PrivateKey::from_seed(seed);
-    let key = identity.public_key();
-    let config = halo::Config {
-        egress_bytes_per_sec: None,
-        udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
-        door: None,
-        reach: halo::Https::shared(),
-        queues: Queues::default(),
-        admission: None,
-        connections: Arc::default(),
-        lanes: Some(vec![blobs_lane()]),
-    };
-    let halo = Arc::new(Halo::start(context, identity, config).unwrap());
+fn member(net: &Arc<SimNet>, seed: u64) -> (Arc<Halo>, Seat) {
+    let key = PrivateKey::from_seed(seed).public_key();
+    let halo = net.halo(key.clone(), vec![blobs_lane()]);
     let seat = Seat {
         key,
-        halo: Some(format!("localhost:{}", halo.udp().unwrap().port())),
+        halo: None,
         https: None,
         validator: true,
     };
-    (halo, seat)
+    (Arc::new(halo), seat)
 }
 
 #[test]
@@ -78,9 +72,10 @@ fn a_critical_fetch_takes_over_a_client_pull_whose_task_never_runs_again() {
         .build()
         .unwrap();
     let parked_on = stalled.handle().clone();
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -127,9 +122,10 @@ fn a_critical_fetch_takes_over_a_client_pull_whose_task_never_runs_again() {
 
 #[test]
 fn a_client_pull_whose_request_is_dropped_mid_answer_runs_to_its_end_and_lands() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -174,9 +170,10 @@ fn a_client_pull_whose_request_is_dropped_mid_answer_runs_to_its_end_and_lands()
 
 #[test]
 fn a_partial_file_an_earlier_process_left_is_resumed_and_leaves_nothing_behind() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -210,8 +207,9 @@ fn a_partial_file_an_earlier_process_left_is_resumed_and_leaves_nothing_behind()
 
 #[test]
 fn a_start_removes_what_an_earlier_process_left_for_a_blob_the_store_holds() {
-    runtime::Runner::default().start(|context| async move {
-        let (asker, _) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (asker, _) = member(&net, 2);
         let fetched = tempfile::tempdir().unwrap();
         let earlier = Blobs::open(fetched.path()).unwrap();
         let framed = frame("code", b"held before the restart").unwrap();
@@ -255,9 +253,10 @@ fn a_late_seed_takes_only_older_files_and_never_one_a_newer_owner_writes() {
 
 #[test]
 fn a_seek_every_member_lacks_rests_until_a_member_relays_its_put_then_gathers_it() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -313,9 +312,10 @@ fn a_seek_every_member_lacks_rests_until_a_member_relays_its_put_then_gathers_it
 
 #[test]
 fn a_seek_a_member_answers_within_its_round_lands_the_blob() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -347,8 +347,8 @@ fn a_seek_a_member_answers_within_its_round_lands_the_blob() {
     });
 }
 
-fn quiet(context: &runtime::Context) -> (Service, tempfile::TempDir) {
-    let (asker, _) = member(&context.child("asker"), 2);
+fn quiet() -> (Service, tempfile::TempDir) {
+    let (asker, _) = member(&SimNet::new(), 2);
     let fetched = tempfile::tempdir().unwrap();
     let store = Blobs::open(fetched.path()).unwrap();
     let service = Service::start(asker, store, Vec::new(), Config::default()).unwrap();
@@ -388,8 +388,8 @@ async fn resumed(service: &Service, put: [u8; 32], framed: &[u8]) -> Parted {
 
 #[test]
 fn a_part_after_a_put_was_made_whole_answers_how_its_submit_ended() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let refusal = abi::Refusal::new("stale", "the pool refused it");
         let cases = [
             ([1; 32], b"taken".as_slice(), Some(Ok(()))),
@@ -421,8 +421,8 @@ fn a_part_after_a_put_was_made_whole_answers_how_its_submit_ended() {
 
 #[test]
 fn a_part_from_an_offset_the_node_does_not_hold_answers_what_it_holds_and_writes_nothing() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let framed = frame("output", b"held up to its middle").unwrap();
         let entries = vec![crate::contract::Entry::of(&framed).unwrap()];
         let half = framed.len() / 2;
@@ -477,8 +477,8 @@ fn a_cut_after_every_named_byte_still_stages_and_submits_the_put_on_resume() {
         }
     }
 
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let framed = frame("output", b"every byte arrived before the request was cut").unwrap();
         let entries = vec![crate::contract::Entry::of(&framed).unwrap()];
         let put = [5; 32];
@@ -501,8 +501,9 @@ fn a_cut_after_every_named_byte_still_stages_and_submits_the_put_on_resume() {
 
 #[test]
 fn a_blob_names_what_the_node_lacks_of_its_open_bundle_in_the_order_it_was_put() {
-    runtime::Runner::default().start(|context| async move {
-        let (asker, _) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (asker, _) = member(&net, 2);
         let dir = tempfile::tempdir().unwrap();
         let store = Blobs::open(dir.path()).unwrap();
         let framed: Vec<Vec<u8>> = (0..9u8).map(|n| frame("chunk", &[n]).unwrap()).collect();
@@ -532,8 +533,8 @@ fn a_blob_names_what_the_node_lacks_of_its_open_bundle_in_the_order_it_was_put()
 
 #[test]
 fn a_kept_blob_lands_under_its_id_and_leaves_no_partial() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let framed = frame("part", b"kept").unwrap();
         let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
         let kept = service.inner.keep(id, framed.clone(), Class::Client).await;
@@ -545,8 +546,8 @@ fn a_kept_blob_lands_under_its_id_and_leaves_no_partial() {
 
 #[test]
 fn bytes_a_keep_offers_that_do_not_hash_to_the_id_are_refused_and_leave_nothing() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let id = id_of(abi::HashKind::Sha256, &frame("part", b"named").unwrap()).unwrap();
         let offered = frame("part", b"offered").unwrap();
         let kept = service.inner.keep(id, offered, Class::Client).await;
@@ -558,8 +559,8 @@ fn bytes_a_keep_offers_that_do_not_hash_to_the_id_are_refused_and_leave_nothing(
 
 #[test]
 fn a_keep_leaves_a_blob_another_pull_owns_to_that_pull() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let framed = frame("part", b"pulled").unwrap();
         let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
         let pulling = service.inner.turn(&id, Class::Client);
@@ -574,8 +575,8 @@ fn a_keep_leaves_a_blob_another_pull_owns_to_that_pull() {
 
 #[test]
 fn a_page_lands_whoever_else_pulls_one_of_its_blobs_and_counts_what_this_node_lacked() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let page: Vec<(abi::BlobId, Vec<u8>)> = (0..3u8)
             .map(|n| frame("part", &[n]).unwrap())
             .map(|framed| (id_of(abi::HashKind::Sha256, &framed).unwrap(), framed))
@@ -597,8 +598,8 @@ fn a_page_lands_whoever_else_pulls_one_of_its_blobs_and_counts_what_this_node_la
 
 #[test]
 fn a_blob_that_lands_before_its_bundle_says_it_awaits_it_is_looked_at_all_the_same() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let framed = frame("part", b"between").unwrap();
         let entry = Entry::of(&framed).unwrap();
         let page = vec![(entry.id, framed)];
@@ -636,9 +637,10 @@ impl Source for Offered {
 
 #[test]
 fn a_fetch_no_member_gives_takes_the_blob_from_its_source_after_one_round() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -683,8 +685,8 @@ fn a_fetch_no_member_gives_takes_the_blob_from_its_source_after_one_round() {
     });
 }
 
-fn alone(context: &runtime::Context) -> (Service, tempfile::TempDir) {
-    let (asker, asker_seat) = member(&context.child("asker"), 1);
+fn alone() -> (Service, tempfile::TempDir) {
+    let (asker, asker_seat) = member(&SimNet::new(), 1);
     asker.seat(vec![asker_seat]);
     let dir = tempfile::tempdir().unwrap();
     let store = Blobs::open(dir.path()).unwrap();
@@ -694,8 +696,8 @@ fn alone(context: &runtime::Context) -> (Service, tempfile::TempDir) {
 
 #[test]
 fn a_fetch_from_its_source_ends_only_once_its_own_landing_has() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = alone(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = alone();
         let framed = frame("part", b"landing").unwrap();
         let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
         let source = Offered {
@@ -751,8 +753,8 @@ impl Source for Silent {
 
 #[test]
 fn a_fetch_ends_once_another_brings_the_blob_its_source_never_answers_for() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = alone(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = alone();
         let framed = frame("part", b"brought").unwrap();
         let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
         let source = Silent {
@@ -777,7 +779,7 @@ fn a_fetch_ends_once_another_brings_the_blob_its_source_never_answers_for() {
 struct Overtaken<'a> {
     service: &'a Service,
     framed: Vec<u8>,
-    owning: std::sync::Mutex<Option<Turn>>,
+    owning: std::sync::Mutex<Option<Turn<SimLink>>>,
     moves: watch::Sender<u64>,
 }
 
@@ -796,8 +798,8 @@ impl Source for Overtaken<'_> {
 
 #[test]
 fn a_fetch_ends_once_another_brings_the_blob_a_pull_that_goes_on_owns() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, dir) = alone(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, dir) = alone();
         let framed = frame("part", b"owned").unwrap();
         let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
         let source = Overtaken {
@@ -831,9 +833,10 @@ fn a_fetch_ends_once_another_brings_the_blob_a_pull_that_goes_on_owns() {
 #[test]
 fn bytes_a_source_offers_that_do_not_hash_to_the_id_are_refused_and_the_fetch_asks_again_once_the_source_moves()
  {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -899,9 +902,10 @@ impl Source for Unserving {
 
 #[test]
 fn a_fetch_no_member_gives_and_its_source_does_not_serve_is_unheld_after_one_round() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -963,8 +967,9 @@ impl Source for Dropping {
 
 #[test]
 fn a_fetch_whose_only_source_dropped_it_once_asks_again_as_the_network_goes_on() {
-    runtime::Runner::default().start(|context| async move {
-        let (asker, asker_seat) = member(&context.child("asker"), 1);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (asker, asker_seat) = member(&net, 1);
         asker.seat(vec![asker_seat]);
         let framed = frame("part", b"dropped once").unwrap();
         let id = id_of(abi::HashKind::Sha256, &framed).unwrap();
@@ -1110,8 +1115,8 @@ fn staged_files(service: &Service) -> usize {
 
 #[test]
 fn a_part_cut_inside_an_entry_holds_every_byte_it_received_and_the_next_part_goes_on_from_there() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let (framed, entries, body) = put_of(&[
             "the first entry, whole in the first part",
             "the second entry, cut in its middle",
@@ -1145,8 +1150,8 @@ fn a_part_cut_inside_an_entry_holds_every_byte_it_received_and_the_next_part_goe
 
 #[test]
 fn an_upload_waits_for_its_disk_once_a_piece_however_few_bytes_its_line_brings_at_a_time() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let framed = frame("output", &vec![7; 2 * PIECE_BYTES as usize]).unwrap();
         let entries = [Entry::of(&framed).unwrap()];
         let pieces = framed.len().div_ceil(PIECE_BYTES as usize);
@@ -1165,8 +1170,8 @@ fn an_upload_waits_for_its_disk_once_a_piece_however_few_bytes_its_line_brings_a
 
 #[test]
 fn a_part_another_request_takes_over_holds_every_byte_it_received() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let (framed, entries, body) = put_of(&["taken over in its middle"]);
         let half = body.len() / 2;
         let put = [10; 32];
@@ -1203,8 +1208,8 @@ fn staging_open(service: &Service) -> usize {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_put_that_waits_for_its_next_part_keeps_no_file_open() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let (_, entries, body) = put_of(&["sent in parts by whoever holds a key"]);
         let mut first = &body[..body.len() / 2];
         let held = service
@@ -1218,8 +1223,8 @@ fn a_put_that_waits_for_its_next_part_keeps_no_file_open() {
 
 #[test]
 fn a_part_dropped_inside_an_entry_holds_the_put_to_its_last_whole_entry() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let (framed, entries, body) = put_of(&[
             "the first entry, staged whole",
             "the second entry, dropped in its middle",
@@ -1265,8 +1270,8 @@ fn a_part_dropped_inside_an_entry_holds_the_put_to_its_last_whole_entry() {
 
 #[test]
 fn parts_cut_anywhere_across_entries_stage_each_entry_as_it_completes() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let (framed, entries, body) =
             put_of(&["one", "two, whose header and body two parts split", "three"]);
         let total = body.len();
@@ -1300,8 +1305,8 @@ fn parts_cut_anywhere_across_entries_stage_each_entry_as_it_completes() {
 
 #[test]
 fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_held() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let (framed, entries, mut body) =
             put_of(&["named and staged", "named, but other bytes arrive"]);
         let last = body.len() - 1;
@@ -1345,8 +1350,9 @@ fn an_entry_whose_bytes_are_not_its_blob_refuses_the_put_and_unstages_what_it_he
 
 #[test]
 fn a_bundle_left_unsettled_and_how_far_the_walk_looked_are_kept_for_the_next_start() {
-    runtime::Runner::default().start(|context| async move {
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (asker, asker_seat) = member(&net, 2);
         asker.seat(vec![asker_seat]);
         let fetched = tempfile::tempdir().unwrap();
         let store = Blobs::open(fetched.path()).unwrap();
@@ -1400,8 +1406,9 @@ fn a_bundle_left_unsettled_and_how_far_the_walk_looked_are_kept_for_the_next_sta
 
 #[test]
 fn a_listed_bundle_a_start_no_longer_finds_leaves_the_list_at_the_first_block() {
-    runtime::Runner::default().start(|context| async move {
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (asker, asker_seat) = member(&net, 2);
         asker.seat(vec![asker_seat]);
         let fetched = tempfile::tempdir().unwrap();
         let store = Blobs::open(fetched.path()).unwrap();
@@ -1438,9 +1445,10 @@ fn bundle_written(n: u64, blobs: Vec<Entry>) -> BTreeMap<Vec<u8>, Option<Vec<u8>
 
 #[test]
 fn a_staged_upload_its_bundle_names_lands_and_is_owed_while_every_gatherer_is_held() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -1487,9 +1495,10 @@ fn a_staged_upload_its_bundle_names_lands_and_is_owed_while_every_gatherer_is_he
 /// Every gatherer is held by a blob no member gives, so what is counted is the block's adopter alone.
 #[test]
 fn the_uploads_a_block_names_are_adopted_by_one_thread_and_synced_once() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -1557,8 +1566,8 @@ async fn lands(service: &Service, height: u64, entry: &Entry, framed: &[u8]) {
 
 #[test]
 fn a_blob_uploaded_again_before_the_sweep_takes_its_old_copy_lands_with_its_put() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let tidier = Tidier::spawn(service.store().clone(), |_, _| {}).unwrap();
         let (framed, entries, body) = put_of(&["let go of, then put again"]);
         let id = entries[0].id;
@@ -1575,8 +1584,8 @@ fn a_blob_uploaded_again_before_the_sweep_takes_its_old_copy_lands_with_its_put(
 
 #[test]
 fn a_blob_uploaded_again_while_the_sweep_has_its_old_copy_in_hand_lands_with_its_put() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let tidier = Tidier::spawn(service.store().clone(), |_, _| {}).unwrap();
         let (framed, entries, body) = put_of(&["put again as it leaves"]);
         let id = entries[0].id;
@@ -1599,8 +1608,8 @@ fn a_blob_uploaded_again_while_the_sweep_has_its_old_copy_in_hand_lands_with_its
 
 #[test]
 fn an_upload_outlives_the_landing_and_the_release_of_an_earlier_put_of_the_same_blob() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let tidier = Tidier::spawn(service.store().clone(), |_, _| {}).unwrap();
         let (framed, entries, body) = put_of(&["named by two puts"]);
         for _ in 0..2 {
@@ -1622,8 +1631,8 @@ fn an_upload_outlives_the_landing_and_the_release_of_an_earlier_put_of_the_same_
 
 #[test]
 fn a_block_removes_no_upload_and_the_service_removes_the_spent_ones_by_itself() {
-    runtime::Runner::default().start(|context| async move {
-        let (service, _dir) = quiet(&context);
+    runtime::Runner::default().start(|_| async move {
+        let (service, _dir) = quiet();
         let (_, whole, body) = put_of(&["staged whole and never put"]);
         service
             .stage(&whole, &mut body.as_slice(), 5)
@@ -1649,9 +1658,10 @@ fn a_block_removes_no_upload_and_the_service_removes_the_spent_ones_by_itself() 
 
 #[test]
 fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -1698,8 +1708,9 @@ fn an_upload_that_arrives_while_a_gatherer_pulls_its_want_lands_and_is_owed() {
 
 #[test]
 fn a_bundle_rewritten_without_a_blob_or_deleted_ends_the_want_it_held_open() {
-    runtime::Runner::default().start(|context| async move {
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (asker, asker_seat) = member(&net, 2);
         asker.seat(vec![asker_seat]);
         let fetched = tempfile::tempdir().unwrap();
         let service = Service::start(
@@ -1732,8 +1743,9 @@ fn a_bundle_rewritten_without_a_blob_or_deleted_ends_the_want_it_held_open() {
 
 #[test]
 fn a_readopted_state_without_a_bundle_ends_the_wants_it_held_open() {
-    runtime::Runner::default().start(|context| async move {
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (asker, asker_seat) = member(&net, 2);
         asker.seat(vec![asker_seat]);
         let fetched = tempfile::tempdir().unwrap();
         let service = Service::start(
@@ -1767,9 +1779,10 @@ fn a_readopted_state_without_a_bundle_ends_the_wants_it_held_open() {
 
 #[test]
 fn a_stream_cut_after_some_bytes_resumes_from_them_in_the_same_round_and_lands() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -1829,9 +1842,10 @@ async fn an_answer_reads_back_and_a_longer_one_is_refused_on_its_length_alone() 
 
 #[test]
 fn a_member_whose_stream_broke_before_a_byte_is_not_one_that_lacks_the_blob() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }
@@ -1871,9 +1885,10 @@ fn a_member_whose_stream_broke_before_a_byte_is_not_one_that_lacks_the_blob() {
 
 #[test]
 fn a_blob_found_damaged_is_fetched_again_from_a_member_that_holds_it() {
-    runtime::Runner::default().start(|context| async move {
-        let (holder, holder_seat) = member(&context.child("holder"), 1);
-        let (asker, asker_seat) = member(&context.child("asker"), 2);
+    runtime::Runner::default().start(|_| async move {
+        let net = SimNet::new();
+        let (holder, holder_seat) = member(&net, 1);
+        let (asker, asker_seat) = member(&net, 2);
         for halo in [&holder, &asker] {
             halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
         }

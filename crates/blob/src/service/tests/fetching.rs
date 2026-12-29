@@ -8,9 +8,10 @@ struct Pair {
     _dirs: [tempfile::TempDir; 2],
 }
 
-fn pair(context: &runtime::Context) -> Pair {
-    let (holder, holder_seat) = member(&context.child("holder"), 1);
-    let (asker, asker_seat) = member(&context.child("asker"), 2);
+fn pair() -> Pair {
+    let net = SimNet::new();
+    let (holder, holder_seat) = member(&net, 1);
+    let (asker, asker_seat) = member(&net, 2);
     for halo in [&holder, &asker] {
         halo.seat(vec![holder_seat.clone(), asker_seat.clone()]);
     }
@@ -37,13 +38,13 @@ fn blob(body: &[u8]) -> (abi::BlobId, Vec<u8>) {
 
 #[test]
 fn a_fetch_no_member_could_be_asked_for_goes_on_once_the_member_serves_the_lane() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let Pair {
             holder,
             service,
             store,
             _dirs,
-        } = pair(&context);
+        } = pair();
         let (id, framed) = blob(b"served later");
         store.write(&id, &framed).unwrap();
         let other = Lane {
@@ -64,13 +65,13 @@ fn a_fetch_no_member_could_be_asked_for_goes_on_once_the_member_serves_the_lane(
 
 #[test]
 fn a_fetch_every_member_lacks_ends_once_the_blob_lands_on_another_path() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let Pair {
             holder,
             service,
             store,
             _dirs,
-        } = pair(&context);
+        } = pair();
         let serving = Service::start(holder, store, Vec::new(), Config::default()).unwrap();
         let (id, framed) = blob(b"written here");
         let mut fetching = service.fetch(id, Class::Critical);
@@ -85,13 +86,13 @@ fn a_fetch_every_member_lacks_ends_once_the_blob_lands_on_another_path() {
 
 #[test]
 fn a_fetch_asked_again_takes_the_blob_a_member_gained_since_it_lacked_it() {
-    runtime::Runner::default().start(|context| async move {
+    runtime::Runner::default().start(|_| async move {
         let Pair {
             holder,
             service,
             store,
             _dirs,
-        } = pair(&context);
+        } = pair();
         let (id, framed) = blob(b"gained since");
         let serving = Service::start(holder, store, Vec::new(), Config::default()).unwrap();
         let mut fetching = service.fetch(id, Class::Critical);

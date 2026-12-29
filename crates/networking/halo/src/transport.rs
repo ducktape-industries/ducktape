@@ -1,13 +1,18 @@
 //! What halo needs from the medium under it: authenticated byte streams, each telling when its far end
 //! has gone, datagrams, whether a key links now, outlives a stream's link or is forgotten, and the
-//! lane ids a linked key told.
-//! Links (QUIC) is the real medium; the sim medium serves tests, with no peers.
+//! lane ids a linked key told. A `Medium` also keeps the links a halo asks for and tells as each comes
+//! and goes.
+//! Links (QUIC) is the real medium; the sim medium serves tests, which say what is linked.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use commonware_cryptography::ed25519::PublicKey;
+use connections::{Connections, Held};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
 use crate::LaneId;
 use crate::plane::Refusal;
@@ -41,6 +46,12 @@ pub trait Ends {
     fn introduced(&self) -> bool {
         false
     }
+
+    /// The link it is one stream of, as this computer counts it.
+    fn held(&self) -> &Held;
+
+    /// Abandons the stream, so the peer reads a reset rather than a clean end.
+    fn reset(self);
 }
 
 pub trait Transport: Send + Sync + 'static {
@@ -88,4 +99,27 @@ pub trait Transport: Send + Sync + 'static {
         let unreachable = Error::Unreachable(to.clone());
         async move { Err(unreachable) }
     }
+}
+
+/// A transport that keeps a link to each key the halo's members name.
+pub trait Medium: Transport {
+    /// The seats of these keys changed.
+    fn seated(&self, changed: Vec<PublicKey>);
+
+    /// A holder peers these keys, or gives them another address.
+    fn peered(&self, changed: Vec<PublicKey>);
+
+    /// The last holder of each let go of it.
+    fn unpeered(&self, gone: Vec<PublicKey>);
+
+    fn linked(&self, key: &PublicKey) -> impl Future<Output = ()> + Send;
+
+    fn unlinked(&self, key: &PublicKey) -> impl Future<Output = ()> + Send;
+
+    fn link_changes(&self, key: &PublicKey) -> watch::Receiver<()>;
+
+    fn told_lanes(&self, key: &PublicKey) -> watch::Receiver<Option<HashMap<String, LaneId>>>;
+
+    /// Every connection to this computer, its links among them.
+    fn connections(&self) -> &Arc<Connections>;
 }

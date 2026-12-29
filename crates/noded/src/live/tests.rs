@@ -1,8 +1,8 @@
-// The relay on loopback: sessions prove a key and act as its account; a group published by one
-// client reaches another whole, and a late joiner gets the cached group; a stale datagram is
-// dropped and counted; the same over a websocket; a grant a block removes ends the request; the
-// wire's size bounds refuse; and two nodes carry a track between their clients over halo's live
-// lane.
+// The relay, with its clients on loopback: sessions prove a key and act as its account; a group
+// published by one client reaches another whole, and a late joiner gets the cached group; a stale
+// datagram is dropped and counted; the same over a websocket; a grant a block removes ends the
+// request; the wire's size bounds refuse; and two nodes carry a track between their clients over
+// halo's live lane.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,8 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::{Metrics as _, Runner as _, Supervisor as _, tokio as runtime};
 use connections::http::Upgrade;
 use futures::{SinkExt as _, StreamExt as _};
-use halo::{Class, Halo, Lane, Seat};
+use halo::sim::{SimLink, SimNet, SimStream};
+use halo::{Class, Lane, Medium, Seat};
 use host::{Applied, Places};
 use live_wire::{
     ALPN, Account, CARRIED_NAMESPACE, Challenge, Code, Control, DatagramHeader, End, Ending,
@@ -41,6 +42,7 @@ mod proven;
 mod recovery;
 
 type Context = runtime::Context;
+type Halo = halo::Halo<SimLink>;
 
 const NETWORK: &str = "live-test";
 const GENESIS: [u8; 32] = [7; 32];
@@ -49,9 +51,11 @@ const PROGRAM_ACCOUNT: Account = 60;
 
 type Row = (String, String, Option<Account>);
 
-/// The chain as a test sets it: which key holds which account, and the grant rows.
+/// What the nodes of a test share: the net between them, and the chain as the test sets it, which key
+/// holds which account and the grant rows.
 #[derive(Default)]
 struct Ledger {
+    net: Arc<SimNet>,
     accounts: Mutex<HashMap<Vec<u8>, Account>>,
     grants: Mutex<HashMap<Row, Grant>>,
     grant_reads: Mutex<Vec<Row>>,
@@ -81,7 +85,11 @@ pub(super) struct UnlinkGate {
 }
 
 impl UnlinkGate {
-    pub(super) async fn send<E: crate::Context>(self, relay: &Relay<E>, from: PublicKey) {
+    pub(super) async fn send<E: crate::Context, M: Medium>(
+        self,
+        relay: &Relay<E, M>,
+        from: PublicKey,
+    ) {
         self.ready.send(()).unwrap();
         self.resume.await.unwrap();
         relay.send(super::table::Event::PeerGone { from });
@@ -335,8 +343,9 @@ fn wrote_identity(account: Account) -> Applied {
 
 struct Node {
     key: PublicKey,
+    net: Arc<SimNet>,
     halo: Arc<Halo>,
-    relay: Arc<Relay<Steady<Context>>>,
+    relay: Arc<Relay<Steady<Context>, SimLink>>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -350,7 +359,7 @@ impl Node {
     fn seat(&self) -> Seat {
         Seat {
             key: self.key.clone(),
-            halo: Some(format!("localhost:{}", self.halo.udp().unwrap().port())),
+            halo: None,
             https: None,
             validator: true,
         }
@@ -365,6 +374,17 @@ fn node_of(genesis: [u8; 32], context: Context, seed: u64, ledger: Arc<Ledger>) 
     node_in(turns(4), genesis, context, seed, ledger)
 }
 
+fn lanes() -> Vec<Lane> {
+    vec![Lane {
+        name: LANE.into(),
+        id: 1,
+        cap: Class::Client,
+        enabled: true,
+        pinned: false,
+        since: 0,
+    }]
+}
+
 fn node_in(
     turns: Arc<Turns>,
     genesis: [u8; 32],
@@ -374,24 +394,8 @@ fn node_in(
 ) -> Node {
     let identity = PrivateKey::from_seed(seed);
     let key = identity.public_key();
-    let config = halo::Config {
-        egress_bytes_per_sec: Some(1 << 30),
-        udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
-        door: None,
-        reach: halo::Https::shared(),
-        queues: halo::Queues::default(),
-        admission: None,
-        connections: Arc::default(),
-        lanes: Some(vec![Lane {
-            name: LANE.into(),
-            id: 1,
-            cap: Class::Client,
-            enabled: true,
-            pinned: false,
-            since: 0,
-        }]),
-    };
-    let halo = Arc::new(Halo::start(&context.child("halo"), identity.clone(), config).unwrap());
+    let net = ledger.net.clone();
+    let halo = Arc::new(net.halo(key.clone(), lanes()));
     let (shutdown, down) = watch::channel(false);
     let relay = Relay::start(
         Steady::new(context.child("live")),
@@ -412,6 +416,7 @@ fn node_in(
     .unwrap();
     Node {
         key,
+        net,
         halo,
         relay,
         shutdown,
@@ -1244,9 +1249,9 @@ impl WsClient {
     }
 }
 
-async fn ws_door(relay: Arc<Relay<Steady<Context>>>) -> std::net::SocketAddr {
+async fn ws_door(relay: Arc<Relay<Steady<Context>, SimLink>>) -> std::net::SocketAddr {
     async fn upgrade(
-        AxumState(relay): AxumState<Arc<Relay<Steady<Context>>>>,
+        AxumState(relay): AxumState<Arc<Relay<Steady<Context>, SimLink>>>,
         upgrade: Upgrade,
     ) -> axum::response::Response {
         ws_upgrade(upgrade).on_upgrade(move |socket| relay.serve_ws(socket))
@@ -2456,12 +2461,12 @@ fn a_member_that_cannot_be_reached_slows_no_other() {
         ledger.grant("busy", None, Grant::all());
         let first = node(context.child("first"), 1, ledger.clone());
         let second = node(context.child("second"), 2, ledger);
-        // A member whose halo address takes datagrams and answers none: every stream to it
-        // waits out a dial.
-        let hole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // A member that takes no stream opened to it, so whoever opens one waits.
+        let key = PrivateKey::from_seed(3).public_key();
+        let _takes_none = first.net.join(key.clone());
         let dead = Seat {
-            key: PrivateKey::from_seed(3).public_key(),
-            halo: Some(format!("localhost:{}", hole.local_addr().unwrap().port())),
+            key,
+            halo: None,
             https: None,
             validator: true,
         };
@@ -2472,8 +2477,8 @@ fn a_member_that_cannot_be_reached_slows_no_other() {
 
         let (mut bob, _) = Client::open(&second, &bob).await;
         bob.watch(1, namespace("room")).await;
-        // A hundred announces in a room bob does not watch queue for the dead member, each a
-        // dial it waits out, and as many for the second node, ahead of the doc's group.
+        // A hundred announces in a room bob does not watch queue for the dead member, which takes
+        // none of them, and as many for the second node, ahead of the doc's group.
         let (mut alice, _) = Client::open(&first, &alice).await;
         for n in 0..50 {
             let request = n + 2;
@@ -2751,37 +2756,14 @@ fn a_group_whose_first_object_comes_after_a_newer_groups_still_reaches_the_subsc
 
 // ---- a key that is no member, over the live lane ----
 
-fn stranger(context: &Context, seed: u64, to: &Node) -> Arc<Halo> {
-    let config = halo::Config {
-        egress_bytes_per_sec: Some(1 << 30),
-        udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
-        door: None,
-        reach: halo::Https::shared(),
-        queues: halo::Queues::default(),
-        admission: None,
-        connections: Arc::default(),
-        lanes: Some(vec![Lane {
-            name: LANE.into(),
-            id: 1,
-            cap: Class::Client,
-            enabled: true,
-            pinned: false,
-            since: 0,
-        }]),
-    };
-    let halo = Arc::new(
-        Halo::start(
-            &context.child("stranger"),
-            PrivateKey::from_seed(seed),
-            config,
-        )
-        .unwrap(),
-    );
+fn stranger(seed: u64, to: &Node) -> Arc<Halo> {
+    let key = PrivateKey::from_seed(seed).public_key();
+    let halo = to.net.halo(key, lanes());
     halo.seat([to.seat()]);
-    halo
+    Arc::new(halo)
 }
 
-async fn announced(control: &mut halo::Paced<halo::Carried>, track: Track, by: Account) {
+async fn announced(control: &mut halo::Paced<SimStream>, track: Track, by: Account) {
     let forward = Forward::Announce {
         track,
         by,
@@ -2827,7 +2809,7 @@ fn a_key_that_is_no_member_announces_under_its_own_account_alone_and_keeps_it_ac
         let (mut bob, _) = Client::open(&first, &bob).await;
         bob.watch(1, namespace("room")).await;
 
-        let stranger = stranger(&context, 5, &first);
+        let stranger = stranger(5, &first);
         let lane = stranger.plane().streams(LANE, 1).unwrap();
         let mut control = lane
             .open(&first.key, Class::Client, &abi::encode(&LaneMeta::Control))
@@ -2871,7 +2853,7 @@ fn a_key_that_is_no_member_loses_its_tracks_when_it_leaves_its_account_and_when_
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
 
-        let stranger = stranger(&context, 5, &node);
+        let stranger = stranger(5, &node);
         let lane = stranger.plane().streams(LANE, 1).unwrap();
         let mut control = lane
             .open(&node.key, Class::Client, &abi::encode(&LaneMeta::Control))
@@ -2926,7 +2908,7 @@ fn a_key_that_is_no_member_announces_only_what_its_room_lets_it_publish_and_lose
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("echo")).await;
 
-        let stranger = stranger(&context, 5, &node);
+        let stranger = stranger(5, &node);
         let lane = stranger.plane().streams(LANE, 1).unwrap();
         let mut control = lane
             .open(&node.key, Class::Client, &abi::encode(&LaneMeta::Control))
@@ -2963,7 +2945,7 @@ fn an_announce_whose_grant_was_revoked_while_it_was_read_is_checked_again() {
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
 
-        let stranger = stranger(&context, 5, &node);
+        let stranger = stranger(5, &node);
         let lane = stranger.plane().streams(LANE, 1).unwrap();
         let mut control = lane
             .open(&node.key, Class::Client, &abi::encode(&LaneMeta::Control))
@@ -3001,7 +2983,7 @@ fn an_announce_whose_key_left_its_account_while_it_was_read_is_checked_again() {
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
 
-        let stranger = stranger(&context, 5, &node);
+        let stranger = stranger(5, &node);
         let lane = stranger.plane().streams(LANE, 1).unwrap();
         let mut control = lane
             .open(&node.key, Class::Client, &abi::encode(&LaneMeta::Control))
@@ -3036,7 +3018,7 @@ fn a_key_that_is_no_member_gets_no_writer_and_keeps_its_tracks_past_a_peer_gone_
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
 
-        let stranger = stranger(&context, 5, &node);
+        let stranger = stranger(5, &node);
         let lane = stranger.plane().streams(LANE, 1).unwrap();
         let mut control = lane
             .open(&node.key, Class::Client, &abi::encode(&LaneMeta::Control))
@@ -3066,7 +3048,7 @@ fn a_key_that_is_no_member_gets_no_writer_and_keeps_its_tracks_past_a_peer_gone_
         drop(stranger);
         was_unlinked.await.unwrap();
 
-        let relinked = self::stranger(&context.child("relinked"), 5, &node);
+        let relinked = self::stranger(5, &node);
         let lane = relinked.plane().streams(LANE, 1).unwrap();
         let mut control = lane
             .open(&node.key, Class::Client, &abi::encode(&LaneMeta::Control))
@@ -3205,7 +3187,7 @@ fn a_carried_session_from_a_key_the_link_does_not_trust_is_dropped_unread() {
         ledger.grant("room", None, Grant::all());
         let host = node(context.child("host"), 1, ledger.clone());
         host.halo.seat([host.seat()]);
-        let carrier = stranger(&context, 5, &host);
+        let carrier = stranger(5, &host);
         ledger.links_to(GENESIS, &PrivateKey::from_seed(6).public_key());
         let lane = carrier.plane().streams(LANE, 1).unwrap();
         let signature = PrivateKey::from_seed(5).sign(

@@ -8,12 +8,14 @@ use abi::reason;
 use abi::role::halo::{Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use halo::nat::Internet;
 use halo::sim::{SimLink, SimNet};
 use halo::{Class, Error, Lane, LaneId, Members, Pacer, Plane, Refusal, Seat};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use super::{ARRIVALS, Arrival, Custody, Doors, Feeds, Held, Knock, Lanes, Lived, Peer, Reaching};
+use crate::reach::tests::HOME;
 
 const LIVE: &str = "huddle/live";
 const OTHER: &str = "town/live";
@@ -381,10 +383,10 @@ async fn a_keep_hands_the_halo_its_peers_with_or_without_an_address_and_their_co
 fn a_placement_that_keeps_other_networks_relays_has_its_halo_welcome_strangers_while_it_lives() {
     use commonware_runtime::Runner as _;
     commonware_runtime::tokio::Runner::default().start(|context| async move {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (udp, _) = crate::reach::tests::open(HOME, &Internet::default());
         let config = halo::Config {
             egress_bytes_per_sec: None,
-            udp: udp.into(),
+            udp,
             door: None,
             queues: halo::Queues::default(),
             reach: halo::Https::shared(),

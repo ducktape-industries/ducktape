@@ -49,6 +49,6 @@ rustix = { workspace = true, features = ["fs"], optional = true }
 blob = { path = ".", features = ["node"] }
 commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
-halo = { workspace = true }
+halo = { workspace = true, features = ["sim"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

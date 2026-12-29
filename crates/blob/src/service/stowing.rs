@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use abi::stowed::Unstowed;
 use abi::{BlobHeader, BlobId};
-use halo::Class;
+use halo::{Class, Medium};
 use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinSet};
 
@@ -167,7 +167,7 @@ pub(super) struct Jobs {
 }
 
 impl Jobs {
-    pub(super) fn anew(&mut self, inner: &Arc<Inner>, network: &Storages) {
+    pub(super) fn anew<M: Medium>(&mut self, inner: &Arc<Inner<M>>, network: &Storages) {
         for (storage, _) in network.listed() {
             self.start(inner, network, Job::Ask(storage.label));
         }
@@ -176,7 +176,7 @@ impl Jobs {
         self.bring_back(inner, network);
     }
 
-    pub(super) fn go_on(&mut self, inner: &Arc<Inner>, network: &Storages) {
+    pub(super) fn go_on<M: Medium>(&mut self, inner: &Arc<Inner<M>>, network: &Storages) {
         for job in std::mem::take(&mut self.resting) {
             match job {
                 Job::BringBack => self.bring_back = true,
@@ -187,7 +187,7 @@ impl Jobs {
     }
 
     /// A body storages have is let go of, not brought back: so they are asked first.
-    fn bring_back(&mut self, inner: &Arc<Inner>, network: &Storages) {
+    fn bring_back<M: Medium>(&mut self, inner: &Arc<Inner<M>>, network: &Storages) {
         let asking = self.running.keys().any(|job| matches!(job, Job::Ask(_)));
         if self.bring_back && !asking {
             self.bring_back = false;
@@ -195,7 +195,7 @@ impl Jobs {
         }
     }
 
-    fn start(&mut self, inner: &Arc<Inner>, network: &Storages, job: Job) {
+    fn start<M: Medium>(&mut self, inner: &Arc<Inner<M>>, network: &Storages, job: Job) {
         if let Some(again) = self.running.get_mut(&job) {
             *again = true;
             return;
@@ -221,9 +221,9 @@ impl Jobs {
         });
     }
 
-    pub(super) fn ended(
+    pub(super) fn ended<M: Medium>(
         &mut self,
-        inner: &Arc<Inner>,
+        inner: &Arc<Inner<M>>,
         network: &Storages,
         ended: Result<(Job, Ended), JoinError>,
     ) {
@@ -243,7 +243,7 @@ impl Jobs {
     }
 }
 
-pub(super) async fn weighing(inner: Arc<Inner>) {
+pub(super) async fn weighing<M: Medium>(inner: Arc<Inner<M>>) {
     let mut jobs = Jobs::default();
     let mut network = None;
     loop {
@@ -277,7 +277,7 @@ pub(super) async fn weighing(inner: Arc<Inner>) {
     }
 }
 
-impl Inner {
+impl<M: Medium> Inner<M> {
     fn stows(&self) -> &Arc<Stows> {
         self.store.stows()
     }

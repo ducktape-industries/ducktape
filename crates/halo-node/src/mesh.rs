@@ -70,7 +70,8 @@ impl Mesh {
         key: PrivateKey,
         client: Client,
         book: Book,
-        udp: std::net::UdpSocket,
+        udp: halo::Udp,
+        door: Option<halo::Door>,
         peers: Vec<String>,
         local: Option<LocalRoute>,
         light: Option<Arc<LightNode>>,
@@ -79,10 +80,9 @@ impl Mesh {
         reach: &Reaching,
         connections: Arc<Connections>,
     ) -> Result<Mesh> {
-        let door = halo::door::beside(udp.local_addr()?)?.map(halo::Door::from);
         let config = halo::Config {
             egress_bytes_per_sec: None,
-            udp: udp.into(),
+            udp,
             door,
             queues: halo::Queues::default(),
             reach: halo::Https::shared(),

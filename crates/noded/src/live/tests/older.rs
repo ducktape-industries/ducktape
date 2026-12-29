@@ -54,8 +54,8 @@ enum OldForward {
     Resynced,
 }
 
-type Stream = halo::Paced<halo::Carried>;
-type Lane = halo::Streams<Arc<halo::Links>>;
+type Stream = halo::Paced<SimStream>;
+type Lane = halo::Streams<SimLink>;
 
 /// A member of the build before: it lets go of a stream it does not know, and of a control
 /// stream at the first message it cannot read.
@@ -87,8 +87,8 @@ fn seat(key: PublicKey) -> Seat {
 }
 
 /// Another build's node, seated beside `to`: its halo, its lane, and its control stream to `to`.
-async fn another(context: &Context, to: &Node) -> (Arc<Halo>, Lane, Stream) {
-    let halo = stranger(context, OLD, to);
+async fn another(to: &Node) -> (Arc<Halo>, Lane, Stream) {
+    let halo = stranger(OLD, to);
     let lane = halo.plane().streams(LANE, 8).unwrap();
     to.halo
         .seat([to.seat(), seat(PrivateKey::from_seed(OLD).public_key())]);
@@ -110,8 +110,8 @@ async fn frame(stream: &mut Stream) -> Vec<u8> {
 }
 
 impl Old {
-    async fn member(context: &Context, to: &Node) -> Old {
-        let (halo, lane, says) = another(context, to).await;
+    async fn member(to: &Node) -> Old {
+        let (halo, lane, says) = another(to).await;
         let (meta, hears) = known(&lane).await;
         assert!(matches!(meta, OldMeta::Control), "{meta:?}");
         Old {
@@ -176,7 +176,7 @@ fn an_old_node_and_a_new_one_hear_each_others_clients_in_a_room() {
         let carol = seated(&ledger, 13, 44);
         ledger.grant("room", None, Grant::all());
         let node = node(context.child("node"), 1, ledger);
-        let mut old = Old::member(&context, &node).await;
+        let mut old = Old::member(&node).await;
 
         let (mut alice, _) = Client::open(&node, &alice).await;
         let mine = track("room", "voice/42");
@@ -233,7 +233,7 @@ fn in_a_call_an_old_node_speaks_and_hears_for_the_accounts_the_call_names_it_for
         let node = node(context.child("node"), 1, ledger.clone());
         ledger.names("call", 42, &[&node.key]);
         ledger.names("call", 43, &[]);
-        let mut old = Old::member(&context, &node).await;
+        let mut old = Old::member(&node).await;
         let (mut alice, _) = Client::open(&node, &alice).await;
         alice.watch(1, namespace("call")).await;
         let mine = track("call", "voice/42");
@@ -292,7 +292,7 @@ fn a_room_led_by_an_old_node_is_heard_at_a_new_one_and_one_led_by_a_new_node_at_
             node.relay.led(leaders.into());
         };
         led_by(&PrivateKey::from_seed(OLD).public_key());
-        let mut old = Old::member(&context, &node).await;
+        let mut old = Old::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
         let state = track("room", "state");
@@ -338,7 +338,7 @@ fn a_node_that_was_updated_is_told_everything_again_with_its_proofs() {
         let alice = seated(&ledger, 11, 42);
         ledger.grant("room", None, Grant::all());
         let node = node(context.child("node"), 1, ledger);
-        let mut old = Old::member(&context, &node).await;
+        let mut old = Old::member(&node).await;
         let (mut alice, _) = Client::open(&node, &alice).await;
         let mine = track("room", "voice/42");
         alice.publish(1, mine.clone(), Mode::Stream).await;
@@ -366,7 +366,7 @@ fn a_node_that_answers_it_has_no_name_for_a_stream_of_proofs_is_told_in_the_plai
         let alice = seated(&ledger, 11, 42);
         ledger.grant("room", None, Grant::all());
         let node = node(context.child("node"), 1, ledger);
-        let (_halo, lane, _says) = another(&context, &node).await;
+        let (_halo, lane, _says) = another(&node).await;
         let (mut alice, _) = Client::open(&node, &alice).await;
         let mine = track("room", "voice/42");
         alice.publish(1, mine.clone(), Mode::Stream).await;
@@ -397,7 +397,7 @@ fn a_message_a_later_build_added_is_answered_unheard_and_the_ones_after_it_are_h
         ledger.holds(&PrivateKey::from_seed(OLD), 50);
         ledger.grant("room", None, Grant::all());
         let node = node(context.child("node"), 1, ledger);
-        let mut old = Old::member(&context, &node).await;
+        let mut old = Old::member(&node).await;
         let (mut bob, _) = Client::open(&node, &bob).await;
         bob.watch(1, namespace("room")).await;
         let kind = u8::MAX;
@@ -426,7 +426,7 @@ fn a_session_carried_by_an_old_node_of_a_linked_network_is_heard_at_every_node()
         for node in [&host, &third] {
             node.halo.seat([host.seat(), third.seat()]);
         }
-        let carrier = stranger(&context, OLD, &host);
+        let carrier = stranger(OLD, &host);
         ledger.links_to(GENESIS, &PrivateKey::from_seed(OLD).public_key());
         let as_alias = ledger.alias_over(GENESIS, 42);
         ledger.grant("room", Some(as_alias), Grant::all());
@@ -468,7 +468,7 @@ fn a_session_is_carried_to_an_old_node_of_a_linked_network_as_it_reads_one() {
         let alice = seated(&ledger, 11, 42);
         let carrier = node(context.child("carrier"), 2, ledger.clone());
         carrier.halo.seat([carrier.seat()]);
-        let host = stranger(&context, OLD, &carrier);
+        let host = stranger(OLD, &carrier);
         let key = PrivateKey::from_seed(OLD).public_key();
         carrier.halo.peer(vec![seat(key.clone())]);
         ledger.links_to(HOSTED, &key);

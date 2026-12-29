@@ -345,9 +345,11 @@ mod tests {
     use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
     use futures::stream;
     use halo::Class;
+    use halo::nat::Internet;
     use halo_lane::LANE as HALO_LANE;
 
     use super::*;
+    use crate::reach::tests::{HOME, MEETING, OTHER_HOME, open};
 
     type Pushes = Vec<node_client::Result<Pushed>>;
 
@@ -508,7 +510,7 @@ mod tests {
         assert_eq!(*met.0.borrow(), Some(91));
     }
 
-    fn halo(context: &runtime::Context, seed: u64) -> halo::Halo {
+    fn halo(context: &runtime::Context, seed: u64, udp: halo::Udp) -> halo::Halo {
         let lane = halo::Lane {
             name: HALO_LANE.to_owned(),
             id: 1,
@@ -519,7 +521,7 @@ mod tests {
         };
         let config = halo::Config {
             egress_bytes_per_sec: None,
-            udp: std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
+            udp,
             door: None,
             reach: halo::Https::shared(),
             queues: halo::Queues::default(),
@@ -555,17 +557,20 @@ mod tests {
     #[test]
     fn a_member_that_keeps_no_node_is_asked_at_no_head_but_once_the_way_in_moves() {
         runtime::Runner::default().start(|context| async move {
-            let here = halo(&context.child("here"), 1);
-            let node = halo(&context.child("node"), 2);
-            let nodeless = halo(&context.child("nodeless"), 3);
-            let seated = |member: &halo::Halo| {
-                let at = format!("localhost:{}", member.udp().unwrap().port());
-                crate::mesh::seat_at(member.me().clone(), &at, true)
+            let internet = Internet::default();
+            let started = |label: &'static str, seed: u64, public| {
+                let (udp, at) = open(public, &internet);
+                let member = halo(&context.child(label), seed, udp);
+                let seat = crate::mesh::seat_at(member.me().clone(), &at, true);
+                (member, seat)
             };
+            let (here, own_seat) = started("here", 1, MEETING);
+            let (node, node_seat) = started("node", 2, HOME);
+            let (nodeless, nodeless_seat) = started("nodeless", 3, OTHER_HOME);
             for member in [&node, &nodeless] {
-                member.seat([seated(&here)]);
+                member.seat([own_seat.clone()]);
             }
-            here.seat([seated(&node), seated(&nodeless)]);
+            here.seat([node_seat, nodeless_seat]);
             here.linked(node.me()).await;
             here.linked(nodeless.me()).await;
             let dir = tempfile::tempdir().unwrap();
