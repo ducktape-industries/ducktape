@@ -5393,7 +5393,9 @@ request to join, a computer that lists itself. One that applied when it came sta
 block makes of it. What a member hands over is that member's, and not judged again.
 
 `/v1/health` answers JSON for an agent or a person asking whether
-the chain is slow and why, with no pass where the network answers anyone. It names the tip (height, time and age), the block
+the chain is slow and why, with no pass where the network answers anyone. It names the node that answers by
+its key (`node`), since what it counted is its own and a halo asks whichever node it is linked with; the tip
+(height, time and age), the block
 rate from `since` up to now (`?since=<height>`, else one epoch back, and no
 earlier than the block time in force began, which `rate.since` says) against a
 floor of 0.7 of the rate that block time aims at, which is the floor watch alerts

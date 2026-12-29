@@ -846,6 +846,7 @@ fn a_node_from_before_a_health_field_is_still_read() {
         {"program":"chat","blocks":1,"slowest_ms":25}]},"members":[{"key":"07","signed":12}],
         "roles":{"files":"files"}}"#;
     let health: health::Health = serde_json::from_str(first).unwrap();
+    assert_eq!(health.node, "");
     assert_eq!(health.tip.height, 12);
     assert_eq!(health.slow[0].snapshot_ms, 11);
     assert_eq!(health.slow[0].commit_step, None);
@@ -894,6 +895,7 @@ fn health_answers_the_names_installed_apps_read() {
         }
     };
     let top = [
+        "node",
         "now_ms",
         "block_time_ms",
         "build",

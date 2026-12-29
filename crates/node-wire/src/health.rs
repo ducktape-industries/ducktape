@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize, Serializer};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Health {
     pub network: String,
+    /// The key of the node that answers, for whoever asks through a halo that is linked with several.
+    #[serde(default)]
+    pub node: String,
     pub contract: u32,
     pub build: Build,
     pub now_ms: u64,

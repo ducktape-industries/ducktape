@@ -202,6 +202,7 @@ impl<E: Context> Daemon<E> {
         };
         Ok(Ok(Health {
             network: self.descriptor.network.clone(),
+            node: hex::encode(&self.identity),
             contract: NODE_CONTRACT,
             build: Build {
                 commit: node_home::build_commit().map(str::to_owned),
