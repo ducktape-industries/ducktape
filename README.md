@@ -3197,7 +3197,9 @@ lane a number, and the control stream ends at a longer one unread. A coordinator
 answers each ask for a key it holds no link to on the link that asked, and reads
 the next ask once that answer is on its way. When a key it passed an ask on to
 lets go of its last link, it answers that ask the same way, so the asker learns
-at once that no one is there. Of what a key says to another it keeps the last word
+at once that no one is there. The asker goes by the word that came last: its `sought`
+says that no one is there even while it still dials an address the key was introduced at
+before. Of what a key says to another a coordinator keeps the last word
 alone, and for a key with no link only an ask, until the asker takes it back or the
 last link it came over ends.
 `--halo-datagrams` is how many datagrams from linked keys wait for the node to

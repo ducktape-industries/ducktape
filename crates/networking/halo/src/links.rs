@@ -1360,8 +1360,10 @@ impl Links {
 
     /// Returns once `key` is linked, or once nothing is left to come of it: this node dials no such
     /// key, or the dial to the web address it is seated at has ended, named here by `key` itself, and
-    /// so has the step of each coordinator that could introduce it, named by its own. It names none
-    /// once this node's own socket is gone, which is `endpoint_lost`'s to tell.
+    /// so has the step of each coordinator that could introduce it, named by its own. What a coordinator
+    /// says of `key` last is its step: an address it introduced it at earlier is dialed still, but says
+    /// nothing of where `key` is now. It names none once this node's own socket is gone, which is
+    /// `endpoint_lost`'s to tell.
     pub async fn sought(self: &Arc<Self>, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
         loop {
             let Some(peer) = self.known(key) else {
@@ -1391,14 +1393,17 @@ impl Links {
                 let carrier = self.peer(&coordinator);
                 woken.push(changes(carrier.changed.subscribe()));
                 woken.push(changes(carrier.ended.subscribe()));
+                let said_since = told.unmet.get(&coordinator).copied();
                 let step = match (carrier.live(), told.introduced.get(&coordinator)) {
                     (None, _) => carrier
                         .undialed(&self.whereabouts(&coordinator, &carrier))
                         .then_some(Unmet::Unreached),
-                    (Some(_), Some(at)) => peer.undialed(&whereabouts).then(|| Unmet::Undialed {
-                        inside: self.dials_inside(&at.udp),
-                    }),
-                    (Some(_), None) => told.unmet.get(&coordinator).copied(),
+                    (Some(_), Some(at)) if said_since.is_none() => {
+                        peer.undialed(&whereabouts).then(|| Unmet::Undialed {
+                            inside: self.dials_inside(&at.udp),
+                        })
+                    }
+                    (Some(_), _) => said_since,
                 };
                 match step {
                     Some(step) => unmet.push((coordinator, step)),
@@ -5441,13 +5446,10 @@ mod tests {
                 "a key this node does not keep is asked of no one"
             );
             holding(&asker, &asked, Vec::new());
-            say(
-                &asker,
-                &key,
-                Said::Unlinked {
-                    to: asked.as_ref().to_vec(),
-                },
-            );
+            let unlinked = || Said::Unlinked {
+                to: asked.as_ref().to_vec(),
+            };
+            say(&asker, &key, unlinked());
             assert_eq!(
                 asker.sought(&asked).await,
                 Err(vec![(key.clone(), Unmet::Unlinked)])
@@ -5465,6 +5467,12 @@ mod tests {
                 asker.sought(&asked).await,
                 Err(vec![(key.clone(), Unmet::Undialed { inside: false })]),
                 "an introduction to an address this node's socket cannot dial"
+            );
+            say(&asker, &key, unlinked());
+            assert_eq!(
+                asker.sought(&asked).await,
+                Err(vec![(key.clone(), Unmet::Unlinked)]),
+                "a key that went away since it was introduced"
             );
         });
     }
