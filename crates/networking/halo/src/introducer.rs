@@ -1,16 +1,18 @@
 //! What an introducer does for whoever links to it beside passing introductions on: it takes the cards
 //! computers hand in of their networks, answers who looks a network up, and carries links to a computer
 //! whose card it holds, so many at once and so many bytes each: past that many, the one it carried
-//! longest gives way. It reads nothing of what it carries.
+//! longest gives way. Once all of them took a day's bytes no other begins before the next day (UTC),
+//! though the introducer starts again, and everything else goes on. It reads nothing of what it carries.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
-use finding::{Answer, Ask, Registry, Signed, Taken, Telling, Turned};
+use finding::{Answer, Ask, Genesis, Registry, Signed, Taken, Telling, Turned};
 use futures::future::Either;
 use light::Header;
 use tokio::sync::oneshot;
@@ -25,6 +27,9 @@ pub const LET_GO: u32 = 1;
 /// a wait for its owner's yes about 1 KB a block, so this is some two hours of that at a block a second.
 pub const BYTES_A_LINK: u64 = 8 << 20;
 
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How far the bytes on the disk are ahead of those taken, each time they are written.
+const AHEAD: u64 = 1 << 20;
 const PIECE: usize = 16 << 10;
 /// Any number of asks as long as a card alone are read at once. A longer one may hold a whole block
 /// for each step, so of those only so many are: past them the link the first came over is hung up on,
@@ -35,10 +40,23 @@ const LONG_AT_ONCE: usize = 4;
 /// Puts what the registry says on the disk, before whoever changed it is answered.
 pub type Keep = Box<dyn Fn(&Taken) -> io::Result<()> + Send + Sync>;
 
+/// Puts on the disk what carried links took of a day, before they took it.
+pub type KeepSpent = Box<dyn Fn(Spent) -> io::Result<()> + Send + Sync>;
+
+/// The bytes carried links took of a day, which goes by its number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spent {
+    pub day: u64,
+    pub bytes: u64,
+}
+
 pub struct Introducer {
     pub registry: Registry,
     pub keep: Keep,
     pub carries: Carries,
+    /// As the disk has it from the last run.
+    pub spent: Spent,
+    pub keep_spent: KeepSpent,
     pub older: Older,
 }
 
@@ -50,16 +68,28 @@ impl Introducer {
             registry: Registry::restored([], usize::MAX),
             keep: Box::new(|_| Ok(())),
             carries,
+            spent: Spent::default(),
+            keep_spent: Box::new(|_| Ok(())),
             older: Box::new(|_, _| {}),
         }
     }
 }
 
-/// How many links an introducer carries at once, and how many bytes one may take.
+/// How many links an introducer carries at once, how many bytes one may take, and past how many bytes
+/// of a day no other begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Carries {
     pub at_once: usize,
     pub bytes_each: u64,
+    pub bytes_a_day: u64,
+}
+
+/// The day it is (UTC), by its number, and how long it goes on.
+pub fn today() -> (u64, Duration) {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let since = since.unwrap_or_default().as_secs();
+    let day = DAY.as_secs();
+    (since / day, Duration::from_secs(day - since % day))
 }
 
 /// Places for so many at once: past that many, whoever took one longest ago gives it up.
@@ -133,18 +163,26 @@ pub(crate) struct Desk {
     keep: Keep,
     carrying: Places,
     bytes_each: u64,
+    day: Budget,
     long: Places,
     tellings: AtomicU64,
 }
 
 impl Desk {
-    pub(crate) fn at(links: &Arc<Links>, registry: Registry, keep: Keep, carries: Carries) -> Desk {
+    pub(crate) fn at(
+        links: &Arc<Links>,
+        registry: Registry,
+        keep: Keep,
+        carries: Carries,
+        day: Budget,
+    ) -> Desk {
         Desk {
             links: Arc::downgrade(links),
             registry: Mutex::new(registry),
             keep,
             carrying: Places::of(carries.at_once),
             bytes_each: carries.bytes_each,
+            day,
             long: Places::of(LONG_AT_ONCE),
             tellings: AtomicU64::new(0),
         }
@@ -152,8 +190,27 @@ impl Desk {
 
     pub(crate) async fn serving(self, links: Arc<Links>) {
         let desk = Arc::new(self);
+        let goes_on = desk.dawns();
+        links.runs(desk.clone().days(goes_on));
         while let Some((from, stream)) = links.accept().await {
             links.runs(desk.clone().serves(from, stream));
+        }
+    }
+
+    /// Begins the day it is, and says how long that goes on.
+    fn dawns(&self) -> Duration {
+        let (day, goes_on) = today();
+        self.day.dawns(day);
+        let mut registry = self.registry();
+        let taken = registry.dawns(day);
+        self.kept(&taken);
+        goes_on
+    }
+
+    async fn days(self: Arc<Self>, mut goes_on: Duration) {
+        loop {
+            tokio::time::sleep(goes_on).await;
+            goes_on = self.dawns();
         }
     }
 
@@ -166,7 +223,11 @@ impl Desk {
         let answered = self.answers(by, &from, &mut stream).await;
         self.registry().left(by);
         if let Ok(Some(computer)) = answered {
-            passed_between(stream, computer, self.bytes_each, self.carrying.take()).await;
+            let meter = Meter {
+                left: AtomicU64::new(self.bytes_each),
+                day: &self.day,
+            };
+            passed_between(stream, computer, &meter, self.carrying.take()).await;
         }
     }
 
@@ -189,6 +250,7 @@ impl Desk {
             };
             let answer = match said? {
                 Some(Ask::Register { card, steps }) => self.registers(by, from, card, steps),
+                Some(Ask::Forget { network, steps }) => self.forgets(from, &network, steps),
                 Some(Ask::Find { network, since }) => self.registry().find(&network, since),
                 Some(Ask::Carry { network, computer }) => {
                     match self.reaches(&network, &computer).await {
@@ -209,21 +271,38 @@ impl Desk {
     fn registers(&self, by: Telling, from: &PublicKey, card: Signed, steps: Vec<Header>) -> Answer {
         let mut registry = self.registry();
         let (answer, taken) = registry.register(by, from.as_ref(), card, steps);
-        if taken == Taken::default() {
-            return answer;
-        }
-        match (self.keep)(&taken) {
-            Ok(()) => answer,
-            Err(error) => {
-                tracing::error!(target: "ducktape::halo", event = "network_unkept", %from, %error, "the introducer could not keep what a computer told of its network");
+        match self.kept(&taken) {
+            true => answer,
+            false => {
                 registry.left(by);
                 Answer::Not(Turned::Unkept)
             }
         }
     }
 
+    fn forgets(&self, from: &PublicKey, network: &Genesis, steps: Vec<Header>) -> Answer {
+        let mut registry = self.registry();
+        let (answer, taken) = registry.forget(from.as_ref(), network, steps);
+        match self.kept(&taken) {
+            true => answer,
+            false => Answer::Not(Turned::Unkept),
+        }
+    }
+
+    fn kept(&self, taken: &Taken) -> bool {
+        if *taken == Taken::default() {
+            return true;
+        }
+        let kept = (self.keep)(taken);
+        if let Err(error) = &kept {
+            tracing::error!(target: "ducktape::halo", event = "network_unkept", %error, "the introducer could not write what changed of the networks it keeps");
+        }
+        kept.is_ok()
+    }
+
     async fn reaches(&self, network: &[u8; 32], computer: &[u8]) -> Result<Carried, Turned> {
-        if self.carrying.at_once == 0 {
+        let carries = self.carrying.at_once > 0 && !self.day.is_spent();
+        if !carries {
             return Err(Turned::Uncarried);
         }
         if !self.registry().holds(network, computer) {
@@ -245,11 +324,114 @@ enum Passed {
     LetGo,
 }
 
-async fn passed_between(mut one: Carried, mut other: Carried, most: u64, mut place: Place<'_>) {
-    let left = AtomicU64::new(most);
+/// What all carried links together may take of a day.
+pub(crate) struct Budget {
+    most: u64,
+    keep: KeepSpent,
+    today: Mutex<Today>,
+}
+
+struct Today {
+    day: u64,
+    taken: u64,
+    /// What the disk has them at, never less than they took.
+    kept: u64,
+}
+
+impl Budget {
+    pub(crate) fn of(most: u64, spent: Spent, keep: KeepSpent) -> Budget {
+        Budget {
+            most,
+            keep,
+            today: Mutex::new(Today {
+                day: spent.day,
+                taken: spent.bytes,
+                kept: spent.bytes,
+            }),
+        }
+    }
+
+    fn today(&self) -> MutexGuard<'_, Today> {
+        self.today.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_spent(&self) -> bool {
+        self.today().taken >= self.most
+    }
+
+    fn dawns(&self, day: u64) {
+        let mut today = self.today();
+        let is_another = today.day != day;
+        if is_another {
+            *today = Today {
+                day,
+                taken: 0,
+                kept: 0,
+            };
+        }
+    }
+
+    fn takes(&self, bytes: u64) {
+        let mut today = self.today();
+        let was_spent = today.taken >= self.most;
+        today.taken = today.taken.saturating_add(bytes);
+        let is_past_the_disk = today.taken > today.kept;
+        if is_past_the_disk {
+            self.keeps(&mut today);
+        }
+        let is_the_last = !was_spent && today.taken >= self.most;
+        if is_the_last {
+            tracing::warn!(target: "ducktape::halo", event = "day_spent", bytes = self.most, "carried links took the bytes of a day, so no other begins before midnight UTC; everything else goes on");
+        }
+    }
+
+    /// Puts the day on the disk ahead of what was taken of it. A day that cannot be kept is spent.
+    fn keeps(&self, today: &mut Today) {
+        let ahead = Spent {
+            day: today.day,
+            bytes: today.taken.saturating_add(AHEAD),
+        };
+        today.kept = ahead.bytes;
+        if let Err(error) = (self.keep)(ahead) {
+            tracing::error!(target: "ducktape::halo", event = "day_unkept", %error, "what carried links took today could not be written, so no other begins before midnight UTC");
+            *today = Today {
+                day: today.day,
+                taken: today.taken.max(self.most),
+                kept: u64::MAX,
+            };
+        }
+    }
+}
+
+/// What one carried link may still take, both ways together, each byte of it the day's too.
+struct Meter<'a> {
+    left: AtomicU64,
+    day: &'a Budget,
+}
+
+impl Meter<'_> {
+    fn takes(&self, bytes: u64) -> bool {
+        let rest = |left: u64| left.checked_sub(bytes);
+        let within = self
+            .left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, rest);
+        let is_within = within.is_ok();
+        if is_within {
+            self.day.takes(bytes);
+        }
+        is_within
+    }
+}
+
+async fn passed_between(
+    mut one: Carried,
+    mut other: Carried,
+    meter: &Meter<'_>,
+    mut place: Place<'_>,
+) {
     let ended = {
-        let there = passed(&mut one.recv, &mut other.send, &left);
-        let back = passed(&mut other.recv, &mut one.send, &left);
+        let there = passed(&mut one.recv, &mut other.send, meter);
+        let back = passed(&mut other.recv, &mut one.send, meter);
         futures::pin_mut!(there, back);
         match place.holds(futures::future::select(there, back)).await {
             Some(Either::Left((ended, _)) | Either::Right((ended, _))) => ended,
@@ -266,13 +448,10 @@ async fn passed_between(mut one: Carried, mut other: Carried, most: u64, mut pla
 async fn passed(
     from: &mut quinn::RecvStream,
     to: &mut quinn::SendStream,
-    left: &AtomicU64,
+    meter: &Meter<'_>,
 ) -> Passed {
     while let Ok(Some(piece)) = from.read_chunk(PIECE, true).await {
-        let bytes = piece.bytes.len() as u64;
-        let takes = |left: u64| left.checked_sub(bytes);
-        let within = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, takes);
-        if within.is_err() {
+        if !meter.takes(piece.bytes.len() as u64) {
             return Passed::LetGo;
         }
         if to.write_chunk(piece.bytes).await.is_err() {

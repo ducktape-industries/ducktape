@@ -1,4 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use abi::role::halo::Coordinator as Listed;
@@ -24,9 +25,36 @@ struct Home {
     card: Mutex<Card>,
     steps: Vec<Header>,
     found: watch::Sender<Option<bool>>,
+    signed: AtomicU64,
+    waits: watch::Sender<u64>,
+    told: watch::Sender<Coordinators>,
+}
+
+impl Home {
+    fn new(card: Card, steps: Vec<Header>) -> Home {
+        Home {
+            card: Mutex::new(card),
+            steps,
+            found: watch::Sender::new(None),
+            signed: AtomicU64::new(0),
+            waits: watch::Sender::new(0),
+            told: watch::Sender::default(),
+        }
+    }
+
+    /// The network goes on by a block, and this computer hears a quorum sign it.
+    fn goes_on(&self, tips: &watch::Sender<u64>) {
+        let next = *tips.borrow() + 1;
+        self.signed.store(next, Ordering::Release);
+        tips.send_replace(next);
+    }
 }
 
 impl Tells for Home {
+    fn genesis(&self) -> Option<Genesis> {
+        Some(founded_by(FIRST).genesis())
+    }
+
     fn card(&self) -> Option<Card> {
         Some(self.card.lock().unwrap().clone())
     }
@@ -42,6 +70,50 @@ impl Tells for Home {
     async fn steps_since(&self, _: SetDigest) -> Vec<Header> {
         self.steps.clone()
     }
+
+    fn went_on(&self, past: u64) -> bool {
+        self.waits.send_modify(|waits| *waits += 1);
+        self.signed.load(Ordering::Acquire) > past
+    }
+
+    fn told(&self) -> Coordinators {
+        self.told.borrow().clone()
+    }
+
+    fn tells(&self, _: &PublicKey) -> bool {
+        self.told.send_replace(listed());
+        true
+    }
+
+    fn forgotten_by(&self, _: &PublicKey) {
+        self.told.send_replace(Coordinators::default());
+    }
+}
+
+fn listed() -> Coordinators {
+    Coordinators {
+        sequence: 1,
+        list: vec![Listed {
+            key: introducer().public_key().as_ref().to_vec(),
+            at: PUBLIC.to_string(),
+        }],
+    }
+}
+
+fn introduces(context: &runtime::Context, internet: &Internet) -> Coordinator {
+    let udp = Router::new(Kind::Open, public(99), internet).behind(9100);
+    let carries = Carries {
+        at_once: 1,
+        bytes_each: 1 << 20,
+        bytes_a_day: 1 << 20,
+    };
+    Coordinator::start(
+        &context.child("introducer"),
+        introducer(),
+        udp.unwrap().into(),
+        Introducer::unkept(carries),
+    )
+    .unwrap()
 }
 
 fn started(context: &runtime::Context, internet: &Internet, name: &'static str, seed: u64) -> Halo {
@@ -95,45 +167,31 @@ fn says(answer: &Answer, card: &Card) -> bool {
 }
 
 #[test]
-fn an_introducer_holds_the_card_a_computer_has_now_for_as_long_as_the_network_lists_it() {
+fn an_introducer_holds_the_card_a_computer_has_now_for_as_long_as_the_network_chose_it() {
     runtime::Runner::default().start(|context| async move {
         let internet = Internet::default();
-        let udp = Router::new(Kind::Open, public(99), &internet).behind(9100);
-        let carries = Carries {
-            at_once: 1,
-            bytes_each: 1 << 20,
-        };
-        let _introducer = Coordinator::start(
-            &context.child("introducer"),
-            introducer(),
-            udp.unwrap().into(),
-            Introducer::unkept(carries),
-        )
-        .unwrap();
+        let _introducer = introduces(&context, &internet);
         let halo = started(&context, &internet, "home", HOME);
         let phone = started(&context, &internet, "phone", PHONE);
         let founding = founded_by(FIRST);
         let first = card(&founding, 1, FIRST, HOME);
-        let home = Arc::new(Home {
-            card: Mutex::new(first.clone()),
-            steps: vec![step(2, SECOND), step(3, THIRD)],
-            found: watch::Sender::new(None),
-        });
-        let listed = Coordinators {
-            sequence: 1,
-            list: vec![Listed {
-                key: introducer().public_key().as_ref().to_vec(),
-                at: PUBLIC.to_string(),
-            }],
-        };
-        let (coordinators, of_the_network) = watch::channel(listed);
+        let steps = vec![step(2, SECOND), step(3, THIRD)];
+        let home = Arc::new(Home::new(first.clone(), steps));
+        let (finds, chosen) = watch::channel(Some(listed()));
         let (tips, blocks) = watch::channel(1);
         let told = home.clone();
-        tokio::spawn(async move { registering(&*told, &halo, of_the_network, blocks).await });
+        tokio::spawn(async move { registering(&*told, &halo, chosen, blocks).await });
 
         phone.linked(&introducer().public_key()).await;
         let mut asking = phone.asking(&introducer().public_key()).await.unwrap();
+        let mut waits = home.waits.subscribe();
+        waits.wait_for(|waits| *waits > 0).await.unwrap();
+        let unknown = Answer::Not(Turned::Unknown);
+        found(&mut asking, None, |answer| *answer == unknown).await;
+        assert_eq!(home.told(), Coordinators::default());
+        home.goes_on(&tips);
         found(&mut asking, None, |answer| says(answer, &first)).await;
+        assert_eq!(home.told(), listed());
         let mut is_found = home.found.subscribe();
         is_found
             .wait_for(|found| *found == Some(true))
@@ -145,7 +203,7 @@ fn an_introducer_holds_the_card_a_computer_has_now_for_as_long_as_the_network_li
             ..card(&founding, 3, THIRD, HOME)
         };
         *home.card.lock().unwrap() = third.clone();
-        tips.send_replace(2);
+        home.goes_on(&tips);
         let since = Some(first.seated.set());
         let answer = found(&mut asking, since, |answer| says(answer, &third)).await;
         let Answer::Found(Found { steps, .. }) = answer else {
@@ -153,13 +211,55 @@ fn an_introducer_holds_the_card_a_computer_has_now_for_as_long_as_the_network_li
         };
         assert_eq!(steps, [step(2, SECOND), step(3, THIRD)]);
 
-        coordinators.send_replace(Coordinators::default());
+        let before = *waits.borrow_and_update();
+        finds.send_replace(Some(Coordinators::default()));
+        waits.wait_for(|waits| *waits > before).await.unwrap();
         let away = Answer::Not(Turned::Away);
         found(&mut asking, None, |answer| *answer == away).await;
+        home.goes_on(&tips);
+        found(&mut asking, None, |answer| *answer == unknown).await;
+        let mut told = home.told.subscribe();
+        told.wait_for(|told| told.list.is_empty()).await.unwrap();
         is_found
             .wait_for(|found| *found == Some(false))
             .await
             .unwrap();
+    });
+}
+
+#[test]
+fn a_computer_that_starts_after_its_network_withdrew_has_the_introducer_it_told_forget_it() {
+    runtime::Runner::default().start(|context| async move {
+        let internet = Internet::default();
+        let _introducer = introduces(&context, &internet);
+        let halo = started(&context, &internet, "home", HOME);
+        let phone = started(&context, &internet, "phone", PHONE);
+        let first = card(&founded_by(FIRST), 1, FIRST, HOME);
+        let home = Arc::new(Home::new(first.clone(), Vec::new()));
+        phone.linked(&introducer().public_key()).await;
+        let mut asking = phone.asking(&introducer().public_key()).await.unwrap();
+        halo.linked(&introducer().public_key()).await;
+        let mut before = halo.asking(&introducer().public_key()).await.unwrap();
+        registered(&*home, &mut before, &first)
+            .await
+            .unwrap()
+            .unwrap();
+        found(&mut asking, None, |answer| says(answer, &first)).await;
+        home.tells(&introducer().public_key());
+        drop(before);
+
+        let (finds, chosen) = watch::channel(None);
+        let (tips, blocks) = watch::channel(7);
+        let told = home.clone();
+        tokio::spawn(async move { registering(&*told, &halo, chosen, blocks).await });
+        finds.send_replace(Some(Coordinators::default()));
+        let mut waits = home.waits.subscribe();
+        waits.wait_for(|waits| *waits > 0).await.unwrap();
+        home.goes_on(&tips);
+        let unknown = Answer::Not(Turned::Unknown);
+        found(&mut asking, None, |answer| *answer == unknown).await;
+        let mut told = home.told.subscribe();
+        told.wait_for(|told| told.list.is_empty()).await.unwrap();
     });
 }
 

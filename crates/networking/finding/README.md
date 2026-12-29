@@ -36,7 +36,17 @@ its operator says, beside those entered: past that many a new one takes the plac
 the last that came, connected or not, so whoever floods an introducer drives out its
 own and nobody who came before. A place is as large for each (`MOST_KEPT`), and a
 network that outgrows it forgets its own earliest sets, never another's, so nobody
-grows an introducer past what its operator gave it.
+grows an introducer past what its operator gave it. With no such places it takes
+nothing but the networks entered.
+
+A network goes in two ways. Any computer that runs it has it forgotten (`forget`),
+proven by the link it asks over and, where it came since, by the steps to the set
+that names it, however many asks those take. And one none of whose computers was connected for 90 days (`abi::role::halo::REMEMBERED_DAYS`)
+goes on the next (`dawns`), since a network can vanish without a word; only a
+card that stands renews it, so a stranger's cannot. An entered network goes in the
+same two ways, and is entered again.
 
 `Ask` and `Answer` are what crosses the wire, each in an `abi::open::Open`, so a
-later ask is one an older introducer answers `Unread`.
+later ask is one an older introducer answers `Unread`. Tag 0 of `Ask` is spent: cores
+before a network could choose to be found registered every one with it by themselves,
+and an introducer reads it as no ask it knows.

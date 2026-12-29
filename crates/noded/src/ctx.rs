@@ -549,7 +549,7 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) async fn access(&self, after: Option<u64>) -> String {
         let daemon = &self.daemon;
-        let held = daemon.coordinators.subscribe();
+        let held = daemon.introducers.listed();
         crate::access::answered(&daemon.key, &daemon.descriptor.network, held, after).await
     }
 

@@ -12,9 +12,9 @@ use stored::Stored;
 
 use crate::config::{LightSettings, Settings, cpu_list};
 use crate::names::{
-    ANCHOR, COORDINATORS, COORDINATORS_LISTED as LISTED, DESCRIPTOR, FOUNDING, HALO, HALO_NODE,
-    HTTP, IDENTITY, INTRODUCED, KNOWN_NETWORK, NODE, OLDER_WAYS, OWNER, PROGRAMS, RUNTIME,
-    SETUP_CODE, SOURCE, UNLISTED,
+    ANCHOR, CARRIED, COORDINATORS, COORDINATORS_LISTED as LISTED, COORDINATORS_TOLD as TOLD,
+    DESCRIPTOR, FOUNDING, HALO, HALO_NODE, HTTP, IDENTITY, INTRODUCED, KNOWN_NETWORK, NODE,
+    OLDER_WAYS, OWNER, PROGRAMS, REMEMBERED, RUNTIME, SETUP_CODE, SOURCE, UNLISTED,
 };
 use crate::{CpuList, Error, On as _, Place, Result, whole};
 
@@ -569,9 +569,9 @@ impl Workspace {
         self.write_record(KNOWN_NETWORK, network)
     }
 
-    /// The networks this workspace's coordinator knows, each a file of its own under its name.
-    pub fn introduced<T: Stored>(&self) -> Result<Vec<T>> {
-        let folder = self.dir.join(INTRODUCED);
+    /// The networks this workspace's coordinator remembers, each a file of its own under its name.
+    pub fn remembered<T: Stored>(&self) -> Result<Vec<T>> {
+        let folder = self.dir.join(REMEMBERED);
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -588,21 +588,36 @@ impl Workspace {
             match read(&kept) {
                 Ok(network) => networks.push(network),
                 Err(error) => {
-                    tracing::error!(event = "introduced_unread", path = %path.display(), %error, "a network this coordinator knew does not read, so it registers or is entered again");
+                    tracing::error!(event = "network_unread", path = %path.display(), %error, "a network this coordinator knew does not read, so it registers or is entered again");
                 }
             }
         }
         Ok(networks)
     }
 
-    pub fn keep_introduced<T: Stored>(&self, name: &str, network: &T) -> Result<()> {
-        let folder = self.dir.join(INTRODUCED);
+    pub fn remember<T: Stored>(&self, name: &str, network: &T) -> Result<()> {
+        let folder = self.dir.join(REMEMBERED);
         std::fs::create_dir_all(&folder).on(folder.display())?;
         whole::replace(&folder.join(name), &stored::encode(network))
     }
 
-    pub fn drop_introduced(&self, name: &str) -> Result<()> {
-        removed([self.dir.join(INTRODUCED).join(name)].into_iter())
+    pub fn forget(&self, name: &str) -> Result<()> {
+        removed([self.dir.join(REMEMBERED).join(name)].into_iter())
+    }
+
+    /// Deletes what cores before a network could choose to be found kept, unasked, of each that listed
+    /// this coordinator.
+    pub fn forget_unasked(&self) -> Result<()> {
+        removed([self.dir.join(INTRODUCED)].into_iter())
+    }
+
+    /// What the links this workspace's coordinator carried took of a day.
+    pub fn carried<T: Stored>(&self) -> Result<Option<T>> {
+        self.kept_record(CARRIED)
+    }
+
+    pub fn keep_carried<T: Stored>(&self, carried: &T) -> Result<()> {
+        self.write_record(CARRIED, carried)
     }
 
     /// Which key went `way` last, a way only an older build goes, in a file whose date says when.
@@ -619,7 +634,7 @@ impl Workspace {
         let left = left
             .iter()
             .copied()
-            .chain([ANCHOR, SOURCE, LISTED, KNOWN_NETWORK]);
+            .chain([ANCHOR, SOURCE, LISTED, TOLD, KNOWN_NETWORK]);
         removed(left.map(|name| self.dir.join(name)))
     }
 
@@ -660,19 +675,34 @@ impl Workspace {
     /// The coordinators this workspace's network listed when it last read them, for a sync that
     /// starts with no state to read them from.
     pub fn listed_coordinators(&self) -> Result<Coordinators> {
-        let recorded = self.dir.join(LISTED).try_exists();
-        match recorded.on(LISTED)? {
-            true => self.read_record::<Listed>(LISTED).map(Coordinators::from),
-            false => Ok(Coordinators::default()),
-        }
+        self.kept_coordinators(LISTED)
     }
 
     pub fn write_listed_coordinators(&self, listed: &Coordinators) -> Result<()> {
-        let held = self.listed_coordinators();
-        let unmoved = held.is_ok_and(|held| held == *listed);
+        self.keep_coordinators(LISTED, listed)
+    }
+
+    /// The coordinators this workspace's node told of its network, each until it said that it forgot
+    /// it: whoever takes the network's choice back has them all to tell, listed still or not.
+    pub fn told_coordinators(&self) -> Result<Coordinators> {
+        self.kept_coordinators(TOLD)
+    }
+
+    pub fn write_told_coordinators(&self, told: &Coordinators) -> Result<()> {
+        self.keep_coordinators(TOLD, told)
+    }
+
+    fn kept_coordinators(&self, name: &str) -> Result<Coordinators> {
+        let kept = self.kept_record::<Listed>(name)?;
+        Ok(kept.map(Coordinators::from).unwrap_or_default())
+    }
+
+    fn keep_coordinators(&self, name: &str, coordinators: &Coordinators) -> Result<()> {
+        let held = self.kept_coordinators(name);
+        let unmoved = held.is_ok_and(|held| held == *coordinators);
         match unmoved {
             true => Ok(()),
-            false => self.write_record(LISTED, &Listed::from(listed)),
+            false => self.write_record(name, &Listed::from(coordinators)),
         }
     }
 
@@ -1104,6 +1134,10 @@ mod tests {
         assert!(workspace.listed_coordinators().is_err());
         let again = moved(3, "c.example:9100");
         workspace.write_listed_coordinators(&again).unwrap();
+        assert_eq!(workspace.listed_coordinators().unwrap(), again);
+        let told = moved(1, "a.example:9100");
+        workspace.write_told_coordinators(&told).unwrap();
+        assert_eq!(workspace.told_coordinators().unwrap(), told);
         assert_eq!(workspace.listed_coordinators().unwrap(), again);
     }
 

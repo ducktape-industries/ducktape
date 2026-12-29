@@ -125,26 +125,37 @@ enum Verb {
     #[command(
         about = "run as a coordinator on the UDP address --halo names, under the workspace's key: \
                  any network's nodes link to it, it tells each where it sees it and passes their \
-                 introductions on with that address. It finds a network by its short link, and \
-                 carries a device's first link to it until a computer there lets the device in; it \
-                 joins no network and reads nothing it carries"
+                 introductions on with that address. It joins no network and reads nothing it \
+                 carries. With --keeps and --carries it opens networks by their short links too, \
+                 each only once that network chose this coordinator for it"
     )]
     Coordinate {
         #[arg(
             long,
             value_name = "LINKS",
-            default_value_t = 256,
-            help = "how many such links it carries at once: past that many, the one it carried \
-                    longest gives way. 0 carries none"
+            default_value_t = 0,
+            help = "how many devices' first links to a network it carries at once, each until a \
+                    computer there lets the device in and at most 8 MiB: past that many, the one \
+                    it carried longest gives way. 0 carries none"
         )]
         carries: usize,
         #[arg(
             long,
+            value_name = "MIB",
+            default_value_t = 1024,
+            help = "how many MiB all such links take together from one midnight (UTC) to the next: \
+                    past that no other begins that day, though it starts again, and everything \
+                    else goes on"
+        )]
+        carries_a_day: u64,
+        #[arg(
+            long,
             value_name = "NETWORKS",
-            default_value_t = 256,
-            help = "how many networks that registered themselves it keeps, each in at most 1 MiB: \
-                    past that many, a new one takes the place of the last that came. Those \
-                    `halo introduce` entered are kept beside them"
+            default_value_t = 0,
+            help = "how many networks that registered themselves it keeps, each in at most 1 MiB \
+                    and until none of its computers came for 90 days: past that many, a new one \
+                    takes the place of the last that came. 0 keeps none. Those `halo introduce` \
+                    entered are kept beside them"
         )]
         keeps: usize,
     },
@@ -277,9 +288,13 @@ fn execute(cli: Cli) -> Result<(), Ended> {
             verb,
         )?),
         Some(Verb::TakesOver { .. }) => unreachable!("answered before the workspace is found"),
-        Some(Verb::Coordinate { carries, keeps }) => {
+        Some(Verb::Coordinate {
+            carries,
+            carries_a_day,
+            keeps,
+        }) => {
             let hold = workspace.hold(Holder::Run).map_err(said)?;
-            let carries = halo_node::introducing::carries(carries);
+            let carries = halo_node::introducing::carries(carries, carries_a_day);
             halo_node::process::coordinate(&workspace, &flags, carries, keeps, &hold)
         }
         Some(Verb::Introduce { card }) => {

@@ -17,6 +17,7 @@ pub(crate) const HOME: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
 const NOTHING: halo::Carries = halo::Carries {
     at_once: 0,
     bytes_each: 0,
+    bytes_a_day: 0,
 };
 pub(crate) const OTHER_HOME: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
 

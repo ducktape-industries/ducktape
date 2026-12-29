@@ -58,7 +58,7 @@ fn a_network_is_found_by_its_id_while_one_of_its_computers_is_connected() {
     let card = signed(&founding, 1, FIRST, 2);
     let (answer, taken) = registry.register(2, &computer(2), card.clone(), Vec::new());
     assert_eq!(answer, Answer::Registered);
-    let kept = taken.keep.unwrap();
+    let kept = taken.keep[0].clone();
     assert_eq!(kept.genesis(), &founding.genesis());
     for named in [id(&founding), whole(&founding)] {
         assert_eq!(found(registry.find(&named, None)).card, card);
@@ -127,7 +127,7 @@ fn a_changed_set_is_taken_by_the_steps_that_lead_to_it() {
         set: seated(0, SECOND).set(),
     };
     assert_eq!(part, behind);
-    assert!(taken.keep.is_some());
+    assert!(!taken.keep.is_empty());
     let rest = vec![step(2, THIRD)];
     let (whole_way, _) = registry.register(1, &computer(1), card(), rest);
     assert_eq!(whole_way, Answer::Registered);
@@ -273,6 +273,107 @@ fn a_network_that_outgrows_its_place_forgets_its_own_earliest_sets_alone() {
 
 fn registered_alone(founding: &Founding) -> Entry {
     let card = card(founding, 1, FIRST, 1).sign(&header_fixture::key(1));
-    let (_, taken) = empty().register(1, &computer(1), card, Vec::new());
-    taken.keep.unwrap()
+    let (_, mut taken) = empty().register(1, &computer(1), card, Vec::new());
+    taken.keep.remove(0)
+}
+
+#[test]
+fn a_network_goes_once_none_of_its_computers_came_for_as_long_as_it_is_kept() {
+    let mut registry = empty();
+    registry.dawns(1);
+    let founding = founded_by(FIRST);
+    registers(&mut registry, &founding, 1, FIRST, 1);
+    let mut seen = registry.dawns(5).keep;
+    assert_eq!(
+        seen.len(),
+        1,
+        "one with a computer connected is seen each day"
+    );
+    let kept = seen.remove(0);
+    registry.left(1);
+    let stranger = signed(&founding, 1, &[4, 11, 12, 13], 4);
+    registry.register(4, &computer(4), stranger, Vec::new());
+    assert_eq!(registry.dawns(5 + REMEMBERED_DAYS), Taken::default());
+    let gone = Taken {
+        keep: Vec::new(),
+        drop: vec![founding.genesis()],
+    };
+    assert_eq!(registry.dawns(6 + REMEMBERED_DAYS), gone);
+    let unknown = Answer::Not(Turned::Unknown);
+    assert_eq!(registry.find(&whole(&founding), None), unknown);
+
+    let mut restarted = Registry::restored([kept], PLACES);
+    assert_eq!(restarted.dawns(4 + REMEMBERED_DAYS), Taken::default());
+    let again = signed(&founding, 2, FIRST, 1);
+    let (_, taken) = restarted.register(1, &computer(1), again, Vec::new());
+    assert_eq!(taken.keep.len(), 1, "that it came is kept once a day");
+    restarted.left(1);
+    assert_eq!(restarted.dawns(6 + REMEMBERED_DAYS), Taken::default());
+}
+
+#[test]
+fn a_network_is_forgotten_on_the_word_of_any_computer_that_runs_it_and_of_no_other() {
+    let mut registry = empty();
+    let founding = founded_by(FIRST);
+    let genesis = founding.genesis();
+    let gone = Taken {
+        keep: Vec::new(),
+        drop: vec![genesis],
+    };
+    let (answer, taken) = registry.forget(&computer(11), &genesis, Vec::new());
+    assert_eq!((answer, &taken), (Answer::Forgotten, &gone));
+    registers(&mut registry, &founding, 1, FIRST, 1);
+    let behind = Answer::Behind {
+        set: seated(0, FIRST).set(),
+    };
+    let stranger = computer(11);
+    let (answer, taken) = registry.forget(&stranger, &genesis, Vec::new());
+    assert_eq!((answer, taken), (behind, Taken::default()));
+    let forged = vec![step(5, &[4, 11, 12, 13])];
+    let (answer, _) = registry.forget(&stranger, &genesis, forged);
+    assert_eq!(answer, Answer::Not(Turned::Unfollowed));
+    assert!(registry.holds(&genesis, &computer(1)));
+
+    let came_since = SECOND.iter().find(|of| !FIRST.contains(of)).unwrap();
+    let steps = vec![step(1, SECOND)];
+    let (answer, taken) = registry.forget(&computer(*came_since), &genesis, steps);
+    assert_eq!((answer, taken), (Answer::Forgotten, gone));
+    let unknown = Answer::Not(Turned::Unknown);
+    assert_eq!(registry.find(&whole(&founding), None), unknown);
+    registry.left(1);
+    let again = registers(&mut registry, &founding, 1, FIRST, 1);
+    assert_eq!(again, Answer::Registered);
+}
+
+#[test]
+fn a_computer_that_came_since_has_its_network_forgotten_however_many_asks_the_steps_to_it_take() {
+    let mut registry = empty();
+    let founding = founded_by(FIRST);
+    let genesis = founding.genesis();
+    registers(&mut registry, &founding, 1, FIRST, 1);
+    let came_last = THIRD.iter().find(|of| !SECOND.contains(of)).unwrap();
+    let came_last = computer(*came_last);
+    let halfway = Answer::Behind {
+        set: seated(1, SECOND).set(),
+    };
+    let steps = vec![step(1, SECOND)];
+    let (answer, taken) = registry.forget(&came_last, &genesis, steps);
+    assert_eq!(answer, halfway);
+    assert_eq!(taken.keep.len(), 1);
+    let steps = vec![step(2, THIRD)];
+    let (answer, _) = registry.forget(&came_last, &genesis, steps);
+    assert_eq!(answer, Answer::Forgotten);
+}
+
+#[test]
+fn an_introducer_that_keeps_none_takes_only_what_its_operator_entered() {
+    let mut registry = Registry::restored([], 0);
+    let founding = founded_by(FIRST);
+    let none = Answer::Not(Turned::KeepsNone);
+    assert_eq!(registers(&mut registry, &founding, 1, FIRST, 1), none);
+    assert_eq!(registry.networks().count(), 0);
+    let older = unnamed(7);
+    registry.enter(older.genesis(), seated(0, FIRST)).unwrap();
+    let taken = registers(&mut registry, &older, 1, FIRST, 1);
+    assert_eq!(taken, Answer::Registered);
 }

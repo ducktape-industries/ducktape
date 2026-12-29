@@ -40,8 +40,8 @@ pub use abi::role::halo::{Lane, LaneId, UNNUMBERED};
 pub use asking::{Asking, Unasked};
 pub use class::Class;
 pub use door::Door;
-use introducer::Desk;
-pub use introducer::{Carries, Introducer, Keep};
+use introducer::{Budget, Desk};
+pub use introducer::{Carries, Introducer, Keep, KeepSpent, Spent};
 pub use links::{Carried, Linked, Links, Old, Older, Path, Queues, Unintroduced, Unmet};
 pub use lookup::{Located, Unfound};
 pub use members::{Members, Seat, Seated};
@@ -442,6 +442,8 @@ impl Coordinator {
             registry,
             keep,
             carries,
+            spent,
+            keep_spent,
             older,
         } = introducer;
         let links = Links::coordinate(
@@ -452,7 +454,8 @@ impl Coordinator {
             Https::shared(),
             older,
         )?;
-        let desk = Desk::at(&links, registry, keep, carries);
+        let day = Budget::of(carries.bytes_a_day, spent, keep_spent);
+        let desk = Desk::at(&links, registry, keep, carries, day);
         let serving = tokio::spawn(desk.serving(links.clone()));
         Ok(Coordinator { links, serving })
     }

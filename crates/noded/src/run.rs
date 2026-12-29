@@ -42,6 +42,7 @@ use node_home::adopted::{self, Due, moves};
 use tokio::sync::watch;
 
 use crate::card::registering::registering;
+use crate::card::whom::Introducers;
 use crate::census::Asking;
 use crate::changes::Changes;
 use crate::exchange::Synced;
@@ -917,8 +918,12 @@ async fn start<E: Context>(
     };
     let base = Arc::new(View::of(&this.node, &facts, None)?);
     current.views.store(Some(base.clone()));
-    let (coordinators, _) = watch::channel(abi::role::halo::Coordinators::default());
-    coordinate_halo(&halo, workspace, &this.node, tip.height, &coordinators).await;
+    let introducers = Introducers::kept(workspace.clone(), {
+        let halo = halo.clone();
+        move |seats| halo.coordinate(seats)
+    });
+    let finds = watch::Sender::new(None);
+    coordinate_halo(&this.node, tip.height, &introducers, &finds).await;
     let anyone_joins = watch::Sender::new(false);
     read_who_joins(&this.node, tip.height, &anyone_joins).await;
     let founded = crate::card::began(&this.node, &this.descriptor)?;
@@ -1158,7 +1163,8 @@ async fn start<E: Context>(
     let crosspond = crate::crosspond::Closes::load(history.clone(), load.proven_closes)?;
     crosspond.hold_reopened(&node);
     let daemon = Arc::new(Daemon {
-        coordinators,
+        introducers,
+        finds,
         anyone_joins,
         founded,
         found: watch::Sender::new(None),
@@ -1391,9 +1397,9 @@ async fn start<E: Context>(
     let registering = context.child("registering").spawn({
         let daemon = daemon.clone();
         move |_| async move {
-            let listed = daemon.coordinators.subscribe();
+            let finds = daemon.finds.subscribe();
             let tips = daemon.tips.subscribe();
-            registering(&*daemon, &daemon.halo, listed, tips).await;
+            registering(&*daemon, &daemon.halo, finds, tips).await;
         }
     });
     let page = context.child("page").spawn({
@@ -1835,16 +1841,14 @@ async fn halo_coordinators<E: Context>(node: &Node<E>) -> Result<abi::role::halo
 }
 
 async fn coordinate_halo<E: Context>(
-    halo: &Halo,
-    workspace: &Workspace,
     node: &Node<E>,
     height: u64,
-    held: &watch::Sender<abi::role::halo::Coordinators>,
+    introducers: &Introducers,
+    finds: &watch::Sender<Option<abi::role::halo::Coordinators>>,
 ) {
     match halo_coordinators(node).await {
         Ok(listed) => {
-            halo.coordinate(seating::coordinator_seats(&listed));
-            if let Err(error) = workspace.write_listed_coordinators(&listed) {
+            if let Err(error) = introducers.lists(listed.clone()) {
                 tracing::warn!(
                     target: "ducktape::halo",
                     event = "halo_uncoordinated",
@@ -1854,11 +1858,7 @@ async fn coordinate_halo<E: Context>(
                     "a sync that finds no state reaches its source through the coordinators listed before"
                 );
             }
-            held.send_if_modified(|held| {
-                let moved = *held != listed;
-                *held = listed;
-                moved
-            });
+            read_who_finds(node, height, &listed, finds);
         }
         Err(error) => tracing::warn!(
             target: "ducktape::halo",
@@ -1867,6 +1867,33 @@ async fn coordinate_halo<E: Context>(
             %error,
             reason = "coordinators_unread",
             "halo keeps the coordinators it has: the node could not read the halo program's coordinators"
+        ),
+    }
+}
+
+/// Which of the `listed` coordinators find the network by its link, as the halo program says at
+/// `height`.
+fn read_who_finds<E: Context>(
+    node: &Node<E>,
+    height: u64,
+    listed: &abi::role::halo::Coordinators,
+    held: &watch::Sender<Option<abi::role::halo::Coordinators>>,
+) {
+    match crate::card::finds(node, listed) {
+        Ok(finds) => {
+            let finds = Some(finds);
+            held.send_if_modified(|held| {
+                let moved = *held != finds;
+                *held = finds;
+                moved
+            });
+        }
+        Err(error) => tracing::warn!(
+            target: "ducktape::node",
+            event = "finding_unread",
+            height,
+            %error,
+            "the network goes on being found by its link, or not, as it was"
         ),
     }
 }
@@ -1900,8 +1927,7 @@ async fn retable_halo<E: Context>(
     height: u64,
     known: &mut Known,
 ) {
-    let workspace = Workspace::at(&daemon.dir);
-    coordinate_halo(&daemon.halo, &workspace, node, height, &daemon.coordinators).await;
+    coordinate_halo(node, height, &daemon.introducers, &daemon.finds).await;
     match halo_lanes(node).await {
         Ok(lanes) => {
             tabled(&daemon.halo, lanes.clone(), height);

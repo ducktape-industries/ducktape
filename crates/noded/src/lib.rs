@@ -341,7 +341,9 @@ pub struct Daemon<E: Context> {
     finalized: watch::Receiver<u64>,
     pub blobs: blob::service::Service,
     halo: Arc<::halo::Halo>,
-    coordinators: watch::Sender<abi::role::halo::Coordinators>,
+    introducers: card::whom::Introducers,
+    /// Those of them the network has find it by its link, once that was read.
+    finds: watch::Sender<Option<abi::role::halo::Coordinators>>,
     anyone_joins: watch::Sender<bool>,
     founded: Option<finding::Founding>,
     /// Whether the network's link leads here, by what its coordinators have said since the node began.

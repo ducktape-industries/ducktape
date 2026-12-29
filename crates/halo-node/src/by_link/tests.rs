@@ -49,6 +49,7 @@ const SECRET: [u8; 32] = [9; 32];
 const HALF: halo::Carries = halo::Carries {
     at_once: 8,
     bytes_each: BYTES_A_LINK / 2,
+    bytes_a_day: u64::MAX,
 };
 /// As long as identity's shapes with halo's, and as much again.
 const SHAPES: usize = 128 << 10;

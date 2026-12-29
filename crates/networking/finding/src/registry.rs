@@ -1,9 +1,11 @@
 //! The networks an introducer knows, by the whole digest of their first block. Which computers run
-//! each, and how that set changed, is kept for good; the cards of the computers connected now are held
-//! until each leaves. It reads and writes nothing: whoever runs it keeps what `Taken` says.
+//! each, and how that set changed, is kept until one of them has it forgotten, or none of them came for
+//! `REMEMBERED_DAYS`; the cards of the computers connected now are held until each leaves. It reads and
+//! writes nothing: whoever runs it keeps what `Taken` says and tells it of each day.
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
+use abi::role::halo::REMEMBERED_DAYS;
 use borsh::{BorshDeserialize, BorshSerialize};
 use ducklink::ChainId;
 use light::{Header, Refused, SetDigest, Stood, Trust};
@@ -17,6 +19,7 @@ const MOST_IN_A_CARD: usize = 64 << 10;
 /// A network's place, however little of it is in use: nobody makes room for what another grows by.
 const MOST_KEPT: usize = 1 << 20;
 const LEAST_SALT: usize = 4;
+const OUTGROWN: &str = "its network has more computers than an introducer keeps of one";
 
 pub type Genesis = [u8; 32];
 
@@ -41,6 +44,8 @@ pub struct Entry {
     came: u64,
     /// Zero until an operator entered the network, and then the greater the later.
     entered: u64,
+    /// The last day a computer of it was connected.
+    seen: u64,
 }
 
 #[derive(Debug)]
@@ -57,10 +62,11 @@ struct Network {
     here: BTreeMap<Telling, Connected>,
 }
 
-/// What a card or an operator's word changed: what is to be on the disk before the answer goes out.
+/// What a computer, an operator or a new day changed: what is to be on the disk before the answer
+/// goes out.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Taken {
-    pub keep: Option<Entry>,
+    pub keep: Vec<Entry>,
     pub drop: Vec<Genesis>,
 }
 
@@ -71,6 +77,7 @@ pub struct Registry {
     places: usize,
     came: u64,
     entered: u64,
+    today: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -112,8 +119,9 @@ impl Entry {
         (Reverse(self.entered), self.came)
     }
 
-    /// Follows the steps on from the newest set. True where one led to another set.
-    fn follow(&mut self, steps: Vec<Header>) -> bool {
+    /// Follows the steps on from the newest set. True where one led to another set, refused where that
+    /// set takes more than a network's place.
+    fn follow(&mut self, steps: Vec<Header>) -> Result<bool, Turned> {
         let before = self.steps.len();
         for header in steps {
             let reached = match self.seated().accept(&header) {
@@ -127,7 +135,11 @@ impl Entry {
         }
         let moved = self.steps.len() > before;
         self.forget_past_its_place();
-        moved
+        let outgrown = moved && size(self) > MOST_KEPT;
+        match outgrown {
+            true => Err(Turned::Unfit(OUTGROWN.into())),
+            false => Ok(moved),
+        }
     }
 
     fn forget_past_its_place(&mut self) {
@@ -186,7 +198,8 @@ impl Network {
 }
 
 impl Registry {
-    /// The networks kept on the disk, and how many that registered themselves may be kept.
+    /// The networks kept on the disk, and how many that registered themselves may be kept: with none,
+    /// no network registers itself.
     pub fn restored(kept: impl IntoIterator<Item = Entry>, places: usize) -> Registry {
         let networks: BTreeMap<Genesis, Network> = kept
             .into_iter()
@@ -200,7 +213,33 @@ impl Registry {
             networks,
             told_by: BTreeMap::new(),
             places,
+            today: 0,
         }
+    }
+
+    /// A day began, by its number: a network with a computer connected is seen on it too, and one that
+    /// had none for `REMEMBERED_DAYS` goes.
+    pub fn dawns(&mut self, today: u64) -> Taken {
+        self.today = today;
+        let mut taken = Taken::default();
+        self.networks.retain(|genesis, network| {
+            let entry = &mut network.entry;
+            let seen = match network.here.is_empty() {
+                true => entry.seen,
+                false => today,
+            };
+            let is_kept = today.saturating_sub(seen) <= REMEMBERED_DAYS;
+            if !is_kept {
+                taken.drop.push(*genesis);
+                return false;
+            }
+            if entry.seen != seen {
+                entry.seen = seen;
+                taken.keep.push(entry.clone());
+            }
+            true
+        });
+        taken
     }
 
     pub fn networks(&self) -> impl Iterator<Item = &Entry> {
@@ -222,6 +261,7 @@ impl Registry {
             steps: Vec::new(),
             came: came.unwrap_or(self.came + 1),
             entered: self.entered,
+            seen: self.today,
         };
         Ok(self.keep(entry))
     }
@@ -251,18 +291,20 @@ impl Registry {
         let Some(mut entry) = self.held_or_begun(genesis, &card) else {
             return refused(Turned::Unentered);
         };
+        let has_no_place = self.places == 0 && entry.entered == 0;
+        if has_no_place {
+            return refused(Turned::KeepsNone);
+        }
         let new = !self.networks.contains_key(&genesis);
         let sent = !steps.is_empty();
-        let moved = entry.follow(steps);
+        let moved = match entry.follow(steps) {
+            Ok(moved) => moved,
+            Err(turned) => return refused(turned),
+        };
         let seated = entry.seated().clone();
         let set = seated.set();
         let changed = new || moved;
-        let outgrown = changed && size(&entry) > MOST_KEPT;
-        if outgrown {
-            let why = "its network has more computers than an introducer keeps of one";
-            return refused(Turned::Unfit(why.into()));
-        }
-        let taken = match changed {
+        let mut taken = match changed {
             true => self.keep(entry),
             false => Taken::default(),
         };
@@ -285,7 +327,49 @@ impl Registry {
             stood,
         };
         self.connects(by, genesis, connected);
+        if let Some(seen) = self.first_seen_today(&genesis) {
+            taken.keep = vec![seen];
+        }
         (Answer::Registered, taken)
+    }
+
+    /// What a computer asked over a link of its own key: that nothing is kept of its network. Any that
+    /// runs the network now may say so, and how far its steps led is kept for the next. One not known
+    /// here is dropped all the same: an earlier ask may have failed at the disk.
+    pub fn forget(
+        &mut self,
+        from: &[u8],
+        genesis: &Genesis,
+        steps: Vec<Header>,
+    ) -> (Answer, Taken) {
+        let gone = Taken {
+            keep: Vec::new(),
+            drop: vec![*genesis],
+        };
+        let Some(held) = self.networks.get(genesis) else {
+            return (Answer::Forgotten, gone);
+        };
+        let mut entry = held.entry.clone();
+        let sent = !steps.is_empty();
+        let moved = match entry.follow(steps) {
+            Ok(moved) => moved,
+            Err(turned) => return refused(turned),
+        };
+        let seated = entry.seated();
+        let runs_it = seated.validators.iter().any(|computer| computer == from);
+        if runs_it {
+            self.networks.remove(genesis);
+            return (Answer::Forgotten, gone);
+        }
+        let led_nowhere = sent && !moved;
+        if led_nowhere {
+            return refused(Turned::Unfollowed);
+        }
+        let behind = Answer::Behind { set: seated.set() };
+        match moved {
+            true => (behind, self.keep(entry)),
+            false => (behind, Taken::default()),
+        }
     }
 
     pub fn find(&self, network: &Named, since: Option<SetDigest>) -> Answer {
@@ -331,6 +415,14 @@ impl Registry {
         }
     }
 
+    /// The network as it is to be kept, where no computer of it was seen earlier today.
+    fn first_seen_today(&mut self, genesis: &Genesis) -> Option<Entry> {
+        let today = self.today;
+        let entry = &mut self.networks.get_mut(genesis)?.entry;
+        let seen = std::mem::replace(&mut entry.seen, today);
+        (seen != today).then(|| entry.clone())
+    }
+
     fn named(&self, network: &Named) -> Option<&Network> {
         let (label, salt) = match network {
             Named::Whole(genesis) => return self.networks.get(genesis),
@@ -359,6 +451,7 @@ impl Registry {
             steps: Vec::new(),
             came: self.came + 1,
             entered: 0,
+            seen: self.today,
         })
     }
 
@@ -391,7 +484,7 @@ impl Registry {
         }
         self.networks.insert(genesis, kept);
         Taken {
-            keep: Some(entry),
+            keep: vec![entry],
             drop: gone,
         }
     }

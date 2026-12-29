@@ -2,8 +2,8 @@
 //! carries to one, what that link opens there, and what ends it.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -11,10 +11,11 @@ use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
 use finding::testkit::{FIRST, founded_by, signed};
 use finding::{Answer, Ask, Named, Sought, Turned};
 use futures::future::BoxFuture;
+use halo::introducer::today;
 use halo::nat::{Internet, Kind, Router};
 use halo::{
-    Admission, Asking, Carries, Class, Config, Coordinator, Halo, Lane, Links, Path, Queues, Seat,
-    Streams, Unasked, Unfound, Unmet, Verdict,
+    Admission, Asking, Carries, Class, Config, Coordinator, Halo, Introducer, Lane, Links, Path,
+    Queues, Seat, Spent, Streams, Unasked, Unfound, Unmet, Verdict,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -28,6 +29,7 @@ const OTHER_PHONE: u64 = 22;
 const PLENTY: Carries = Carries {
     at_once: 8,
     bytes_each: 8 << 20,
+    bytes_a_day: u64::MAX,
 };
 
 /// Lets a key in once the computer has met it.
@@ -64,14 +66,18 @@ fn public(last: u8) -> Ipv4Addr {
 }
 
 fn meeting(context: &Context, carries: Carries) -> Meeting {
+    meeting_at(context, "meeting", Introducer::unkept(carries))
+}
+
+fn meeting_at(context: &Context, name: &'static str, introducer: Introducer) -> Meeting {
     let internet = Internet::default();
     let identity = PrivateKey::from_seed(99);
     let udp = Router::new(Kind::Open, public(99), &internet).behind(9100);
     let started = Coordinator::start(
-        &context.child("meeting"),
+        &context.child(name),
         identity.clone(),
         udp.unwrap().into(),
-        halo::Introducer::unkept(carries),
+        introducer,
     );
     Meeting {
         key: identity.public_key(),
@@ -258,8 +264,8 @@ fn a_carried_link_ends_once_it_took_its_bytes_and_as_the_home_goes() {
         let meeting = meeting(
             &context,
             Carries {
-                at_once: 8,
                 bytes_each: 1 << 20,
+                ..PLENTY
             },
         );
         let (home, _card) = meeting.home(&context, Arc::default()).await;
@@ -296,6 +302,91 @@ fn the_link_carried_longest_gives_way_to_a_later_one_past_as_many_as_the_operato
         carried.await.unwrap();
         phone.halo.unlinked(&home.key).await;
         assert_eq!(other.halo.path(&home.key), Some(Path::Introduced));
+    });
+}
+
+#[test]
+fn once_carried_links_took_a_days_bytes_no_other_begins_and_everything_else_goes_on() {
+    runtime::Runner::default().start(|context| async move {
+        let a_day = Carries {
+            bytes_a_day: 1 << 20,
+            ..PLENTY
+        };
+        let meeting = meeting(&context, a_day);
+        let met = Arc::new(Met::default());
+        let (home, _card) = meeting.home(&context, met.clone()).await;
+        serves(home.halo.plane().streams_taking_introduced(API).unwrap());
+        let founding = founded_by(FIRST);
+        let genesis = founding.genesis();
+        let phone = meeting.device(&context, "phone", PHONE, None).await;
+        let carried = phone.halo.introduced_by(&meeting.key, genesis, &home.key);
+        carried.await.unwrap();
+        let under_way = pulled(&phone, &home, 2 << 20).await.unwrap();
+        assert_eq!(under_way, 2 << 20, "a link under way ends at its own bytes");
+
+        let other = meeting.device(&context, "other", OTHER_PHONE, None).await;
+        let carried = other.halo.introduced_by(&meeting.key, genesis, &home.key);
+        assert!(matches!(
+            carried.await,
+            Err(Unasked::Turned(Turned::Uncarried))
+        ));
+        let sought = Sought::Id(founding.id().unwrap());
+        let introducers = [meeting.key.clone()];
+        let located = other.halo.look_up(&introducers, &sought).await.unwrap();
+        assert_eq!(located.computer, home.key);
+        met.0.store(true, Ordering::Release);
+        other.halo.names_itself();
+        other.halo.peer([unaddressed(&home.key)]);
+        other.halo.sought_directly(&home.key).await.unwrap();
+        home.halo.direct(&other.key).await;
+        assert_eq!(other.halo.path(&home.key), Some(Path::Direct));
+    });
+}
+
+#[test]
+fn an_introducer_that_starts_again_counts_what_it_carried_that_day_and_of_no_other() {
+    runtime::Runner::default().start(|context| async move {
+        let (day, _) = today();
+        let yesterday = Spent {
+            day: day - 1,
+            bytes: 1 << 20,
+        };
+        let on_the_disk = Arc::new(Mutex::new(yesterday));
+        let started = |name| {
+            let disk = on_the_disk.clone();
+            let introducer = Introducer {
+                spent: *on_the_disk.lock().unwrap(),
+                keep_spent: Box::new(move |spent| {
+                    *disk.lock().unwrap() = spent;
+                    Ok(())
+                }),
+                ..Introducer::unkept(Carries {
+                    bytes_a_day: 1 << 20,
+                    ..PLENTY
+                })
+            };
+            meeting_at(&context, name, introducer)
+        };
+        let genesis = founded_by(FIRST).genesis();
+        let first = started("first");
+        let (home, _card) = first.home(&context, Arc::default()).await;
+        serves(home.halo.plane().streams_taking_introduced(API).unwrap());
+        let phone = first.device(&context, "phone", PHONE, None).await;
+        let carried = phone.halo.introduced_by(&first.key, genesis, &home.key);
+        carried.await.unwrap();
+        assert_eq!(pulled(&phone, &home, 2 << 20).await.unwrap(), 2 << 20);
+        let spent = *on_the_disk.lock().unwrap();
+        assert_eq!(spent.day, day);
+        assert!(spent.bytes >= 2 << 20, "{spent:?}");
+
+        let again = started("again");
+        let (home, _card) = again.home(&context, Arc::default()).await;
+        let phone = again.device(&context, "phone", PHONE, None).await;
+        let carried = phone.halo.introduced_by(&again.key, genesis, &home.key);
+        assert!(matches!(
+            carried.await,
+            Err(Unasked::Turned(Turned::Uncarried))
+        ));
     });
 }
 

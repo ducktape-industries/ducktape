@@ -1,12 +1,15 @@
 //! The card this node signs of its network, by which whoever holds the network's link finds it: what
-//! `/v1/card` answers, and what `registering` hands each coordinator the network lists.
+//! `/v1/card` answers, and what `registering` hands each coordinator that is to find the network.
 pub(crate) mod registering;
 #[cfg(test)]
 mod tests;
+pub(crate) mod whom;
 
 use abi::protocol::{Beginning, START, Start};
+use abi::role::halo::{Coordinator, Coordinators, OPENS_BY_LINK};
 use abi::{Refusal, reason, role};
-use finding::{Card, Founding, Signed};
+use commonware_cryptography::ed25519::PublicKey;
+use finding::{Card, Founding, Genesis, Signed};
 use host::Layer;
 use light::{CertificateKind, Header, SetDigest};
 use node::Node;
@@ -52,6 +55,24 @@ fn beginning<E: Context>(node: &Node<E>) -> Result<Option<Beginning>> {
     }))
 }
 
+/// Those of the `listed` coordinators that the network has find it by its link.
+pub(crate) fn finds<E: Context>(node: &Node<E>, listed: &Coordinators) -> Result<Coordinators> {
+    let halo = node.host().role(role::HALO)?;
+    let state = node.view(Layer::Confirmed);
+    let kept = state
+        .get(halo, OPENS_BY_LINK.as_bytes())
+        .map_err(host::Error::from)?;
+    let chosen = match kept {
+        Some(kept) => abi::decode::<Vec<Vec<u8>>>(&kept).map_err(Error::Refused)?,
+        None => Vec::new(),
+    };
+    let is_chosen = |coordinator: &&Coordinator| chosen.contains(&coordinator.key);
+    Ok(Coordinators {
+        sequence: listed.sequence,
+        list: listed.list.iter().filter(is_chosen).cloned().collect(),
+    })
+}
+
 fn uncarded(sentence: &str) -> Refusal {
     Refusal::new(reason::NOT_FOUND, sentence)
 }
@@ -79,7 +100,7 @@ impl<E: Context> Daemon<E> {
             kind: CertificateKind::Ed25519SimplexFinalize,
             certificate: opened.certificate.clone(),
             anyone_joins: *self.anyone_joins.borrow(),
-            coordinators: self.coordinators.borrow().clone(),
+            coordinators: self.introducers.listed().borrow().clone(),
             computer: self.identity.clone(),
         })
     }
@@ -126,6 +147,26 @@ fn in_one_ask(steps: Vec<Header>) -> Vec<Header> {
 }
 
 impl<E: Context> registering::Tells for Daemon<E> {
+    fn genesis(&self) -> Option<Genesis> {
+        self.founded.as_ref().map(Founding::genesis)
+    }
+
+    fn went_on(&self, past: u64) -> bool {
+        self.votes.a_quorum_signed(past + 1)
+    }
+
+    fn told(&self) -> Coordinators {
+        self.introducers.told()
+    }
+
+    fn tells(&self, introducer: &PublicKey) -> bool {
+        self.introducers.tells(introducer)
+    }
+
+    fn forgotten_by(&self, introducer: &PublicKey) {
+        self.introducers.forgotten_by(introducer);
+    }
+
     fn card(&self) -> Option<Card> {
         Daemon::card(self).ok()
     }

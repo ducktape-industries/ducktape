@@ -1403,6 +1403,12 @@ pub mod role {
         /// The state prefix of the height each listed node was last asked to start again at, followed by the
         /// halo it lists.
         pub const STARTS_AGAIN: &str = "again/";
+        /// The state key of the coordinators that may remember the network, so that its link opens it
+        /// from anywhere: their node keys, each a `Vec<u8>`. No row and an empty one both say none.
+        pub const OPENS_BY_LINK: &str = "opens-by-link";
+        /// How many days a coordinator remembers such a network after the last on which one of its
+        /// computers was connected there.
+        pub const REMEMBERED_DAYS: u64 = 90;
         /// The state prefix of what each computer's owner approved a program to start there, an `Approved`
         /// keyed by the node, the program and the command's name.
         pub const APPROVED: &str = "approved/";

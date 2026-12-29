@@ -19,24 +19,33 @@ pub enum Named {
     Whole([u8; 32]),
 }
 
+/// 0 was a computer registering a network that had not chosen to be found, which no introducer takes.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[borsh(use_discriminant = true)]
+#[repr(u8)]
 pub enum Ask {
-    /// From a computer of a network: its card, and the headers of the changes since the set the
-    /// introducer holds.
-    Register { card: Signed, steps: Vec<Header> },
     /// From anyone: the card of a network, and how its computers changed since the set whose digest
     /// is given.
     Find {
         network: Named,
         since: Option<SetDigest>,
-    },
+    } = 1,
     /// From anyone: a way to a computer of a network that is connected here.
     Carry {
         network: [u8; 32],
         computer: Vec<u8>,
-    },
+    } = 2,
     /// From the introducer to that computer: what follows is a link somebody asked it to carry.
-    Carried,
+    Carried = 3,
+    /// From a computer of a network that chose to be found through this introducer: its card, and the
+    /// headers of the changes since the set the introducer holds.
+    Register { card: Signed, steps: Vec<Header> } = 4,
+    /// From a computer of a network that chose so no more: nothing of the network is to be kept. The
+    /// steps are a registration's.
+    Forget {
+        network: [u8; 32],
+        steps: Vec<Header>,
+    } = 5,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -49,6 +58,8 @@ pub enum Answer {
     Found(Found),
     Carrying,
     Not(Turned),
+    /// Nothing is kept of the network, now or before.
+    Forgotten,
 }
 
 /// Why an introducer did not do what it was asked.
@@ -58,7 +69,7 @@ pub enum Turned {
     Unknown,
     #[error("none of the network's computers is connected")]
     Away,
-    #[error("the introducer carries no links")]
+    #[error("the introducer carries no links, or none any more today")]
     Uncarried,
     #[error("the network's first block names no computers, so the introducer's operator enters it")]
     Unentered,
@@ -70,6 +81,8 @@ pub enum Turned {
     Unkept,
     #[error("the introducer is older than this ask")]
     Unread,
+    #[error("the introducer keeps no networks")]
+    KeepsNone,
 }
 
 #[cfg(test)]

@@ -30,6 +30,7 @@ const NOWHERE: &str = "127.0.0.9:9";
 const NOTHING: Carries = Carries {
     at_once: 0,
     bytes_each: 0,
+    bytes_a_day: 0,
 };
 
 #[derive(Clone)]

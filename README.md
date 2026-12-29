@@ -2302,26 +2302,46 @@ plain HTTP client.
 **A network opened by its link.** `duck://tls-65e87242` opens a network for a device that knows nothing else of it. The
 crate `finding` says what proves a network and `crates/ducklink/README.md` how the link reads; this is how the
 two ends meet. Each node that runs the network signs a card of it (`GET /v1/card`: how the network began, which
-computers run it now, whether anyone may join, its coordinators, and no address) and hands it to every coordinator the
-network lists, over a stream of its link there that it keeps open; it hands in another when those computers
-or who may join change (`noded`'s `card/registering.rs`). For as long as a coordinator the network lists takes its
+computers run it now, whether anyone may join, its coordinators, and no address) and hands it to each coordinator the
+network chose to be found by, over a stream of its link there that it keeps open; it hands in another when those
+computers or who may join change (`noded`'s `card/registering.rs`).
+
+A coordinator somebody else runs remembers a network only where the network chose so: listing one is no such choice.
+The halo program keeps the choice beside its list, as the keys of the coordinators chosen
+(`abi::role::halo::OPENS_BY_LINK`), and a network without that row is found by its link nowhere. Its node keeps in
+`coordinators-told` in its workspace whom it told, before it tells. When the network takes the choice back, or takes
+that coordinator off its list, each of its nodes has the coordinator forget the network (`finding::Ask::Forget`) and
+keeps a link to it until it says that it did, so a node that was off that day does it on its next start.
+Whom the network lists and whom the node told are both said to one place (`noded`'s `card/whom.rs`), which alone
+decides whom the halo keeps a link to as coordinators. A node tells a coordinator either thing only once it applied a block a quorum signed after the stream to it began: one that wakes
+with an old state would otherwise register a network that withdrew meanwhile.
+
+For as long as a chosen coordinator takes its
 card, the node declares `found-by-link` in its member record (`carrier::valset::FOUND_BY_LINK`), beside the frames it
 reads (above), so a program that writes a link knows whether it leads anywhere; it takes the word back once each has
 said that it took none. A card stands while that stream does. The
-coordinator, here an introducer, keeps each network it learned in `introduced/` in its workspace, so
-a network that is away is told from one nobody ever registered (`halo-node`'s `introducing.rs`). It keeps as many as
-`halo coordinate --keeps` says, 256 unless the operator says otherwise; the crate `finding` says which gives way. One
-whose first block names no computers is entered once by its operator with `halo introduce <CARD>`, the text
-`ducktape card` prints on a computer that runs the network.
+coordinator, here an introducer, keeps of each network its name, the digest of its first block, and the keys of the
+computers that run it with each signed change of them, in `remembered/` in its workspace, so
+a network that is away is told from one nobody ever registered (`halo-node`'s `introducing.rs`). An entry goes when a
+computer that runs the network has it forgotten, and once none of them was connected for 90 days
+(`abi::role::halo::REMEMBERED_DAYS`). What a core kept unasked, from before a network could choose, stands in
+`introduced/` and is deleted as the introducer starts. The introducer keeps as many networks as
+`halo coordinate --keeps` says, none unless the operator says a number; the crate `finding` says which gives way.
+One whose first block names no computers is entered once by its operator with `halo introduce <CARD>`, the text
+`ducktape card` prints on a computer that runs the network, after that network chose the coordinator; one it had
+forgotten is entered again.
 
 Whoever has the link asks an introducer for the network (`Halo::look_up`) and takes the card only as `finding` says
 it may, then asks to be carried to the computer the card names (`Halo::introduced_by`). The introducer joins a stream
 of the asker's link with one of the computer's, and the two make a halo link of their own over it, so it reads nothing
 of what it carries and either end tells no address. It carries so many at once
-(`halo coordinate --carries`, 256 unless the operator says otherwise), each up to
+(`halo coordinate --carries`, none unless the operator says a number), each up to
 `introducer::BYTES_A_LINK`; past the first number the one it carried longest gives way, and a link that took its
-bytes ends. Each stream at an introducer has room of its own for what is sent and not read yet (`quic.rs`'s
-`Room::at_an_introducer`), so somebody who stops reading holds up no other. A carried link opens the lane
+bytes ends. Once all of them together took the bytes of a day (`--carries-a-day`, from midnight to midnight UTC), no
+other begins that day: those under way go on to their own end, so a day costs at most that and one link's bytes
+for each it carries at once, however often the introducer starts again, since what they took stands in
+`carried-of-a-day` in its workspace before they take it. Introductions between devices go on as ever. Each stream
+at an introducer has room of its own for what is sent and not read yet (`quic.rs`'s `Room::at_an_introducer`), so somebody who stops reading holds up no other. A carried link opens the lane
 `ducktape/halo` alone, and everything that answers it knows that it was introduced
 (`connections::Held::introduced`): the computer answers what a device needs to be let in and no more
 ("Anyone else is told only how to come in", below). A device tells the computer it was carried to where it is only
@@ -4369,7 +4389,7 @@ forked, its descriptor `network`, and `Workspace::mark_founded` writes it last,
 after the state and the anchor; no other path writes it. State found
 without that mark was never founded: a founding, a fork and a join clear it
 (`Workspace::clear_unfounded`: the stores, the `protocol` record, the anchor, the
-source, the listed coordinators and `known-network`; the keys, `node.toml` and the
+source, the coordinators listed and told, and `known-network`; the keys, `node.toml` and the
 runtime stay, and a join keeps the blobs it already holds) before they write their
 own. Only a marked
 workspace's records are read as its network's.
@@ -5531,8 +5551,9 @@ pending row, each namespace's totals, the height of a store that holds packs, th
 core that worked on a store last, the roots it keeps from before a cut and the head
 of a pack of its op logs, history's block summaries, closes, openings, set changes
 and first protocol decision, the activity index's frames and refusals, the workspace's
-`network`, `anchor`, `protocol`, `open-founding`, `coordinators` and
-`known-network` files, each network an introducer keeps (`introduced/`), the light node's trust, the lanes table in a halo's peer
+`network`, `anchor`, `protocol`, `open-founding`, `coordinators`,
+`coordinators-told` and `known-network` files, each network an introducer remembers (`remembered/`) and what the
+links it carried took of a day (`carried-of-a-day`), the light node's trust, the lanes table in a halo's peer
 book, which cores the workspace ran and accepted (`core/node.moves`,
 `core/halo.moves`, `core/accepted`) and a confined run's `asked` and `ended`. A
 record of layout 1 is its bare borsh bytes; a later
