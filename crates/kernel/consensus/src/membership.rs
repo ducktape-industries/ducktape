@@ -10,6 +10,7 @@ use commonware_runtime::Handle;
 use commonware_utils::ordered::Set;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
+use tokio::sync::watch;
 
 use crate::catchup::{self, Signal};
 use crate::chain::{Chain, Opening};
@@ -59,6 +60,7 @@ pub struct Membership<E: Context, S: Sender, R: Receiver, B, C> {
     swept: Option<Swept<E>>,
     seats: mpsc::UnboundedSender<Signal>,
     catch_up: Handle<()>,
+    ahead: watch::Receiver<Option<u64>>,
 }
 
 impl<E: Context, S: Sender, R: Receiver, B, C> Drop for Membership<E, S, R, B, C> {
@@ -90,10 +92,11 @@ where
             .into_stream()
             .map(|(epoch, peer)| Signal::Heard { epoch, peer });
         let signals = futures::stream::select(seated, heard);
+        let (told, ahead) = watch::channel(None);
         let catch_up = context.child("catch_up").spawn({
             let network = network.clone();
             let marshal = marshal.mailbox().clone();
-            move |_| catchup::run(network, marshal, signals)
+            move |_| catchup::run(network, marshal, signals, told)
         });
         Membership {
             context,
@@ -108,15 +111,21 @@ where
             votes: Votes::default(),
             seen: Kept::default(),
             engine: None,
-            held: Some(marshal.held()),
+            held: Some(marshal.held_at_start()),
             swept: None,
             seats,
             catch_up,
+            ahead,
         }
     }
 
     pub fn roster(&self) -> &Roster {
         &self.roster
+    }
+
+    /// Moves with each epoch a member is newly heard in while this node is a whole epoch or more short of it.
+    pub fn ahead(&self) -> watch::Receiver<Option<u64>> {
+        self.ahead.clone()
     }
 
     pub fn anchored(&mut self, anchor: Anchor) {

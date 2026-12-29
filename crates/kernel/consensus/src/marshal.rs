@@ -1,4 +1,5 @@
 mod stores;
+mod stretches;
 
 use std::io;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -32,7 +33,9 @@ use crate::proposals;
 use crate::roster::Roster;
 pub(crate) use stores::Mark;
 use stores::{BUFFER, ITEMS_PER_SECTION, Opened, page_cache};
-pub use stores::{Finalized, Stores};
+pub use stores::{Finalized, Stores, holds_finalized};
+use stretches::Begun;
+pub use stretches::Held;
 
 const MAILBOX: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 const VIEW_RETENTION: u64 = 10;
@@ -43,7 +46,10 @@ const FETCH_PACING: Duration = Duration::from_secs(1);
 pub(crate) type MarshalMailbox = Mailbox<Scheme, Standard<Block>>;
 
 #[derive(Clone)]
-pub struct MarshalReader(MarshalMailbox);
+pub struct MarshalReader {
+    mailbox: MarshalMailbox,
+    begun: Begun,
+}
 
 pub struct Marshal {
     mailbox: MarshalMailbox,
@@ -54,7 +60,9 @@ pub struct Marshal {
     fed: Option<Fed>,
     closing: Option<[Loan; 2]>,
     mark: Option<Mark>,
-    held: u64,
+    held: Held,
+    begun: Begun,
+    held_at_start: u64,
 }
 
 type Fed = (proposals::Mailbox, backfill::Mailbox<Digest, PublicKey>);
@@ -101,7 +109,8 @@ impl Marshal {
         } = stores
             .opened(&context, network, &anchor, &page_cache)
             .await?;
-        let held = archive::Archive::last_index(&blocks).unwrap_or(0);
+        let held = blocks.held().clone();
+        let held_at_start = held.last().unwrap_or(0);
         let (certificates, certificates_closing) =
             lend(certificates, mark.clone(), |archive| async move {
                 closed("certificates", archive.close().await)
@@ -183,11 +192,21 @@ impl Marshal {
             closing: Some([certificates_closing, blocks_closing]),
             mark,
             held,
+            begun: stores.begun().clone(),
+            held_at_start,
         })
     }
 
     pub fn reader(&self) -> MarshalReader {
-        MarshalReader(self.mailbox.clone())
+        MarshalReader {
+            mailbox: self.mailbox.clone(),
+            begun: self.begun.clone(),
+        }
+    }
+
+    /// Which blocks this node holds, for whoever tells of them and may not reach the marshal.
+    pub fn held(&self) -> Held {
+        self.held.clone()
     }
 
     pub(crate) fn mailbox(&self) -> &MarshalMailbox {
@@ -203,8 +222,8 @@ impl Marshal {
         &self.anchor
     }
 
-    pub(crate) fn held(&self) -> u64 {
-        self.held
+    pub(crate) fn held_at_start(&self) -> u64 {
+        self.held_at_start
     }
 
     pub async fn stop(mut self) {
@@ -239,12 +258,28 @@ impl Marshal {
 
 impl MarshalReader {
     pub async fn block(&self, height: u64) -> Option<Block> {
-        let block = self.0.get_block(Height::new(height)).await?;
+        let block = self.mailbox.get_block(Height::new(height)).await?;
         Some(block.inner().clone())
     }
 
     pub async fn certificate(&self, height: u64) -> Option<Certificate> {
-        self.0.get_finalization(Height::new(height)).await
+        self.mailbox.get_finalization(Height::new(height)).await
+    }
+
+    /// Whether the blocks to come go into stretches, which can be let go of.
+    pub fn in_stretches(&self) -> bool {
+        self.begun.has()
+    }
+
+    /// Has the blocks to come go into stretches, where a core from before them finds none.
+    pub fn begin_stretches(&self) {
+        self.begun.begin();
+    }
+
+    /// Lets go of the blocks below `height` and their certificates a whole stretch at a time, the
+    /// oldest first and one a call. The marshal goes no further than what it handed on.
+    pub fn let_go_below(&self, height: u64) {
+        self.mailbox.prune(Height::new(height));
     }
 
     pub async fn anchor(&self, tip: Tip) -> Option<Anchor> {

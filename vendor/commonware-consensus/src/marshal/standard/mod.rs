@@ -7766,9 +7766,10 @@ mod tests {
                 floor_block.digest()
             );
 
-            // The old height has been pruned, even though its ack is still held.
-            assert!(mailbox.get_block(block1.height()).await.is_none());
-            assert!(mailbox.get_finalization(block1.height()).await.is_none());
+            // The old height stays in the archives, though the floor skipped past it while its ack
+            // is still held.
+            assert!(mailbox.get_block(block1.height()).await.is_some());
+            assert!(mailbox.get_finalization(block1.height()).await.is_some());
 
             // Release the stale ack after the remote floor has been applied.
             // It must not lower the processed floor back below the new floor.

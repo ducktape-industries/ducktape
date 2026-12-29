@@ -93,7 +93,7 @@ fn workspace(dir: &Path) -> Result<Vec<WorkspaceEntry>> {
     Ok(entries)
 }
 
-fn allocated(path: &Path) -> std::io::Result<Option<u64>> {
+pub(crate) fn allocated(path: &Path) -> std::io::Result<Option<u64>> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -205,12 +205,12 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
     /// Attempts to set the sync starting point from a finalized commitment.
     ///
     /// If the floor is above the processed height, marshal records the preceding height as
-    /// processed, prunes blocks and certificates below it, and delivers blocks starting at
-    /// the floor. Stale or superseded floors may be ignored. Any other floor must verify, and
-    /// an invalid certificate or an epoch the provider cannot scope panics the actor.
+    /// processed and delivers blocks starting at the floor. Stale or superseded floors may be
+    /// ignored. Any other floor must verify, and an invalid certificate or an epoch the
+    /// provider cannot scope panics the actor.
     ///
-    /// To prune data without changing the sync starting point, use
-    /// [Message::Prune] instead.
+    /// The finalized blocks and certificates below the floor stay. Only [Message::Prune]
+    /// removes any.
     SetFloor {
         /// The span carried with this request.
         span: Span,
@@ -1031,16 +1031,15 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// Attempts to set the sync starting point from a finalized commitment.
     ///
     /// If the floor is above the processed height, marshal records the preceding height as
-    /// processed, prunes blocks and certificates below it, and delivers blocks starting at the
-    /// floor. Stale or superseded floors may be ignored. Any other floor must verify, and an
-    /// invalid certificate or an epoch the provider cannot scope panics the actor.
+    /// processed and delivers blocks starting at the floor. Stale or superseded floors may be
+    /// ignored. Any other floor must verify, and an invalid certificate or an epoch the provider
+    /// cannot scope panics the actor.
     ///
     /// Callers must have recoverable application state through the height preceding the floor.
     /// Installing a floor may retire outstanding acknowledgements and redeliver already reported
     /// blocks with fresh ones, even when the starting height does not change.
     ///
-    /// To prune data without changing the sync starting point, use
-    /// [Self::prune] instead.
+    /// The finalized blocks and certificates below the floor stay. Only [Self::prune] removes any.
     /// Use [`crate::marshal::Config::start`] to provide the startup anchor.
     pub fn set_floor(&self, finalization: Finalization<S, V::Commitment>) {
         let _ = self.sender.enqueue(Message::SetFloor {

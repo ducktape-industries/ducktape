@@ -3883,7 +3883,8 @@ pub fn prune_finalized_archives<H: TestHarness>() {
     })
 }
 
-/// Installing a floor at a section boundary keeps its processed predecessor.
+/// Installing a floor at a section boundary keeps every block and finalization below it, and a
+/// prune is what removes the old ones.
 pub fn floor_retains_processed_predecessor<H: TestHarness>() {
     let runner = deterministic::Runner::new(
         deterministic::Config::new().with_timeout(Some(Duration::from_secs(120))),
@@ -3968,14 +3969,20 @@ pub fn floor_retains_processed_predecessor<H: TestHarness>() {
             Some((Processed::Block(Height::new(19)), Height::new(19)))
         );
 
-        // Installing the floor prunes before it dispatches block 20, so processing 20 means
-        // pruning finished.
+        // Processing 20 means the floor was installed.
         mailbox.set_floor(floor.unwrap());
         while mailbox.get_processed().await.map(Processed::height) != Some(Height::new(20)) {
             context.sleep(Duration::from_millis(10)).await;
         }
 
-        // The section holding block 19 survives. Older sections are pruned.
+        for height in [9, 19] {
+            assert!(mailbox.get_block(Height::new(height)).await.is_some());
+            let finalization = mailbox.get_finalization(Height::new(height)).await;
+            assert!(finalization.is_some());
+        }
+
+        // The section holding block 19 survives the prune. Older sections go.
+        mailbox.prune(Height::new(19));
         assert!(mailbox.get_block(Height::new(19)).await.is_some());
         assert!(mailbox.get_finalization(Height::new(19)).await.is_some());
         assert!(mailbox.get_block(Height::new(9)).await.is_none());

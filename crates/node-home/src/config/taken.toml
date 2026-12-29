@@ -33,6 +33,7 @@ state_lane_backlog = 64  # --state-lane-backlog
 asks_at_once = 4  # --asks-at-once
 query_fuel = 1000000000  # --query-fuel
 proven_closes = 4  # --proven-closes
+keep_blocks_days = 30  # --keep-blocks-days
 
 [consensus]
 leader_timeout_ms = 1000  # --leader-timeout-ms

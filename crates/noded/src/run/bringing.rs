@@ -17,6 +17,15 @@ pub(super) enum Raced<T> {
     Held(Held),
 }
 
+impl<T> Raced<T> {
+    pub(super) fn held(self) -> Option<Held> {
+        match self {
+            Raced::Done(_) => None,
+            Raced::Held(held) => Some(held),
+        }
+    }
+}
+
 struct Ask {
     id: BlobId,
     here: oneshot::Sender<bool>,
@@ -197,12 +206,12 @@ mod tests {
             };
             let (bringing, asks) = Bringing::new();
             let applying = async { bringing.brings(id(1)).await };
-            let fetch = |_| async { Ok(Unblocked::Passed) };
+            let fetch = |_| async { Ok(Unblocked::Passed(8)) };
             let (here, unbrought) = hearing.carrying(HEIGHT, applying, asks, fetch).await;
             assert!(!here);
             assert!(matches!(
                 unbrought,
-                Some(Raced::Done(Ok(Unblocked::Passed)))
+                Some(Raced::Done(Ok(Unblocked::Passed(8))))
             ));
         });
     }

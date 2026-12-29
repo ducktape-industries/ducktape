@@ -77,7 +77,7 @@ fn a_record_cut_short_is_damaged_not_of_another_layout() {
     );
 }
 
-const RAISED: [&str; 2] = ["KeptFounding", "OverPacks"];
+const RAISED: [&str; 3] = ["KeptFounding", "OverPacks", "OverStretches"];
 
 #[test]
 fn no_record_is_written_in_a_layout_the_core_before_cannot_read() {

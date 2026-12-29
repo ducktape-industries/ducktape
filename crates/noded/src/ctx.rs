@@ -123,6 +123,12 @@ impl<E: Context> Ctx<E> {
         self.daemon.view()
     }
 
+    /// The first height from which this node holds every block through `tip`, where it keeps any.
+    pub(crate) fn blocks_from(&self, tip: u64) -> Option<u64> {
+        let held = self.daemon.held.as_ref()?;
+        Some(held.whole_from(tip))
+    }
+
     pub(crate) fn newest(&self) -> Result<Newest<E>> {
         self.daemon.newest()
     }

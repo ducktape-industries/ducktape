@@ -33,7 +33,7 @@ pub use place::{commitments, copies, discard, unreadable};
 pub use receiving::Receiving;
 pub use state_proof::Op;
 pub use storage::{
-    Landed, RESERVED_PREFIX, Reads, Stood, Storage, Totals, reserved, valid_program_id,
+    Landed, OpenTo, RESERVED_PREFIX, Reads, Stood, Storage, Totals, reserved, valid_program_id,
 };
 pub use sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
 pub use view::View;
@@ -226,7 +226,7 @@ where
         store.whole()?;
         let in_packs = store.commitments.values().any(Commitment::in_packs);
         if in_packs {
-            store.close_to_older_cores()?;
+            store.opens_only_to(OpenTo::ReadersOfPacks)?;
         }
         Ok(store)
     }
@@ -341,8 +341,11 @@ where
         }
         let adopted = each(&context, adopting).await?;
         let mut adopted_now = adopted.values().map(|(commitment, _)| commitment);
-        let in_packs = adopted_now.any(Commitment::in_packs);
-        storage.mark(height, in_packs)?;
+        let open_to = match adopted_now.any(Commitment::in_packs) {
+            true => OpenTo::ReadersOfPacks,
+            false => OpenTo::Every,
+        };
+        storage.mark(height, open_to)?;
         let mut replaced: BTreeSet<ProgramId> = earlier.into_keys().collect();
         let mut commitments = BTreeMap::new();
         for (program, (commitment, reopened)) in adopted {
@@ -558,10 +561,27 @@ where
         self.storage.runs_as(core)
     }
 
-    fn close_to_older_cores(&self) -> Result<()> {
-        let open_to_them = !self.storage.over_packs()?;
-        match self.storage.height()?.filter(|_| open_to_them) {
-            Some(height) => self.storage.mark(height, true),
+    /// Counts from here on that `core`, which caught up with its network, reads blocks in stretches.
+    pub fn reads_stretches(&self, core: &str) -> Result<()> {
+        self.storage.reads_stretches(core)
+    }
+
+    /// The height since which only cores that read finalized blocks in stretches worked here beside the
+    /// network.
+    pub fn stretches_read_since(&self) -> Result<Option<u64>> {
+        self.storage.stretches_read_since()
+    }
+
+    /// Closes this store to a core from before stretches, which finds none of the blocks they hold and
+    /// so nothing to go on from.
+    pub fn closes_to_cores_before_stretches(&self) -> Result<()> {
+        self.opens_only_to(OpenTo::ReadersOfStretches)
+    }
+
+    fn opens_only_to(&self, readers: OpenTo) -> Result<()> {
+        let is_open_to_others = self.storage.open_to()? < readers;
+        match self.storage.height()?.filter(|_| is_open_to_others) {
+            Some(height) => self.storage.mark(height, readers),
             None => Ok(()),
         }
     }
@@ -579,7 +599,7 @@ where
         if !self.commitments.values().any(Commitment::unpacked) {
             return Ok(false);
         }
-        self.close_to_older_cores()?;
+        self.opens_only_to(OpenTo::ReadersOfPacks)?;
         let mut commitments = self.commitments.values_mut();
         if let Some(commitment) = commitments.find(|commitment| commitment.unpacked()) {
             commitment.pack(self.context.child("packing"));

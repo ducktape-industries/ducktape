@@ -7,3 +7,4 @@ use std::sync::Arc;
 mod close;
 mod inline;
 mod stores;
+mod stretches;

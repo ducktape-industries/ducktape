@@ -30,8 +30,8 @@ use abi::Refusal;
 
 pub use built::{build_commit, build_time, build_version};
 pub use config::{
-    ArtifactSettings, ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, LightSettings, LoadSettings,
-    Settings, permits,
+    ArtifactSettings, ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, KeepBlocks, LightSettings,
+    LoadSettings, Settings, permits,
 };
 pub use cpus::CpuList;
 pub use hold::{End, Hold, Holder, Keeping, NodeEnded, Phase, Record, Turn};

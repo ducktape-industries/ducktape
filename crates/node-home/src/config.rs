@@ -2,7 +2,8 @@
 //! has and names the rest: the file may be of an earlier build, or of the core the network voted.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer};
 
@@ -69,6 +70,43 @@ pub struct LoadSettings {
     pub asks_at_once: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
     pub proven_closes: Option<NonZeroUsize>,
+    pub keep_blocks_days: Option<KeepBlocks>,
+}
+
+/// How far back a node keeps the blocks of its network, where its owner said so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeepBlocks {
+    All,
+    Days(NonZeroU32),
+}
+
+impl KeepBlocks {
+    const ALL: &str = "all";
+    const TAKEN: &str = "a number of days above 0, or \"all\"";
+}
+
+impl FromStr for KeepBlocks {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<KeepBlocks, String> {
+        if text == KeepBlocks::ALL {
+            return Ok(KeepBlocks::All);
+        }
+        let days = text.parse().map(KeepBlocks::Days);
+        days.map_err(|_| format!("{text:?} is not {}", KeepBlocks::TAKEN))
+    }
+}
+
+impl<'de> Deserialize<'de> for KeepBlocks {
+    fn deserialize<D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<KeepBlocks, D::Error> {
+        let text = match toml::Value::deserialize(deserializer)? {
+            toml::Value::String(text) => text,
+            other => other.to_string(),
+        };
+        text.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -213,6 +251,7 @@ impl LoadSettings {
             asks_at_once: self.asks_at_once.or(under.asks_at_once),
             query_fuel: self.query_fuel.or(under.query_fuel),
             proven_closes: self.proven_closes.or(under.proven_closes),
+            keep_blocks_days: self.keep_blocks_days.or(under.keep_blocks_days),
         }
     }
 }

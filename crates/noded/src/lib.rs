@@ -1,6 +1,7 @@
 mod access;
 mod activity;
 mod admission;
+mod behind;
 mod blocks;
 mod card;
 mod catalog;
@@ -35,6 +36,7 @@ mod network;
 mod newcomer;
 mod newest_core;
 mod node_halo;
+mod old_blocks;
 mod onboarding;
 mod pack;
 mod placing;
@@ -84,8 +86,8 @@ use tokio::sync::watch;
 
 pub use ::halo_lane::LANE as HALO_LANE;
 pub use config::{
-    ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings,
-    LoadSettings, NodeConfig, Place, Resolve, Settings, permits,
+    ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, KeepBlocks,
+    LightSettings, LoadSettings, NodeConfig, Place, Resolve, Settings, permits,
 };
 pub use cores::pin_block_threads;
 pub use fork::{Forked, fork};
@@ -339,6 +341,8 @@ pub struct Daemon<E: Context> {
     pub shutdown: watch::Sender<bool>,
     pub tips: watch::Sender<u64>,
     finalized: watch::Receiver<u64>,
+    /// Which finalized blocks this node holds, where it follows its network.
+    held: Option<consensus::Held>,
     pub blobs: blob::service::Service,
     halo: Arc<::halo::Halo>,
     introducers: card::whom::Introducers,

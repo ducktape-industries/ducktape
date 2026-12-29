@@ -38,8 +38,8 @@ use light::{Followed, Trust};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
 use state::{Storage, Store};
 use statesync::{
-    Anchor, Anchors, Error, Exchange, Failure, Fault, Form, Request, Response, anchored, join,
-    join_with, serve,
+    Ahead, Anchor, Anchors, Error, Exchange, Failure, Fault, Form, Request, Response, anchored,
+    join, join_with, serve,
 };
 
 const WEIGHTS: node::pool::Weights = node::pool::Weights {
@@ -3103,6 +3103,12 @@ impl Read {
 
     async fn readopt(&mut self, context: &Ctx, exchange: impl Exchange) {
         let past = self.node.tip().unwrap().height;
+        let ahead = statesync::ahead(context.child("ahead"), PAUSE, exchange.clone(), past);
+        let ahead = ahead.await.unwrap();
+        self.readopt_at(context, exchange, ahead).await;
+    }
+
+    async fn readopt_at(&mut self, context: &Ctx, exchange: impl Exchange, ahead: Ahead) {
         let recovery = self.node.recovery().clone();
         let (parts, adoption) = self.node.release().await.unwrap();
         let readopting = statesync::readopt(
@@ -3113,7 +3119,7 @@ impl Read {
             NETWORK.to_vec(),
             PAUSE,
             exchange,
-            past,
+            ahead,
             recovery,
         );
         self.node = readopting.await.unwrap().node;
@@ -3144,6 +3150,23 @@ fn a_node_readopts_the_state_while_a_reader_holds_what_it_published_before() {
         let read = Read::joined(&context, &mut network).await;
         let exchange = network.exchange();
         read.readopts(&context, &network, exchange).await;
+    });
+}
+
+#[test]
+fn a_node_takes_the_very_head_that_was_held_for_it_though_the_source_went_on() {
+    deterministic::Runner::default().start(|context| async move {
+        let mut network = found(&context).await;
+        let mut read = Read::joined(&context, &mut network).await;
+        let past = read.node.tip().unwrap().height;
+        let exchange = network.exchange();
+        let ahead = statesync::ahead(context.child("ahead"), PAUSE, exchange.clone(), past);
+        let ahead = ahead.await.unwrap();
+        let held = ahead.height();
+        let since = vec![set(b"moving", b"since")];
+        network.advance(vec![frame(&key(11), since)]).await;
+        read.readopt_at(&context, exchange, ahead).await;
+        assert_eq!(read.node.tip().unwrap().height, held);
     });
 }
 
@@ -3238,6 +3261,8 @@ fn a_node_its_source_holds_nothing_for_takes_over_only_what_changed_since_until_
             let past = node.tip().unwrap().height;
             let step = set(b"moving", &[value]);
             network.advance(vec![frame(&key(11), vec![step])]).await;
+            let ahead = statesync::ahead(context.child("ahead"), PAUSE, unheld.clone(), past);
+            let ahead = ahead.await.unwrap();
             let recovery = node.recovery().clone();
             let (parts, adoption) = node.release().await.unwrap();
             let readopting = statesync::readopt(
@@ -3248,7 +3273,7 @@ fn a_node_its_source_holds_nothing_for_takes_over_only_what_changed_since_until_
                 NETWORK.to_vec(),
                 PAUSE,
                 unheld.clone(),
-                past,
+                ahead,
                 recovery,
             );
             node = readopting.await.unwrap().node;

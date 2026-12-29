@@ -217,6 +217,23 @@ impl Members {
         untried(&self.linked.borrow(), tried)
     }
 
+    /// The way to `member`, once a link leads to it.
+    pub async fn way_to(&self, member: &PublicKey) -> Way {
+        let mut linked = self.linked.clone();
+        loop {
+            let way = (linked.borrow_and_update().iter())
+                .find(|way| way.member == *member)
+                .cloned();
+            if let Some(way) = way {
+                return way;
+            }
+            let ended = linked.changed().await.is_err();
+            if ended {
+                return std::future::pending().await;
+            }
+        }
+    }
+
     pub async fn links_past(&self, tried: &[Way]) {
         let mut linked = self.linked.clone();
         let links = linked.wait_for(|ways| untried(ways, tried).is_some());

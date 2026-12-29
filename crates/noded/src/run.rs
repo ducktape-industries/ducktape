@@ -35,10 +35,11 @@ use futures::StreamExt as _;
 use futures::channel::mpsc;
 use halo::{Class, Halo, Lane, Seat};
 use halo_node::{Kept, Reached};
+use host::protocol::{Schedule, governing};
 use host::{Applied, Layer, Source};
 use node::{Block, Frame, Node, Sequenced, Signing as _};
-use node_home::Hold;
 use node_home::adopted::{self, Due, moves};
+use node_home::{Hold, KeepBlocks};
 use tokio::sync::watch;
 
 use crate::card::registering::registering;
@@ -54,6 +55,7 @@ use crate::mesh::{Mesh, Outbound, Relaying, Tracker};
 use crate::newcomer;
 use crate::newest_core::{self, Named, Now};
 use crate::node_halo::Ending;
+use crate::old_blocks::{Keeping, begin_stretches};
 use crate::pool::{self, Pooling};
 use crate::relay::{self, Relay};
 use crate::snapshot::Placing;
@@ -228,6 +230,8 @@ pub struct LoadConfig {
     pub asks_at_once: Option<NonZeroUsize>,
     pub query_fuel: Option<NonZeroU64>,
     pub proven_closes: NonZeroUsize,
+    /// None where the owner said nothing.
+    pub keep_blocks: Option<KeepBlocks>,
     /// The binary whose `prepare` compiles new code; a node with none prepares and signs nothing.
     pub prepares: Option<PathBuf>,
 }
@@ -252,6 +256,7 @@ impl Default for LoadConfig {
             asks_at_once: None,
             query_fuel: None,
             proven_closes: PROVEN_CLOSES,
+            keep_blocks: None,
             prepares: None,
         }
     }
@@ -1068,6 +1073,11 @@ async fn start<E: Context>(
         settling: settling.clone(),
         heard: blobs.heard(),
     };
+    let keeping = Keeping {
+        set: load.keep_blocks,
+        proven_closes: load.proven_closes,
+        epoch_length: network.epoch_length,
+    };
     let steered = match solo {
         true => None,
         false => {
@@ -1203,6 +1213,7 @@ async fn start<E: Context>(
         shutdown,
         tips,
         finalized: known.clone(),
+        held: steered.as_ref().map(|(marshal, ..)| marshal.held()),
         votes: steered
             .as_ref()
             .map_or_else(consensus::Votes::default, |(_, membership, _)| {
@@ -1239,6 +1250,9 @@ async fn start<E: Context>(
         async move { catalog.settled().await }
     });
     let first = steered.as_ref().map(|(marshal, _, _)| marshal.anchor());
+    let ahead = steered
+        .as_ref()
+        .map(|(_, membership, _)| membership.ahead());
     if let Some(Anchor::Genesis(genesis)) = first
         && tip.height == 0
     {
@@ -1272,7 +1286,7 @@ async fn start<E: Context>(
     let finalized = consensus
         .as_ref()
         .map(|consensus| consensus.finalized.clone());
-    if let Some(finalized) = finalized {
+    if let Some(finalized) = &finalized {
         if daemon.network.closes_an_epoch(tip.height) {
             daemon
                 .history
@@ -1281,7 +1295,7 @@ async fn start<E: Context>(
         }
         daemon
             .history
-            .recover_protocol(&finalized, tip.height)
+            .recover_protocol(finalized, tip.height)
             .await?;
     }
     published(&node, &daemon, anchor);
@@ -1298,6 +1312,7 @@ async fn start<E: Context>(
         voted,
         &mut following,
     )?;
+    let (stranded, strands) = watch::channel(None);
     let fills = watch::Sender::new(true);
     let may_fill = fills.subscribe();
     let streams = Arc::<crate::fill::Streams>::default();
@@ -1311,6 +1326,7 @@ async fn start<E: Context>(
             tally,
             source: source.clone(),
             known: remembered,
+            strands,
             query_fuel: load.query_fuel.map(NonZeroU64::get),
             rpc_cpus,
             unmarked: None,
@@ -1322,6 +1338,7 @@ async fn start<E: Context>(
             taken_over: None,
             workspace: workspace.clone(),
             housekeeping: Housekeeping::Owed,
+            keeping,
         };
         move |_| write(writing, deliveries)
     });
@@ -1342,8 +1359,21 @@ async fn start<E: Context>(
         blocks,
         load.rpc_cpus,
     )?;
+    if let (Some(blocks), Some(handle)) = (finalized, rpc.handle()) {
+        let runtime = workspace.runtime_dir();
+        handle.spawn(crate::old_blocks::letting_go(
+            blocks,
+            daemon.clone(),
+            keeping,
+            runtime,
+        ));
+    }
     if let (Some(source), Some(handle)) = (source, rpc.handle()) {
         handle.spawn(crate::retain::hold(daemon.clone(), source.clone()));
+        if let Some(ahead) = ahead {
+            let (daemon, source) = (daemon.clone(), source.clone());
+            handle.spawn(crate::behind::watching(daemon, source, ahead, stranded));
+        }
         if let Some(first) = began {
             let history = daemon.history.clone();
             handle.spawn(crate::history::gathering(history, first, source.clone()));
@@ -2096,6 +2126,8 @@ struct Writing<E: Context> {
     tally: Tally,
     source: Option<source::Source>,
     known: Known,
+    /// The height this node cannot go on from, since no member holds the block after it any more.
+    strands: watch::Receiver<Option<u64>>,
     query_fuel: Option<u64>,
     rpc_cpus: Vec<usize>,
     unmarked: Option<u64>,
@@ -2109,6 +2141,7 @@ struct Writing<E: Context> {
     taken_over: Option<u64>,
     workspace: Workspace,
     housekeeping: Housekeeping,
+    keeping: Keeping,
 }
 
 enum Ended {
@@ -2485,6 +2518,8 @@ enum Event<D = Delivery, C = Command> {
     Unfed,
     /// A blob an open bundle awaits landed with no block waiting, which would look at it itself.
     BlobsLanded,
+    /// No member holds the block after this height any more.
+    Stranded(u64),
     Asked(Option<C>),
     Housekeeping,
 }
@@ -2505,6 +2540,16 @@ enum Held {
     Unasked,
 }
 
+impl Held {
+    fn flow(self) -> Flow {
+        match self {
+            Held::Sequenced(_) | Held::TakenOver => Flow::Writing,
+            Held::Closing(closer) => Flow::Closing(closer),
+            Held::Unasked => Flow::Unasked,
+        }
+    }
+}
+
 async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedReceiver<Delivery>) {
     let mut deliveries = Some(deliveries);
     let arrivals = writing.daemon.blobs.arrivals();
@@ -2518,6 +2563,7 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
                 .map(|lacked| &mut lacked.landed),
             votes: writing.following.votes.as_mut(),
             arrivals: writing.consensus.is_some().then_some(&*arrivals),
+            strands: &mut writing.strands,
             held: !writing.following.runs_next,
         };
         let event = feeding
@@ -2529,6 +2575,7 @@ async fn write<E: Context>(mut writing: Writing<E>, deliveries: mpsc::UnboundedR
             Event::Voted => follows_again(&mut writing, &mut deliveries, None),
             Event::Unfed => unfed(&mut deliveries),
             Event::BlobsLanded => receipted(&mut writing),
+            Event::Stranded(past) => stranded(&mut writing, &mut deliveries, past).await,
             Event::Asked(command) => commanded(&mut writing, command).await,
             Event::Housekeeping => housekept(&mut writing, &mut deliveries).await,
         };
@@ -2546,6 +2593,7 @@ struct Feeding<'a, D> {
     votes: Option<&'a mut watch::Receiver<()>>,
     /// The blobs that land here, on a node that says its receipts.
     arrivals: Option<&'a tokio::sync::Notify>,
+    strands: &'a mut watch::Receiver<Option<u64>>,
     /// The next height runs a protocol this binary does not, so it waits for the core that does.
     held: bool,
 }
@@ -2574,6 +2622,7 @@ impl<D> Feeding<'_, D> {
             () = heard(self.votes.as_deref_mut()) => Event::Voted,
             delivery = fed.next() => delivery.map_or(Event::Unfed, Event::Delivered),
             () = blobs_landed(self.arrivals) => Event::BlobsLanded,
+            past = stranding(self.strands) => Event::Stranded(past),
             command = commands.next() => Event::Asked(command),
             () = tokio::task::yield_now(), if spare => Event::Housekeeping,
         }
@@ -2597,6 +2646,16 @@ async fn blobs_landed(arrivals: Option<&tokio::sync::Notify>) {
         Some(arrivals) => arrivals.notified().await,
         None => std::future::pending().await,
     }
+}
+
+async fn stranding(strands: &mut watch::Receiver<Option<u64>>) -> u64 {
+    while strands.changed().await.is_ok() {
+        let past = *strands.borrow_and_update();
+        if let Some(past) = past {
+            return past;
+        }
+    }
+    std::future::pending().await
 }
 
 async fn heard(votes: Option<&mut watch::Receiver<()>>) {
@@ -2749,6 +2808,31 @@ async fn delivered<E: Context>(
         Ok(Flow::Unasked) => Flow::Unasked,
         Err(error) => {
             writing.ends_by("apply_failed", Some(block.height), error);
+            *deliveries = None;
+            Flow::Writing
+        }
+    }
+}
+
+/// Takes the state anew where the block after `past` is gone, unless the node went on meanwhile.
+async fn stranded<E: Context>(
+    writing: &mut Writing<E>,
+    deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
+    past: u64,
+) -> Flow {
+    let taken = async {
+        let stands_there = writing.node.tip()?.height == past;
+        let source = writing.source.clone().filter(|_| stands_there);
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let raced = takes_the_state(writing, &source, Lacks::Block(past + 1)).await;
+        raced.map(Raced::held)
+    };
+    match taken.await {
+        Ok(held) => held.map_or(Flow::Writing, Held::flow),
+        Err(error) => {
+            writing.ends_by("state_untaken", Some(past + 1), error);
             *deliveries = None;
             Flow::Writing
         }
@@ -2924,7 +3008,10 @@ async fn core_fetched<E: Context>(
     let ahead = |past| {
         let context = daemon.context.child("core_source");
         let passed = statesync::ahead(context, pause, source.clone(), past);
-        async move { passed.await.map_err(|error| error.to_string()) }
+        async move {
+            let ahead = passed.await.map_err(|error| error.to_string())?;
+            Ok(ahead.height())
+        }
     };
     let moves = blob::service::Source::moves(&source);
     let going_on = newest_core::going_on(|| heard.went_on(), moves, after, ahead);
@@ -3340,11 +3427,12 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
     if let Some(source) = reachable {
         crate::fill::landing(&writing.daemon, source, block, &writing.streams);
     }
+    let mut seen = 0;
     loop {
         let daemon = writing.daemon.clone();
         let source = writing.source.clone();
         let streams = writing.streams.clone();
-        let past = writing.node.tip()?.height;
+        let past = writing.node.tip()?.height.max(seen);
         let fetch = |id| unblocked(&daemon, source.as_ref(), id, &streams, past);
         let (brings, asks) = Bringing::new();
         let mut hearing = Hearing {
@@ -3372,71 +3460,216 @@ async fn holding<E: Context>(writing: &mut Writing<E>, block: &Block) -> Result<
                 }
             }
         };
-        if matches!(unblocked, Unblocked::Landed) {
-            continue;
+        match unblocked {
+            Unblocked::Landed => continue,
+            Unblocked::Passed(height) => seen = height,
         }
         let Some(source) = source else {
             continue;
         };
-        let pause = daemon.block_time();
-        let recovery = writing.node.recovery().clone();
-        tracing::warn!(
-            target: "ducktape::node",
-            event = "state_readopting",
-            height = past,
-            block = block.height,
-            blob = ?id,
-            reason = "blob_unheld",
-            "the block reads a blob that no member gave and the source no longer serves; the node lets go of its state and takes the one at the source's head, answering nothing until it has it"
-        );
-        writing.fills.send_replace(false);
-        let (parts, adoption) = writing.node.release().await?;
-        writing.unmarked = Some(past);
-        let adopting = Box::pin(statesync::readopt(
-            daemon.context.child("readopt"),
-            &daemon.descriptor.network,
-            parts,
-            adoption,
-            daemon.descriptor.id(),
-            pause,
-            source.clone(),
-            past,
-            recovery,
-        ));
-        let mut hearing = Hearing {
-            commands: &mut writing.commands,
-            tally: &mut writing.tally,
-            clock: &daemon.context,
+        let lacks = Lacks::Blob {
+            block: block.height,
+            id,
         };
-        let joined = match hearing.racing(adopting).await {
-            Raced::Done(joined) => joined?,
-            Raced::Held(held) => return Ok(held),
-        };
-        writing.node = joined.node;
-        known::anchored(&writing.workspace, &joined.anchor)?;
-        writing.unmarked = None;
-        let tip = writing.node.tip()?;
-        let head = match hearing
-            .racing(Box::pin(head_at(source.client(), tip)))
-            .await
-        {
-            Raced::Done(head) => head,
-            Raced::Held(held) => return Ok(held),
-        };
-        Box::pin(readopted(writing, joined.anchor, head, past, block, id)).await?;
-        writing.taken_over = Some(tip.height);
-        writing.fills.send_replace(true);
+        if let Raced::Held(held) = takes_the_state(writing, &source, lacks).await? {
+            return Ok(held);
+        }
         if writing.past(block) {
             return Ok(Held::TakenOver);
         }
     }
 }
 
+/// What a node lacks to go on from its own state, and no member gives it.
+#[derive(Clone, Copy)]
+enum Lacks {
+    /// The blob a block reads.
+    Blob { block: u64, id: abi::BlobId },
+    /// The block after its tip.
+    Block(u64),
+}
+
+impl Lacks {
+    fn reason(&self) -> &'static str {
+        match self {
+            Lacks::Blob { .. } => "blob_unheld",
+            Lacks::Block(_) => "block_unheld",
+        }
+    }
+
+    /// The block it can't go on with.
+    fn block(&self) -> u64 {
+        match self {
+            Lacks::Blob { block, .. } | Lacks::Block(block) => *block,
+        }
+    }
+
+    fn blob(&self) -> Option<abi::BlobId> {
+        match self {
+            Lacks::Blob { id, .. } => Some(*id),
+            Lacks::Block(_) => None,
+        }
+    }
+}
+
+/// Lets go of the state and takes the one at a head a member past it holds, answering nothing until it
+/// has it. One of a version this core does not run would be of no use to it, so there it keeps its own
+/// and leaves for the core that does.
+async fn takes_the_state<E: Context>(
+    writing: &mut Writing<E>,
+    source: &source::Source,
+    lacks: Lacks,
+) -> Result<Raced<()>> {
+    let daemon = writing.daemon.clone();
+    let past = writing.node.tip()?.height;
+    let pause = daemon.block_time();
+    let mut hearing = Hearing {
+        commands: &mut writing.commands,
+        tally: &mut writing.tally,
+        clock: &daemon.context,
+    };
+    let context = daemon.context.child("ahead");
+    let ahead = Box::pin(statesync::ahead(context, pause, source.clone(), past));
+    let ahead = match hearing.racing(ahead).await {
+        Raced::Done(Ok(ahead)) => ahead,
+        Raced::Done(Err(why)) => return Ok(keeps_its_state(past, &why.to_string())),
+        Raced::Held(held) => return Ok(Raced::Held(held)),
+    };
+    let schedule = writing.node.host().schedule();
+    let version = match version_after(schedule, past, ahead.height(), daemon.network.epoch_length) {
+        Told::Here(version) => version,
+        Told::Past(after) => {
+            let own = Proving::from(&daemon, &writing.node, &writing.workspace, source)?;
+            let proving = Proving { after, ..own };
+            let now = match hearing.racing(Box::pin(proving.clone().runs_now())).await {
+                Raced::Done(Ok(now)) => now,
+                Raced::Done(Err(why)) => return Ok(keeps_its_state(past, &why)),
+                Raced::Held(held) => return Ok(Raced::Held(held)),
+            };
+            if now.version() > host::protocol::CURRENT {
+                return leaves_for_the_core_of(writing, source, now, proving).await;
+            }
+            now.version()
+        }
+    };
+    moves::passes(writing.workspace.dir(), ROLE, version)?;
+    let recovery = writing.node.recovery().clone();
+    tracing::warn!(
+        target: "ducktape::node",
+        event = "state_readopting",
+        height = past,
+        block = lacks.block(),
+        blob = lacks.blob().map(tracing::field::debug),
+        reason = lacks.reason(),
+        "no member gives what this node lacks to go on from its state; it lets go of that state and takes the one at the source's head, answering nothing until it has it"
+    );
+    writing.fills.send_replace(false);
+    let (parts, adoption) = writing.node.release().await?;
+    writing.unmarked = Some(past);
+    let adopting = Box::pin(statesync::readopt(
+        daemon.context.child("readopt"),
+        &daemon.descriptor.network,
+        parts,
+        adoption,
+        daemon.descriptor.id(),
+        pause,
+        source.clone(),
+        ahead,
+        recovery,
+    ));
+    let joined = match hearing.racing(adopting).await {
+        Raced::Done(joined) => joined?,
+        Raced::Held(held) => return Ok(Raced::Held(held)),
+    };
+    writing.node = joined.node;
+    known::anchored(&writing.workspace, &joined.anchor)?;
+    writing.unmarked = None;
+    let tip = writing.node.tip()?;
+    let head = match hearing
+        .racing(Box::pin(head_at(source.client(), tip)))
+        .await
+    {
+        Raced::Done(head) => head,
+        Raced::Held(held) => return Ok(Raced::Held(held)),
+    };
+    Box::pin(readopted(writing, joined.anchor, head, past, lacks)).await?;
+    writing.taken_over = Some(tip.height);
+    writing.fills.send_replace(true);
+    Ok(Raced::Done(()))
+}
+
+/// What tells which version the block after a head runs.
+#[derive(Debug, PartialEq, Eq)]
+enum Told {
+    /// This node's own state, which holds the close that governs that block.
+    Here(u64),
+    /// The network's records at or past this height.
+    Past(u64),
+}
+
+fn version_after(schedule: Schedule, past: u64, head: u64, epoch_length: u64) -> Told {
+    let next = head + 1;
+    let governs = governing(next, epoch_length);
+    let is_held = governs.is_none_or(|close| close <= past);
+    match schedule.execution(next) {
+        Ok(_) if is_held => Told::Here(schedule.version(next)),
+        _ => Told::Past(governs.map_or(past, |close| close.max(past))),
+    }
+}
+
+/// Leaves for the core of the version the validators' records prove the network went on to, with the
+/// state as it stands: that core opens it and takes the network's own.
+async fn leaves_for_the_core_of<E: Context>(
+    writing: &mut Writing<E>,
+    source: &source::Source,
+    now: Now,
+    proving: Proving,
+) -> Result<Raced<()>> {
+    let daemon = writing.daemon.clone();
+    let mut hearing = Hearing {
+        commands: &mut writing.commands,
+        tally: &mut writing.tally,
+        clock: &daemon.context,
+    };
+    let now = match now {
+        Now::Unreleased { .. } => now,
+        Now::Named(Named { version, blob }) => {
+            if !adopted::follows(&writing.workspace, blob)? {
+                return Err(Error::Unfollowed { version });
+            }
+            let from = Some((source.clone(), Some(proving)));
+            let fetched = Box::pin(core_fetched(&daemon, from, blob));
+            match hearing.racing(fetched).await {
+                Raced::Done(since) => since.unwrap_or(now),
+                Raced::Held(held) => return Ok(Raced::Held(held)),
+            }
+        }
+    };
+    let signed = daemon.votes.heights();
+    let others = Others {
+        me: &daemon.identity,
+        signed: &signed,
+    };
+    follows_the_network(&writing.node, &writing.workspace, now, &others)?;
+    Ok(Raced::Done(()))
+}
+
+fn keeps_its_state(height: u64, why: &str) -> Raced<()> {
+    tracing::warn!(
+        target: "ducktape::node",
+        event = "state_kept",
+        height,
+        %why,
+        "no member gives what this node lacks to go on from its state, and it could not learn which version its network runs by now; it keeps the state it has and asks again as the network goes on"
+    );
+    Raced::Done(())
+}
+
 /// How a block that reads a blob this node lacks goes on.
 enum Unblocked {
     Landed,
-    /// Nobody gave it, and a member is past the block that reads it.
-    Passed,
+    /// Nobody gave it, and a member at this height is past the block that reads it.
+    Passed(u64),
 }
 
 async fn unblocked<E: Context>(
@@ -3467,13 +3700,13 @@ async fn unblocked<E: Context>(
                     past,
                 );
                 let landed = async { while fetching.next().await == Fetched::Unheld {} };
-                tokio::select! {
-                    ahead = ahead => ahead.map(drop)?,
+                let height = tokio::select! {
+                    ahead = ahead => ahead?.height(),
                     () = landed => return Ok(Unblocked::Landed),
-                }
+                };
                 return Ok(match fetching.again().await {
                     Fetched::Landed => Unblocked::Landed,
-                    Fetched::Unheld => Unblocked::Passed,
+                    Fetched::Unheld => Unblocked::Passed(height),
                 });
             }
         }
@@ -3499,8 +3732,7 @@ async fn readopted<E: Context>(
     anchor: Anchor,
     head: Option<crate::wire::Head>,
     past: u64,
-    block: &Block,
-    blob: abi::BlobId,
+    lacked: Lacks,
 ) -> Result<()> {
     let daemon = writing.daemon.clone();
     let Writing {
@@ -3519,10 +3751,10 @@ async fn readopted<E: Context>(
         target: "ducktape::node",
         event = "state_readopted",
         height = tip.height,
-        block = block.height,
-        ?blob,
-        reason = "blob_unheld",
-        "the block reads a blob that no member gave and the source no longer serves; the node re-adopted the state at the source's head and goes on from there"
+        block = lacked.block(),
+        blob = lacked.blob().map(tracing::field::debug),
+        reason = lacked.reason(),
+        "the node took the state at the source's head in place of its own, which no member gave it what it lacked to go on from, and goes on from there"
     );
     retable_halo(&daemon, node, tip.height, known).await;
     read_who_joins(node, tip.height, &daemon.anyone_joins).await;
@@ -3768,6 +4000,7 @@ async fn applied<E: Context>(
         known,
         source,
         following,
+        keeping,
         ..
     } = writing;
     let daemon: &Daemon<E> = daemon;
@@ -3849,6 +4082,9 @@ async fn applied<E: Context>(
     let opened_on = finalization.clone().filter(|_| anchored_anew);
     let id = block.digest();
     daemon.votes.applied(id, block.height);
+    if let Some(consensus) = consensus {
+        begin_stretches(&consensus.finalized, daemon, node, keeping)?;
+    }
     let floor = daemon
         .network
         .first(daemon.network.epoch_after(block.height))
@@ -4087,6 +4323,22 @@ mod tests {
     }
 
     #[test]
+    fn a_nodes_own_state_tells_the_version_past_a_head_only_where_it_holds_the_close_that_governs()
+    {
+        use super::{Schedule, Told, version_after};
+        use host::protocol::{Activation, CURRENT};
+        let schedule = |version| Schedule::initial(Activation { version, from: 1 });
+        let told = |past, head| version_after(schedule(CURRENT), past, head, 64);
+        assert_eq!(told(10, 63), Told::Here(CURRENT), "nothing governs yet");
+        assert_eq!(told(10, 64), Told::Past(63));
+        assert_eq!(told(126, 190), Told::Past(127));
+        assert_eq!(told(127, 191), Told::Here(CURRENT));
+        assert_eq!(told(127, 192), Told::Past(191));
+        let later = version_after(schedule(CURRENT + 1), 127, 130, 64);
+        assert_eq!(later, Told::Past(127), "a version this core does not run");
+    }
+
+    #[test]
     fn a_node_is_handed_the_blocks_its_tables_lost_since_the_epoch_opened_once_more() {
         let network = super::Network { epoch_length: 64 };
         let kept = |history, activity| super::kept_to(&network, 150, [history, activity]);
@@ -4241,6 +4493,7 @@ mod tests {
             core: None,
             votes: None,
             arrivals: None,
+            strands: &mut tokio::sync::watch::channel(None).1,
             held: false,
         };
         feeding.next(asked, housekeeping).await
@@ -4518,6 +4771,7 @@ mod tests {
             core: Some(&mut landed),
             votes: None,
             arrivals: None,
+            strands: &mut tokio::sync::watch::channel(None).1,
             held: true,
         };
         let event = feeding.next(&mut asked, Housekeeping::Done).await;
@@ -4529,6 +4783,31 @@ mod tests {
         feeding.held = false;
         let event = feeding.next(&mut asked, Housekeeping::Done).await;
         assert!(matches!(event, Event::Delivered(7)));
+    }
+
+    #[tokio::test]
+    async fn a_block_that_came_goes_before_the_word_that_none_will() {
+        let (blocks, fed) = mpsc::unbounded();
+        let (_commands, mut asked) = mpsc::unbounded::<u32>();
+        let (stranded, mut strands) = tokio::sync::watch::channel(None);
+        blocks.unbounded_send(7).unwrap();
+        stranded.send_replace(Some(6));
+        let mut deliveries = Some(fed);
+        let mut feeding = Feeding {
+            deliveries: &mut deliveries,
+            core: None,
+            votes: None,
+            arrivals: None,
+            strands: &mut strands,
+            held: false,
+        };
+        let event = feeding.next(&mut asked, Housekeeping::Done).await;
+        assert!(matches!(event, Event::Delivered(7)));
+        let event = feeding.next(&mut asked, Housekeeping::Done).await;
+        assert!(matches!(event, Event::Stranded(6)));
+        blocks.unbounded_send(8).unwrap();
+        let event = feeding.next(&mut asked, Housekeeping::Done).await;
+        assert!(matches!(event, Event::Delivered(8)), "a word is heard once");
     }
 
     #[test]
@@ -4793,6 +5072,7 @@ mod tests {
             core: None,
             votes: None,
             arrivals: Some(&arrivals),
+            strands: &mut tokio::sync::watch::channel(None).1,
             held: false,
         };
         arrivals.notify_one();

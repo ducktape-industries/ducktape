@@ -3954,6 +3954,18 @@ where
         Ok(self.store.runs_as(core)?)
     }
 
+    pub fn reads_stretches(&self, core: &str) -> Result<()> {
+        Ok(self.store.reads_stretches(core)?)
+    }
+
+    pub fn stretches_read_since(&self) -> Result<Option<u64>> {
+        Ok(self.store.stretches_read_since()?)
+    }
+
+    pub fn closes_to_cores_before_stretches(&self) -> Result<()> {
+        Ok(self.store.closes_to_cores_before_stretches()?)
+    }
+
     pub async fn pack_logs(&mut self) -> Result<()> {
         self.store.pack().await?;
         Ok(())

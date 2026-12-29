@@ -19,6 +19,7 @@ const SEPARATOR: u8 = 0;
 const HEIGHT: &[u8] = b"\xffheight";
 const PENDING: &[u8] = b"\xffpending";
 const WRITER: &[u8] = b"\xffwriter";
+const STRETCHES: &[u8] = b"\xffstretches";
 const TOTALS_AT: &[u8] = b"\xfftotals";
 const TOTALS: &[u8] = b"\xfftotals\0";
 const TOTALS_END: &[u8] = b"\xfftotals\x01";
@@ -65,17 +66,35 @@ impl Totals {
     }
 }
 
-/// The height of a store that holds packs. A core from before them reads the height first of all and
-/// not this layout of it, so it refuses the store and leaves it as it is.
+/// Which cores open a store. The layout its height is written in says it: a core reads the height
+/// first of all, so one from before that layout refuses the store and leaves it as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OpenTo {
+    Every,
+    ReadersOfPacks,
+    ReadersOfStretches,
+}
+
+/// The height of a store that holds packs.
 #[derive(BorshSerialize, BorshDeserialize)]
 struct OverPacks(u64);
 
 impl Stored for OverPacks {
     const RECORD: &'static str = "the height of a store";
     const LAYOUT: u32 = 2;
+}
+
+/// The height of a store whose finalized blocks go into stretches, and of any store as this core
+/// reads it.
+#[derive(BorshSerialize, BorshDeserialize)]
+struct OverStretches(u64);
+
+impl Stored for OverStretches {
+    const RECORD: &'static str = OverPacks::RECORD;
+    const LAYOUT: u32 = 3;
 
     fn older(layout: u32, body: &[u8]) -> Option<std::result::Result<Self, Refusal>> {
-        (layout == 1).then(|| abi::decode(body).map(OverPacks))
+        (layout < Self::LAYOUT).then(|| abi::decode(body).map(OverStretches))
     }
 }
 
@@ -91,6 +110,21 @@ struct Writer {
 
 impl Stored for Writer {
     const RECORD: &'static str = "the core that worked on a store last";
+}
+
+/// The core that worked on a store last, if it reads finalized blocks in stretches, and the height at
+/// which the first of such cores that worked here one after another had caught up with its network. A
+/// core from before stretches names itself the writer and leaves this row as it was, and the row then
+/// counts for nothing.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+struct StretchReader {
+    core: String,
+    since: u64,
+}
+
+impl Stored for StretchReader {
+    const RECORD: &'static str =
+        "the core that reads blocks in stretches and worked on a store last";
 }
 
 /// Of the rows a block wrote or deleted, by program, those that were there before it.
@@ -143,13 +177,23 @@ impl Reads {
     }
 
     pub fn height(&self) -> Result<Option<u64>> {
-        let height = self.raw(HEIGHT)?.map(|bytes| record::<OverPacks>(&bytes));
-        Ok(height.transpose()?.map(|OverPacks(height)| height))
+        let height = self
+            .raw(HEIGHT)?
+            .map(|bytes| record::<OverStretches>(&bytes));
+        Ok(height.transpose()?.map(|OverStretches(height)| height))
     }
 
-    pub fn over_packs(&self) -> Result<bool> {
-        let height = self.raw(HEIGHT)?;
-        Ok(height.is_some_and(|row| abi::decode::<u64>(&row).is_err()))
+    pub fn open_to(&self) -> Result<OpenTo> {
+        let Some(row) = self.raw(HEIGHT)? else {
+            return Ok(OpenTo::Every);
+        };
+        let by_every = abi::decode::<u64>(&row).is_ok();
+        let by_readers_of_packs = stored::decode::<OverPacks>(&row).is_ok();
+        Ok(match (by_every, by_readers_of_packs) {
+            (true, _) => OpenTo::Every,
+            (false, true) => OpenTo::ReadersOfPacks,
+            (false, false) => OpenTo::ReadersOfStretches,
+        })
     }
 
     fn writer(&self) -> Result<Option<Writer>> {
@@ -166,7 +210,21 @@ impl Reads {
 
     pub(crate) fn may_pack(&self) -> Result<bool> {
         let after_a_reader = self.writer()?.is_some_and(|writer| writer.after_a_reader);
-        Ok(after_a_reader || self.over_packs()?)
+        Ok(after_a_reader || self.open_to()? >= OpenTo::ReadersOfPacks)
+    }
+
+    /// The height since which only cores that read finalized blocks in stretches worked on this store
+    /// beside its network. A state taken anew moves the height without the writer, so this goes by the writer's name alone.
+    pub(crate) fn stretches_read_since(&self) -> Result<Option<u64>> {
+        let writer = self.raw(WRITER)?.map(|row| record::<Writer>(&row));
+        let reader = self
+            .raw(STRETCHES)?
+            .map(|row| record::<StretchReader>(&row));
+        let (writer, reader) = (writer.transpose()?, reader.transpose()?);
+        let is_last = |core: &str| writer.is_some_and(|writer| writer.core == core);
+        Ok(reader
+            .filter(|reader| is_last(&reader.core))
+            .map(|reader| reader.since))
     }
 
     pub fn pending(&self) -> Result<Option<Pending>> {
@@ -342,7 +400,7 @@ impl Storage {
             batch.put(WRITER, stored::encode(&Writer { height, ..writer }));
         }
         batch.put(TOTALS_AT, abi::encode(&height));
-        batch.put(HEIGHT, height_row(height, self.over_packs()?));
+        batch.put(HEIGHT, height_row(height, self.open_to()?));
         batch.put(PENDING, stored::encode(&Pending::of(height, &writes)));
         self.write_durably(batch)?;
         now.follow(meanwhile);
@@ -455,10 +513,10 @@ impl Storage {
         self.write_durably(batch)
     }
 
-    pub(crate) fn mark(&self, height: u64, over_packs: bool) -> Result<()> {
+    pub(crate) fn mark(&self, height: u64, open_to: OpenTo) -> Result<()> {
         let mut batch = WriteBatch::new();
         batch.put(TOTALS_AT, abi::encode(&height));
-        batch.put(HEIGHT, height_row(height, over_packs));
+        batch.put(HEIGHT, height_row(height, open_to));
         self.write_durably(batch)
     }
 
@@ -476,7 +534,26 @@ impl Storage {
         };
         let mut batch = WriteBatch::new();
         batch.put(WRITER, stored::encode(&writer));
+        match self.stretches_read_since()? {
+            Some(since) => {
+                let core = core.to_owned();
+                batch.put(STRETCHES, stored::encode(&StretchReader { core, since }));
+            }
+            None => batch.delete(STRETCHES),
+        }
         self.write_durably(batch)
+    }
+
+    /// Counts from this height on that `core`, which has caught up with its network here, reads
+    /// finalized blocks in stretches, unless that counts already or it is not the one that names itself.
+    pub(crate) fn reads_stretches(&self, core: &str) -> Result<()> {
+        let is_owed = self.is_run_by(core)? && self.stretches_read_since()?.is_none();
+        let Some(since) = self.height()?.filter(|_| is_owed) else {
+            return Ok(());
+        };
+        let core = core.to_owned();
+        let row = stored::encode(&StretchReader { core, since });
+        self.write_rows(Change::puts(vec![(STRETCHES.to_vec(), row)]))
     }
 
     pub fn clear_local(&self) -> Result<()> {
@@ -557,10 +634,11 @@ fn stage(batch: &mut WriteBatch, writes: &Writes) {
     }
 }
 
-fn height_row(height: u64, over_packs: bool) -> Vec<u8> {
-    match over_packs {
-        true => stored::encode(&OverPacks(height)),
-        false => abi::encode(&height),
+fn height_row(height: u64, open_to: OpenTo) -> Vec<u8> {
+    match open_to {
+        OpenTo::Every => abi::encode(&height),
+        OpenTo::ReadersOfPacks => stored::encode(&OverPacks(height)),
+        OpenTo::ReadersOfStretches => stored::encode(&OverStretches(height)),
     }
 }
 

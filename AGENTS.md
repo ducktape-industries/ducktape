@@ -48,12 +48,13 @@ under `ops/`.
   function is a `HostOp`; another import would load on some builds only.
 - A form (a stored record, a message, an ask, a route) is deleted only when no
   core a network was given leaves it on a disk as it runs, sends it or asks for it, and no
-  program of a published pack does. The app moves the node on a person's computer
-  to the newest stable at launch, while that network keeps the programs it was
-  founded with until somebody there updates them, so nobody can be told an order
-  between the two. The first release a network could be founded with is 2a6d0b13
-  (29 October 2026): a form that ended before it may go. The process asks without
-  an env and the empty egress part of `/v1/traffic` stay for this reason.
+  program of a published pack does. A node on a person's computer moves as its
+  network votes, or to the newest stable where it failed and its person starts it
+  again, while that network keeps the programs it was founded with until somebody
+  there updates them, so nobody can be told an order between the two. The first
+  release a network could be founded with is 2a6d0b13 (29 October 2026): a form that
+  ended before it may go. The process asks without an env and the empty egress part of
+  `/v1/traffic` stay for this reason.
 - Extend live wire contracts. Do not add speculative compatibility paths or
   a version gate for connections or admission. The
   invitation/join flow in particular is v1 — a "v2" hint anywhere in it is a
@@ -103,6 +104,11 @@ under `ops/`.
   never in its place at open. The state store needs no version for that: a row names the
   last core that did its work there, and a new form begins once a core has done its own
   after another one that reads the form (packs, `crates/kernel/state/src/storage.rs`).
+  It may begin with no second core too, a month of blocks after a core which reads it had
+  caught up with its network, where only such cores worked there since (stretches,
+  `crates/noded/src/old_blocks.rs`): a going back comes
+  within days, and a second core for each new form is what networks tire of. Either way
+  the store closes itself to the cores before it as the form begins (`OpenTo`).
   `crates/kernel/stored/src/tests.rs` fails on a record whose `LAYOUT` was raised without
   that.
 - Every route and message of `/v1` is written once, in `crates/node-wire`, over

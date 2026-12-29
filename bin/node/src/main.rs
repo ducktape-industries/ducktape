@@ -52,8 +52,8 @@ use noded::signalled;
 use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted, TxEnd};
 use noded::{
     ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, Joining,
-    LoadConfig, LoadSettings, Logs, NodeConfig, Pass, Place, Settings, Source, Upload, Workspace,
-    runtime_config,
+    KeepBlocks, LoadConfig, LoadSettings, Logs, NodeConfig, Pass, Place, Settings, Source, Upload,
+    Workspace, runtime_config,
 };
 use program_client::computer::Speaker;
 use runtime::heap::Heap;
@@ -951,6 +951,17 @@ struct RunArgs {
     proven_closes: Option<NonZeroUsize>,
     #[arg(
         long,
+        value_name = "DAYS",
+        help = defaulted(
+            "for how many days this node keeps the network's blocks, or `all`; those before go for \
+             good, a stretch of 65536 at a time, and none in the first 30 days",
+            "load.keep_blocks_days",
+            "7, and fewer where the disk is short of room"
+        )
+    )]
+    keep_blocks_days: Option<KeepBlocks>,
+    #[arg(
+        long,
         help = defaulted(
             "how long a view waits for its leader's proposal, past the block time a leader may rest",
             "consensus.leader_timeout_ms",
@@ -1018,6 +1029,7 @@ impl RunArgs {
                 asks_at_once: self.asks_at_once,
                 query_fuel: self.query_fuel,
                 proven_closes: self.proven_closes,
+                keep_blocks_days: self.keep_blocks_days,
             },
             consensus: ConsensusSettings {
                 leader_timeout_ms: self.leader_timeout_ms,
@@ -4295,6 +4307,7 @@ mod tests {
                     asks_at_once: Some(count(6)),
                     query_fuel: NonZeroU64::new(5_000_000),
                     proven_closes: None,
+                    keep_blocks_days: None,
                 },
                 consensus: ConsensusSettings {
                     leader_timeout_ms: Some(4000),

@@ -140,7 +140,7 @@ fn the_stores_a_marshal_wrote_open_with_the_types_they_are_checked_with() {
         } = opened.unwrap();
         let block = Blocks::get(&blocks, Identifier::Index(1)).await.unwrap();
         assert_eq!(*block.unwrap(), first());
-        let certificate = certificates.get(Identifier::Index(1)).await.unwrap();
+        let certificate = certificates.read(Identifier::Index(1)).await.unwrap();
         assert_eq!(certificate.unwrap().proposal.payload, first().digest());
     });
 }

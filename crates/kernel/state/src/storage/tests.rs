@@ -125,7 +125,7 @@ fn a_store_may_pack_once_another_core_that_reads_packs_worked_on_it_before_this_
     );
     assert!(runs("c"));
 
-    let by_a_core_from_before_packs = || storage.mark(3, false).unwrap();
+    let by_a_core_from_before_packs = || storage.mark(3, OpenTo::Every).unwrap();
     by_a_core_from_before_packs();
     assert!(!storage.may_pack().unwrap());
     assert!(!storage.is_run_by("c").unwrap());
@@ -135,7 +135,53 @@ fn a_store_may_pack_once_another_core_that_reads_packs_worked_on_it_before_this_
 }
 
 #[test]
-fn a_store_over_packs_names_its_height_as_no_core_from_before_them_reads_it() {
+fn a_store_counts_from_where_the_first_of_the_cores_that_read_stretches_had_caught_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::open(dir.path()).unwrap();
+    let since = || storage.stretches_read_since().unwrap();
+    let catches_up = |core| storage.reads_stretches(core).unwrap();
+    rewrite(&storage, 3);
+    catches_up("b");
+    assert_eq!(since(), None, "it has not named itself yet");
+    storage.runs_as("b").unwrap();
+    assert_eq!(since(), None, "it may be weeks behind its network");
+    rewrite(&storage, 40);
+    catches_up("b");
+    assert_eq!(since(), Some(40));
+    rewrite(&storage, 41);
+    storage.runs_as("b").unwrap();
+    catches_up("b");
+    storage.runs_as("c").unwrap();
+    catches_up("c");
+    assert_eq!(since(), Some(40), "each of them read stretches");
+    storage.mark(90, OpenTo::Every).unwrap();
+    assert_eq!(
+        since(),
+        Some(40),
+        "a state taken anew is worked on by the same core"
+    );
+    storage.runs_as("c").unwrap();
+    assert_eq!(since(), Some(40));
+
+    let by_a_core_from_before_stretches = Writer {
+        height: 90,
+        core: "a".to_owned(),
+        after_a_reader: true,
+    };
+    let row = (
+        WRITER.to_vec(),
+        stored::encode(&by_a_core_from_before_stretches),
+    );
+    storage.write_rows(Change::puts(vec![row])).unwrap();
+    assert_eq!(since(), None);
+    storage.runs_as("c").unwrap();
+    assert_eq!(since(), None);
+    catches_up("c");
+    assert_eq!(since(), Some(90));
+}
+
+#[test]
+fn a_store_over_packs_or_stretches_names_its_height_as_no_core_from_before_them_reads_it() {
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::open(dir.path()).unwrap();
     let height = || storage.raw(HEIGHT).unwrap().unwrap();
@@ -146,19 +192,30 @@ fn a_store_over_packs_names_its_height_as_no_core_from_before_them_reads_it() {
     let writer = [&as_every_core_reads_it[..], &[2, 0, 0, 0], b"ab", &[0]].concat();
     assert_eq!(storage.raw(WRITER).unwrap(), Some(writer));
 
-    storage.mark(7, true).unwrap();
-    let layout_2 = [&[0xFF; 8][..], &[2, 0, 0, 0], &as_every_core_reads_it].concat();
-    assert_eq!(height(), layout_2);
-    assert_eq!(storage.height().unwrap(), Some(7));
-    rewrite(&storage, 8);
-    assert!(abi::decode::<u64>(&height()).is_err());
-    assert_eq!(storage.height().unwrap(), Some(8));
+    let closed = [(OpenTo::ReadersOfPacks, 2), (OpenTo::ReadersOfStretches, 3)];
+    for (open_to, layout) in closed {
+        storage.mark(7, open_to).unwrap();
+        let in_its_layout = [&[0xFF; 8][..], &[layout, 0, 0, 0], &as_every_core_reads_it].concat();
+        assert_eq!(height(), in_its_layout);
+        assert_eq!(storage.height().unwrap(), Some(7));
+        rewrite(&storage, 8);
+        assert!(abi::decode::<u64>(&height()).is_err());
+        assert_eq!(storage.open_to().unwrap(), open_to, "a block keeps it");
+        assert_eq!(storage.height().unwrap(), Some(8));
 
-    let with_no_core_named_at_its_height = || storage.mark(9, true).unwrap();
-    with_no_core_named_at_its_height();
-    assert!(!storage.is_run_by("ab").unwrap());
-    assert!(
-        storage.may_pack().unwrap(),
-        "no core from before packs opens it"
-    );
+        let with_no_core_named_at_its_height = || storage.mark(9, open_to).unwrap();
+        with_no_core_named_at_its_height();
+        assert!(!storage.is_run_by("ab").unwrap());
+        assert!(
+            storage.may_pack().unwrap(),
+            "no core from before packs opens it"
+        );
+    }
+    let by_a_core_from_before_stretches = stored::decode::<OverPacks>(&height());
+    let refused = stored::Unread::Unknown {
+        record: OverPacks::RECORD,
+        layout: 3,
+        newest: 2,
+    };
+    assert_eq!(by_a_core_from_before_stretches.err(), Some(refused));
 }

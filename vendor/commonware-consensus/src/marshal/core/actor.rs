@@ -51,7 +51,7 @@ use commonware_utils::{
     futures::{AbortablePool, Pool},
 };
 use futures::{
-    FutureExt as _, TryFutureExt as _,
+    TryFutureExt as _,
     future::{self, join, join_all},
     try_join,
 };
@@ -764,7 +764,7 @@ where
                 // Search for the finalized block locally, otherwise fetch it remotely.
                 if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
                     // The anchor path stores the floor block and finalization,
-                    // advances floors, prunes below them, and resumes dispatch.
+                    // advances floors, prunes the caches below them, and resumes dispatch.
                     let anchored;
                     (self, anchored) = self
                         .ingest(block.clone(), buffer, application, resolver)
@@ -1373,7 +1373,7 @@ where
         self.staged.retain(height);
 
         // Raise the round floor through the anchor's round and every epoch that ends at or below
-        // the anchor, and persist it with the dispatch floor before pruning finalized data.
+        // the anchor, and persist it with the dispatch floor before pruning the caches.
         self = self
             .witness_round(dispatch_floor, round, buffer, application, resolver)
             .await
@@ -1386,8 +1386,9 @@ where
         // acks for blocks below the new floor cannot rewrite the processed floor.
         self.pending_acks.clear();
 
-        // Keep the processed block so the application can restart from it.
-        self = self.prune_after_floor(dispatch_floor).await;
+        // The certified blocks below the floor are of no more use. The finalized archives keep
+        // theirs, since what they hold is let go of only as [`Message::Prune`] asks.
+        self.cache = self.cache.prune_by_height(dispatch_floor).await;
 
         // Keep caller-owned block subscriptions alive across the floor update. Resolver pruning
         // stops obsolete network work, but later local ingress can still satisfy these waiters,
@@ -2584,30 +2585,6 @@ where
                 .map_err(BoxedError::from),
         )
         .unwrap_or_else(|e| panic!("failed to prune finalized archives: {e}"));
-        self
-    }
-
-    /// Prunes finalized archives and height-indexed certified cache data below the durable floor.
-    ///
-    /// The floor block and its finalization sit at `height + 1`, so restart restores the floor's
-    /// round from them as the processed height's successor until acknowledgements move the
-    /// processed height onto the floor block, after which that finalization is the newest one
-    /// at or below the processed height (see [`Self::prune_finalized_archives`]).
-    async fn prune_after_floor(mut self: Box<Self>, height: Height) -> Box<Self> {
-        (
-            self.cache,
-            self.finalized_blocks,
-            self.finalizations_by_height,
-        ) = try_join!(
-            self.cache.prune_by_height(height).map(Ok::<_, BoxedError>),
-            self.finalized_blocks
-                .prune(height)
-                .map_err(BoxedError::from),
-            self.finalizations_by_height
-                .prune(height)
-                .map_err(BoxedError::from),
-        )
-        .unwrap_or_else(|e| panic!("failed to prune data below floor: {e}"));
         self
     }
 }

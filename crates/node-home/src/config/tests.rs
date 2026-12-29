@@ -1,5 +1,6 @@
 use super::{
-    ArtifactSettings, ConsensusSettings, LightSettings, LoadSettings, Settings, coordinators,
+    ArtifactSettings, ConsensusSettings, KeepBlocks, LightSettings, LoadSettings, Settings,
+    coordinators,
 };
 
 const TAKEN: &str = include_str!("taken.toml");
@@ -52,6 +53,7 @@ fn every_key_this_build_takes_is_written_where_no_key_is_taken_out() {
                 asks_at_once: Some(_),
                 query_fuel: Some(_),
                 proven_closes: Some(_),
+                keep_blocks_days: Some(_),
             },
         consensus:
             ConsensusSettings {
@@ -95,6 +97,22 @@ fn a_workspace_lists_its_coordinators_by_hex_key_and_address_with_their_sequence
     );
     assert!(coordinators("[[list]]\nkey = \"zz\"\nat = \"x:1\"\n").is_err());
     assert_eq!(coordinators("sequence = 1\nseq = 2\n").unwrap().sequence, 1);
+}
+
+#[test]
+fn blocks_are_kept_for_a_number_of_days_or_all_of_them() {
+    let read = |value: &str| {
+        let text = format!("[load]\nkeep_blocks_days = {value}\n");
+        Settings::parse(&text).map(|read| read.load.keep_blocks_days.unwrap())
+    };
+    assert_eq!(read("\"all\""), Ok(KeepBlocks::All));
+    let days = |days| Ok(KeepBlocks::Days(std::num::NonZeroU32::new(days).unwrap()));
+    assert_eq!(read("30"), days(30));
+    assert_eq!(read("\"30\""), days(30));
+    for refused in ["0", "-1", "1.5", "\"a week\"", "true"] {
+        let refusal = read(refused).unwrap_err();
+        assert!(refusal.contains("a number of days above 0"), "{refusal}");
+    }
 }
 
 #[test]

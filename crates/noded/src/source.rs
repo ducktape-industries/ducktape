@@ -76,6 +76,17 @@ impl Source {
         Ok((ask, client))
     }
 
+    /// A client that asks `member` alone, once a link leads to it.
+    pub(crate) async fn once_linked(&self, member: &PublicKey) -> Result<(Ask, Client)> {
+        let way = self.members.way_to(member).await;
+        self.asking(&way)
+    }
+
+    /// The address this node joined at, while it holds no link to any member.
+    pub(crate) fn joined_at_alone(&self) -> Option<Client> {
+        self.joined_at.clone().filter(|_| !self.members.linked())
+    }
+
     pub(crate) fn each(&self) -> Each<'_> {
         Each {
             source: self,
@@ -89,8 +100,7 @@ impl Source {
             let held = held_past(&client, past).await;
             (of, held)
         };
-        let unlinked = !self.members.linked();
-        let joined_at = self.joined_at.clone().filter(|_| unlinked);
+        let joined_at = self.joined_at_alone();
         let mut asks = FuturesUnordered::new();
         asks.extend(joined_at.map(|client| asked(None, client)));
         let mut tried = Vec::new();

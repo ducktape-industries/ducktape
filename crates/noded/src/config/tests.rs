@@ -2,7 +2,7 @@ use consensus::CadenceError;
 
 use super::*;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 fn socket(port: u16) -> SocketAddr {
     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
@@ -49,6 +49,7 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          asks_at_once = 6\n\
                          query_fuel = 5000000\n\
                          proven_closes = 5\n\
+                         keep_blocks_days = 30\n\
                          [consensus]\n\
                          leader_timeout_ms = 4000\n\
                          certification_timeout_ms = 6000\n\
@@ -56,6 +57,10 @@ const EVERY_KEY: &str = "listen = \"127.0.0.1:9000\"\n\
                          [artifact]\n\
                          origin = \"https://artifact.example.org\"\n\
                          pages = [\"https://example.org\"]\n";
+
+fn thirty_days() -> KeepBlocks {
+    KeepBlocks::Days(NonZeroU32::new(30).unwrap())
+}
 
 fn every_key() -> Settings {
     Settings {
@@ -88,6 +93,7 @@ fn every_key() -> Settings {
             asks_at_once: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
             proven_closes: Some(count(5)),
+            keep_blocks_days: Some(thirty_days()),
         },
         consensus: ConsensusSettings {
             leader_timeout_ms: Some(4000),
@@ -201,6 +207,7 @@ fn file_only_settings_reach_the_config() {
             asks_at_once: Some(count(6)),
             query_fuel: NonZeroU64::new(5_000_000),
             proven_closes: count(5),
+            keep_blocks: Some(thirty_days()),
             prepares: None,
         }
     );

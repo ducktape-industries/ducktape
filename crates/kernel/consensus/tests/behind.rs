@@ -357,6 +357,9 @@ fn a_marshal_told_of_a_later_state_the_node_took_over_hands_on_that_states_block
         let (next, ack) = taken.next().await.unwrap();
         assert_eq!(next.height, later);
         drop(unacknowledged);
+        assert!(marshal.reader().block(1).await.is_some());
+        let held = marshal.held();
+        assert!(held.whole_from(later) <= 1, "what it held before stays");
 
         seated(&mut membership, &next).await;
         ack.acknowledge();

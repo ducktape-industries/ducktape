@@ -9,8 +9,8 @@ use crate::run::{HaloConfig, Listen, LoadConfig};
 use crate::{Error, Result, Workspace};
 
 pub use node_home::{
-    ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, LightSettings,
-    LoadSettings, Place, Settings, permits,
+    ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, KeepBlocks,
+    LightSettings, LoadSettings, Place, Settings, permits,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +99,7 @@ fn load_config(load: LoadSettings) -> LoadConfig {
         asks_at_once: load.asks_at_once,
         query_fuel: load.query_fuel,
         proven_closes: load.proven_closes.unwrap_or(default.proven_closes),
+        keep_blocks: load.keep_blocks_days,
         prepares: None,
     }
 }

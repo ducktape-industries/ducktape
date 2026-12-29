@@ -287,6 +287,19 @@ impl Client {
         Ok(status)
     }
 
+    /// The height the node is at, and the first one from which it holds every block through it, where
+    /// it tells: a node from before that was told holds what it holds and says nothing.
+    pub async fn blocks_held(&self) -> Result<(u64, Option<u64>)> {
+        self.answering(move |_| async move {
+            let response = self.http()?.get(self.url(route::STATUS)).send().await?;
+            let from = (response.headers().get(crate::wire::BLOCKS_FROM_HEADER))
+                .and_then(|height| height.to_str().ok()?.parse().ok());
+            let status: Status = answered(response).await?;
+            Ok((status.height, from))
+        })
+        .await
+    }
+
     pub async fn build(&self) -> Result<Option<String>> {
         match self.health(None, &[]).await? {
             (StatusCode::OK, body) => Ok(built(&body)),

@@ -1078,7 +1078,8 @@ was away through more than one may wait for a core nobody holds. When whom it
 asks no longer serves that one, it reads there which core the network runs now,
 takes it only as the validators' records prove it (`/v1/prove`, checked from the
 epoch the node stopped in), and goes on as it: a newer core executes every older
-version, so it applies the blocks the node missed. A validator comes back the same
+version, so it applies the blocks the node missed, or takes the state where the members
+let go of those ("The blocks a node keeps"). A validator comes back the same
 way, since a version begins once a quorum executes it, not every validator.
 A computer that is new to the network can't: a state of a height its binary does not
 execute doesn't open, so it ends with `upgrade required`, which names the version, and
@@ -2864,6 +2865,7 @@ live_linger_ms = 5000         # --live-linger-ms
 asks_at_once = 6              # --asks-at-once; default the CPUs that answer requests: how many asks of one account run at once, and how many streams the git objects this node lacks come in, which are its blobs of a SHA-1 id
 query_fuel = 1000000000       # --query-fuel; default the network's fuel for one frame
 proven_closes = 4             # --proven-closes; default 4: how many closes back a deleted row still proves at the newest close
+keep_blocks_days = 30         # --keep-blocks-days; default 7, and fewer where the disk is short of room: for how many days this node keeps the network's blocks, or "all" ("The blocks a node keeps")
 
 [consensus]
 leader_timeout_ms = 1000          # --leader-timeout-ms; default one block time
@@ -4454,8 +4456,9 @@ account under lists as on any other network: anyone learns what became of an op 
 hold, reads the code of any program that declares something for anyone, a listed one's too (a list
 guards what a program answers, never its code), and reads the rows a program declares unless its
 list keeps them from it. A read with no pass reads as the empty key. `/v1/status` stays open,
-so a client learns the network and tip to anchor its pass at. `ducktape run` (join, rejoin) and the CLI sign their pass with the workspace's
-node key. In a workspace without one, the CLI signs it with the active wallet's key where
+so a client learns the network and tip to anchor its pass at, and a node that was away which blocks
+are still held ("The blocks a node keeps"). `ducktape run` (join, rejoin) and the CLI sign their pass
+with the workspace's node key. In a workspace without one, the CLI signs it with the active wallet's key where
 the network answers its own alone, so it asks for that password only there;
 git-remote-duck signs a fetch's with this machine's git key there too, and elsewhere with one
 made for that command.
@@ -4749,9 +4752,9 @@ state at that head through the join's own sync (each program's op log
 resumes from what the node holds, so only what changed is fetched, and in the
 files it already has open, since a reader of an earlier view may still hold
 them and no file opens twice), logs
-`state_readopted` with the height, the block and the blob (`state_readopting` with the
-same as it lets go of the state it had, from when it answers nothing until then), and goes on at that
-head: its marshal hands on that block next and none of those before it, as it does
+`state_readopted` with the height, the reason (`blob_unheld`) and the block and blob it lacked
+(`state_readopting` with the same as it lets go of the state it had, from when it answers nothing until
+then), and goes on at that head: its marshal hands on that block next and none of those before it, as it does
 after a restart. So that a follower behind
 its source applies such blocks instead, a node holds at its source
 the blobs released past its own tip: `POST /v1/blobs/hold` takes a
@@ -6062,6 +6065,77 @@ unless it let go of it itself, checks the bytes against the id, and keeps no cop
 over the body it was lent. A body nothing gives is refused `wrong_state`, naming each storage and why
 it did not give it. A member asked by another for a body it has not asks the storages by its own state
 and passes the body on, since the one that asks may stand at a block before the network had storages.
+
+### The blocks a node keeps
+
+What a program needs stands in the state, so an old block serves only whoever replays from before it
+or asks what stood in it. How many its node keeps is its owner's to say, with no vote, because no node
+needs another's old blocks to follow: `keep_blocks_days` is a number of days or `"all"`, and a week where
+nothing is set. Days are counted in blocks at the network's block time. Whatever is set, a node keeps
+what it goes on from itself: the blocks of `proven_closes` and two more epochs.
+
+The finalized blocks and their certificates are two archives, and an archive of commonware lets go of
+nothing but the whole of itself. So a node that does not keep every block lays both in stretches of
+65,536 heights, each an archive of its own (`crates/kernel/consensus/src/marshal/stretches.rs`). As its
+tip passes each 1,024th block it looks from which height on it keeps them
+(`crates/noded/src/old_blocks.rs`), and the oldest stretch that lies below that whole goes
+(`blocks_let_go`). Its files are removed beside the marshal, which waits for none of them: the first
+archive holds a month of blocks or more, and a network of one validator would stand still as long. One
+goes a look, once the one before it is gone, and a stretch takes 64 looks to fill, so none pile up
+however long an epoch is. The archive from before stretches takes no more heights once one has begun, and
+goes as the oldest of them. A stretch stays listed until its files are gone, so one whose removal a stop
+cut off opens again and goes at the next look.
+
+A node whose owner set nothing also gives way to its disk: the blocks it keeps for others are never to
+outweigh the room the disk has left. While they do, it lets go of all but what it goes on from itself,
+one stretch a look. A node told a number of days, or to keep them all, keeps to that however short the
+disk is, since its owner counts on those blocks.
+
+No block goes in the first month. Each store counts it for itself, by no clock and no vote: a core that
+reads stretches names its build in the state store, beside the height at which the first of such cores
+had caught up with its network, having heard a quorum of the validators sign the block it was at
+(`StretchReader`, `crates/kernel/state/src/storage.rs`), and the first stretch begins 30 days of blocks
+after it. So a computer that was off for longer than that has all of its month before it as it comes
+back, while one that is off for a part of the month has that much less of it. The archive from before the
+first stretch goes once the days kept lie above it, a week later where nothing is set. That month is there for three things. A computer may go back to a core that looks for
+every block in the one archive. The other members come to a core that takes the state where a block is
+gone, before any is. And an owner who wants to keep more has time to say so. Where a core from before
+stretches runs meanwhile, the month begins again after it. A build that names no commit begins no stretch,
+and neither does a node set to `"all"`.
+
+A core from before stretches would find neither the block its state is at nor the certificate over it,
+and a validator alone in its network would then wait for that block for ever. So before the first block
+goes into a stretch, the node closes its state store to such cores, as it does before its first pack: it
+writes the height in a layout they don't read (`OpenTo`). One that is started all the same ends with the
+store as it was, and where a vote brought it, the computer returns to the core that worked. A state taken
+anew is open to them again until its next block closes it.
+
+A node says from which height on it holds every block through its tip, in the `ducktape-blocks-from`
+header of `/v1/status`. It is not the lowest block it holds: a node that took a state anew skipped the
+blocks before it, and a follower sent below that gap would wait there for ever.
+
+**A node that was away longer than the others keep blocks takes the state, and one that was not replays.**
+It hears an epoch two or more past the one it is in, which a node that follows never does, and asks
+every member it knows whether it holds the block after its tip (`crates/noded/src/behind.rs`). Links
+open one by one after a start, so it decides nothing before each has answered or can't be reached.
+Where one holds the block, the marshal fetches it as ever. Where at least one that is past the block
+has let it go and none holds it, it will never come, and the node takes the network's newest state over
+its own as it does for a blob nobody gives (`state_readopted`, reason `block_unheld`; "Use a network").
+It checks first that the epochs lead from what it trusts to that state, and keeps its own where they
+don't (`state_untrusted`). A member on a core that sends no such header says nothing either way, so
+among such members alone the node waits. Each newer epoch it hears has it ask again. The blocks it held
+stay for as long as its owner set.
+
+By then the network may run a version this core does not execute, whose state would be of no use to it.
+So before the node lets go of its own, a member holds a head past it (`statesync::ahead`), which is the
+one it takes, and it learns the version of the block after that head. A version adopted in an epoch begins
+past the first block of the next, so the last close of an epoch before the head names it: the node's own
+state tells it where the node is past that close, and the validators' records prove it from there on
+(`Proving::runs_now`) where it is not. Where they prove a later one, begun or adopted alone, the node keeps
+its state, takes the core they name (`leaves_for_the_core_of`), and leaves for it as one does whose next
+height waits for a core. That core opens the state as it was left and takes the network's. Where the
+workspace follows no core the node ends `failed` (`Unfollowed`), and where nothing past it is held or
+proven it stands where it is (`state_kept`) and asks again. A state taken for a blob nobody gives goes the same way.
 
 ### Blob transfer outcomes
 

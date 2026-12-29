@@ -170,6 +170,15 @@ async fn caught_up<E: Context>(
     seat: u64,
     source: impl Exchange,
 ) -> Result<Joined<E>> {
+    let pause = Duration::from_millis(descriptor.block_time_ms);
+    let before_the_seat = seat.saturating_sub(1);
+    let seated = statesync::ahead(
+        context.child("seat"),
+        pause,
+        source.clone(),
+        before_the_seat,
+    );
+    let seated = seated.boxed().await?;
     let recovery = ahead.node.recovery().clone();
     let ran: BTreeSet<_> = ahead.node.host().programs()?.into_values().collect();
     let (parts, adoption) = ahead.node.release().await?;
@@ -180,9 +189,9 @@ async fn caught_up<E: Context>(
         parts,
         adoption,
         descriptor.id(),
-        Duration::from_millis(descriptor.block_time_ms),
+        pause,
         source,
-        seat.saturating_sub(1),
+        seated,
         recovery,
     )
     .boxed();

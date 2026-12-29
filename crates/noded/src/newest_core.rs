@@ -30,6 +30,14 @@ pub(crate) enum Now {
     },
 }
 
+impl Now {
+    pub(crate) fn version(self) -> u64 {
+        match self {
+            Now::Named(Named { version, .. }) | Now::Unreleased { version } => version,
+        }
+    }
+}
+
 /// The source of a core, which tells `fetched` each time it lacks the core it is asked for.
 struct CoreSource<S> {
     source: S,

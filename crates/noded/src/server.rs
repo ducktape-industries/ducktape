@@ -831,10 +831,13 @@ impl IntoResponse for Encoded {
 }
 
 async fn status<E: Context>(ctx: Ctx<E>) -> Response {
-    match ctx.view() {
-        Ok(view) => Encoded(view.status()).into_response(),
-        Err(error) => failed::<()>(error).into_response(),
-    }
+    let view = match ctx.view() {
+        Ok(view) => view,
+        Err(error) => return failed::<()>(error).into_response(),
+    };
+    let from = ctx.blocks_from(view.tip().height);
+    let told = from.map(|from| [(crate::wire::BLOCKS_FROM_HEADER, from.to_string())]);
+    (told, Encoded(view.status())).into_response()
 }
 
 async fn capabilities() -> Reply<Vec<String>> {

@@ -17,8 +17,8 @@ use commonware_utils::probability;
 use disk::Damage;
 use futures::future::join_all;
 use state::{
-    Adoption, Commitment, Error, Location, Serving, Slot, Source as _, Storage, Store, SyncRequest,
-    Touched, Writes, commitment_name, partition_prefix,
+    Adoption, Commitment, Error, Location, OpenTo, Serving, Slot, Source as _, Storage, Store,
+    SyncRequest, Touched, Writes, commitment_name, partition_prefix,
 };
 
 const APP: &str = "app";
@@ -404,17 +404,17 @@ fn a_store_packs_once_the_core_before_reads_packs_too_and_is_closed_to_the_other
             assert!(!store.pack().await.unwrap(), "it packs at {start}");
         }
         store.commit(GROWS, block(GROWS)).await.unwrap();
-        assert!(!store.storage().over_packs().unwrap());
+        assert_eq!(store.storage().open_to().unwrap(), OpenTo::Every);
 
         store.runs_as("the core after it").unwrap();
         assert!(store.pack().await.unwrap());
-        assert!(store.storage().over_packs().unwrap());
+        assert_eq!(store.storage().open_to().unwrap(), OpenTo::ReadersOfPacks);
         while store.pack().await.unwrap() {
             reschedule().await;
         }
         assert!(!packs(&context, "s").await.is_empty());
         store.commit(GROWS + 1, block(GROWS + 1)).await.unwrap();
-        assert!(store.storage().over_packs().unwrap());
+        assert_eq!(store.storage().open_to().unwrap(), OpenTo::ReadersOfPacks);
         assert_eq!(store.storage().height().unwrap(), Some(GROWS + 1));
     });
 }
@@ -469,7 +469,7 @@ fn a_log_in_packs_is_cut_back_to_its_databases_block() {
         cut.unwrap();
         let mut store = open(context.child("cut"), "s", stored).await.unwrap();
         assert_eq!(root(&store), left);
-        assert!(store.storage().over_packs().unwrap());
+        assert_eq!(store.storage().open_to().unwrap(), OpenTo::ReadersOfPacks);
         for height in GROWS..GROWS + 3 {
             store.commit(height, few(height)).await.unwrap();
         }

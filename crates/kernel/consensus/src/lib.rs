@@ -20,7 +20,9 @@ pub use chain::{App, Chain, Opening, unapplied};
 pub use commonware_consensus::marshal::ancestry::Ancestry;
 pub use engine::proposer;
 pub use lanes::{EngineChannels, EngineMux, MarshalLanes, channel};
-pub use marshal::{Finalized, Marshal, MarshalError, MarshalReader, Stores, Transport};
+pub use marshal::{
+    Finalized, Held, Marshal, MarshalError, MarshalReader, Stores, Transport, holds_finalized,
+};
 pub use membership::{Error as MembershipError, Membership, Standing};
 pub use pace::Pace;
 pub use roster::Roster;

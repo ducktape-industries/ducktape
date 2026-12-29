@@ -30,6 +30,7 @@ use commonware_utils::sequence::U64;
 use disk::{Damage, log_damage};
 
 use super::MarshalError;
+use super::stretches::{Begun, Kept, STRETCH, Stretches};
 use crate::Network;
 
 pub(super) const ITEMS_PER_SECTION: NonZeroU64 = NonZeroU64::new(1024).expect("nonzero");
@@ -50,17 +51,18 @@ const RUNNING: &str = "running";
 const SUSPECTED: &str = "suspected";
 const FOUND: &str = "found";
 
-type Blocks<E> = immutable::Archive<E, Digest, Arc<Block>>;
+type Blocks<E> = Stretches<E, Arc<Block>>;
 
 /// The marshal's stores by name, the block it goes on from, and their place if they may be thrown away.
 pub struct Stores {
     partition: String,
     applied: u64,
     given_again: Option<PathBuf>,
+    begun: Begun,
 }
 
 pub(super) struct Opened<E: Context> {
-    pub(super) certificates: immutable::Archive<E, Digest, Certificate>,
+    pub(super) certificates: Stretches<E, Certificate>,
     pub(super) blocks: Blocks<E>,
     pub(super) mark: Option<Mark>,
 }
@@ -79,15 +81,19 @@ impl Stores {
             partition: partition.to_owned(),
             applied,
             given_again: None,
+            begun: Begun::default(),
         }
     }
 
     pub fn given_again(partition: &str, applied: u64, runtime: PathBuf) -> Stores {
         Stores {
-            partition: partition.to_owned(),
-            applied,
             given_again: Some(runtime),
+            ..Stores::alone(partition, applied)
         }
+    }
+
+    pub(super) fn begun(&self) -> &Begun {
+        &self.begun
     }
 
     pub(super) fn prefix(&self) -> String {
@@ -153,22 +159,37 @@ impl Stores {
             self.round_blocks(&context, *epoch, pages, rounds.read_through)
                 .await?;
         }
-        let certificates = immutable::Archive::init(
-            context.child("certificates"),
-            archive_config(
-                &format!("{}-certificates", self.partition),
-                pages.clone(),
-                Scheme::certificate_codec_config_unbounded(),
-                None,
-            ),
-        )
-        .await?;
-        let blocks = blocks(context, &self.partition, pages).await?;
+        let certificates = Kept {
+            prefix: certificates_of(&self.partition),
+            pages: pages.clone(),
+            codec_config: Scheme::certificate_codec_config_unbounded(),
+            compression: None,
+            stretch: STRETCH,
+            begun: self.begun.clone(),
+        };
+        let certificates = Stretches::open(context.child("certificates"), certificates).await?;
+        let blocks = self.blocks(context, pages).await?;
         Ok(Opened {
             certificates,
             blocks,
             mark: None,
         })
+    }
+
+    async fn blocks<E: Context>(
+        &self,
+        context: &E,
+        pages: &CacheRef,
+    ) -> Result<Blocks<E>, archive::Error> {
+        let blocks = Kept {
+            prefix: blocks_of(&self.partition),
+            pages: pages.clone(),
+            codec_config: (),
+            compression: Some(VALUE_LEVEL),
+            stretch: STRETCH,
+            begun: self.begun.clone(),
+        };
+        Stretches::open(context.child("blocks"), blocks).await
     }
 
     async fn epoch_floor<E: Context>(
@@ -292,8 +313,12 @@ impl Stores {
     }
 
     fn partitions(&self, runtime: &Path) -> io::Result<Vec<String>> {
-        let ours = ["certificates", "blocks-z", "marshal"]
-            .map(|store| format!("{}-{store}-", self.partition));
+        let ours = [
+            certificates_of(&self.partition),
+            blocks_of(&self.partition),
+            self.prefix(),
+        ];
+        let ours = ours.map(|store| format!("{store}-"));
         let entries = match fs::read_dir(runtime) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -375,9 +400,9 @@ impl<E: Context> Finalized<E> {
             return None;
         }
         let pages = page_cache();
-        let archived = blocks(context, partition, &pages).await;
-        let archived = archived.map_err(|error| unread(&error)).ok()?;
         let stores = Stores::alone(partition, 0);
+        let archived = stores.blocks(context, &pages).await;
+        let archived = archived.map_err(|error| unread(&error)).ok()?;
         let in_hand = stores.in_hand(context, runtime, &pages).await;
         Some(Finalized {
             archived,
@@ -386,7 +411,7 @@ impl<E: Context> Finalized<E> {
     }
 
     async fn block(&self, height: u64) -> Option<Arc<Block>> {
-        let read = self.archived.get(archive::Identifier::Index(height)).await;
+        let read = self.archived.read(archive::Identifier::Index(height)).await;
         let archived = read.map_err(|error| unread(&error)).ok()?;
         archived.or_else(|| self.alone_at(height))
     }
@@ -400,7 +425,7 @@ impl<E: Context> Finalized<E> {
 
     fn newest(&self) -> Option<u64> {
         let in_hand = self.in_hand.last_key_value().map(|(height, _)| *height);
-        self.archived.last_index().max(in_hand)
+        self.archived.held().last().max(in_hand)
     }
 
     async fn settled(&self, height: u64) -> Option<Root> {
@@ -427,9 +452,10 @@ impl<E: Context> Finalized<E> {
         let mut blocks = self.archived;
         for block in kept {
             let (height, id, block) = (block.height, block.digest(), Arc::new(block.clone()));
-            let put = blocks.put_sync(height, id, &block).await;
+            let put = blocks.add(height, id, &block).await;
             blocks = put.expect("a finalized block is kept");
         }
+        let blocks = blocks.flush().await.expect("finalized blocks are kept");
         Finalized {
             archived: blocks,
             in_hand: self.in_hand,
@@ -439,7 +465,7 @@ impl<E: Context> Finalized<E> {
 
 impl<E: Context> OwnBlocks for Finalized<E> {
     fn holds(&self, from: u64, to: u64) -> bool {
-        let (held_to, _) = self.archived.next_gap(from);
+        let (held_to, _) = self.archived.held().next_gap(from);
         let mut past_the_archive = held_to.map_or(from, |held_to| held_to + 1)..=to;
         past_the_archive.all(|height| self.in_hand.contains_key(&height))
     }
@@ -466,20 +492,6 @@ fn unread(error: &archive::Error) {
         %error,
         "the finalized blocks this node keeps do not read, so they say nothing of its state"
     );
-}
-
-async fn blocks<E: Context>(
-    context: &E,
-    partition: &str,
-    pages: &CacheRef,
-) -> Result<Blocks<E>, archive::Error> {
-    let config = archive_config(
-        &format!("{partition}-blocks-z"),
-        pages.clone(),
-        (),
-        Some(VALUE_LEVEL),
-    );
-    immutable::Archive::init(context.child("blocks"), config).await
 }
 
 /// How the last run left the stores.
@@ -601,6 +613,23 @@ async fn reads<E: Context, V: CodecShared>(
         store.get_all(view).await?;
     }
     Ok(())
+}
+
+fn certificates_of(network: &str) -> String {
+    format!("{network}-certificates")
+}
+
+fn blocks_of(network: &str) -> String {
+    format!("{network}-blocks-z")
+}
+
+/// Whether a partition of the runtime's storage holds finalized blocks of `network`, or their
+/// certificates.
+pub fn holds_finalized(network: &str, partition: &str) -> bool {
+    [certificates_of(network), blocks_of(network)]
+        .iter()
+        .filter_map(|store| partition.strip_prefix(store))
+        .any(|rest| rest.starts_with('-'))
 }
 
 pub(super) fn archive_config<C>(

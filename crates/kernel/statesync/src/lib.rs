@@ -295,21 +295,42 @@ pub async fn rejoin<E: Context, X: Exchange>(
     .await
 }
 
+/// A head past the block a node is at, held for it by the member that gave it until this goes.
+pub struct Ahead {
+    past: u64,
+    head: Head,
+    hold: Option<u64>,
+    ending: Ending,
+}
+
+impl Ahead {
+    pub fn height(&self) -> u64 {
+        self.head.tip.height
+    }
+}
+
 pub async fn ahead<E: Context, X: Exchange>(
     context: E,
     pause: Duration,
     exchange: X,
     past: u64,
-) -> Result<u64> {
+) -> Result<Ahead> {
     let asking = Asking {
         context,
         exchange,
         pause,
     };
-    let (head, ..) = held_head(&asking, Some(past)).await?;
-    Ok(head.tip.height)
+    let (head, hold, ending) = held_head(&asking, Some(past)).await?;
+    Ok(Ahead {
+        past,
+        head,
+        hold,
+        ending,
+    })
 }
 
+/// Takes the state at the head `ahead` holds in place of the one released. It turns to a later head only
+/// where that hold ends, or the source went on too far meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub async fn readopt<E: Context, X: Exchange>(
     context: E,
@@ -319,7 +340,7 @@ pub async fn readopt<E: Context, X: Exchange>(
     network: Vec<u8>,
     pause: Duration,
     exchange: X,
-    past: u64,
+    ahead: Ahead,
     recovery: Recovery,
 ) -> Result<Joined<E>> {
     let asking = Asking {
@@ -334,7 +355,7 @@ pub async fn readopt<E: Context, X: Exchange>(
         adoption,
         network,
         &asking,
-        Some(past),
+        Some(ahead),
         None,
         Rules::Kept(Box::new(recovery)),
         None,
@@ -434,12 +455,13 @@ async fn adopting<E: Context, X: Exchange>(
     mut adoption: Adoption<E>,
     network: Vec<u8>,
     asking: &Asking<E, X>,
-    past: Option<u64>,
+    mut ahead: Option<Ahead>,
     mut placed: Option<Placed<E>>,
     rules: Rules,
     own: Option<&dyn OwnBlocks>,
 ) -> Result<Joined<E>> {
     let dir = over.dir();
+    let past = ahead.as_ref().map(|ahead| ahead.past);
     let mut retargets: u64 = 0;
     let mut nearest = None;
     let mut healed = false;
@@ -455,7 +477,13 @@ async fn adopting<E: Context, X: Exchange>(
             commitments,
         } = match begun {
             Some(begun) => begun,
-            None => adopted_head(&context, name, asking, past, &mut adoption.files, own).await?,
+            None => {
+                let sought = Sought {
+                    past,
+                    ahead: ahead.take(),
+                };
+                adopted_head(&context, name, asking, sought, &mut adoption.files, own).await?
+            }
         };
         let synced = Synced {
             height: head.tip.height,
@@ -786,11 +814,17 @@ fn untaken(error: state::Error) -> Unmatched {
     }
 }
 
+/// Which head to adopt: the one that is held already, else the first past a height.
+struct Sought {
+    past: Option<u64>,
+    ahead: Option<Ahead>,
+}
+
 async fn adopted_head<E: Context, X: Exchange>(
     context: &E,
     name: &str,
     asking: &Asking<E, X>,
-    past: Option<u64>,
+    Sought { past, mut ahead }: Sought,
     open: &mut Open<E>,
     own: Option<&dyn OwnBlocks>,
 ) -> Result<Begun<E>> {
@@ -798,7 +832,10 @@ async fn adopted_head<E: Context, X: Exchange>(
     let mut ended: u64 = 0;
     let mut unanswered: u64 = 0;
     loop {
-        let (head, number, hold) = held_head(asking, past).await?;
+        let (head, number, hold) = match ahead.take() {
+            Some(ahead) => (ahead.head, ahead.hold, ahead.ending),
+            None => held_head(asking, past).await?,
+        };
         let anchor_names_the_tip = head.anchor.names(head.tip);
         if !anchor_names_the_tip {
             return Err(Error::Head);
