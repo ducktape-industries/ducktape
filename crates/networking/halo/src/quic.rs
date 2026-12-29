@@ -474,6 +474,20 @@ impl Home {
     pub(crate) fn runs(&self, work: impl Future<Output = ()> + Send + 'static) {
         self.0.spawn(work);
     }
+
+    /// `work` with its timers and sockets on this runtime, whichever polls it: what several wait on
+    /// together outlasts the runtime of the one that began it.
+    pub(crate) fn holds<Work: Future + Send>(
+        &self,
+        work: Work,
+    ) -> impl Future<Output = Work::Output> + Send + use<Work> {
+        let home = self.0.clone();
+        let mut work = Box::pin(work);
+        std::future::poll_fn(move |context| {
+            let _at_home = home.enter();
+            work.as_mut().poll(context)
+        })
+    }
 }
 
 impl quinn::Runtime for Home {
@@ -837,6 +851,20 @@ mod tests {
 
     fn cert(seed: u64) -> CertificateDer<'static> {
         certified(&PrivateKey::from_seed(seed)).unwrap().cert
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_held_at_home_outlasts_the_runtime_that_began_it() {
+        let home = Home::here().unwrap();
+        let mut work = Box::pin(home.holds(async { tokio::time::sleep(IDLE).await }));
+        let elsewhere = tokio::runtime::Runtime::new().unwrap();
+        let begun = elsewhere.spawn(async move { (futures::poll!(work.as_mut()), work) });
+        let (first, work) = begun.await.unwrap();
+        assert!(first.is_pending());
+        tokio::task::spawn_blocking(move || drop(elsewhere))
+            .await
+            .unwrap();
+        work.await;
     }
 
     #[test]

@@ -25,7 +25,7 @@ use commonware_runtime::telemetry::metrics::Registered;
 use commonware_runtime::telemetry::metrics::raw::Counter;
 use connections::{Connections, Held, Kept, Owner};
 use finding::Answer;
-use futures::future::Either;
+use futures::future::{BoxFuture, Either, Shared, WeakShared};
 use futures::stream::{self, FuturesUnordered};
 use futures::{FutureExt as _, Stream, StreamExt as _};
 use routes::public;
@@ -633,8 +633,32 @@ enum LetIn {
     Stranger,
 }
 
+/// Where one dial goes: to an address, or over the relay at a web address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum At {
+    Address(SocketAddr),
+    Web(String),
+}
+
+/// One dial to a peer. All who want it wait on it together: any of them drives it, each hears whether it
+/// linked, or else when it began, and it is let go with the last of them.
+type Dial = BoxFuture<'static, Result<(), Instant>>;
+
+/// A dial that began, and by what whereabouts.
+struct Dialing {
+    at: At,
+    whereabouts: Whereabouts,
+    dial: WeakShared<Dial>,
+}
+
+impl Dialing {
+    fn under_way(&self) -> Option<Shared<Dial>> {
+        self.dial.upgrade().filter(|dial| dial.peek().is_none())
+    }
+}
+
 struct Peer {
-    dialing: tokio::sync::Mutex<()>,
+    dialing: Mutex<Vec<Dialing>>,
     links: Mutex<Vec<Link>>,
     links_ended: AtomicU64,
     changed: watch::Sender<()>,
@@ -654,7 +678,7 @@ struct Peer {
 impl Default for Peer {
     fn default() -> Peer {
         Peer {
-            dialing: tokio::sync::Mutex::default(),
+            dialing: Mutex::default(),
             links: Mutex::default(),
             links_ended: AtomicU64::new(0),
             changed: watch::channel(()).0,
@@ -1076,15 +1100,15 @@ fn changes<T: Send + Sync + 'static>(
 enum Attempt {
     Linked,
     Outdated,
-    Unlinked,
+    Unlinked { began: Instant },
 }
 
 impl Attempt {
-    fn next(self, began: Instant) -> Next {
+    fn next(self) -> Next {
         match self {
             Attempt::Linked => Next::Wait,
             Attempt::Outdated => Next::Again,
-            Attempt::Unlinked => Next::Until(began + quic::IDLE),
+            Attempt::Unlinked { began } => Next::Until(began + quic::IDLE),
         }
     }
 }
@@ -2003,6 +2027,7 @@ impl Links {
         held
     }
 
+    /// Dials `to` wherever `targets` and `whereabouts` say it is, all at once.
     async fn dial(
         self: &Arc<Self>,
         to: &PublicKey,
@@ -2010,34 +2035,13 @@ impl Links {
         targets: Vec<SocketAddr>,
         whereabouts: &Whereabouts,
     ) -> Attempt {
-        let _dialing = peer.dialing.lock().await;
         if peer.direct() {
             return Attempt::Linked;
         }
-        let mut attempts: FuturesUnordered<_> = targets
+        let mut began = Instant::now();
+        let mut dials: FuturesUnordered<_> = targets
             .into_iter()
-            .map(|at| {
-                async move {
-                    let held = self.dialing(to, 0);
-                    let near = self.quic.leaves(at);
-                    let spoken_to = self.spoken_to(&self.quic, to, at, Path::Direct);
-                    let dialed = quic::coming_up(&held, spoken_to).await;
-                    let spoken_to = dialed.inspect_err(|error| {
-                        tracing::debug!(target: "ducktape::halo", peer = %to, %at, %error, reason = "undialed", "halo's dial to one of a member's addresses failed");
-                    })?;
-                    let Some((connection, word)) = spoken_to else {
-                        return Ok(());
-                    };
-                    tracing::debug!(target: "ducktape::halo", peer = %to, %at, "halo dialed a member directly");
-                    let way = match self.quic.by_door(&at) {
-                        true => Way::Door(near),
-                        false => Way::Main(near),
-                    };
-                    self.carry_dialed(to, connection, word, way, held);
-                    Ok(())
-                }
-                .boxed()
-            })
+            .map(|at| self.dial_at(to, peer, At::Address(at), whereabouts))
             .collect();
         let mut https = whereabouts.web_if_kept();
         let mut changed = peer.changed.subscribe();
@@ -2046,16 +2050,79 @@ impl Links {
                 return Attempt::Outdated;
             }
             if let Some(https) = https.take_if(|_| !peer.stands()) {
-                attempts.push(self.dial_at_web(to, https).boxed());
+                dials.push(self.dial_at(to, peer, At::Web(https.to_owned()), whereabouts));
             }
             let moved = changed.changed();
             futures::pin_mut!(moved);
-            match futures::future::select(attempts.next(), moved).await {
-                Either::Left((None, _)) => return Attempt::Unlinked,
+            match futures::future::select(dials.next(), moved).await {
+                Either::Left((None, _)) => return Attempt::Unlinked { began },
                 Either::Left((Some(Ok(())), _)) => return Attempt::Linked,
-                Either::Left((Some(Err(_)), _)) | Either::Right(_) => {}
+                Either::Left((Some(Err(this_began)), _)) => began = began.min(this_began),
+                Either::Right(_) => {}
             }
         }
+    }
+
+    /// The dial there that is under way by the same whereabouts, since a second one would only wait out the
+    /// same silence, else one that begins as it is waited on.
+    fn dial_at(
+        self: &Arc<Self>,
+        to: &PublicKey,
+        peer: &Peer,
+        at: At,
+        whereabouts: &Whereabouts,
+    ) -> Shared<Dial> {
+        let mut dialing = peer
+            .dialing
+            .lock()
+            .expect("the dialing lock is never poisoned");
+        dialing.retain(|dialing| dialing.under_way().is_some());
+        let mut same = dialing
+            .iter()
+            .filter(|dialing| dialing.at == at && dialing.whereabouts == *whereabouts);
+        if let Some(dial) = same.find_map(Dialing::under_way) {
+            return dial;
+        }
+        let (links, to, there) = (self.clone(), to.clone(), at.clone());
+        let dial = async move {
+            let began = Instant::now();
+            let dialed = match &there {
+                At::Address(at) => links.dial_directly(&to, *at).await,
+                At::Web(https) => links.dial_at_web(&to, https).await,
+            };
+            dialed.map_err(|_| began)
+        };
+        let dial = self.quic.home().holds(dial).boxed().shared();
+        dialing.extend(dial.downgrade().map(|dial| Dialing {
+            at,
+            whereabouts: whereabouts.clone(),
+            dial,
+        }));
+        dial
+    }
+
+    async fn dial_directly(
+        self: &Arc<Self>,
+        to: &PublicKey,
+        at: SocketAddr,
+    ) -> Result<(), quic::Error> {
+        let held = self.dialing(to, 0);
+        let near = self.quic.leaves(at);
+        let spoken_to = self.spoken_to(&self.quic, to, at, Path::Direct);
+        let dialed = quic::coming_up(&held, spoken_to).await;
+        let spoken_to = dialed.inspect_err(|error| {
+            tracing::debug!(target: "ducktape::halo", peer = %to, %at, %error, reason = "undialed", "halo's dial to one of a member's addresses failed");
+        })?;
+        let Some((connection, word)) = spoken_to else {
+            return Ok(());
+        };
+        tracing::debug!(target: "ducktape::halo", peer = %to, %at, "halo dialed a member directly");
+        let way = match self.quic.by_door(&at) {
+            true => Way::Door(near),
+            false => Way::Main(near),
+        };
+        self.carry_dialed(to, connection, word, way, held);
+        Ok(())
     }
 
     async fn dial_at_web(self: &Arc<Self>, to: &PublicKey, https: &str) -> Result<(), quic::Error> {
@@ -2921,7 +2988,7 @@ impl Links {
             self.unmet_where_asked(key, &peer, &whereabouts.told);
             peer.ended.send_replace(Some(whereabouts));
             return match halo {
-                Some(_) => Attempt::Unlinked.next(began),
+                Some(_) => Attempt::Unlinked { began }.next(),
                 None => Next::Wait,
             };
         }
@@ -2934,7 +3001,7 @@ impl Links {
                 Either::Right(((), _)) => Attempt::Linked,
             }
         };
-        let ended = attempt == Attempt::Unlinked;
+        let ended = matches!(attempt, Attempt::Unlinked { .. });
         if ended {
             self.unmet_where_asked(key, &peer, &whereabouts.told);
         }
@@ -2942,7 +3009,7 @@ impl Links {
         match attempt {
             Attempt::Linked => *tries = 0,
             Attempt::Outdated => {}
-            Attempt::Unlinked => {
+            Attempt::Unlinked { .. } => {
                 *tries += 1;
                 let worth_a_line = *tries == 2 || tries.is_multiple_of(10);
                 if worth_a_line {
@@ -2950,7 +3017,7 @@ impl Links {
                 }
             }
         }
-        attempt.next(began)
+        attempt.next()
     }
 }
 
@@ -5046,15 +5113,15 @@ mod tests {
         runtime::Runner::default().start(|context| async move {
             let near = PrivateKey::from_seed(1).public_key();
             let far = PrivateKey::from_seed(2).public_key();
-            let seats = vec![seat(near.clone(), 1), seat(far.clone(), 1)];
+            let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let unanswered = silent.local_addr().unwrap().port();
+            let seats = vec![seat(near.clone(), 1), seat(far.clone(), unanswered)];
             let here = started(&context.child("here"), 1, seats);
             let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
             let (dialed, taken) = called_by(&here, &there).await;
-            let peer = here.known(&far).unwrap();
             let asked = here.lane_of(&far, "ducktape/crosspond");
             futures::pin_mut!(asked);
             assert!(futures::poll!(asked.as_mut()).is_pending());
-            let _dialing = peer.dialing.lock().await;
             drop(dialed);
             taken.closed().await;
             assert!(
@@ -7228,6 +7295,60 @@ mod tests {
             assert!(
                 seated.elapsed() < quic::IDLE / 4,
                 "the dial begun before waited out its silence"
+            );
+        });
+    }
+
+    /// Relays nothing, and tells of each time it was asked to.
+    struct Refusing(mpsc::UnboundedSender<String>);
+
+    impl Reach for Refusing {
+        fn relay(&self, https: &str) -> crate::reach::Reached<Pipe> {
+            self.0.send(https.to_owned()).unwrap();
+            Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })
+        }
+
+        fn seen(&self, _: &str, _: SocketAddr) -> crate::reach::Reached<IpAddr> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn a_link_asked_for_joins_the_dial_under_way_and_is_asked_for_anew_where_one_was_refused() {
+        on_a_clock_that_waits(|context| async move {
+            let (relay, mut refused) = mpsc::unbounded_channel();
+            let reach = Arc::new(Refusing(relay));
+            let dialing = halfway_through_a_dial_to_where_a_coordinator_introduced_it;
+            let (here, there) = dialing(&context, reach).await;
+            let seat = Seat {
+                halo: Some("198.51.100.9:9100".to_owned()),
+                https: Some("https://far.example".to_owned()),
+                ..unaddressed(&there.me)
+            };
+            here.seated(here.members.seat([seat]));
+            refused.recv().await.unwrap();
+            tokio::time::sleep(quic::IDLE / 2).await;
+            assert!(refused.try_recv().is_err(), "its first dial is under way");
+            let asked = Instant::now();
+            let refused_anew = async {
+                refused.recv().await.unwrap();
+                asked.elapsed()
+            };
+            let link = here.connection(&there.me);
+            let (refused_anew, link) = futures::join!(refused_anew, link);
+            assert!(
+                refused_anew < quic::IDLE / 4,
+                "it waited for the dial to the silent address before it asked the relay again"
+            );
+            assert!(matches!(link, Err(Error::Unreachable(_))));
+            assert!(
+                asked.elapsed() < quic::IDLE,
+                "it waited out a second dial to where the first found nobody"
+            );
+            refused.recv().await.unwrap();
+            assert!(
+                asked.elapsed() < quic::IDLE,
+                "a kept key is dialed again as soon as a dial has waited out QUIC's idle timeout"
             );
         });
     }

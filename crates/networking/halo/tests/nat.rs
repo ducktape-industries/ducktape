@@ -17,7 +17,7 @@ use halo::nat::{Host, Internet, Kind, Router};
 use halo::quic::Quic;
 use halo::{
     Admission, Carries, Class, Config, Coordinator, Door, Halo, Introducer, Lane, Links, Members,
-    Path, Pipe, Queues, Reach, Reached, Seat, Streams, Verdict,
+    Path, Pipe, Queues, Reach, Reached, Seat, Streams, Unmet, Verdict,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
@@ -552,9 +552,9 @@ fn an_https_connection_demand_retries_after_an_earlier_relay_refusal() {
             .unwrap()
             .remove("wss://node.test")
             .unwrap();
-        let mut attempted = web.relays.subscribe();
         seat_with(&[&node, &boxed], |_| None);
-        attempted.wait_for(|attempts| *attempts > 0).await.unwrap();
+        let refused = boxed.halo.sought(&node.key).await;
+        assert_eq!(refused, Err(vec![(node.key.clone(), Unmet::Unreached)]));
         web.served
             .lock()
             .unwrap()
