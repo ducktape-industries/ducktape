@@ -259,6 +259,30 @@ fn a_home_that_turned_a_device_down_links_with_it_once_it_knows_its_key() {
 }
 
 #[test]
+fn a_home_that_lets_a_device_in_before_it_asks_again_learns_where_it_is() {
+    runtime::Runner::default().start(|context| async move {
+        let meeting = meeting(&context, PLENTY);
+        let met = Arc::new(Met::default());
+        let (home, _card) = meeting.home(&context, met.clone()).await;
+        let phone = meeting.device(&context, "phone", PHONE, None).await;
+        phone.halo.peer([unaddressed(&home.key)]);
+        let declined = [(meeting.key.clone(), Unmet::Declined)];
+        let unmet = phone.halo.sought_directly(&home.key).await.unwrap_err();
+        assert_eq!(unmet, declined);
+        met.0.store(true, Ordering::Release);
+        let genesis = founded_by(FIRST).genesis();
+        let mut changed = phone.halo.link_changes(&home.key);
+        let carried = phone.halo.introduced_by(&meeting.key, genesis, &home.key);
+        carried.await.unwrap();
+        while let Err(unmet) = phone.halo.sought_directly(&home.key).await {
+            assert_eq!(unmet, declined, "the home that let it in dials it too");
+            changed.changed().await.unwrap();
+        }
+        home.halo.direct(&phone.key).await;
+    });
+}
+
+#[test]
 fn a_carried_link_ends_once_it_took_its_bytes_and_as_the_home_goes() {
     runtime::Runner::default().start(|context| async move {
         let meeting = meeting(

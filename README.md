@@ -3191,7 +3191,10 @@ So for the life of a placement that said a Keep, even one naming nobody yet, its
 the admission does not know all the same, and so tells it where that computer is; no other halo
 does. crosspond says Keep on the halos its network named for it (`Halos`) and nowhere else. A node whose admission turns an introduced key down says so to the coordinator
 (`Decline`), which tells it on each link that key asked for the node over (`Declined`),
-so the asker's `sought` ends naming it. It says so only of a key its chain answered for: one
+so the asker's `sought` ends naming it. Where the node then asks for that key itself, as one
+that let it in since does, the key says first that its old ask is over and then where it is:
+the node kept nothing of what it turned down, and a coordinator passes on no word that reads
+as the last. A node says that it turned a key down only where its chain answered for it: a key
 it could not read its chain for, as while it stops or has no room for the ask, it leaves
 unanswered, and it publishes the state it opened with before it links to a coordinator. A
 coordinator or an asker of an older build skips both words, and the asker then waits as one

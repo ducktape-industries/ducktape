@@ -311,8 +311,8 @@ struct Word {
     introduction: Introduction,
 }
 
-/// What a peer is told of other keys. An ask made after one that is over goes out behind the word
-/// that ended it: a carrier takes an ask it heard last for the same one, said again.
+/// What a peer is told of other keys. An ask or an answer made after an ask that is over goes out
+/// behind the word that ended it: a carrier takes a word it heard last for the same one, said again.
 #[derive(Default)]
 struct Outbox {
     ending: HashMap<PublicKey, Word>,
@@ -398,14 +398,17 @@ impl Outbox {
     }
 
     fn answer(&mut self, to: PublicKey, mine: Place) {
-        self.settled.remove(&to);
-        let held = self.introduce.remove(&to).map(|word| word.introduction);
-        let asked = held.filter(|held| held.reply);
-        let answer = self.word(Introduction {
+        let held = self.introduce.remove(&to);
+        let asked = held.as_ref().map(|word| &word.introduction);
+        let asked = asked.filter(|asked| asked.reply);
+        let answer = Introduction {
             place: mine,
             reply: asked.is_some(),
-            proof: asked.and_then(|held| held.proof),
-        });
+            proof: asked.and_then(|asked| asked.proof.clone()),
+        };
+        let ended = held.filter(|_| self.settled.remove(&to));
+        self.ending.extend(ended.map(|word| (to.clone(), word)));
+        let answer = self.word(answer);
         self.introduce.insert(to, answer);
     }
 
@@ -2519,6 +2522,11 @@ impl Links {
     ) {
         let withdrawn = place.is_empty();
         let introduced = peers.entry(who.clone()).or_default().clone();
+        let carrier = peers.entry(from.clone()).or_default().clone();
+        let let_in_since = !withdrawn && introduced.turned_down_through().contains(from);
+        if let_in_since {
+            carrier.settle(&who);
+        }
         let called = !self.members.kept(&who);
         let came = called && !reply && introduced.comes_from(&place.udp);
         let dialed = match came {
@@ -2533,7 +2541,6 @@ impl Links {
                 elsewhere.then(|| Left::Far(place.udp.clone()))
             });
         }
-        let carrier = peers.entry(from.clone()).or_default().clone();
         let told = self.told_through(from, carrier.live().as_ref());
         let answers = reply && !told.is_empty() && self.shows_itself(!called, &introduced);
         if answers {
@@ -5765,6 +5772,48 @@ mod tests {
         assert_eq!(replies(&mut link, &outbox), [false]);
         outbox.ask(&to, &asked, true);
         assert_eq!(replies(&mut link, &outbox), [true]);
+        outbox.settle(&to);
+        outbox.answer(to.clone(), asked.place.clone());
+        outbox.ask(&to, &asked, true);
+        assert_eq!(
+            replies(&mut link, &outbox),
+            [false, true],
+            "an answer between the two hides no word that ended an ask"
+        );
+    }
+
+    #[test]
+    fn a_key_that_turned_this_node_down_and_asks_for_it_since_is_told_anew_where_it_is() {
+        runtime::Runner::default().start(|context| async move {
+            let node = started(&context, 1, Vec::new());
+            let coordinator = PrivateKey::from_seed(3).public_key();
+            let home = PrivateKey::from_seed(4).public_key();
+            holding(&node, &home, vec![seat(coordinator.clone(), 1)]);
+            let at: Vec<SocketAddr> = vec!["198.51.100.9:9100".parse().unwrap()];
+            node.mine.send_replace(at.clone());
+            let carrying = node.peer(&coordinator);
+            carrying.ask(&home, &asking(&at, true), true);
+            let mut link = Spoken::default();
+            assert_eq!(link.fresh(carrying.said()).len(), 1);
+            let from = home.as_ref().to_vec();
+            say(&node, &coordinator, Said::Declined { from: from.clone() });
+            let introduced = Said::Introduced {
+                from,
+                addrs: vec!["203.0.113.7:9100".to_owned()],
+                reply: true,
+            };
+            say(&node, &coordinator, introduced);
+            let ended = Said::Introduce {
+                to: home.as_ref().to_vec(),
+                addrs: control::written(&at),
+                reply: false,
+            };
+            assert_eq!(
+                link.fresh(carrying.said()).first(),
+                Some(&ended),
+                "the same words again are passed on by no coordinator"
+            );
+        });
     }
 
     fn coordinated(context: &runtime::Context) -> (Arc<Links>, PublicKey, impl Fn(&Arc<Links>)) {
