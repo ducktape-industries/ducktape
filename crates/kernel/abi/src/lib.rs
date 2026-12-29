@@ -1174,7 +1174,8 @@ pub mod role {
 
         pub const HALO_COUNTED: &str = "halo.counted";
 
-        /// What a halo did since it started, its links and what it may still write, answered in an `Open`.
+        /// What a halo did since it started (`began_ms`, by its own clock), its links and what it may still
+        /// write, answered in an `Open`.
         #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct HaloCounted {
             pub runs: Vec<PlacedRuns>,
@@ -1184,6 +1185,7 @@ pub mod role {
             pub links_relayed: u64,
             pub links_ended: u64,
             pub disk_free: Option<u64>,
+            pub began_ms: u64,
         }
 
         /// The runs of one program placed on this halo that ended, and how many of them ended refused.

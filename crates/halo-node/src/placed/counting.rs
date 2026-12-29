@@ -1,16 +1,27 @@
-//! What this halo did since it started, as sums, for a program placed here that asks: the runs of each
-//! program, the ops they waited to see in a block, its links and the room on its disk.
+//! What this halo did since it started, and when that was, as sums, for a program placed here that asks:
+//! the runs of each program, the ops they waited to see in a block, its links and the room on its disk.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use abi::role::halo::{HaloCounted, PlacedRuns};
 use abi::{ProgramId, Refusal, reason};
 use halo::{Linked, Peering};
 
-#[derive(Default)]
-pub(crate) struct Counting(Mutex<Sums>);
+pub(crate) struct Counting {
+    began: SystemTime,
+    sums: Mutex<Sums>,
+}
+
+impl Default for Counting {
+    fn default() -> Counting {
+        Counting {
+            began: SystemTime::now(),
+            sums: Mutex::default(),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Sums {
@@ -27,7 +38,7 @@ struct Ended {
 
 impl Counting {
     fn sums(&self) -> MutexGuard<'_, Sums> {
-        self.0.lock().expect("the sums lock is never poisoned")
+        self.sums.lock().expect("the sums lock is never poisoned")
     }
 
     pub(super) fn ran(&self, program: &str, is_refused: bool) {
@@ -47,6 +58,7 @@ impl Counting {
         let space = disk::space(home)
             .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
         let links = peering.connected();
+        let began = self.began.duration_since(UNIX_EPOCH).unwrap_or_default();
         let sums = self.sums();
         let runs = sums.runs.iter();
         Ok(HaloCounted {
@@ -63,6 +75,7 @@ impl Counting {
             links_relayed: links.iter().filter(|link| is_relayed(link)).count() as u64,
             links_ended: peering.links_ended(),
             disk_free: space.map(|space| space.available),
+            began_ms: u64::try_from(began.as_millis()).unwrap_or(u64::MAX),
         })
     }
 }

@@ -2525,7 +2525,9 @@ borsh `halo::HealthCounted`, asks the same with the lists of `/v1/health?counted
 did since it started (`halo.counted`, answered as an `Open<halo::HaloCounted>`: the runs of each
 program placed on it that ended and those that ended refused, a stream that went first being no refusal;
 the ops they waited to see in a block (`land`) and how long; the keys it is linked with, those it reaches through
-a relay alone and the links that ended; and what it may still write to the disk its files are on; a halo from
+a relay alone and the links that ended; what it may still write to the disk its files are on; and when it
+began to count, in ms by its own clock (`began_ms`), so sums told beside another moment than the last ones
+started over from nothing; a halo from
 before either refuses the ask `unsupported`), and ask any program a query (`query`), asked as the
 halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh
