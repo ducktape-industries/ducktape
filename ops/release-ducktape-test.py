@@ -1,5 +1,6 @@
-"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which what counts it waits for, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, each of them takes programs at the commit `ran` left, and at the checkout's where it left none, and every job of the release wants a machine that may build what ships."""
+"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which what counts it waits for, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, where `ran` left the channel's release `codes` and `founding` make nothing, `programs` hands on the pack that release names and what is made of programs is made at the commit in it, and every job of the release wants a machine that may build what ships."""
 import functools
+import hashlib
 import http.server
 import json
 import os
@@ -58,6 +59,10 @@ cat "$2/founding.toml" "$2/coordinators.toml" "$3" > "$1/programs-0.tar.zst"
 echo '{"programs": "ab", "pack": "programs-0.tar.zst"}' > "$1/release.json"
 """
 
+OFFERED = "the pack the channel names"
+CHANNEL = {"pack": f"programs-{hashlib.sha256(OFFERED.encode()).hexdigest()}.tar.zst", "commit": "an earlier core", "time": 1}
+CHANNEL |= {key: value for made in ("programs", "anchors", "codes", "page") for key, value in ((made, f"earlier {made}"), (f"{made}_time", 1))}
+
 
 PLAIN = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
@@ -66,48 +71,6 @@ def git(folder, *asked, **dated):
     who = ["-c", "user.name=a", "-c", "user.email=a@b"]
     ran = subprocess.run(["git", "-C", folder, *who, *asked], env={**os.environ, **PLAIN, **dated}, check=True, capture_output=True, text=True)
     return ran.stdout.strip()
-
-
-def packs(channel_names=lambda released: None):
-    with tempfile.TemporaryDirectory() as temp:
-        root = pathlib.Path(temp)
-        needs, work = root / "needs", root / "work"
-        script, listed, web = work / "programs" / "tools", work / "tools" / "release", needs / "web"
-        released = work / "stable-codes"
-        for folder in (script, listed, web, released):
-            folder.mkdir(parents=True)
-        (released / "codes.toml").write_text("the released codes, ")
-        (work / "tools" / "carried.py").write_text(CARRIED)
-        (work / "programs" / "Makefile").write_text(MAKEFILE)
-        (script / "release-pack.sh").write_text(PACK)
-        (script / "release-pack.sh").chmod(0o755)
-        (listed / "anchors.toml").write_text("the programs, ")
-        (listed / "coordinators.toml").write_text("the coordinators, ")
-        for name, text in (("web.sha256", "0\n"), ("web-0.tar.zst", "the web app"), ("app.commit", "cd\n"), ("app.time", "7\n")):
-            (web / name).write_text(text)
-        forge = work / "programs"
-        for repository in (work / "tools", released, forge):
-            for asked in (["init", "-q"], ["add", "."], ["commit", "-qm", "listed"]):
-                git(repository, *asked, GIT_COMMITTER_DATE="1792500000 +0000")
-        commits = {made: git(repository, "rev-parse", "HEAD") for made, repository in (("anchors", work / "tools"), ("codes", released))}
-        named = channel_names(git(forge, "rev-parse", "HEAD"))
-        (forge / "Makefile").write_text(MAKEFILE.replace("cat ", "echo -n 'newer programs, ' | cat - "))
-        git(forge, "commit", "-qam", "newer")
-        forge = forge.rename(root / "forge")
-        git(work, "clone", "-q", "--depth", "1", f"file://{forge}", "programs")
-        if named:
-            (needs / "ran").mkdir()
-            (needs / "ran" / "programs.commit").write_text(named + "\n")
-        env = {
-            **os.environ, "NEEDS": str(needs), "WORK": str(work), "TMPDIR": temp,
-            "ANCHORS": str(listed / "anchors.toml"), "COORDINATORS": str(listed / "coordinators.toml"),
-            "CARRIED": str(work / "tools" / "carried.py"), "CODES": str(released / "codes.toml"), "DUCKTAPE_NODE": REACHED,
-        }
-        subprocess.run([SCRIPT, "codes", str(needs / "codes")], env=env, check=True)
-        subprocess.run([SCRIPT, "founding", str(needs / "founding")], env=env, check=True, stdout=subprocess.DEVNULL)
-        (work / "programs" / "Makefile").unlink()
-        subprocess.run([SCRIPT, "programs", str(root / "out")], env=env, check=True)
-        return (root / "out" / "programs-0.tar.zst").read_text(), json.loads((root / "out" / "release.json").read_text()), commits
 
 
 class Told(http.server.BaseHTTPRequestHandler):
@@ -163,7 +126,51 @@ class Served(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def source(beside_a_new_core=False):
+def packs(offered=None):
+    with tempfile.TemporaryDirectory() as temp:
+        root = pathlib.Path(temp)
+        needs, work, core = root / "needs", root / "work", root / "core"
+        script, listed, web = work / "programs" / "tools", work / "tools" / "release", needs / "web"
+        released = work / "stable-codes"
+        for folder in (script, listed, web, released, core / "ops", needs / "ran", root / "channel"):
+            folder.mkdir(parents=True)
+        (released / "codes.toml").write_text("the released codes, ")
+        (work / "tools" / "carried.py").write_text(CARRIED)
+        (work / "programs" / "Makefile").write_text(MAKEFILE)
+        (script / "release-pack.sh").write_text(PACK)
+        (script / "release-pack.sh").chmod(0o755)
+        (listed / "anchors.toml").write_text("the programs, ")
+        (listed / "coordinators.toml").write_text("the coordinators, ")
+        for name, text in (("web.sha256", "0\n"), ("web-0.tar.zst", "the web app"), ("app.commit", "cd\n"), ("app.time", "7\n")):
+            (web / name).write_text(text)
+        for name in (SCRIPT.name, "next.py"):
+            shutil.copy(SCRIPT.with_name(name), core / "ops" / name)
+        for repository in (work / "tools", released, core):
+            for asked in (["init", "-q"], ["add", "."], ["commit", "-qm", "listed"]):
+                git(repository, *asked, GIT_COMMITTER_DATE="1792500000 +0000")
+        commits = {made: git(repository, "rev-parse", "HEAD") for made, repository in (("anchors", work / "tools"), ("codes", released), ("commit", core))}
+        if offered:
+            (root / "channel" / offered["pack"]).write_text(OFFERED)
+            (needs / "ran" / "release.json").write_text(json.dumps(offered))
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Served, directory=root / "channel")) as channel:
+            threading.Thread(target=channel.serve_forever, daemon=True).start()
+            env = {
+                **os.environ, "NEEDS": str(needs), "WORK": str(work), "TMPDIR": temp,
+                "ANCHORS": str(listed / "anchors.toml"), "COORDINATORS": str(listed / "coordinators.toml"),
+                "CARRIED": str(work / "tools" / "carried.py"), "CODES": str(released / "codes.toml"), "DUCKTAPE_NODE": REACHED,
+                "DUCKTAPE_PUBLISHED": f"http://127.0.0.1:{channel.server_port}",
+            }
+            for step, folder in (("codes", needs / "codes"), ("founding", needs / "founding"), ("programs", root / "out")):
+                subprocess.run([core / "ops" / SCRIPT.name, step, folder], env=env, check=True, stdout=subprocess.DEVNULL)
+                if step == "founding":
+                    (work / "programs" / "Makefile").unlink()
+            channel.shutdown()
+        made = [file.name for step in ("codes", "founding") for file in (needs / step).iterdir()]
+        (pack,) = (root / "out").glob("programs-*.tar.zst")
+        return pack.read_text(), json.loads((root / "out" / "release.json").read_text()), commits, made
+
+
+def source(beside=None):
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         env = {**os.environ, "NEEDS": str(root / "needs"), "WORK": temp, "TMPDIR": temp, **PLAIN}
@@ -179,10 +186,11 @@ def source(beside_a_new_core=False):
             git(root, "clone", "-q", "--depth", "1", f"file://{forge}", name)
             tips[name] = git(forge, "rev-parse", "HEAD~1"), git(forge, "rev-parse", "HEAD")
         history = {name: [newest, first] for name, (first, newest) in tips.items()}
-        if beside_a_new_core:
-            history["programs"] = [tips["programs"][0]]
+        if beside:
+            named = beside(tips["programs"][0])
+            history["programs"] = [named]
             (root / "needs" / "ran").mkdir(parents=True)
-            (root / "needs" / "ran" / "programs.commit").write_text(tips["programs"][0] + "\n")
+            (root / "needs" / "ran" / "release.json").write_text(json.dumps({"programs": named}))
         (root / "core" / "ops").mkdir()
         script = root / "core" / "ops" / SCRIPT.name
         shutil.copy(SCRIPT, script)
@@ -202,20 +210,21 @@ def source(beside_a_new_core=False):
             server.shutdown()
 
 
-packed, record, commits = packs()
-source()
-source(beside_a_new_core=True)
+packed, record, commits, made = packs()
 released = f"the programs, carried from {REACHED}: the released codes, the coordinators, the web app"
-assert packed == f"newer programs, {released}", packed
-packed, *_ = packs(channel_names=lambda released: released)
-assert packed == released, f"a new core goes out beside the programs the channel names: {packed}"
-try:
-    packs(channel_names=lambda released: "0" * 40)
-    raise AssertionError("a commit that programs' main does not hold founds nobody")
-except subprocess.CalledProcessError as refused:
-    assert "founding" in refused.cmd
+assert (packed, sorted(made)) == (released, ["codes.tar.gz", "founding.tar.gz"]), (packed, made)
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
 assert {made: record[made] for made in commits} == commits and record["codes_time"] == 1792500000, record
+packed, record, commits, made = packs(offered=CHANNEL)
+assert (packed, made) == (OFFERED, []), f"a new core goes out beside the pack the channel names: {packed}, {made}"
+assert record == {**CHANNEL, "commit": commits["commit"], "time": 1792500000}, record
+source()
+source(beside=lambda earlier: earlier)
+try:
+    source(beside=lambda earlier: "0" * 40)
+    raise AssertionError("a commit that programs' main does not hold is no source of a release")
+except subprocess.CalledProcessError as refused:
+    assert "source" in refused.cmd
 asked = {NAMED: (APPS.format(at="7.3"), 3), "--at 7.3 --choose all": (AI, 3)}
 done = {**asked, "--at 7.5 --choose later": ("The network is made.", 0)}
 finished, told = founds(done)
@@ -239,7 +248,7 @@ early = [job for job in needs if "ran" not in waits(job)]
 assert not early, f"{early} would start for a core that is not to go out"
 makes_of_programs = lambda job: any(given["path"] == "programs" for given in job.get("inputs", [])) and "release-ducktape.sh" in job["steps"][-1]
 unread = [job["id"] for job in stable if makes_of_programs(job) and "ran" not in needs[job["id"]]]
-assert not unread, f"{unread} make something of programs and are not handed the commit `ran` left"
+assert not unread, f"{unread} make something of programs and are not handed the release `ran` left"
 assert {"same", "founds"} <= set(needs["mirror"]) and "founds" in needs["cost"]
 kinds = {job["id"]: job.get("outputs") for job in first if job["id"] != "motion"}
 assert set(kinds.values()) == {"core"}, f"a network runs a node or halo from a blob of kind core alone: {kinds}"

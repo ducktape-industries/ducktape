@@ -23,12 +23,14 @@ the core the network voted for last, a validator has signed as it with none gone
 away, and the dispatch's payload says what other networks need it for: the hole it
 closes, what is broken for them, or that it is the core called finished. The core the
 channel offers already passes with no such word, which is how new programs or a new web
-app go out beside it. A new core goes out beside the programs the channel already founds
-networks with: `ran` leaves their commit, `programs` in its `release.json`, and the run
-makes there whatever it makes of programs (`programs_of_this_release` in
-`ops/release-ducktape.sh`). So a hole closes without waiting until all that programs'
-`main` founds with is released to other networks, and what a new network founds with moves
-by a dispatch of its own. `same` then holds each node and halo built again to the files
+app go out beside it. A new core goes out beside the very pack the channel already founds
+networks with: `ran` leaves the channel's `release.json`, `programs` hands on the pack it
+names (`next.py beside`), and `codes` and `founding` make nothing. So a release moves the
+core or what a new network is founded with, never both: a hole closes without waiting until
+all that programs' `main` founds with is released to other networks, no code meets founding
+rows of another day, and what a new network founds with moves by a dispatch of its own.
+What each platform's check makes of programs, and the source copy, are of the programs
+commit in that pack (`programs_of_this_release` in `ops/release-ducktape.sh`). `same` then holds each node and halo built again to the files
 that vote named, or to those the channel names, since a file that came out otherwise is
 one nobody has run (`ops/next.py`).
 
@@ -39,7 +41,7 @@ that publishes the cores too, only once a core that executes it is stable.
 
 A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
-§ Found a network). The run takes the `main` commits of programs (for a new core, of the commit the channel names), app, tools and stable-codes, the list of released codes, as it goes: when the stable dispatch arrives or, where a started stable run is still going, once that one has ended, passed or not (`supersede = "waiting"`, forge-ci's README § Runs). So a program published while the run waited is in it. A going or passed run answers another dispatch only for the same inputs, so a list that moved starts a new one, and of those that wait the newest goes. The `founding` check builds that programs commit's
+§ Found a network). Beside a core the channel offers, the run takes the `main` commits of programs, app, tools and stable-codes, the list of released codes, as it goes: when the stable dispatch arrives or, where a started stable run is still going, once that one has ended, passed or not (`supersede = "waiting"`, forge-ci's README § Runs). So a program published while the run waited is in it. A going or passed run answers another dispatch only for the same inputs, so a list that moved starts a new one, and of those that wait the newest goes. The `founding` check builds that programs commit's
 founding (`make -j"$(nproc)" wasm-founding`) in the step's own target folder, taking cargo's
 sources from `CARGO_HOME`. The founding holds the released codes that the pinned list names (`CODES`, stable-codes `codes.toml`, which
 tools `publish-stable.py` writes as it releases); a program the list lacks is the one just built. The
@@ -78,7 +80,7 @@ machine's `TMPDIR`; only `<out>` keeps what it made.
 Each platform step builds `ducktape-found`, the founding CLI (app
 `crates/found`), from the app commit Forge pinned for the whole run, the one the
 `web` check packs, and `git-remote-duck` alone from core, for a computer that only
-uses git. From the programs commit `founding` builds it takes `ducktape-sealed`,
+uses git. From the programs commit in the release's pack it takes `ducktape-sealed`,
 which reads and writes a person's encrypted conversations, folders, mail and secrets from a
 terminal (programs `crates/sdk/ducktape-sealed`, in its `command` profile).
 `ducktape get` puts that one beside `ducktape` because the signed release names it
@@ -104,10 +106,10 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `ran` | a compute machine, building nothing | for a new core `programs.commit`, the programs commit the channel names; every check below waits for it, so a core that is not to go out ends here in seconds |
-| `codes` | a compute machine, building nothing | `codes.tar.gz`, each code the pinned `codes.toml` lists, which only `founding` reads |
-| `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built at this release's programs commit with the released codes in it, which only `programs` reads |
-| `programs` | a compute machine, building nothing | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, the commit and time of the repository that lists the released codes, `codes` and `codes_time`: `CODES`, and the app commit and time its web app was built from, `page` and `page_time`) |
+| `ran` | a compute machine, building nothing | for a new core `release.json`, the release the channel offers; every check below waits for it, so a core that is not to go out ends here in seconds |
+| `codes` | a compute machine, building nothing | `codes.tar.gz`, each code the pinned `codes.toml` lists, which only `founding` reads; nothing beside a new core |
+| `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built of programs' `main` with the released codes in it, which only `programs` reads; nothing beside a new core |
+| `programs` | a compute machine, building nothing | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and name of the pack it made or, beside a new core, of the one the channel names, and of that same pack the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, the commit and time of the repository that lists the released codes, `codes` and `codes_time`: `CODES`, and the app commit and time its web app was built from, `page` and `page_time`) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` and app `ops/web/pack.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) and `git-remote-duck-linux-x86_64` (git's helper for `duck://` links alone, `crates/git-remote-duck`), and `ducktape-sealed-linux-x86_64` (programs `crates/sdk/ducktape-sealed`), each with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64`, `ducktape-found-linux-aarch64`, `git-remote-duck-linux-aarch64` and `ducktape-sealed-linux-aarch64`, each with its `.sha256` |

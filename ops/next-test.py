@@ -1,4 +1,4 @@
-"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already, and leaves the programs commit the channel names for a new core alone; `next.py same` only the very files that vote or the channel names; and `next.py motion` names every platform's files as the network keeps them and what they were built from."""
+"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already, and leaves the channel's release for a new core alone; `next.py beside` hands on the very pack that release names, recorded for the new core; `next.py same` only the very files that vote or the channel names; and `next.py motion` names every platform's files as the network keeps them and what they were built from."""
 import hashlib
 import http.server
 import json
@@ -9,7 +9,10 @@ import tempfile
 import threading
 
 SCRIPT = pathlib.Path(__file__).with_name("next.py")
-VOTED, OFFERED, NEITHER, PROGRAMS = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+VOTED, OFFERED, NEITHER = "a" * 40, "b" * 40, "c" * 40
+PACK = b"what networks are founded with"
+PACKED = {"pack": f"programs-{hashlib.sha256(PACK).hexdigest()}.tar.zst", "programs": "d" * 40, "anchors": "e" * 40, "codes": "f" * 40, "page": "0" * 40}
+PACKED |= {"programs_time": 1, "anchors_time": 2, "codes_time": 3, "page_time": 4}
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-aarch64")
 CHANNEL = {"DUCKTAPE_PUBLISHED": "https://channel"}
 WHY = "a stranger could stop a node"
@@ -46,10 +49,11 @@ class Channel(http.server.BaseHTTPRequestHandler):
         own = {"linux-x86_64": {"url": at, "sha256": hashlib.sha256(DUCKTAPE).hexdigest()}}
         binaries = {name: {"blob": blob(f"old ducktape {name}")} | own.get(name, {}) for name in PLATFORMS}
         halo = {name: {"blob": blob(f"old halo {name}")} for name in PLATFORMS}
-        release = {"commit": OFFERED, "programs": PROGRAMS, "binaries": binaries, "halo": halo}
+        release = {"commit": OFFERED, "time": 5, **PACKED, "binaries": binaries, "halo": halo}
+        files = {"/ducktape": DUCKTAPE, "/release.json": json.dumps(release).encode(), f"/{PACKED['pack']}": PACK, "/another.tar.zst": PACK}
         self.send_response(200)
         self.end_headers()
-        self.wfile.write({"/ducktape": DUCKTAPE, "/release.json": json.dumps(release).encode()}[self.path])
+        self.wfile.write(files[self.path])
 
     def log_message(self, *said):
         pass
@@ -80,12 +84,19 @@ def built(folder, words="", inputs={}, **other):
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, tempfile.TemporaryDirectory() as temp:
     threading.Thread(target=channel.serve_forever, daemon=True).start()
     root, at = pathlib.Path(temp), ["http://node", f"http://127.0.0.1:{channel.server_port}"]
-    beside = root / "programs.commit"
+    offered = root / "release.json"
     assert said("ran", *at, OFFERED, temp, turns=json.dumps({"turns": None})) == (0, "", ""), "nothing newer goes out, so nobody is asked"
-    assert not beside.exists(), "the newest programs go out beside a core the channel offers"
+    assert not offered.exists(), "the newest programs go out beside a core the channel offers"
     assert said("ran", *at, VOTED, temp, why=WHY) == (0, "", "")
-    assert beside.read_text() == PROGRAMS + "\n"
-    beside.unlink()
+    handed = root / "programs"
+    handed.mkdir()
+    assert said("beside", at[1], offered, VOTED, "6", handed) == (0, "", "")
+    assert (handed / PACKED["pack"]).read_bytes() == PACK
+    assert (handed / "programs.sha256").read_text().split() == [hashlib.sha256(PACK).hexdigest()]
+    assert json.loads((handed / "release.json").read_text()) == {"commit": VOTED, "time": 6, **PACKED}, "only the core is another"
+    offered.write_text(json.dumps(PACKED | {"pack": "another.tar.zst"}))
+    refused(["another.tar.zst"], "beside", at[1], offered, VOTED, "6", handed)
+    offered.unlink()
     for why in ("", " \n"):
         refused(["what other networks need this core for"], "ran", *at, VOTED, temp, why=why)
     refused([VOTED, "`next`"], "ran", *at, NEITHER, temp, why=WHY)
@@ -93,7 +104,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, temp
     refused(["went back", "it hung"], "ran", *at, VOTED, temp, why=WHY, turns=turns(failed={"key": "aa", "why": "it hung"}))
     for moving in ({"signed": False}, {"away": [{"key": "aa", "decision": 20}]}):
         refused(["still moving"], "ran", *at, VOTED, temp, why=WHY, turns=turns(**moving))
-    assert not beside.exists()
+    assert not offered.exists()
     first = built(root / "first", inputs={"macos-aarch64": {"DUCKTAPE_APPLE_TOOLS": "clang-1"}})
     assert said("same", *at, first) == (0, "", "")
     assert said("same", *at, built(root / "offered", "old "), turns=json.dumps({"turns": None})) == (0, "", "")

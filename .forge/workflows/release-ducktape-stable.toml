@@ -1,6 +1,6 @@
 # The node's stable release: a Dispatch of "stable" at core's main packs the released programs that stable-codes' main lists, and programs' main for the rest, with the web app of app's main in it and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/.
 # ran, which every build here needs, passes for the core this network voted for and runs, where the payload says what other networks need it for, and for the one the channel offers. release-ducktape-next.toml builds a core for this network first, and same holds the node and halo built again here to the files that vote named.
-# What is made of programs is made at the commit ran leaves, the one the channel names, where the core is a new one: it waits for no program that other networks don't have yet. Beside a core the channel offers go main's.
+# A new core goes out beside the very pack the channel names, which ran leaves and programs hands on: codes and founding then make nothing, and the core waits for no program that other networks don't have yet. Beside a core the channel offers goes a pack of what the mains hold.
 # founds keeps what the node of the network the run reached has told, and cost reads it there.
 # mirror is the signer's ducktape-mirror with CHANNEL stable (ops/README.md § A ducktape release).
 name = "release-ducktape-stable"
@@ -54,6 +54,9 @@ runs-on = ["after-landing"]
 needs = ["ran", "founding", "web"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/release/anchors.toml\" CODES=\"$WORK/stable-codes/codes.toml\" COORDINATORS=\"$WORK/tools/release/coordinators.toml\" ops/release-ducktape.sh programs \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 
 [[jobs]]
 id = "linux-x86_64"

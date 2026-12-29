@@ -3,9 +3,10 @@
 `motion NEEDS REPOSITORY COMMIT` prints the vote that gives the network the node and halo each platform's job built, short
 of `previous`. `ran NODE CHANNEL COMMIT OUT` passes where that very core is the one the network of NODE voted for last, it has
 signed as it with no validator gone back or away, and the dispatch says (DISPATCH_PAYLOAD) what others need it for, and
-leaves in OUT the programs commit CHANNEL founds networks with, beside which that core goes out, so it waits for no program;
+leaves in OUT CHANNEL's release.json, whose pack that core goes out beside; `beside CHANNEL OFFERED COMMIT TIME OUT` hands on
+that very pack, recorded for the core of COMMIT, so a release moves the core or what networks are founded with, never both;
 `same NODE CHANNEL NEEDS` where what each platform's job built again is, byte for byte, what that vote named. Which core a
-network runs is its valset's to say, never one node's. A core CHANNEL offers already passes both and leaves no commit, so
+network runs is its valset's to say, never one node's. A core CHANNEL offers already passes both and leaves nothing, so
 the newest programs or web app go out beside it. ops/README.md § A ducktape release."""
 import contextlib
 import hashlib
@@ -20,6 +21,7 @@ from pathlib import Path
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-aarch64")
 BINARIES = {"node": "ducktape", "halo": "halo"}
 READER = {"DUCKTAPE_PASSWORD": "the-reader-is-thrown-away"}
+MADE_FROM = ("programs", "anchors", "codes", "page")
 
 
 def got(url):
@@ -90,7 +92,20 @@ def ran(node, channel, commit, out):
         sys.exit(f"this network is still moving to core {commit}: a validator has yet to sign as it or to come back")
     if not os.environ.get("DISPATCH_PAYLOAD", "").strip():
         sys.exit("say in the dispatch's payload what other networks need this core for: the hole it closes, what is broken for them, or that it is the finished one")
-    Path(out, "programs.commit").write_text(release["programs"] + "\n")
+    Path(out, "release.json").write_text(json.dumps(release) + "\n")
+
+
+def beside(channel, offered, commit, time, out):
+    release = json.loads(Path(offered).read_text())
+    pack = got(f"{channel}/{release['pack']}")
+    digest = hashlib.sha256(pack).hexdigest()
+    if release["pack"] != f"programs-{digest}.tar.zst":
+        sys.exit(f"{channel} serves another file as {release['pack']}, the pack it names")
+    made_from = {key: release[key] for made in MADE_FROM for key in (made, f"{made}_time")}
+    record = {"commit": commit, "time": int(time), "pack": release["pack"], **made_from}
+    Path(out, release["pack"]).write_bytes(pack)
+    Path(out, "programs.sha256").write_text(digest + "\n")
+    Path(out, "release.json").write_text(json.dumps(record) + "\n")
 
 
 def same(node, channel, needs):
@@ -108,4 +123,4 @@ def same(node, channel, needs):
 
 
 if __name__ == "__main__":
-    {"motion": motion, "ran": ran, "same": same}[sys.argv[1]](*sys.argv[2:])
+    {"motion": motion, "ran": ran, "beside": beside, "same": same}[sys.argv[1]](*sys.argv[2:])
