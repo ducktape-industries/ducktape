@@ -538,6 +538,7 @@ fn a_computer_a_program_joins_from_is_known_once_that_programs_account_holds_its
         let joined = home.joined_by(&context, Lets::OwnDevice, &holding).await;
         let joined = joined.unwrap();
         assert_eq!(joined.owner, OWNER);
+        joined.reached.client.status().await.unwrap();
         assert!(home.network.registered().is_empty());
         let joining = joining().public_key();
         assert_eq!(home.halo.path(&joining), Some(halo::Path::Direct));
