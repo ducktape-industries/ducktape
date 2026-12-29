@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
-use axum::serve::ListenerExt as _;
 use futures::channel::mpsc;
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt as _;
@@ -506,9 +505,9 @@ fn a_watch_sent_to_a_lane_is_let_go_and_the_next_ask_is_answered() {
     assert_eq!(says(lane(2, "said"))[0], Told::Status(200));
 }
 
-async fn first_told(at: std::net::SocketAddr, message: Vec<u8>) -> Option<Told> {
-    let url = format!("ws://{at}{}", route::SESSION);
-    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+async fn first_told(node: &node_client::Client, message: Vec<u8>) -> Option<Told> {
+    let url = format!("ws://node{}", route::SESSION);
+    let mut socket = node.websocket(url, None, None).await.unwrap();
     let _ = socket.send(tungstenite::Message::Binary(message)).await;
     loop {
         match socket.next().await {
@@ -524,9 +523,7 @@ async fn first_told(at: std::net::SocketAddr, message: Vec<u8>) -> Option<Told> 
 #[tokio::test]
 async fn a_message_as_long_as_a_request_is_answered_and_a_longer_one_ends_the_session() {
     let routes = sessioned(Router::new(), Unfollowed, Arc::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let node = node_client::sim::client(routes);
     let message = |body: usize| {
         let (route, body) = (SessionRoute::Submit, vec![0; body]);
         abi::encode(&SessionAsk {
@@ -536,9 +533,9 @@ async fn a_message_as_long_as_a_request_is_answered_and_a_longer_one_ends_the_se
         })
     };
     let room = SESSION_MESSAGE_BYTES - message(0).len();
-    let longest = first_told(at, message(room)).await;
+    let longest = first_told(&node, message(room)).await;
     assert_eq!(longest, Some(Told::Status(404)));
-    assert_eq!(first_told(at, message(room + 1)).await, None);
+    assert_eq!(first_told(&node, message(room + 1)).await, None);
 }
 
 #[tokio::test]
@@ -546,16 +543,14 @@ async fn a_submit_too_long_is_refused_alone_and_its_session_answers_the_next() {
     let pooled = |_: Capped| async { Reply::Answered(Submitted::Pooled) };
     let routes = Router::new().route(route::SUBMIT, post(pooled));
     let spending = Arc::<Spending>::default();
-    let routes = sessioned(routes, Unfollowed, spending.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
     let sessions = Arc::new(AtomicUsize::new(0));
     let opened = sessions.clone();
-    let listener = listener.tap_io(move |_| {
+    let counted = axum::middleware::map_request(move |asked: Request| {
         opened.fetch_add(1, Ordering::SeqCst);
+        async move { asked }
     });
-    tokio::spawn(async move { axum::serve(listener, routes).await });
-    let client = node_client::Client::new(format!("http://{at}")).sessioned();
+    let routes = sessioned(routes, Unfollowed, spending.clone()).layer(counted);
+    let client = node_client::sim::client(routes).sessioned();
     let submit = |frame: usize| client.submit(vec![0; frame], Preconfirm::Off);
     assert!(submit(BLOCK_BYTES).await.is_ok());
     for past in [1, BLOCK_BYTES] {

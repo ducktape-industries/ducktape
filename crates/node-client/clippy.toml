@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "reqwest::RequestBuilder::send", reason = "an ask goes by the client's own way: Client::send" },
+]

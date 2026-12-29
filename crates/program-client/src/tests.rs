@@ -6,6 +6,7 @@ use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use keyscheme::KeyScheme;
+use node_client::sim;
 use node_client::wire::route;
 
 fn module(customs: &[(&str, &[u8])]) -> Vec<u8> {
@@ -58,13 +59,6 @@ fn a_kept_schema_reads_back_under_its_own_code_id_alone() {
 const GUIDE: &str = abi::section::tools::GUIDE_SECTION;
 const TOOLS: &str = abi::section::tools::SECTION;
 
-async fn node(routes: Router) -> Client {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, routes).await });
-    Client::new(format!("http://{at}"))
-}
-
 fn framed(body: &[u8]) -> (BlobId, Vec<u8>) {
     let framed = blob::frame("program", body).unwrap();
     let id = blob::id_of(HashKind::Sha256, &framed).unwrap();
@@ -88,7 +82,7 @@ async fn a_node_is_asked_for_the_sections_alone_and_never_for_the_code() {
         });
         abi::encode(&served.collect::<Vec<Served>>())
     });
-    let client = node(Router::new().route(route::BLOBS_SECTIONS, sections)).await;
+    let client = sim::client(Router::new().route(route::BLOBS_SECTIONS, sections));
     let elsewhere = BlobId::Sha256([2; 32]);
     let asked = [
         (code, TOOLS),
@@ -126,7 +120,7 @@ async fn an_older_node_is_asked_for_each_code_once_and_its_sections_are_cut_here
         let served = |id| kept.get(id).cloned().map_or(Served::Absent, Served::Held);
         abi::encode(&asked.iter().map(served).collect::<Vec<Served>>())
     });
-    let client = node(Router::new().route(route::BLOBS, blobs)).await;
+    let client = sim::client(Router::new().route(route::BLOBS, blobs));
     let asked = [
         (code, borsh_json::SECTION),
         (missing, GUIDE),
@@ -156,7 +150,7 @@ async fn a_code_carries_no_schema_only_where_the_node_read_it() {
         });
         abi::encode(&served.collect::<Vec<Served>>())
     });
-    let client = node(Router::new().route(route::BLOBS_SECTIONS, sections)).await;
+    let client = sim::client(Router::new().route(route::BLOBS_SECTIONS, sections));
     let read = fetched(&client, "chat", &bare).await;
     assert!(matches!(read, Err(Error::NoSchema(_))), "{read:?}");
     let unheld = fetched(&client, "chat", &BlobId::Sha256([2; 32])).await;
@@ -166,7 +160,7 @@ async fn a_code_carries_no_schema_only_where_the_node_read_it() {
 #[tokio::test]
 async fn an_answer_short_of_a_section_is_refused() {
     let sections = post(|| async { abi::encode(&Vec::<Served>::new()) });
-    let client = node(Router::new().route(route::BLOBS_SECTIONS, sections)).await;
+    let client = sim::client(Router::new().route(route::BLOBS_SECTIONS, sections));
     let read = fetched(&client, "chat", &BlobId::Sha256([1; 32])).await;
     assert!(read.is_err_and(|short| short.to_string().contains("0 sections of the 1 asked")));
 }
@@ -212,7 +206,7 @@ async fn refusing(refusal: Refusal) -> Client {
             route::QUERY,
             post(|| async move { (StatusCode::BAD_REQUEST, abi::encode(&refusal)) }),
         );
-    node(routes).await
+    sim::client(routes)
 }
 
 #[tokio::test]

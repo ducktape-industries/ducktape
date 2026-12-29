@@ -14,8 +14,7 @@ use reqwest::StatusCode;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::tungstenite::error::{ProtocolError, UrlError};
-use tokio_tungstenite::tungstenite::handshake::client::Request;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::wire::{
@@ -36,11 +35,10 @@ pub struct Pooled<S> {
 pub struct Client {
     keeping: Keeping,
     base: String,
-    unix: Option<Arc<std::path::PathBuf>>,
+    way: Arc<dyn Way>,
     asker: Option<Arc<dyn Signer>>,
     pass: Arc<Mutex<Option<String>>>,
     anchor: Arc<Mutex<Option<Anchor>>>,
-    keepalive: Option<Keepalive>,
     session: Option<Arc<Session>>,
 }
 
@@ -71,14 +69,22 @@ struct Anchor {
 
 impl Client {
     pub fn new(base: impl Into<String>) -> Client {
+        Client::by(Arc::new(Tcp::default()), base)
+    }
+
+    pub fn by(way: Arc<dyn Way>, base: impl Into<String>) -> Client {
+        let keeping = Keeping::Always(Kept::over(reqwest::Client::new()));
+        Client::keeping(keeping, way, base)
+    }
+
+    fn keeping(keeping: Keeping, way: Arc<dyn Way>, base: impl Into<String>) -> Client {
         Client {
-            keeping: Keeping::Always(Kept::over(reqwest::Client::new())),
+            keeping,
             base: base.into(),
-            unix: None,
+            way,
             asker: None,
             pass: Arc::default(),
             anchor: Arc::default(),
-            keepalive: None,
             session: None,
         }
     }
@@ -92,16 +98,9 @@ impl Client {
             .tcp_keepalive(keepalive.idle)
             .tcp_keepalive_interval(keepalive.interval)
             .build()?;
-        Ok(Client {
-            keeping: Keeping::Always(Kept::over(http)),
-            base: base.into(),
-            unix: None,
-            asker: None,
-            pass: Arc::default(),
-            anchor: Arc::default(),
-            keepalive: Some(keepalive),
-            session: None,
-        })
+        let keepalive = Some(keepalive);
+        let keeping = Keeping::Always(Kept::over(http));
+        Ok(Client::keeping(keeping, Arc::new(Tcp { keepalive }), base))
     }
 
     #[cfg(unix)]
@@ -125,16 +124,7 @@ impl Client {
 
     #[cfg(unix)]
     fn at_socket(path: std::path::PathBuf, keeping: Keeping) -> Client {
-        Client {
-            keeping,
-            base: LOCAL.to_owned(),
-            unix: Some(Arc::new(path)),
-            asker: None,
-            pass: Arc::default(),
-            anchor: Arc::default(),
-            keepalive: None,
-            session: None,
-        }
+        Client::keeping(keeping, Arc::new(Unix(path)), LOCAL)
     }
 
     pub fn sessioned(&self) -> Client {
@@ -269,6 +259,11 @@ impl Client {
         Ok(self.keeping.kept()?.http)
     }
 
+    pub async fn send(&self, asked: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+        let (pool, asked) = asked.build_split();
+        self.way.ask(&pool, asked?).await
+    }
+
     pub fn base(&self) -> &str {
         &self.base
     }
@@ -279,7 +274,8 @@ impl Client {
                 if let Some((session, carried)) = self.session_for(route::STATUS) {
                     return session.asked(self, carried, None, Vec::new()).await;
                 }
-                let response = self.http()?.get(self.url(route::STATUS)).send().await?;
+                let asked = self.http()?.get(self.url(route::STATUS));
+                let response = self.send(asked).await?;
                 answered(response).await
             })
             .await?;
@@ -291,7 +287,8 @@ impl Client {
     /// it tells: a node from before that was told holds what it holds and says nothing.
     pub async fn blocks_held(&self) -> Result<(u64, Option<u64>)> {
         self.answering(move |_| async move {
-            let response = self.http()?.get(self.url(route::STATUS)).send().await?;
+            let asked = self.http()?.get(self.url(route::STATUS));
+            let response = self.send(asked).await?;
             let from = (response.headers().get(crate::wire::BLOCKS_FROM_HEADER))
                 .and_then(|height| height.to_str().ok()?.parse().ok());
             let status: Status = answered(response).await?;
@@ -318,7 +315,7 @@ impl Client {
         self.answering(move |used| async move {
             let request = self.http()?.get(self.url(route::HEALTH)).query(asked);
             let request = self.read(request, &used).await?;
-            let response = request.send().await?;
+            let response = self.send(request).await?;
             let status = response.status();
             let body = response.bytes().await?;
             match (status, abi::decode::<Refusal>(&body)) {
@@ -346,7 +343,8 @@ impl Client {
     }
 
     pub async fn listed(&self) -> Result<Option<Vec<u8>>> {
-        let response = self.http()?.get(self.url(route::LISTED)).send().await?;
+        let asked = self.http()?.get(self.url(route::LISTED));
+        let response = self.send(asked).await?;
         let status = response.status();
         let body = response.bytes().await?;
         match status {
@@ -542,7 +540,7 @@ impl Client {
                     return session.asked(self, carried, pass, body(ask)).await;
                 }
                 let asked = self.read(self.http()?.post(self.url(route)), &used).await?;
-                let response = asked.body(body(ask)).send().await?;
+                let response = self.send(asked.body(body(ask))).await?;
                 answered(response).await
             }
         })
@@ -720,7 +718,7 @@ impl Client {
         let asked = self
             .read(self.http()?.post(self.url(route)).body(body), used)
             .await?;
-        let response = asked.send().await?;
+        let response = self.send(asked).await?;
         answered(response).await
     }
 
@@ -757,7 +755,7 @@ impl Client {
         let response = self
             .answering(move |_| async move {
                 let asked = self.http()?.post(self.url(route::BLOBS_HOLD));
-                let response = asked.body(hold.encode()).send().await?;
+                let response = self.send(asked.body(hold.encode())).await?;
                 let status = response.status();
                 if status != StatusCode::OK {
                     let body = response.bytes().await?;
@@ -879,7 +877,7 @@ impl Client {
                 &Used::default(),
             )
             .await?;
-        let response = asked.send().await?;
+        let response = self.send(asked).await?;
         let status = response.status();
         let answered = status == StatusCode::OK;
         if !answered {
@@ -904,7 +902,7 @@ impl Client {
                 &Used::default(),
             )
             .await?;
-        let response = asked.send().await?;
+        let response = self.send(asked).await?;
         let status = response.status().as_u16();
         Ok((status, response.bytes().await?.to_vec()))
     }
@@ -944,7 +942,7 @@ impl Client {
         asked: &node_seal::channel::Asked,
     ) -> Result<(StatusCode, bytes::Bytes)> {
         let sent = self.http()?.post(self.url(route::SETUP_ASK));
-        let response = sent.body(asked.closed().to_vec()).send().await?;
+        let response = self.send(sent.body(asked.closed().to_vec())).await?;
         Ok((response.status(), response.bytes().await?))
     }
 
@@ -983,7 +981,7 @@ impl Client {
         let asked = self
             .read(self.http()?.get(self.url(route)), &Used::default())
             .await?;
-        let response = asked.send().await?;
+        let response = self.send(asked).await?;
         Ok(response.error_for_status()?.text().await?)
     }
 
@@ -1093,39 +1091,10 @@ impl Client {
         if let Some(pass) = pass {
             request.headers_mut().insert(READ_HEADER, pass.parse()?);
         }
-        #[cfg(unix)]
-        if let Some(path) = &self.unix {
-            let local = tokio::net::UnixStream::connect(path.as_path()).await?;
-            let (socket, _) =
-                tokio_tungstenite::client_async_with_config(request, local, config).await?;
-            return Ok(Box::new(socket));
-        }
-        let stream = self.tcp(&request).await?;
+        let stream = self.way.open(request.uri()).await?;
         let (socket, _) =
             tokio_tungstenite::client_async_tls_with_config(request, stream, config, None).await?;
         Ok(Box::new(socket))
-    }
-
-    async fn tcp(
-        &self,
-        request: &Request,
-    ) -> std::result::Result<tokio::net::TcpStream, tokio_tungstenite::tungstenite::Error> {
-        use tokio_tungstenite::tungstenite::Error as Ws;
-        let uri = request.uri();
-        let host = uri.host().ok_or(Ws::Url(UrlError::NoHostName))?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let port = match (uri.port_u16(), uri.scheme_str()) {
-            (Some(port), _) => port,
-            (None, Some("wss")) => 443,
-            (None, Some("ws")) => 80,
-            (None, _) => return Err(Ws::Url(UrlError::UnsupportedUrlScheme)),
-        };
-        let stream = tokio::net::TcpStream::connect((host, port)).await?;
-        stream.set_nodelay(true)?;
-        if let Some(keepalive) = self.keepalive {
-            socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive.tcp())?;
-        }
-        Ok(stream)
     }
 
     fn url(&self, route: &str) -> String {
@@ -1135,7 +1104,7 @@ impl Client {
     async fn fetch<T: BorshDeserialize>(&self, route: &str) -> Result<T> {
         self.answering(move |used| async move {
             let asked = self.read(self.http()?.get(self.url(route)), &used).await?;
-            let response = asked.send().await?;
+            let response = self.send(asked).await?;
             answered(response).await
         })
         .await
@@ -1159,7 +1128,7 @@ impl Client {
                     return session.asked(self, carried, pass, body.to_vec()).await;
                 }
                 let asked = self.read(self.http()?.post(self.url(route)), &used).await?;
-                let response = asked.body(body).send().await?;
+                let response = self.send(asked.body(body)).await?;
                 answered(response).await
             }
         })
@@ -1559,8 +1528,12 @@ pub use read::Leaf;
 mod follows;
 mod kept;
 mod session;
+pub(crate) mod way;
 use kept::{Keeping, Kept};
 use session::Session;
+#[cfg(unix)]
+use way::Unix;
+pub use way::{Tcp, Way};
 
 enum Landing {
     Carried(u64, Receipt),

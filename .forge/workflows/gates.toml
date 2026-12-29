@@ -2,7 +2,8 @@
 # is the commit main then holds, so a push runs none of them. ops is every check that takes seconds, in one job: a job
 # asks for a place, and one of seconds would wait for its own as long as a build does. It fails a file that names one
 # network's address or machine or a privileged command, refuses a crate fetched from a ducktape network, refuses a test
-# that gives its halo a UDP socket of the machine's (AGENTS.md § Tests Run Beside Each Other), resolves Cargo.lock
+# that puts a halo, a node or a client of the live relay on the machine's own network and tests no connection by it
+# (AGENTS.md § Tests Run Beside Each Other), resolves Cargo.lock
 # under --locked, fails a crate that states no license (ops/check-licenses.py), holds the workspace to
 # rustfmt and the vendored crates' lock to the versions we ship (`make format-check`) and runs the scripts' own tests
 # (`make ops-test`); it goes past what it refuses, so one run names every red. tests runs every unit and boundary test
@@ -40,6 +41,8 @@ sources=$(git grep -nE 'git = "duck://|git\\+duck://|^\\[patch[.]"duck://' -- '*
 if [ -n "$sources" ]; then printf '%s\\n' "$sources"; echo 'core builds with no network of ours reachable: a crate it needs lives in it or on crates.io'; red=1; fi
 sockets=$(git grep -nE 'udp: .*UdpSocket::bind' -- 'crates/*.rs' ':!crates/networking/halo' || true)
 if [ -n "$sockets" ]; then printf '%s\\n' "$sockets"; echo 'a test runs its halo in memory (halo::sim, halo::nat): AGENTS.md § Tests Run Beside Each Other'; red=1; fi
+served=$(git grep -nE 'axum::serve[(](listener|tokio::net)|Endpoint::client[(]' -- 'crates/*.rs' 'bin/*.rs' ':!crates/networking' ':!crates/halo-node/src/placed/http' ':!crates/halo-node/src/tunnel' ':!crates/git-remote-duck/src/chain.rs' ':!crates/noded/src/live/tests/quic.rs' || true)
+if [ -n "$served" ]; then printf '%s\\n' "$served"; echo 'a test asks its node in memory (node_client::sim) and joins the live relay over a pipe: AGENTS.md § Tests Run Beside Each Other'; red=1; fi
 cargo metadata --format-version 1 --locked > /dev/null || red=1
 python3 ops/check-licenses.py || red=1
 make format-check || red=1

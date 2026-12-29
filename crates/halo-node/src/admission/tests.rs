@@ -1,6 +1,3 @@
-use std::future::IntoFuture as _;
-use std::net::Ipv4Addr;
-
 use abi::carrier::identity::{Answer, Read};
 use abi::carrier::{Answer as Answers, Read as Asks};
 use axum::Router;
@@ -8,6 +5,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use chain_frame::frame::Frame;
 use halo::Admission as _;
+use node_client::sim;
 use node_client::wire::{Ask, Query, Status, route};
 use node_seal::reach::{Proof, VOUCHED};
 
@@ -23,7 +21,7 @@ fn held(key: &PrivateKey) -> Vec<u8> {
 
 /// Whom the computer of seed 1 knows, through a node whose identity holds the keys of seeds 4 and 6
 /// and the invite of seed 5, and which refuses to say anything of the key of seed 8.
-async fn knowing() -> Known {
+fn knowing() -> Known {
     let status = Status {
         network: "home".to_owned(),
         time: 0,
@@ -46,11 +44,13 @@ async fn knowing() -> Known {
         let asked = Frame::decode(&frame).unwrap().body;
         assert_eq!(asked.signer, held(&key(1)));
         let answer = match abi::decode(&asked.payload).unwrap() {
-            Asks::Identity(Read::Account(asked)) if asked == held(&key(8)) => {
+            Asks::Identity(Read::Account(asked) | Read::ReadsAs(asked))
+                if asked == held(&key(8)) =>
+            {
                 let refusal = abi::Refusal::new(abi::reason::UNAUTHORIZED, "none of theirs");
                 return (StatusCode::BAD_REQUEST, abi::encode(&refusal));
             }
-            Asks::Identity(Read::Account(asked)) => {
+            Asks::Identity(Read::Account(asked) | Read::ReadsAs(asked)) => {
                 let holds = [held(&key(4)), held(&key(6))].contains(&asked);
                 Answer::Account(holds.then_some(7))
             }
@@ -65,11 +65,7 @@ async fn knowing() -> Known {
     let routes = Router::new()
         .route(route::STATUS, get(|| async move { abi::encode(&status) }))
         .route(route::QUERY, post(answering));
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
-    let listener = listener.unwrap();
-    let node = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(axum::serve(listener, routes).into_future());
-    Known::to(Client::new(node).asking_as(key(1)), key(1))
+    Known::to(sim::client(routes).asking_as(key(1)), key(1))
 }
 
 fn vouch(account: &PrivateKey, device: &PublicKey) -> Vec<u8> {
@@ -84,7 +80,7 @@ fn vouch(account: &PrivateKey, device: &PublicKey) -> Vec<u8> {
 
 #[tokio::test]
 async fn a_halo_lets_in_whom_identity_holds_vouches_for_or_invited_and_no_one_else() {
-    let known = knowing().await;
+    let known = knowing();
     assert!(known.strangers(), "any key may link, as to a node");
     let device = key(2).public_key();
     let invited = |invite: &PrivateKey| {
@@ -114,7 +110,7 @@ async fn a_halo_lets_in_whom_identity_holds_vouches_for_or_invited_and_no_one_el
 
 #[tokio::test]
 async fn a_halo_whose_node_does_not_answer_lets_no_one_in() {
-    let known = knowing().await;
+    let known = knowing();
     let unread = known.admits(key(8).public_key(), None).await;
     assert_eq!(unread, Verdict::Unread);
 }

@@ -402,15 +402,18 @@ pub fn reader_key() -> Arc<dyn Signer> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use axum::body::{Body, Bytes};
+    use axum::http::HeaderMap;
+    use node_client::sim;
     use reqwest::header::CONTENT_ENCODING;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
 
     fn packed(plain: &[u8]) -> Vec<u8> {
         zstd::encode_all(plain, zstd::DEFAULT_COMPRESSION_LEVEL).unwrap()
     }
 
-    fn served(coding: Option<&'static str>, answer: Vec<u8>) -> String {
+    fn served(coding: Option<&'static str>, answer: Vec<u8>) -> Client {
         use axum::response::IntoResponse as _;
         let router = axum::Router::new().route(
             node_client::wire::route::BLOBS_ZSTD,
@@ -421,14 +424,7 @@ mod tests {
                 }
             }),
         );
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        tokio::spawn(async move {
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            axum::serve(listener, router).await.unwrap();
-        });
-        base
+        sim::client(router)
     }
 
     #[test]
@@ -466,7 +462,7 @@ mod tests {
             .collect();
         let asked_again = ids[2];
         runtime().block_on(async {
-            let base = cut_after(move |nth, asked| match nth {
+            let source = cut_after(move |nth, asked| match nth {
                 0 => head.clone(),
                 _ => {
                     let left: Vec<BlobId> = abi::decode(asked).unwrap();
@@ -474,7 +470,7 @@ mod tests {
                     nothing.clone()
                 }
             });
-            let node = node_at(base.await);
+            let node = node_at(source);
             let mut answer = node.read(&ids).await.unwrap();
             let first = answer.next().await.unwrap().unwrap();
             assert_eq!(first, Some(b"blob 2\0ab".to_vec()));
@@ -505,7 +501,7 @@ mod tests {
             let whole = abi::encode(&vec![Served::Held(framed.clone())]);
             let mut cut = packed(&whole);
             cut.truncate(cut.len() / 2);
-            let base = cut_after(move |nth, asked| match nth {
+            let source = cut_after(move |nth, asked| match nth {
                 0 => cut.clone(),
                 _ => {
                     let left: Vec<(BlobId, u64, u64)> = abi::decode(asked).unwrap();
@@ -520,60 +516,33 @@ mod tests {
                     rest
                 }
             });
-            let read = node_at(base.await).read_all(&[id]).await.unwrap();
+            let read = node_at(source).read_all(&[id]).await.unwrap();
             assert!(read == vec![Some(framed)]);
         });
     }
 
-    async fn cut_after(mut answer: impl FnMut(usize, &[u8]) -> Vec<u8> + Send + 'static) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            for nth in 0.. {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let asked = asked_outcomes(&mut stream).await;
-                let bytes = answer(nth, &asked);
-                let size = bytes.len();
-                let mut sent =
-                    format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{size:x}\r\n")
-                        .into_bytes();
-                sent.extend(bytes);
-                sent.extend(b"\r\n");
-                stream.write_all(&sent).await.unwrap();
-            }
-        });
-        base
+    fn cut_after(mut answer: impl FnMut(usize, &[u8]) -> Vec<u8> + Send + 'static) -> Client {
+        let mut nth = 0;
+        let answers = Arc::new(Mutex::new(move |asked: &[u8]| {
+            nth += 1;
+            answer(nth - 1, asked)
+        }));
+        let router =
+            axum::Router::new().fallback(move |asks: HeaderMap, asked: Bytes| async move {
+                assert!(
+                    asks.contains_key(node_client::wire::OUTCOMES_HEADER),
+                    "a blob read asks for each blob's outcome: {asks:?}"
+                );
+                let sent = (*answers.lock().unwrap())(&asked);
+                let gone = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                Body::from_stream(futures::stream::iter([Ok(sent), Err(gone)]))
+            });
+        sim::client(router)
     }
 
-    async fn asked_outcomes(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
-        let mut read = Vec::new();
-        let mut chunk = [0; 1024];
-        let end = loop {
-            if let Some(end) = read.windows(4).position(|end| end == b"\r\n\r\n") {
-                break end + 4;
-            }
-            let n = stream.read(&mut chunk).await.unwrap();
-            read.extend_from_slice(&chunk[..n]);
-        };
-        let head = String::from_utf8_lossy(&read[..end]).to_ascii_lowercase();
-        assert!(
-            head.contains(node_client::wire::OUTCOMES_HEADER),
-            "a blob read asks for each blob's outcome: {head}"
-        );
-        let length: usize = head
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:"))
-            .map_or(0, |length| length.trim().parse().unwrap());
-        while read.len() < end + length {
-            let n = stream.read(&mut chunk).await.unwrap();
-            read.extend_from_slice(&chunk[..n]);
-        }
-        read.split_off(end)
-    }
-
-    fn node_at(base: String) -> Node {
+    fn node_at(client: Client) -> Node {
         Node {
-            client: Client::new(base),
+            client,
             key: reader_key(),
             acts: Acts::ByKey,
             network: "network".into(),

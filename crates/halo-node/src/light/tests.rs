@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use axum::Router;
+use axum::body::{Body, Bytes};
 use light::{CertificateKind, Header, Proven, StateProof};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use node_client::sim;
 
 use super::*;
 
@@ -749,56 +751,18 @@ async fn an_unverified_read_stops_on_a_node_that_does_not_answer() {
     assert_eq!(told(&rows, scan).await, Err("refused".to_owned()));
 }
 
-enum Answered {
-    Cut,
-    With(u16, Vec<u8>),
-}
-
-async fn scripted(at: std::path::PathBuf, answers: Vec<Answered>) -> (Client, Arc<AtomicUsize>) {
-    let listener = tokio::net::UnixListener::bind(&at).unwrap();
+fn cutting(rows: Vec<u8>) -> (Client, Arc<AtomicUsize>) {
     let asked = Arc::new(AtomicUsize::new(0));
     let counted = asked.clone();
-    tokio::spawn(async move {
-        for answer in answers {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            read_asked(&mut stream).await;
-            counted.fetch_add(1, Ordering::SeqCst);
-            let Answered::With(status, body) = answer else {
-                continue;
-            };
-            let head = format!(
-                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(head.as_bytes()).await.unwrap();
-            stream.write_all(&body).await.unwrap();
+    let answers = move || async move {
+        let is_first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+        let cut = Err::<Bytes, _>(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        match is_first {
+            true => Body::from_stream(futures::stream::iter([cut])),
+            false => Body::from(rows),
         }
-    });
-    (Client::over_unix(at).unwrap(), asked)
-}
-
-async fn read_asked(stream: &mut tokio::net::UnixStream) {
-    let mut read = Vec::new();
-    loop {
-        let end = read.windows(4).position(|window| window == b"\r\n\r\n");
-        if let Some(end) = end {
-            let head = String::from_utf8_lossy(&read[..end]).to_ascii_lowercase();
-            let body = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .map_or(0, |length| length.trim().parse::<usize>().unwrap());
-            let whole = read.len() >= end + 4 + body;
-            if whole {
-                return;
-            }
-        }
-        let mut chunk = [0; 4096];
-        let n = stream.read(&mut chunk).await.unwrap();
-        if n == 0 {
-            return;
-        }
-        read.extend_from_slice(&chunk[..n]);
-    }
+    };
+    (sim::client(Router::new().fallback(answers)), asked)
 }
 
 fn told_by(dir: &std::path::Path, first: &Client) -> LightNode {
@@ -824,8 +788,7 @@ async fn a_read_its_node_cuts_ends_with_the_cut_and_never_asks_the_node_again() 
         value: b"row".to_vec(),
     }]);
     let dir = tempfile::tempdir().unwrap();
-    let answers = vec![Answered::Cut, Answered::With(200, entries)];
-    let (node, asked) = scripted(dir.path().join("node.sock"), answers).await;
+    let (node, asked) = cutting(entries);
     let light = told_by(dir.path(), &node);
     let read = light.seek("model", &assigned(), 0).await;
     assert!(read.is_err(), "{read:?}");

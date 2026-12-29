@@ -4,8 +4,12 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+sim = ["dep:axum", "dep:tower"]
+
 [dependencies]
 abi = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"], optional = true }
 blob = { workspace = true }
 borsh = { workspace = true }
 bytes = "1"
@@ -28,10 +32,12 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "io-util", "macros", "rt", "sync"] }
 tokio-tungstenite = { workspace = true }
 tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"], optional = true }
 tracing = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
+node-client = { workspace = true, features = ["sim"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 

@@ -343,7 +343,7 @@ under `ops/`.
   crates' gates are green locally and the change is understood, merge the
   forge change at once. Do not wait for a review round, do not open a
   follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (`ops`: the greps for one network's
-  addresses and for a test's halo on the machine's own UDP, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
+  addresses and for a test on the machine's own network, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
   under `ops/`; `tests`: the workspace's tests, and the own ones of the vendored crates a change touches or that are built on one) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes), where what `lint.toml` says on the change's
@@ -404,12 +404,19 @@ what it does not decide fails by chance, and takes whatever change is staged out
   write was taken says nothing, so assert what the peer does next.
 - What a component's own task can also cause is not the test's to claim. Assert that it happened,
   not that this call was the one that did it.
-- A link over UDP comes and goes when the machine has time for it. A test of what a node does with
-  its halo has two of them on `SimNet` (`crates/networking/halo/src/sim.rs`), linked while both are
-  there and one keeps the other, or says itself who holds a link (`Links` in
-  `crates/noded/src/source.rs`). One that has to dial an address or meet through an introducer runs on
-  the internet of `crates/networking/halo/src/nat.rs`, held in memory too (`open` in
-  `crates/halo-node/src/reach/tests.rs`). Only a test of the link itself opens one over UDP.
+- What goes over the machine's own network, its loopback too, comes and goes when the machine has time
+  for it. Only a test of a connection itself opens one: how it is dialed, refused, kept, counted or
+  ended. What is said over one is tested in the test's own process:
+  - A node that is asked, or that a socket is opened to, is its routes, and `client` or `way` of
+    `crates/node-client/src/sim.rs` reaches them. What downloads from a release channel takes the same
+    `way` (`Channel::by`).
+  - A client of the live relay is `Client` in `crates/noded/src/live/tests.rs`, on the websocket door
+    over a pipe. What only the QUIC door does is in `crates/noded/src/live/tests/quic.rs`.
+  - A node with its halo is one of two on `SimNet` (`crates/networking/halo/src/sim.rs`), linked while
+    both are there and one keeps the other, or the test says itself who holds a link (`Links` in
+    `crates/noded/src/source.rs`). One that has to dial an address or meet through an introducer runs
+    on the internet of `crates/networking/halo/src/nat.rs`, held in memory too (`open` in
+    `crates/halo-node/src/reach/tests.rs`).
 - One end holding a link does not say the other end has taken it. A test whose next step needs the
   far end to know waits for word the far end sends once it does (`reached_at` in
   `crates/halo-node/src/reach/tests.rs`: a coordinator says where it sees a node only over a link it

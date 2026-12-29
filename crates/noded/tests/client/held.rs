@@ -104,14 +104,9 @@ async fn run(scenario: Scenario) -> (node_client::Result<u64>, usize) {
         .route(route::QUERY, post(query))
         .route(&format!("{}/{{program}}", route::CHANGES), get(changes))
         .with_state(reading.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let client = Client::new(format!("http://{address}"));
-    let result = client
+    let result = sim::client(router)
         .held("custody", 9, &ed25519::PrivateKey::from_seed(1))
         .await;
-    server.abort();
     (result, reading.queries.load(Ordering::SeqCst))
 }
 

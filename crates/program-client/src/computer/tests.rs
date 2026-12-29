@@ -200,7 +200,7 @@ async fn heads(upgrade: WebSocketUpgrade) -> Response {
     })
 }
 
-async fn serves(network: &Shared) -> Client {
+fn serves(network: &Shared) -> Client {
     let [status, programs, schemas, asked, taken, found] = [(); 6].map(|()| network.clone());
     let schemas = move |body: Bytes| async move {
         let codes: Vec<(BlobId, String)> = abi::decode(&body).unwrap();
@@ -239,10 +239,7 @@ async fn serves(network: &Shared) -> Client {
         .route(route::SUBMIT, post(takes))
         .route(route::TX_FIND, post(finds))
         .route(route::HEADS, get(heads));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, routes).await });
-    Client::new(format!("http://{at}"))
+    node_client::sim::client(routes)
 }
 
 /// A computer that keeps the chain of a network of its own node's seat and its own halo's place on the list.
@@ -265,7 +262,7 @@ impl Computer {
         }));
         Computer {
             dir: tempfile::tempdir().unwrap(),
-            client: serves(&network).await.asking_as(node.clone()),
+            client: serves(&network).asking_as(node.clone()),
             node,
             halo,
             network,

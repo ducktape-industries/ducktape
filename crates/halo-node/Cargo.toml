@@ -58,6 +58,7 @@ wasmparser = { workspace = true }
 finding = { workspace = true, features = ["testkit"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 halo = { workspace = true, features = ["sim"] }
+node-client = { workspace = true, features = ["sim"] }
 rustix = { workspace = true, features = ["net"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

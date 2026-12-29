@@ -2,10 +2,12 @@ use abi::{BlobId, Refusal, reason};
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
 use tokio::io::DuplexStream;
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 use super::*;
 use crate::client::tests::status_at;
+use crate::client::way::{Duplex, Opening, Way};
 use crate::wire::{CatalogAsk, CatalogPage, Head, PinClose, Pinned, SESSION_MESSAGE_BYTES, Served};
 
 type Node = WebSocketStream<DuplexStream>;
@@ -315,13 +317,27 @@ async fn a_cut_answer_fails_its_ask_with_the_cut() {
     assert!(matches!(answer.await.unwrap(), Err(Error::Cut)));
 }
 
-async fn listening() -> (tokio::net::TcpListener, Client) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
-    (listener, Client::new(format!("http://{at}")).sessioned())
+/// The far end of every socket a client opens, for the test to take up as its node.
+type Opened = mpsc::UnboundedReceiver<DuplexStream>;
+
+#[derive(Debug)]
+struct Handing(mpsc::UnboundedSender<DuplexStream>);
+
+impl Way for Handing {
+    fn open<'a>(&'a self, _: &'a Uri) -> Opening<'a> {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        self.0.send(far).unwrap();
+        Box::pin(async move { Ok(Box::new(near) as Box<dyn Duplex>) })
+    }
 }
 
-async fn pin_told(node: &mut WebSocketStream<tokio::net::TcpStream>) {
+fn listening() -> (Opened, Client) {
+    let (handing, opened) = mpsc::unbounded_channel();
+    let client = Client::by(Arc::new(Handing(handing)), "http://node");
+    (opened, client.sessioned())
+}
+
+async fn pin_told(node: &mut Node) {
     let Some(Ok(Message::Binary(ask))) = node.next().await else {
         panic!("the session asks its node");
     };
@@ -334,11 +350,11 @@ async fn pin_told(node: &mut WebSocketStream<tokio::net::TcpStream>) {
 
 #[tokio::test]
 async fn an_asker_that_stands_still_as_the_session_opens_holds_no_other_up() {
-    let (listener, client) = listening().await;
+    let (mut opened, client) = listening();
     let mut standing_still = Box::pin(client.pin());
     assert!(futures::poll!(&mut standing_still).is_pending());
     let node = async {
-        let (socket, _) = listener.accept().await.unwrap();
+        let socket = opened.recv().await.unwrap();
         let mut node = tokio_tungstenite::accept_async(socket).await.unwrap();
         pin_told(&mut node).await;
         pin_told(&mut node).await;
@@ -351,16 +367,15 @@ async fn an_asker_that_stands_still_as_the_session_opens_holds_no_other_up() {
 
 #[tokio::test]
 async fn a_socket_that_does_not_open_fails_the_asks_that_wait_and_the_next_opens_another() {
-    let (listener, client) = listening().await;
+    let (mut opened, client) = listening();
     let refused = async {
-        let (socket, _) = listener.accept().await.unwrap();
-        drop(socket);
+        drop(opened.recv().await.unwrap());
     };
     let (first, second, ()) = tokio::join!(client.pin(), client.pin(), refused);
     assert!(first.is_err());
     assert!(second.is_err());
     let node = async {
-        let (socket, _) = listener.accept().await.unwrap();
+        let socket = opened.recv().await.unwrap();
         let mut node = tokio_tungstenite::accept_async(socket).await.unwrap();
         pin_told(&mut node).await;
         node
@@ -371,9 +386,9 @@ async fn a_socket_that_does_not_open_fails_the_asks_that_wait_and_the_next_opens
 
 #[tokio::test]
 async fn a_pin_stands_until_the_socket_it_was_made_on_ends() {
-    let (listener, client) = listening().await;
+    let (mut opened, client) = listening();
     let node = async {
-        let (socket, _) = listener.accept().await.unwrap();
+        let socket = opened.recv().await.unwrap();
         let mut node = tokio_tungstenite::accept_async(socket).await.unwrap();
         pin_told(&mut node).await;
         node

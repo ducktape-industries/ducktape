@@ -250,13 +250,6 @@ mod tests {
         Anchor::Finalized(certificate.unwrap())
     }
 
-    async fn served(router: axum::Router) -> Client {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let source = Client::new(format!("http://{}", listener.local_addr().unwrap()));
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        source
-    }
-
     async fn proving_none(view: Arc<crate::view::View<Steady<runtime::Context>>>) -> Client {
         let status = view.status();
         let scanned = move |body: Bytes| async move {
@@ -277,7 +270,7 @@ mod tests {
                 post(move || async move { Reply::<()>::Refused(unproven) }),
             )
             .route(route::SCAN, post(scanned));
-        served(router).await
+        node_client::sim::client(router)
     }
 
     fn public(key: &PrivateKey) -> Vec<u8> {
@@ -336,7 +329,7 @@ mod tests {
             let _ = asks.send(request.uri().path().to_owned());
             async { StatusCode::INTERNAL_SERVER_ERROR }
         });
-        let source = served(router).await;
+        let source = node_client::sim::client(router);
         let refused = trusted(workspace, &source, &PrivateKey::from_seed(1)).await;
         assert!(refused.is_err());
         asked.recv().await.unwrap()

@@ -721,10 +721,7 @@ fn a_network_on_older_programs_is_not_joined_by_its_link() {
             (borsh::schema_container_of::<Speaks>(), true),
             (borsh::schema_container_of::<Older>(), false),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let at = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(axum::serve(listener, routes(&held, &schema)).into_future());
-            let client = Client::new(at);
+            let client = node_client::sim::client(routes(&held, &schema));
             let dir = tempfile::tempdir().unwrap();
             let by_link = joins_by_link(&client, dir.path(), &held.status()).await;
             assert_eq!(by_link.unwrap(), joins);

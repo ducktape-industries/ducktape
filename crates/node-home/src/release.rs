@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use node_client::{Tcp, Way};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
@@ -37,6 +39,7 @@ fn release_key() -> &'static str {
 pub struct Channel {
     at: String,
     key: String,
+    way: Arc<dyn Way>,
 }
 
 /// A channel's file as it was read, and the text its publisher signed.
@@ -111,7 +114,12 @@ impl Channel {
         Channel {
             at: at.trim_end_matches('/').to_owned(),
             key: key.to_owned(),
+            way: Arc::new(Tcp::default()),
         }
+    }
+
+    pub fn by(self, way: Arc<dyn Way>) -> Channel {
+        Channel { way, ..self }
     }
 
     pub fn of_this_build() -> Channel {
@@ -126,9 +134,15 @@ impl Channel {
         format!("{}/{FILE}", self.at)
     }
 
+    pub(crate) async fn answer(&self, url: &str) -> reqwest::Result<reqwest::Response> {
+        let http = reqwest::Client::builder().build()?;
+        let asked = http.get(url).build()?;
+        self.way.ask(&http, asked).await
+    }
+
     pub async fn signed(&self) -> Result<Signed, Refused> {
         let url = self.url();
-        let read = archive::downloaded(&url, |_, _| {}).await;
+        let read = archive::downloaded(self, &url, |_, _| {}).await;
         let file = read.map_err(|said| Refused::Unreached {
             url: url.clone(),
             said,
@@ -210,7 +224,7 @@ impl Release<'_> {
         if came_as_new {
             return Ok(Placed::Newer);
         }
-        let program = ducktape.fetched(told).await?;
+        let program = ducktape.fetched(self.channel, told).await?;
         there(folder, make)?;
         put(path, program).await?;
         self.signs_for(folder)?;
@@ -228,10 +242,11 @@ impl Release<'_> {
         if placed != Placed::Newer {
             let platform = adopted::platform();
             let found = self.program(&self.names.found, FOUND, &platform)?;
-            found.put_at(folder.join(FOUND), &mut told).await?;
+            let from = self.channel;
+            found.put_at(from, folder.join(FOUND), &mut told).await?;
             for (name, built) in &self.names.commands {
                 if let Some(command) = built.get(&platform) {
-                    command.put_at(folder.join(name), &mut told).await?;
+                    command.put_at(from, folder.join(name), &mut told).await?;
                 }
             }
         }
@@ -268,6 +283,7 @@ impl Program {
     /// Puts it at `path`, unless what is there is it.
     async fn put_at(
         &self,
+        from: &Channel,
         path: PathBuf,
         told: impl FnMut(u64, Option<u64>),
     ) -> Result<(), Refused> {
@@ -275,13 +291,17 @@ impl Program {
         let is_this_one = held.as_deref() == Some(self.sha256.as_str());
         match is_this_one {
             true => Ok(()),
-            false => Ok(put(path, self.fetched(told).await?).await?),
+            false => Ok(put(path, self.fetched(from, told).await?).await?),
         }
     }
 
-    async fn fetched(&self, told: impl FnMut(u64, Option<u64>)) -> Result<Vec<u8>, Refused> {
+    async fn fetched(
+        &self,
+        from: &Channel,
+        told: impl FnMut(u64, Option<u64>),
+    ) -> Result<Vec<u8>, Refused> {
         let url = &self.url;
-        let program = archive::downloaded(url, told).await;
+        let program = archive::downloaded(from, url, told).await;
         let program = program.map_err(|said| Refused::Unreached {
             url: url.clone(),
             said,
@@ -362,7 +382,7 @@ fn named_too(link: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use axum::Router;
     use axum::extract::{Path as Asked, State};
@@ -387,14 +407,13 @@ mod tests {
         files.get(&file).cloned().ok_or(StatusCode::NOT_FOUND)
     }
 
-    async fn publisher() -> Published {
+    fn publisher() -> Published {
         let files = Files::default();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = format!("http://{}/", listener.local_addr().unwrap());
         let routes = Router::new().route("/{file}", get(served));
         let routes = routes.with_state(files.clone());
-        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let channel = Channel::new(&at, &hex::encode(key(7).verifying_key().as_bytes()));
+        let release_key = hex::encode(key(7).verifying_key().as_bytes());
+        let channel = Channel::new("http://publisher/", &release_key);
+        let channel = channel.by(node_client::sim::way(routes));
         Published { channel, files }
     }
 
@@ -449,7 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_ducktape_is_exchanged_for_a_later_release_and_never_for_an_earlier_one() {
-        let publisher = publisher().await;
+        let publisher = publisher();
         let workspace = tempfile::tempdir().unwrap();
         let folder = workspace.path().join("bin");
         publisher.release(&key(7), 20, b"first");
@@ -470,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_ducktape_no_release_there_accounts_for_is_exchanged() {
-        let publisher = publisher().await;
+        let publisher = publisher();
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path();
         let by_hand = || std::fs::write(folder.join(DUCKTAPE), "by hand").unwrap();
@@ -485,7 +504,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_release_another_signed_or_a_file_it_does_not_name_changes_nothing() {
-        let publisher = publisher().await;
+        let publisher = publisher();
         let workspace = tempfile::tempdir().unwrap();
         let folder = workspace.path().join("bin");
         publisher.release(&key(7), 20, b"first");
@@ -506,7 +525,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_workspace_that_was_removed_is_not_made_again() {
-        let publisher = publisher().await;
+        let publisher = publisher();
         publisher.release(&key(7), 20, b"first");
         let home = tempfile::tempdir().unwrap();
         let workspace = home.path().join("removed");
@@ -516,7 +535,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_workspace_is_made_only_with_a_ducktape_to_put_in_it() {
-        let publisher = publisher().await;
+        let publisher = publisher();
         let home = tempfile::tempdir().unwrap();
         let workspace = home.path().join("nodes").join("new");
         let anew = || async {
@@ -534,7 +553,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_commands_of_one_release_stand_together_with_the_names_git_runs_it_by() {
-        let publisher = publisher().await;
+        let publisher = publisher();
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path();
         let get = || async {

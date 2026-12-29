@@ -1,4 +1,6 @@
 mod bringing;
+#[cfg(test)]
+mod enrolls;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -435,7 +437,7 @@ pub enum Joining {
 
 /// Joins through the first of `sources` that is reached, each a node of one network.
 pub fn join<'a, E: Context>(
-    context: E,
+    mut context: E,
     workspace: &'a Workspace,
     sources: Vec<halo_node::Source>,
     address: Option<Endpoint>,
@@ -443,9 +445,10 @@ pub fn join<'a, E: Context>(
     invite: Option<Invite>,
     told: impl Fn(Joining) + Send + 'a,
 ) -> Boxed<'a, Result<()>> {
-    Box::pin(adopt(
-        context, workspace, sources, address, halo, invite, told,
-    ))
+    Box::pin(async move {
+        let reached = sourced(&mut context, workspace, &sources).await?;
+        adopt(context, workspace, reached, address, halo, invite, told).await
+    })
 }
 
 pub fn enroll<'a, E: Context>(
@@ -456,32 +459,42 @@ pub fn enroll<'a, E: Context>(
     invite: Option<Invite>,
 ) -> Boxed<'a, Result<()>> {
     Box::pin(async move {
-        let identity = workspace.identity_or_create(&mut context)?;
         let sources = std::slice::from_ref(&source);
-        let mut reached = sourced(&context, workspace, sources).await?;
-        let source = &reached.client;
-        let pause = block_time(&source.status().await?);
-        enrolled(&context, &identity, source, pause, None, halo, invite).await?;
-        let_in(&mut reached, &identity).await?;
-        let member = reached.client.clone();
-        let key = identity.public_key();
-        let ask = || newcomer::seated(&member, key.as_ref());
-        newcomer::until_answered(&context, pause, ask).await?;
-        Ok(())
+        let reached = sourced(&mut context, workspace, sources).await?;
+        seated(&context, workspace, reached, halo, invite).await
     })
 }
 
 async fn sourced<E: Context>(
-    context: &E,
+    context: &mut E,
     workspace: &Workspace,
     sources: &[halo_node::Source],
 ) -> Result<Reached> {
-    let identity = workspace.identity()?;
+    let identity = workspace.identity_or_create(&mut *context)?;
     let context = context.child("source");
     let reached = halo_node::reached_any(&context, &identity, sources, workspace.dir()).await;
     let mut reached = reached.map_err(crate::node_halo::halo_failed)?;
     reached.client = reached.client.asking_as(identity);
     Ok(reached)
+}
+
+async fn seated<E: Context>(
+    context: &E,
+    workspace: &Workspace,
+    mut reached: Reached,
+    halo: Option<String>,
+    invite: Option<Invite>,
+) -> Result<()> {
+    let identity = workspace.identity()?;
+    let source = &reached.client;
+    let pause = block_time(&source.status().await?);
+    enrolled(context, &identity, source, pause, None, halo, invite).await?;
+    let_in(&mut reached, &identity).await?;
+    let member = reached.client.clone();
+    let key = identity.public_key();
+    let ask = || newcomer::seated(&member, key.as_ref());
+    newcomer::until_answered(context, pause, ask).await?;
+    Ok(())
 }
 
 /// Goes on with a node of the network that enrolled `identity`.
@@ -564,16 +577,15 @@ pub(crate) async fn founded<E: Context>(
 }
 
 async fn adopt<E: Context>(
-    mut context: E,
+    context: E,
     workspace: &Workspace,
-    sources: Vec<halo_node::Source>,
+    mut reached: Reached,
     address: Option<Endpoint>,
     halo: Option<String>,
     invite: Option<Invite>,
     told: impl Fn(Joining) + Send,
 ) -> Result<()> {
-    let identity = workspace.identity_or_create(&mut context)?;
-    let mut reached = sourced(&context, workspace, &sources).await?;
+    let identity = workspace.identity()?;
     let asked = reached.client.status().await?;
     let pause = block_time(&asked);
     told(Joining::Seating {

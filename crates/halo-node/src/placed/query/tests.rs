@@ -175,10 +175,7 @@ fn an_id_renamed_away_is_asked_under_the_id_it_runs_under_now() {
 
 pub(in crate::placed) type Heard = Arc<Mutex<Vec<Vec<u8>>>>;
 
-pub(in crate::placed) async fn node(
-    status: StatusCode,
-    answer: Vec<u8>,
-) -> (node_client::Client, Heard) {
+pub(in crate::placed) fn node(status: StatusCode, answer: Vec<u8>) -> (node_client::Client, Heard) {
     let at = abi::encode(&node_client::wire::Status {
         network: "duckpond".into(),
         time: 0,
@@ -203,10 +200,7 @@ pub(in crate::placed) async fn node(
     let routes = axum::Router::new()
         .route("/v1/status", axum::routing::get(status))
         .route("/v1/query", axum::routing::post(queried));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    (node_client::Client::new(base), heard)
+    (node_client::sim::client(routes), heard)
 }
 
 fn asking(key: &PrivateKey) -> super::Asking<'_> {
@@ -220,7 +214,7 @@ fn asking(key: &PrivateKey) -> super::Asking<'_> {
 
 #[tokio::test]
 async fn a_query_asked_whole_is_one_ask_of_the_node_signed_by_the_key_it_is_asked_as() {
-    let (node, heard) = node(StatusCode::OK, abi::encode(&b"reply".to_vec())).await;
+    let (node, heard) = node(StatusCode::OK, abi::encode(&b"reply".to_vec()));
     let node = node.asking_as(PrivateKey::from_seed(1));
     let key = PrivateKey::from_seed(7);
     let answer = super::whole(&node, &asking(&key)).await.unwrap();
@@ -245,7 +239,7 @@ async fn a_query_asked_whole_is_one_ask_of_the_node_signed_by_the_key_it_is_aske
 #[tokio::test]
 async fn a_query_its_node_refuses_is_refused_in_the_programs_own_words() {
     let refusal = abi::Refusal::new(abi::reason::NOT_FOUND, "nothing is at /a");
-    let (node, _) = node(StatusCode::BAD_REQUEST, abi::encode(&refusal)).await;
+    let (node, _) = node(StatusCode::BAD_REQUEST, abi::encode(&refusal));
     let key = PrivateKey::from_seed(7);
     let error = super::whole(&node, &asking(&key)).await.unwrap_err();
     assert_eq!(super::unanswered(error), refusal);

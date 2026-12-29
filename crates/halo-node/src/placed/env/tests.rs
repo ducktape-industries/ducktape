@@ -458,7 +458,7 @@ async fn a_command_is_told_its_network_and_lent_its_computers_reads_unless_that_
         shells: Ok(()),
     };
     for (status, answer, way) in answers {
-        let (client, _) = super::super::query::tests::node(status, answer).await;
+        let (client, _) = super::super::query::tests::node(status, answer);
         let talk = Talk {
             client,
             own_api: own_api.clone(),

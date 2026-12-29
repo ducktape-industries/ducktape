@@ -47,7 +47,8 @@ fn named(at: &Path, name: &'static str) {
 
 async fn told(client: &Client) -> String {
     let asked = client.http().unwrap().get(client.base());
-    asked.send().await.unwrap().text().await.unwrap()
+    let answer = client.send(asked).await.unwrap();
+    answer.text().await.unwrap()
 }
 
 #[tokio::test]

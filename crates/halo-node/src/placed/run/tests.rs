@@ -700,16 +700,13 @@ async fn located_at_once() -> Vec<u8> {
     abi::encode(&found(held).unwrap())
 }
 
-async fn restarting(opens: watch::Receiver<bool>) -> Client {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
+fn restarting(opens: watch::Receiver<bool>) -> Client {
     let pins = AtomicU64::new(0);
     let node = axum::Router::new()
         .route(route::SESSION, get(sessioned))
         .route(route::TX_FIND, post(located_at_once))
         .with_state(Arc::new(Restarting { opens, pins }));
-    tokio::spawn(axum::serve(listener, node).into_future());
-    Client::new(format!("http://{at}")).sessioned()
+    node_client::sim::client(node).sessioned()
 }
 
 async fn landing(
@@ -736,7 +733,7 @@ async fn landing(
 #[tokio::test]
 async fn landings_in_flight_as_their_node_restarts_all_end_and_let_the_runs_reading_go() {
     let (opens, opening) = watch::channel(true);
-    let node = restarting(opening).await;
+    let node = restarting(opening);
     let (newest, rejoined) = (watch::channel(at(4)).0, watch::channel(0).0);
     let reads = Arc::new(retain::Reads::default());
     let reading = Arc::new(reads.begin(4));

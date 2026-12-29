@@ -96,14 +96,11 @@ fn unread() -> release::Channel {
     at("http://unused")
 }
 
-async fn channel(served: &Served) -> release::Channel {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
+fn channel(served: &Served) -> release::Channel {
     let routes = Router::new()
         .route("/{*file}", get(serve))
         .with_state(served.clone());
-    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-    self::at(&format!("http://{at}/"))
+    at("http://channel/").by(node_client::sim::way(routes))
 }
 
 fn code_id(code: &str) -> abi::BlobId {
@@ -127,7 +124,7 @@ async fn the_release_the_channel_names_is_offered_and_a_newer_one_replaces_it_wh
     let first = pack("code of chat 1");
     release(&served, &named(&first), first);
     let workspace = tempfile::tempdir().unwrap();
-    let online = Online::new(channel(&served).await, workspace.path());
+    let online = Online::new(channel(&served), workspace.path());
 
     let listed = online.newest().await.unwrap();
     assert_eq!(offered_code(&listed), code_id("code of chat 1"));
@@ -148,7 +145,7 @@ async fn a_founding_reads_the_folder_of_the_pack_the_channel_names_now() {
     let first = pack("code of chat 1");
     release(&served, &named(&first), first);
     let workspace = tempfile::tempdir().unwrap();
-    let online = Online::new(channel(&served).await, workspace.path());
+    let online = Online::new(channel(&served), workspace.path());
     let founds = online.newest().await.unwrap();
     let code = crate::pack::read(&founds.folder().join("chat.wasm")).unwrap();
     assert_eq!(code, b"code of chat 1");
@@ -166,7 +163,7 @@ async fn a_put_before_any_listing_reads_the_channel() {
     let only = pack("code of chat");
     release(&served, &named(&only), only);
     let workspace = tempfile::tempdir().unwrap();
-    let online = Online::new(channel(&served).await, workspace.path());
+    let online = Online::new(channel(&served), workspace.path());
     let shelf = online.listed().await.unwrap();
     assert_eq!(offered_code(&shelf), code_id("code of chat"));
 }
@@ -177,7 +174,7 @@ async fn a_pack_whose_bytes_are_not_the_sha256_its_name_names_is_refused() {
     let named_one = pack("code of chat");
     release(&served, &named(&named_one), pack("other code"));
     let workspace = tempfile::tempdir().unwrap();
-    let online = Online::new(channel(&served).await, workspace.path());
+    let online = Online::new(channel(&served), workspace.path());
     let refusal = online.newest().await.err().unwrap();
     assert_eq!(refusal.reason, abi::reason::NOT_FOUND);
     assert!(refusal.sentence.contains("sha256"), "{}", refusal.sentence);
@@ -191,7 +188,7 @@ async fn a_release_the_release_key_did_not_sign_as_a_node_release_offers_no_pack
     let manifest = format!("{{\"pack\": \"{name}\"}}");
     release(&served, &name, packed);
     let workspace = tempfile::tempdir().unwrap();
-    let online = Online::new(channel(&served).await, workspace.path());
+    let online = Online::new(channel(&served), workspace.path());
     let stranger = SigningKey::from_bytes(&[8; 32]);
     let genuine = signed(&signer(), RELEASE_NS, "{\"pack\": \"another\"}");
     let mut swapped: serde_json::Value = serde_json::from_slice(&genuine).unwrap();
@@ -213,7 +210,7 @@ async fn a_channel_naming_a_pack_by_no_sha256_or_naming_none_is_refused() {
     let served = Served::default();
     release(&served, "programs.tar.zst", pack("code of chat"));
     let workspace = tempfile::tempdir().unwrap();
-    let online = Online::new(channel(&served).await, workspace.path());
+    let online = Online::new(channel(&served), workspace.path());
     let unnamed = online.newest().await.err().unwrap();
     assert!(
         unnamed.sentence.contains("programs.tar.zst"),
@@ -233,7 +230,7 @@ async fn a_channel_naming_a_pack_by_no_sha256_or_naming_none_is_refused() {
 #[tokio::test]
 async fn why_the_channel_or_its_pack_is_unread_names_the_address_once() {
     let served = Served::default();
-    let at = channel(&served).await;
+    let at = channel(&served);
     let workspace = tempfile::tempdir().unwrap();
     let online = Online::new(at.clone(), workspace.path());
     let no_release = online.newest().await.err().unwrap().sentence;
@@ -260,7 +257,7 @@ async fn an_unread_channel_answers_the_pack_already_held_in_memory_or_on_disk() 
     let only = pack("code of chat");
     release(&served, &named(&only), only);
     let workspace = tempfile::tempdir().unwrap();
-    let at = channel(&served).await;
+    let at = channel(&served);
     let online = Online::new(at.clone(), workspace.path());
     let listed = online.newest().await.unwrap();
 
@@ -277,7 +274,7 @@ async fn a_stalled_download_holds_up_no_other_listing_put_or_later_release() {
     let first = pack("code of chat 1");
     release(&served, &named(&first), first);
     let workspace = tempfile::tempdir().unwrap();
-    let online = Arc::new(Online::new(channel(&served).await, workspace.path()));
+    let online = Arc::new(Online::new(channel(&served), workspace.path()));
     let listed = online.newest().await.unwrap();
 
     let stalled = pack("code of chat 2");
@@ -303,7 +300,7 @@ async fn stalled_at_the_release(
     let served = Served::default();
     let packed = pack(code);
     release(&served, &named(&packed), packed);
-    let online = Online::new(channel(&served).await, workspace);
+    let online = Online::new(channel(&served), workspace);
     *served.stalls.lock().unwrap() = Some(RELEASE.to_owned());
     let reading = online.clone();
     let reading = tokio::spawn(async move { reading.newest().await.unwrap() });
@@ -386,7 +383,7 @@ async fn a_pack_keeps_its_codes_packed_and_puts_them_whole() {
     let packed = pack(&code);
     release(&served, &named(&packed), packed);
     let workspace = tempfile::tempdir().unwrap();
-    let online = Online::new(channel(&served).await, workspace.path());
+    let online = Online::new(channel(&served), workspace.path());
     let shelf = online.newest().await.unwrap();
     assert_eq!(offered_code(&shelf), code_id(&code));
     assert!(!shelf.folder().join("chat.wasm").exists());
@@ -402,7 +399,7 @@ async fn a_pack_an_earlier_core_left_plain_is_packed_once_and_read_with_no_chann
     let workspace = tempfile::tempdir().unwrap();
     let dir = workspace.path().join("apps");
     let (_, plain) = placed_plain_in(&dir, "code of chat");
-    let nothing = channel(&Served::default()).await;
+    let nothing = channel(&Served::default());
     for _ in 0..2 {
         let online = Online::new(nothing.clone(), workspace.path());
         online.settled().await;
@@ -419,7 +416,7 @@ async fn a_pack_an_open_founding_reads_stays_as_it_is_until_the_founding_ends() 
     let dir = workspace.path().join("apps");
     let (_, plain) = placed_plain_in(&dir, "code of chat");
     founds_from(workspace.path(), &plain);
-    let nothing = channel(&Served::default()).await;
+    let nothing = channel(&Served::default());
     let online = Online::new(nothing, workspace.path());
     let held = online.newest().await.unwrap();
     assert_eq!(held.folder(), plain);
@@ -490,7 +487,7 @@ async fn a_fetch_tells_what_it_does_until_the_pack_is_unpacked() {
     *served.stalls.lock().unwrap() = Some(stalls.clone());
     release(&served, &stalls, packed);
     let workspace = tempfile::tempdir().unwrap();
-    let online = Arc::new(Online::new(channel(&served).await, workspace.path()));
+    let online = Arc::new(Online::new(channel(&served), workspace.path()));
     let fetch = online.fetch();
     let stalling = online.clone();
     let stalled = tokio::spawn(async move { stalling.newest().await });
@@ -585,7 +582,7 @@ fn published_core_signed(
 #[tokio::test]
 async fn the_channels_core_is_offered_as_blobs_and_put_from_what_was_taken() {
     let served = Served::default();
-    let at = channel(&served).await;
+    let at = channel(&served);
     let halo = blob::frame(CORE_KIND, b"a halo").unwrap();
     let halo = blob::contract::Entry::of(&halo).unwrap();
     let named = hex::encode(halo.id.digest());
@@ -640,7 +637,7 @@ async fn the_channels_core_is_offered_as_blobs_and_put_from_what_was_taken() {
 #[tokio::test]
 async fn a_core_the_release_key_did_not_sign_is_neither_offered_nor_put() {
     let served = Served::default();
-    let at = channel(&served).await;
+    let at = channel(&served);
     let stranger = SigningKey::from_bytes(&[8; 32]);
     let (node, _) = published_core_signed(&stranger, &served, at.at(), None);
     let workspace = tempfile::tempdir().unwrap();
@@ -657,7 +654,7 @@ async fn a_core_the_release_key_did_not_sign_is_neither_offered_nor_put() {
 #[tokio::test]
 async fn a_release_that_names_no_blob_for_a_binary_offers_no_core_for_its_platform() {
     let served = Served::default();
-    let at = channel(&served).await;
+    let at = channel(&served);
     published_core(&served, at.at(), None);
     let workspace = tempfile::tempdir().unwrap();
     let online = Online::new(at, workspace.path());
@@ -674,7 +671,7 @@ async fn a_release_that_names_no_blob_for_a_binary_offers_no_core_for_its_platfo
 #[tokio::test]
 async fn a_node_keeps_only_what_the_channel_names_now_and_the_network_does_not_hold() {
     let served = Served::default();
-    let at = channel(&served).await;
+    let at = channel(&served);
     let (node, _) = published_core(&served, at.at(), None);
     let workspace = tempfile::tempdir().unwrap();
     let online = Online::new(at, workspace.path());

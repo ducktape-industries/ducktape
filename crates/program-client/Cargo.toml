@@ -19,5 +19,6 @@ wasmparser = { workspace = true }
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 borsh = { workspace = true }
+node-client = { workspace = true, features = ["sim"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["net"] }

@@ -270,8 +270,6 @@ async fn a_settled_round_woken_by_a_block_that_writes(program_written: &'static 
     use axum::extract::ws::{Message, WebSocketUpgrade};
     use axum::routing::get;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node = format!("http://{}", listener.local_addr().unwrap());
     let (write, wrote) = tokio::sync::oneshot::channel::<()>();
     let wrote = Arc::new(std::sync::Mutex::new(Some(wrote)));
     let mut app = axum::Router::new();
@@ -301,10 +299,7 @@ async fn a_settled_round_woken_by_a_block_that_writes(program_written: &'static 
         });
         app = app.route(&format!("/v1/watch/{program}"), follow);
     }
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    let client = Client::new(node);
+    let client = node_client::sim::client(app);
     let bound = [
         (abi::role::PROGRAMS, "programs"),
         (abi::role::VALIDATORS, "valset"),

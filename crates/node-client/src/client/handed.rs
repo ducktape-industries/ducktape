@@ -65,7 +65,7 @@ impl Client {
                 .request(handed.method.clone(), self.url(&handed.at))
                 .headers(handed.headers.clone())
                 .body(body);
-            let response = self.read(request, &used).await?.send().await?;
+            let response = self.send(self.read(request, &used).await?).await?;
             match response.status() {
                 StatusCode::BAD_REQUEST => judged(response).await,
                 _ => Ok(response),

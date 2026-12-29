@@ -3402,21 +3402,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_past_the_frameworks_default_limit_is_read_whole() {
+        use tower::ServiceExt as _;
+
         let router = Router::new().route(
             "/whole",
             post(|Capped(body): Capped| async move { body.len().to_string() }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await });
-        let response = reqwest::Client::new()
-            .post(format!("http://{address}/whole"))
-            .body(vec![0u8; PAST_AXUM_DEFAULT_LIMIT])
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status().as_u16(), 200);
-        let read = response.text().await.unwrap();
+        let asked = Request::post("/whole").body(Body::from(vec![0u8; PAST_AXUM_DEFAULT_LIMIT]));
+        let response = router.oneshot(asked.unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let read = http_body_util::BodyExt::collect(response.into_body());
+        let read = read.await.unwrap().to_bytes();
         assert_eq!(read, PAST_AXUM_DEFAULT_LIMIT.to_string());
     }
 

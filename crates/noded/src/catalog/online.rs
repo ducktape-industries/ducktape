@@ -190,7 +190,7 @@ impl Inner {
             let of = of.map(|of| of / MB);
             self.told(Fetch::Downloading { got: got / MB, of });
         };
-        let bytes = crate::archive::fetched(FOLDER, &url, sha256, downloading)
+        let bytes = crate::archive::fetched(&self.channel, FOLDER, &url, sha256, downloading)
             .await
             .map_err(|error| refused(error.to_string()))?;
         self.told(Fetch::Unpacking);

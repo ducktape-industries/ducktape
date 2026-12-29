@@ -919,17 +919,21 @@ mod tests {
         asked
     }
 
-    /// A node that takes every connection and answers none.
+    /// A node that tells of each ask it takes and answers none.
     struct Silent {
-        listener: tokio::net::UnixListener,
+        asked: tokio::sync::mpsc::UnboundedReceiver<()>,
         client: node_client::Client,
     }
 
-    fn silent(root: &Path) -> Silent {
-        let at = root.join("node");
+    fn silent() -> Silent {
+        let (tells, asked) = tokio::sync::mpsc::unbounded_channel();
+        let takes = move || async move {
+            tells.send(()).unwrap();
+            std::future::pending::<()>().await
+        };
         Silent {
-            listener: tokio::net::UnixListener::bind(&at).unwrap(),
-            client: node_client::Client::over_unix(at).unwrap(),
+            asked,
+            client: node_client::sim::client(axum::Router::new().fallback(takes)),
         }
     }
 
@@ -941,13 +945,13 @@ mod tests {
             (Ending::Dropped, None),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let node = silent(root.path());
+            let mut node = silent();
             let mut asked = with_a_step(asked(root.path(), "run"));
             asked.talk.client = node.client;
             let (said, heard) = watch::channel(Heard::Phase(Phase::Placing));
             let (ask, stop) = ending();
             let driving = tokio::spawn(driven(asked, said, stop));
-            let _reached = node.listener.accept().await.unwrap();
+            node.asked.recv().await.unwrap();
             ask.send_replace(asks);
             driving.await.unwrap();
             assert_eq!(outcome(&heard), end, "{asks:?}");
@@ -957,7 +961,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_stopped_while_what_it_left_is_put_ends_cancelled_and_keeps_nothing() {
         let root = tempfile::tempdir().unwrap();
-        let node = silent(root.path());
+        let mut node = silent();
         let mut asked = asked(root.path(), "run");
         asked.talk.client = node.client;
         let dir = folder(&asked);
@@ -973,7 +977,7 @@ mod tests {
         let handed = Handed::default();
         let keeping = kept_end(&asked, &said, &mut stop, waited, held, Ok(()), &handed);
         let stopped_once_putting = async {
-            let _reached = node.listener.accept().await.unwrap();
+            node.asked.recv().await.unwrap();
             ask.send_replace(Ending::Stopped);
         };
         let (kept, ()) = futures::join!(keeping, stopped_once_putting);
@@ -984,7 +988,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_stopped_before_it_ended_asks_its_node_to_hold_nothing() {
         let root = tempfile::tempdir().unwrap();
-        let node = silent(root.path());
+        let mut node = silent();
         let mut asked = asked(root.path(), "run");
         asked.talk.client = node.client;
         let dir = folder(&asked);
@@ -1001,7 +1005,7 @@ mod tests {
         let handed = Handed::default();
         let kept = tokio::select! {
             kept = kept_end(&asked, &said, &mut stop, waited, held, Ok(()), &handed) => kept,
-            _ = node.listener.accept() => panic!("a stopped run asked its node"),
+            _ = node.asked.recv() => panic!("a stopped run asked its node"),
         };
         let cancelled = unrun(RunOutcome::Cancelled, decide::STOPPED.to_owned());
         assert_eq!(kept, Ok(cancelled));
@@ -1091,19 +1095,17 @@ mod tests {
     #[tokio::test]
     async fn a_run_whose_node_has_not_answered_has_said_in_its_log_what_it_asks() {
         let root = tempfile::tempdir().unwrap();
-        let at = root.path().join("node");
-        let listener = tokio::net::UnixListener::bind(&at).unwrap();
+        let mut silent = silent();
         let mut asked = asked(root.path(), "run");
-        asked.talk.client = node_client::Client::over_unix(at).unwrap();
+        asked.talk.client = silent.client;
         let dir = folder(&asked);
         let log = backend::opened(&dir).await.unwrap();
-        let reached = tokio::select! {
+        tokio::select! {
             _ = node(&asked.talk, &[], &log) => unreachable!("the node never answers"),
-            reached = listener.accept() => reached.unwrap(),
-        };
+            asked = silent.asked.recv() => asked.unwrap(),
+        }
         log.closed().await.unwrap();
         let said = std::fs::read_to_string(dir.join("log")).unwrap();
         assert!(said.trim_end().ends_with(ASKING), "{said}");
-        drop(reached);
     }
 }

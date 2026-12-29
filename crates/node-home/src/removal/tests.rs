@@ -10,6 +10,7 @@ use axum::extract::ws::Message;
 use axum::response::Response;
 use axum::routing::{get, post};
 use chain_frame::frame::Frame;
+use node_client::sim;
 use node_client::wire::{Ask, Head, Query, Status, route};
 
 use super::*;
@@ -107,7 +108,7 @@ async fn heads(network: Shared, upgrade: WebSocketUpgrade) -> Response {
     })
 }
 
-async fn serves(network: &Shared) -> std::net::SocketAddr {
+fn serves(network: &Shared) -> Client {
     let [status, query, scan, told] = [(); 4].map(|()| network.clone());
     let answers = move |body: Bytes| async move {
         let read = abi::decode(&asked(&body)).unwrap();
@@ -128,10 +129,7 @@ async fn serves(network: &Shared) -> std::net::SocketAddr {
             route::HEADS,
             get(move |upgrade: WebSocketUpgrade| heads(told, upgrade)),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, routes).await });
-    at
+    sim::client(routes)
 }
 
 struct Home {
@@ -139,6 +137,7 @@ struct Home {
     workspace: Workspace,
     node: Vec<u8>,
     halo: Vec<u8>,
+    client: Client,
 }
 
 fn keyed(workspace: &Workspace, seed: u8) -> Vec<u8> {
@@ -148,26 +147,33 @@ fn keyed(workspace: &Workspace, seed: u8) -> Vec<u8> {
     key.as_ref().to_vec()
 }
 
-/// A workspace that holds a network, whose node answers at `at`.
-fn home(at: std::net::SocketAddr) -> Home {
+fn home(client: Client) -> Home {
     let dir = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(dir.path().join("node"));
     let node = keyed(&workspace, 3);
     let halo = keyed(&workspace.halo(), 4);
     std::fs::write(workspace.dir().join("network"), b"pond").unwrap();
     std::fs::create_dir(workspace.dir().join("state")).unwrap();
-    workspace.write_http(at).unwrap();
     Home {
         dir,
         workspace,
         node,
         halo,
+        client,
     }
 }
 
 impl Home {
+    async fn let_go(&self, over: Over, awaits: impl FnMut()) -> Result<(), Refused> {
+        let node = self.workspace.identity().unwrap();
+        let halo = self.workspace.halo().identity().unwrap();
+        let client = self.client.clone().asking_as(node.clone());
+        let_go_by(&client, &node, &[halo], over, awaits).await
+    }
+
     async fn remove(&self, over: Over) -> Result<Removed, Refused> {
-        remove(&self.workspace, over, || {}).await
+        self.let_go(over, || {}).await?;
+        taken_off(&self.workspace)
     }
 
     fn is_whole(&self) -> bool {
@@ -182,7 +188,7 @@ impl Home {
 #[tokio::test]
 async fn a_computer_the_network_counts_on_is_taken_out_before_its_node_goes() {
     let network = Shared::default();
-    let home = home(serves(&network).await);
+    let home = home(serves(&network));
     let validators = vec![home.node.clone(), OTHER.to_vec()];
     let seated = Network {
         validators: validators.clone(),
@@ -206,7 +212,7 @@ async fn a_computer_the_network_counts_on_is_taken_out_before_its_node_goes() {
 #[tokio::test]
 async fn a_networks_last_validator_goes_only_with_its_network() {
     let network = Shared::default();
-    let home = home(serves(&network).await);
+    let home = home(serves(&network));
     *network.lock().unwrap() = Network {
         validators: vec![home.node.clone()],
         members: vec![home.node.clone(), OTHER.to_vec()],
@@ -235,13 +241,13 @@ fn epoch_waits_for(node: &[u8]) -> Network {
 #[tokio::test]
 async fn whoever_waits_for_an_epoch_that_may_never_close_is_told_before_any_block() {
     let network = Shared::default();
-    let home = home(serves(&network).await);
+    let home = home(serves(&network));
     *network.lock().unwrap() = Network {
         stands_still: true,
         ..epoch_waits_for(&home.node)
     };
     let (tells, mut told) = tokio::sync::mpsc::unbounded_channel();
-    let waiting = let_go(&home.workspace, Over::Nothing, || tells.send(()).unwrap());
+    let waiting = home.let_go(Over::Nothing, || tells.send(()).unwrap());
     tokio::select! {
         ended = waiting => panic!("{ended:?} while the epoch still needs its votes"),
         heard = told.recv() => assert_eq!(heard, Some(())),
@@ -252,14 +258,15 @@ async fn whoever_waits_for_an_epoch_that_may_never_close_is_told_before_any_bloc
 #[tokio::test]
 async fn a_validator_that_left_stays_until_the_epoch_that_waits_for_its_votes_closes() {
     let network = Shared::default();
-    let home = home(serves(&network).await);
+    let home = home(serves(&network));
     *network.lock().unwrap() = epoch_waits_for(&home.node);
     let mut told = Vec::new();
-    let removing = remove(&home.workspace, Over::Nothing, || {
+    let waiting = home.let_go(Over::Nothing, || {
         told.push(home.is_whole());
         network.lock().unwrap().height = 63;
     });
-    let removed = removing.await.unwrap();
+    waiting.await.unwrap();
+    let removed = taken_off(&home.workspace).unwrap();
     assert_eq!(told, [true]);
     assert!(removed.left.is_empty(), "{removed:?}");
     assert!(home.is_gone());
@@ -269,13 +276,16 @@ async fn a_validator_that_left_stays_until_the_epoch_that_waits_for_its_votes_cl
 async fn a_node_that_does_not_answer_goes_only_whatever_its_network_says() {
     let answers_nobody = tokio::net::TcpSocket::new_v4().unwrap();
     answers_nobody.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let home = home(answers_nobody.local_addr().unwrap());
+    let at = answers_nobody.local_addr().unwrap();
+    let home = home(Client::new(format!("http://{at}")));
+    home.workspace.write_http(at).unwrap();
     for over in [Over::Nothing, Over::ItsNetwork] {
-        let refused = home.remove(over).await.unwrap_err();
+        let refused = remove(&home.workspace, over, || {}).await.unwrap_err();
         assert!(matches!(refused, Refused::Unasked(_)), "{refused}");
         assert!(home.is_whole());
     }
-    home.remove(Over::Anything).await.unwrap();
+    let removing = remove(&home.workspace, Over::Anything, || {});
+    removing.await.unwrap();
     assert!(home.is_gone());
 }
 

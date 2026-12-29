@@ -50,5 +50,6 @@ axum = { version = "0.8", features = ["ws"] }
 chain-frame = { workspace = true }
 commonware-runtime = { workspace = true }
 flate2 = "1"
+node-client = { workspace = true, features = ["sim"] }
 rustix = { workspace = true, features = ["stdio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }

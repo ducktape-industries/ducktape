@@ -285,18 +285,17 @@ fn a_listener_the_publishers_node_lets_hear_no_more_interrupts_no_other_behind_i
         assert_eq!(alice.recv().await, subscribers(1));
         carol.subscribe(2, voice.clone(), Start::Next).await;
         assert_eq!(alice.recv().await, subscribers(2));
-        let mut said = alice.group_open(alias, 1, &[b"one"]).await;
-        let mut hears = carol.connection.accept_uni().await.unwrap();
-        read_header(&mut hears).await;
-        assert_eq!(read_object(&mut hears).await, b"one");
+        let said = alice.group_open(alias, 1, &[b"one"]).await;
+        let mut hears = carol.arriving().await;
+        assert_eq!(hears.object().await, b"one");
 
         ledger.revoke("room", Some(43));
         first.relay.invalidate(&wrote_grants());
         assert_eq!(alice.recv().await, subscribers(1));
-        write_object(&mut said, b"two").await;
-        said.finish().unwrap();
-        assert_eq!(read_object(&mut hears).await, b"two", "carol lost nothing");
-        assert!(read_end(&mut hears).await);
+        said.object(b"two").await;
+        said.ends(Ending::Complete).await;
+        assert_eq!(hears.object().await, b"two", "carol lost nothing");
+        assert!(hears.ends_complete().await);
 
         second.relay.invalidate(&wrote_grants());
         assert_eq!(

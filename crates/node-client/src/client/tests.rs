@@ -1,39 +1,26 @@
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use axum::Router;
+use axum::http::{HeaderMap, Method};
 use commonware_cryptography::ed25519::PrivateKey;
 
-async fn request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
-    let mut read = Vec::new();
-    while !read.windows(4).any(|end| end == b"\r\n\r\n") {
-        let mut chunk = [0; 1024];
-        let n = stream.read(&mut chunk).await.unwrap();
-        read.extend_from_slice(&chunk[..n]);
-    }
-    read
-}
+use crate::sim;
 
-async fn scripted(answers: Vec<(u16, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+fn scripted(answers: Vec<(u16, Vec<u8>)>) -> (Client, Arc<AtomicUsize>) {
     let asked = Arc::new(AtomicUsize::new(0));
     let counted = asked.clone();
-    tokio::spawn(async move {
-        for (status, body) in answers {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            request(&mut stream).await;
-            counted.fetch_add(1, Ordering::SeqCst);
-            let head = format!(
-                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(head.as_bytes()).await.unwrap();
-            stream.write_all(&body).await.unwrap();
-        }
+    let answers = Arc::new(Mutex::new(answers.into_iter()));
+    let node = Router::new().fallback(move || {
+        let next = held(&answers).next();
+        counted.fetch_add(1, Ordering::SeqCst);
+        let (status, body) = next.expect("the client asks no more often than the node answers");
+        async move { (StatusCode::from_u16(status).unwrap(), body) }
     });
-    (base, asked)
+    (sim::client(node), asked)
 }
 
 fn logs() -> Vec<u8> {
@@ -42,16 +29,16 @@ fn logs() -> Vec<u8> {
 
 #[tokio::test]
 async fn a_client_answers_a_busy_node_and_a_refusal_to_its_caller_after_one_ask() {
-    let (base, asked) = scripted(vec![(502, b"bad gateway".to_vec()), (200, logs())]).await;
-    let failed = Client::new(base).logs().await.unwrap_err();
+    let (client, asked) = scripted(vec![(502, b"bad gateway".to_vec()), (200, logs())]);
+    let failed = client.logs().await.unwrap_err();
     assert!(
         matches!(failed, Error::Failed { status: 502, .. }),
         "{failed}"
     );
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     let refusal = abi::encode(&Refusal::new(reason::WRONG_STATE, "no"));
-    let (base, asked) = scripted(vec![(400, refusal), (200, logs())]).await;
-    let refused = Client::new(base).logs().await.unwrap_err();
+    let (client, asked) = scripted(vec![(400, refusal), (200, logs())]);
+    let refused = client.logs().await.unwrap_err();
     assert!(matches!(refused, Error::Refused(_)), "{refused}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
@@ -152,14 +139,13 @@ pub(super) fn status_at(height: u64) -> Status {
 async fn a_signed_client_reads_status_once_and_anchors_every_later_read_at_the_tip_it_holds() {
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     let none: Vec<Entry> = Vec::new();
-    let (base, asked) = scripted(vec![
+    let (client, asked) = scripted(vec![
         (200, abi::encode(&status_at(5))),
         (200, abi::encode(&none)),
         (200, abi::encode(&none)),
         (200, abi::encode(&none)),
-    ])
-    .await;
-    let client = Client::new(base).asking_as(PrivateKey::from_seed(1));
+    ]);
+    let client = client.asking_as(PrivateKey::from_seed(1));
     let scan = Scan {
         lo: Vec::new(),
         hi: None,
@@ -188,15 +174,14 @@ async fn a_held_pass_that_aged_out_is_signed_again_at_the_tip_the_node_is_at_now
     use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
     let heard_before_the_refusal = [None, Some(20)];
     for heard in heard_before_the_refusal {
-        let (base, asked) = scripted(vec![
+        let (client, asked) = scripted(vec![
             (200, abi::encode(&status_at(5))),
             (200, logs()),
             (400, abi::encode(&Refusal::new(reason::ANCHOR, "aged out"))),
             (200, abi::encode(&status_at(300))),
             (200, logs()),
-        ])
-        .await;
-        let client = Client::new(base).asking_as(PrivateKey::from_seed(1));
+        ]);
+        let client = client.asking_as(PrivateKey::from_seed(1));
         client.logs().await.unwrap();
         if let Some(height) = heard {
             let head = Head {
@@ -291,35 +276,27 @@ fn a_stream_the_node_ended_or_dropped_is_asked_again_and_one_it_does_not_serve_i
 
 #[tokio::test]
 async fn a_health_names_the_block_it_counts_from_and_the_lists_it_wants() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let client = Client::new(format!("http://{}", listener.local_addr().unwrap()));
+    let (heard, asked) = std::sync::mpsc::channel();
+    let node = Router::new().fallback(move |method: Method, uri: axum::http::Uri| {
+        heard.send((method, uri.to_string())).unwrap();
+        async { "{}" }
+    });
     let lists = ["runs", "stored"].map(str::to_owned);
-    let answered = async {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let asked = String::from_utf8(request(&mut stream).await).unwrap();
-        let answer = b"HTTP/1.1 200 X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
-        stream.write_all(answer).await.unwrap();
-        asked.lines().next().unwrap().to_owned()
-    };
-    let (health, asked) = tokio::join!(client.health(Some(9), &lists), answered);
+    let health = sim::client(node).health(Some(9), &lists).await;
     assert_eq!(health.unwrap(), (StatusCode::OK, b"{}".to_vec()));
-    assert_eq!(
-        asked,
-        "GET /v1/health?since=9&counted=runs%2Cstored HTTP/1.1"
-    );
+    let named = "/v1/health?since=9&counted=runs%2Cstored".to_owned();
+    assert_eq!(asked.recv().unwrap(), (Method::GET, named));
 }
 
 #[tokio::test]
 async fn a_health_is_the_nodes_own_answer_and_a_refused_reader_is_told_apart_from_it() {
     let no_such_block = br#"{"error":"block 9 is not kept"}"#.to_vec();
     let refused = Refusal::new(reason::UNAUTHORIZED, "only people here read");
-    let (base, asked) = scripted(vec![
+    let (client, asked) = scripted(vec![
         (200, b"{}".to_vec()),
         (400, no_such_block.clone()),
         (400, abi::encode(&refused)),
-    ])
-    .await;
-    let client = Client::new(base);
+    ]);
     assert_eq!(
         client.health(None, &[]).await.unwrap(),
         (StatusCode::OK, b"{}".to_vec())
@@ -377,29 +354,20 @@ async fn a_put_reads_its_file_a_piece_at_a_time() {
 
 #[tokio::test]
 async fn a_socket_carries_its_read_pass_in_its_handshake_header_and_never_in_its_url() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer = listener.local_addr().unwrap();
-    let (asked, handshake) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut read = Vec::new();
-        while !read.windows(4).any(|end| end == b"\r\n\r\n") {
-            let mut chunk = [0; 1024];
-            let n = socket.read(&mut chunk).await.unwrap();
-            read.extend_from_slice(&chunk[..n]);
-        }
-        asked.send(String::from_utf8(read).unwrap()).unwrap();
+    let (heard, handshake) = std::sync::mpsc::channel();
+    let node = Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+        heard.send((uri.to_string(), headers)).unwrap();
+        async { StatusCode::NOT_FOUND }
     });
-    let client = Client::new(format!("http://{peer}"));
+    let client = sim::client(node);
     *client.held_pass() = Some("abcd".to_owned());
     let key = <PrivateKey as commonware_cryptography::Signer>::from_seed(1);
     let client = client.asking_as(key);
     let refused = client.changes("chat").await;
     assert!(refused.is_err());
-    let handshake = handshake.await.unwrap();
-    let (line, headers) = handshake.split_once("\r\n").unwrap();
-    assert_eq!(line, "GET /v1/changes/chat HTTP/1.1");
-    assert!(headers.contains("ducktape-read: abcd\r\n"));
+    let (url, headers) = handshake.recv().unwrap();
+    assert_eq!(url, "/v1/changes/chat");
+    assert_eq!(headers[READ_HEADER], "abcd");
 }
 
 #[cfg(target_os = "linux")]
@@ -433,13 +401,8 @@ async fn a_kept_alive_client_has_the_os_probe_both_its_http_and_its_websocket_so
         keepalive,
     )
     .unwrap();
-    let answered = client
-        .http()
-        .unwrap()
-        .get(format!("http://{peer}/"))
-        .send()
-        .await
-        .unwrap();
+    let asked = client.http().unwrap().get(format!("http://{peer}/"));
+    let answered = client.send(asked).await.unwrap();
     assert_eq!(answered.status(), StatusCode::OK);
     let socket = client
         .websocket(format!("ws://{peer}/"), None, None)

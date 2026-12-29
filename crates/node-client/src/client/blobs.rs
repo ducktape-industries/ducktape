@@ -136,7 +136,7 @@ impl Client {
             async move {
                 let asked = self.read(self.http()?.post(self.url(route)), &used).await?;
                 let asked = asked.header(OUTCOMES_HEADER, "1").body(body);
-                let response = asked.send().await?;
+                let response = self.send(asked).await?;
                 let status = response.status();
                 if let Some(coded) = response.headers().get(CONTENT_ENCODING) {
                     return Err(misanswered(format!(

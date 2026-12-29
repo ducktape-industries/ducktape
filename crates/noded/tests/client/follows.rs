@@ -69,7 +69,7 @@ async fn alone(State(opened): State<Arc<Opened>>, upgrade: WebSocketUpgrade) -> 
     })
 }
 
-async fn serving(served: Option<Vec<String>>) -> (Client, Arc<Opened>) {
+fn serving(served: Option<Vec<String>>) -> (Client, Arc<Opened>) {
     let opened = Arc::new(Opened::default());
     let mut router = Router::new()
         .route(route::SESSION, get(session))
@@ -80,15 +80,12 @@ async fn serving(served: Option<Vec<String>>) -> (Client, Arc<Opened>) {
         router = router.route(route::CAPABILITIES, get(move || async move { served }));
     }
     let router = router.with_state(opened.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (Client::new(format!("http://{address}")), opened)
+    (sim::client(router), opened)
 }
 
 #[tokio::test]
 async fn every_follow_and_the_heads_of_a_client_share_one_socket_and_its_loss_ends_them_all() {
-    let (client, opened) = serving(Some(capabilities::served())).await;
+    let (client, opened) = serving(Some(capabilities::served()));
     let mut heads = client.heads().await.unwrap();
     let mut other = client.clone().heads().await.unwrap();
     let mut written = Vec::new();
@@ -116,7 +113,7 @@ async fn every_follow_and_the_heads_of_a_client_share_one_socket_and_its_loss_en
 #[tokio::test]
 async fn a_node_that_names_no_follows_on_a_session_serves_each_on_a_socket_of_its_own() {
     for served in [None, Some(vec![capabilities::SESSION.to_owned()])] {
-        let (client, opened) = serving(served).await;
+        let (client, opened) = serving(served);
         let _heads = client.heads().await.unwrap();
         let _written = client.written("halo").await.unwrap();
         assert_eq!(opened.sessions.load(Ordering::SeqCst), 0);

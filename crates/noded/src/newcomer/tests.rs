@@ -285,13 +285,6 @@ fn a_newcomer_takes_the_state_once_where_its_seat_came_first_or_nothing_is_given
     }
 }
 
-async fn served(router: axum::Router) -> Client {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let source = Client::new(format!("http://{}", listener.local_addr().unwrap()));
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    source
-}
-
 fn members(keys: Vec<Vec<u8>>) -> Vec<u8> {
     let members = keys.into_iter();
     let members = members.map(|key| PeerStatus { key, signed: None });
@@ -337,7 +330,7 @@ async fn seating_answers_its_heads_socket_while_it_asks_the_network() {
     let router = axum::Router::new()
         .route(route::HEADS, get(heads))
         .route(route::NETWORK, get(network));
-    let source = served(router).await;
+    let source = node_client::sim::client(router);
     assert_eq!(seated(&source, &key).await.unwrap(), 1);
 }
 
@@ -369,7 +362,7 @@ fn a_source_that_goes_while_the_seat_is_awaited_is_asked_again() {
         let router = axum::Router::new()
             .route(route::HEADS, get(heads))
             .route(route::NETWORK, get(network));
-        let source = served(router).await;
+        let source = node_client::sim::client(router);
         let ask = || seated(&source, &key);
         let seated = until_answered(&context, Duration::from_millis(1), ask);
         assert_eq!(seated.await.unwrap(), 1);

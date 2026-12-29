@@ -199,9 +199,10 @@ impl Inner {
         let said = |error: &dyn std::fmt::Display| refused(format!("{}: {error}", binary.url));
         let mut sha256 = [0; 32];
         hex::decode_to_slice(&binary.sha256, &mut sha256).map_err(|error| said(&error))?;
-        let bytes = crate::archive::fetched(CORE_KIND, &binary.url, &sha256, |_, _| ())
-            .await
-            .map_err(|error| said(&error))?;
+        let bytes =
+            crate::archive::fetched(&self.channel, CORE_KIND, &binary.url, &sha256, |_, _| ())
+                .await
+                .map_err(|error| said(&error))?;
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         let part = self.dir.join(format!("{CORE_KIND}{PART}{attempt}"));
         let dir = self.dir.clone();

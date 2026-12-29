@@ -101,6 +101,7 @@ fixture-valset = { path = "../kernel/fixtures/valset" }
 fixture-probe = { path = "../kernel/fixtures/probe" }
 fixture-wasm = { workspace = true }
 mldsa = { workspace = true, features = ["signer"] }
+node-client = { workspace = true, features = ["sim"] }
 noded = { path = ".", features = ["testkit"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

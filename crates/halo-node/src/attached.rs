@@ -224,7 +224,7 @@ impl Attached {
         for (name, value) in parts.headers.iter().filter(|(name, _)| forwarded(name)) {
             asked = asked.header(name, value);
         }
-        match asked.send().await {
+        match self.source.send(asked).await {
             Ok(answer) => answered(answer),
             Err(error) => unanswered(error),
         }

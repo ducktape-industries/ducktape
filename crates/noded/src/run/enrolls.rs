@@ -12,10 +12,14 @@ use axum::extract::ws::Message;
 use axum::response::Response;
 use axum::routing::{get, post};
 use commonware_runtime::{Runner as _, tokio as runtime};
+use halo_node::{Reached, Source};
 use node::{Frame, Steady};
-use noded::wire::{Head, Located, Status, Submit, Submitted, Tx, TxFind, TxFound, route};
-use noded::{Error, Joining, Source, Workspace};
+use node_client::sim;
 use tokio::sync::watch;
+
+use super::{Joining, adopt, seated, sourced};
+use crate::wire::{Head, Located, Status, Submit, Submitted, Tx, TxFind, TxFound, route};
+use crate::{Error, Workspace};
 
 type Answer = fn(&str) -> Refusal;
 
@@ -38,7 +42,7 @@ async fn status() -> Vec<u8> {
         root: Root([3; 32]),
         epoch: 0,
         identity: vec![],
-        contract: noded::NODE_CONTRACT,
+        contract: crate::NODE_CONTRACT,
         genesis: [0; 32],
         roles: Default::default(),
     })
@@ -97,22 +101,30 @@ fn refused(asked: &[u8], refusal: Refusal) -> Vec<u8> {
     })
 }
 
-async fn serving(answer: Answer) -> String {
+fn node(answer: Answer) -> Router {
     let (named, halo) = watch::channel(String::new());
     let submit = move |body: Bytes| async move {
         named.send_replace(halo_of(&body));
         abi::encode(&Submitted::Pooled)
     };
     let find = move |body: Bytes| async move { refused(&body, answer(&halo.borrow())) };
-    let router = Router::new()
+    Router::new()
         .route(route::STATUS, get(status))
         .route(route::HEADS, get(heads))
         .route(route::SUBMIT, post(submit))
-        .route(route::TX_FIND, post(find));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    base
+        .route(route::TX_FIND, post(find))
+}
+
+async fn reached(
+    context: &mut Steady<runtime::Context>,
+    workspace: &Workspace,
+    answer: Answer,
+) -> Reached {
+    let address = Source::read("http://node").unwrap();
+    let mut reached = sourced(context, workspace, &[address]).await.unwrap();
+    let key = workspace.identity().unwrap();
+    reached.client = sim::client(node(answer)).asking_as(key);
+    reached
 }
 
 #[test]
@@ -122,10 +134,10 @@ fn a_join_names_the_network_and_how_long_its_seat_may_take_before_it_waits_for_i
     let config = runtime::Config::new().with_storage_directory(dir.path().join("runtime"));
     let told = std::sync::Mutex::new(Vec::new());
     runtime::Runner::new(config).start(|context| async {
-        let source = Source::read(&serving(a_closed_door).await).unwrap();
-        let context = Steady::new(context);
+        let mut context = Steady::new(context);
+        let reached = reached(&mut context, &workspace, a_closed_door).await;
         let hear = |stage| told.lock().unwrap().push(stage);
-        let joining = noded::join(context, &workspace, vec![source], None, None, None, hear);
+        let joining = adopt(context, &workspace, reached, None, None, None, hear);
         joining.await.expect_err("the network refuses it");
     });
     let seating = Joining::Seating {
@@ -140,8 +152,9 @@ fn refusal_of_a_computer_without_an_address(answer: Answer) -> Error {
     let workspace = Workspace::at(dir.path());
     let config = runtime::Config::new().with_storage_directory(dir.path().join("runtime"));
     runtime::Runner::new(config).start(|context| async move {
-        let source = Source::read(&serving(answer).await).unwrap();
-        let enrolling = noded::enroll(Steady::new(context), &workspace, source, None, None);
+        let mut context = Steady::new(context);
+        let reached = reached(&mut context, &workspace, answer).await;
+        let enrolling = seated(&context, &workspace, reached, None, None);
         enrolling.await.expect_err("the network refuses it")
     })
 }

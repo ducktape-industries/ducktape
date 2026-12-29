@@ -4407,6 +4407,7 @@ name = "node-client"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "axum",
  "blob",
  "borsh",
  "bytes",
@@ -4419,6 +4420,7 @@ dependencies = [
  "keyscheme",
  "light",
  "live-wire",
+ "node-client",
  "node-seal",
  "node-wire",
  "reqwest 0.12.28",
@@ -4430,6 +4432,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.24.0",
  "tokio-util",
+ "tower",
  "tracing",
  "zstd",
 ]

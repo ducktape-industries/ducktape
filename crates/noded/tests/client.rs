@@ -10,6 +10,7 @@ use axum::extract::ws::Message;
 use axum::response::Response;
 use axum::routing::get;
 use futures::StreamExt as _;
+use node_client::sim;
 use noded::Client;
 use noded::wire::{Change, route};
 
@@ -36,14 +37,11 @@ fn a_change_past_the_websocket_defaults_reaches_the_client() {
         .build()
         .unwrap();
     let received = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let router = Router::new().route(
             &format!("{}/{{program}}", route::CHANGES),
             get(serve_one_change),
         );
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = Client::new(format!("http://{address}"));
+        let client = sim::client(router);
         let mut changes = client.changes("probe").await.unwrap();
         changes.next().await.unwrap().unwrap()
     });

@@ -138,21 +138,31 @@ fn holds_a_network(workspace: &Workspace) -> bool {
 pub async fn let_go(
     workspace: &Workspace,
     over: Over,
-    mut awaits: impl FnMut(),
+    awaits: impl FnMut(),
 ) -> Result<(), Refused> {
     let asks_nobody = over == Over::Anything || !holds_a_network(workspace);
     if asks_nobody {
         return Ok(());
     }
     let unread = |error: Error| Refused::Unasked(error.to_string());
-    let unanswered = |error: node_client::Error| Refused::Unasked(error.to_string());
     let node = workspace.identity().map_err(unread)?;
     let beside = workspace.halo_beside().map_err(unread)?;
     let at = workspace.http().map_err(unread)?;
     let client = Client::new(format!("http://{at}")).asking_as(node.clone());
+    let_go_by(&client, &node, beside.as_slice(), over, awaits).await
+}
+
+async fn let_go_by(
+    client: &Client,
+    node: &PrivateKey,
+    keys: &[PrivateKey],
+    over: Over,
+    mut awaits: impl FnMut(),
+) -> Result<(), Refused> {
+    let unanswered = |error: node_client::Error| Refused::Unasked(error.to_string());
     let mut heads = client.heads().await.map_err(unanswered)?;
     loop {
-        let counted = counted(&client, &node, beside.as_slice()).await;
+        let counted = counted(client, node, keys).await;
         match counted.map_err(unanswered)? {
             Counted::Out => return Ok(()),
             Counted::Last if over == Over::ItsNetwork => return Ok(()),

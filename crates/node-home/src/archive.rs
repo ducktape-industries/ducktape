@@ -4,17 +4,19 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+use crate::release::Channel;
 use crate::{Error, On as _, Result, whole};
 
 const UNPACKED_SUM: &str = ".sha256";
 
 pub async fn fetched(
+    from: &Channel,
     name: &str,
     url: &str,
     sha256: &[u8; 32],
     told: impl FnMut(u64, Option<u64>),
 ) -> Result<bytes::Bytes> {
-    let bytes = downloaded(url, told)
+    let bytes = downloaded(from, url, told)
         .await
         .map_err(|why| Error::Setup(format!("the {name} at {url}: {why}")))?;
     let got: [u8; 32] = Sha256::digest(&bytes).into();
@@ -28,13 +30,14 @@ pub async fn fetched(
     Ok(bytes.into())
 }
 
-/// What `url` answers, whole, or why not, in words that leave the URL to whoever asked.
 pub(crate) async fn downloaded(
+    from: &Channel,
     url: &str,
     mut told: impl FnMut(u64, Option<u64>),
 ) -> std::result::Result<Vec<u8>, String> {
     let failed = |what: &str, error: reqwest::Error| format!("{what}: {}", error.without_url());
-    let answer = reqwest::get(url)
+    let answer = from
+        .answer(url)
         .await
         .map_err(|error| failed("not reached", error))?;
     let mut answer = answer

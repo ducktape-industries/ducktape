@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::future::IntoFuture as _;
 use std::sync::Arc;
 
 use abi::open::Open;
@@ -8,6 +7,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use futures::FutureExt as _;
+use node_client::sim;
 use node_client::wire::{Ask, Query, Served, Status, route};
 use node_seal::reach::{Access, Coordinator, Proof, Signed};
 
@@ -41,18 +41,10 @@ fn access(coordinators: Vec<Coordinator>) -> String {
     Pass { signed, invite }.write()
 }
 
-async fn serving(routes: Router) -> Client {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
-    let listener = listener.await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(axum::serve(listener, routes).into_future());
-    Client::new(base)
-}
-
 /// A client of a node that tells `access`.
-async fn telling(access: String) -> Client {
+fn telling(access: String) -> Client {
     let told = get(move || std::future::ready(access.clone()));
-    serving(Router::new().route(route::ACCESS, told)).await
+    sim::client(Router::new().route(route::ACCESS, told))
 }
 
 #[derive(borsh::BorshSchema)]
@@ -104,9 +96,7 @@ enum OlderTells {
 }
 
 /// A client of a node whose identity program is `I` and answers `tells` to whoever signs.
-async fn answering_only_who_signs<I: borsh::BorshSchema>(
-    tells: &impl borsh::BorshSerialize,
-) -> Client {
+fn answering_only_who_signs<I: borsh::BorshSchema>(tells: &impl borsh::BorshSerialize) -> Client {
     let tells = abi::encode(tells);
     let identity = "identity";
     let status = Status {
@@ -146,7 +136,7 @@ async fn answering_only_who_signs<I: borsh::BorshSchema>(
         )
         .route(route::BLOBS_SECTIONS, post(|| async move { sections }))
         .route(route::QUERY, post(answering));
-    serving(routes).await
+    sim::client(routes)
 }
 
 async fn whose(node: Client) -> Result<u64> {
@@ -165,17 +155,17 @@ async fn whose_the_invite_makes_it_is_asked_in_the_name_of_the_computer_that_joi
         asks: true,
     };
     let stands = Tells::NodeInvite(Some(Open::of(&for_seven)));
-    let node = answering_only_who_signs::<Identity>(&stands).await;
+    let node = answering_only_who_signs::<Identity>(&stands);
     assert_eq!(whose(node).await.unwrap(), 7);
-    let older = answering_only_who_signs::<OlderIdentity>(&OlderTells::Number(Some(7))).await;
+    let older = answering_only_who_signs::<OlderIdentity>(&OlderTells::Number(Some(7)));
     assert_eq!(whose(older).await.unwrap(), 7);
 }
 
 #[tokio::test]
 async fn an_invite_that_brings_in_no_computer_any_more_is_said_to_be_spent() {
     let nodes = [
-        answering_only_who_signs::<Identity>(&Tells::NodeInvite(None)).await,
-        answering_only_who_signs::<OlderIdentity>(&OlderTells::Number(None)).await,
+        answering_only_who_signs::<Identity>(&Tells::NodeInvite(None)),
+        answering_only_who_signs::<OlderIdentity>(&OlderTells::Number(None)),
     ];
     for node in nodes {
         let Err(why) = whose(node).await else {
@@ -246,7 +236,7 @@ async fn joined_at(
     vouch: Option<&Vouch>,
     coordinators: Vec<Coordinator>,
 ) -> (Vec<String>, Book) {
-    let client = telling(access(coordinators)).await;
+    let client = telling(access(coordinators));
     let dir = tempfile::tempdir().unwrap();
     let way = Unaddressed::At { base, vouch };
     let peers = way.peers(dir.path(), &key(2), &client, NETWORK).await;

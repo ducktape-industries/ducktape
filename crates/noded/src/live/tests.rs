@@ -1,8 +1,8 @@
-// The relay, with its clients on loopback: sessions prove a key and act as its account; a group
-// published by one client reaches another whole, and a late joiner gets the cached group; a stale
-// datagram is dropped and counted; the same over a websocket; a grant a block removes ends the
-// request; the wire's size bounds refuse; and two nodes carry a track between their clients over
-// halo's live lane.
+// The relay, with its clients on its websocket door over pipes and its nodes on a net in memory:
+// sessions prove a key and act as its account; a group published by one client reaches another
+// whole, and a late joiner gets the cached group; a stale datagram is dropped and counted; a grant a
+// block removes ends the request; the wire's size bounds refuse; and two nodes carry a track between
+// their clients over halo's live lane. What only the QUIC door does is in `quic`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -21,13 +21,16 @@ use halo::sim::{SimLink, SimNet, SimStream};
 use halo::{Class, Lane, Medium, Seat};
 use host::{Applied, Places};
 use live_wire::{
-    ALPN, Account, CARRIED_NAMESPACE, Challenge, Code, Control, DatagramHeader, End, Ending,
-    Forward, GroupHeader, Hello, LANE, LaneMeta, MAX_STREAM_OBJECT, Mode, NAMESPACE, Proof, ROUTE,
-    Scheme, Start, Track, WS_MESSAGE, Welcome, WsFrame, carried_preimage, proof_preimage,
+    Account, CARRIED_NAMESPACE, Challenge, Code, Control, DatagramHeader, End, Ending, Forward,
+    GroupHeader, Hello, LANE, LaneMeta, MAX_STREAM_OBJECT, Mode, NAMESPACE, Proof, ROUTE, Scheme,
+    Start, Track, WS_MESSAGE, Welcome, WsFrame, carried_preimage, proof_preimage,
 };
 use node::Steady;
-use tokio::io::AsyncReadExt as _;
-use tokio::sync::{oneshot, watch};
+use node_client::sim;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::grants::{Answered, Chain, Found, Leaders, Links, Named, Rows, Whose};
@@ -39,6 +42,7 @@ use crate::turns::{Party, Turns};
 
 mod older;
 mod proven;
+mod quic;
 mod recovery;
 
 type Context = runtime::Context;
@@ -349,12 +353,6 @@ struct Node {
 }
 
 impl Node {
-    /// Where a client dials the relay's QUIC door.
-    fn door(&self) -> std::net::SocketAddr {
-        let port = self.relay.port().expect("the test node opens a QUIC door");
-        std::net::SocketAddr::from(([127, 0, 0, 1], port))
-    }
-
     fn seat(&self) -> Seat {
         Seat {
             key: self.key.clone(),
@@ -391,6 +389,17 @@ fn node_in(
     seed: u64,
     ledger: Arc<Ledger>,
 ) -> Node {
+    node_with(None, turns, genesis, context, seed, ledger)
+}
+
+fn node_with(
+    door: Option<quinn::Endpoint>,
+    turns: Arc<Turns>,
+    genesis: [u8; 32],
+    context: Context,
+    seed: u64,
+    ledger: Arc<Ledger>,
+) -> Node {
     let identity = PrivateKey::from_seed(seed);
     let key = identity.public_key();
     let net = ledger.net.clone();
@@ -408,7 +417,7 @@ fn node_in(
         ledger,
         turns,
         halo.clone(),
-        Some(super::door(&identity, std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap()),
+        door,
         Config::default(),
         down,
     )
@@ -447,124 +456,224 @@ fn metric(context: &Context, name: &str) -> u64 {
         .sum()
 }
 
-// ---- a QUIC client ----
-
-/// A client as the app is one: no certificate, the node key it means to reach pinned.
-fn pinned(node: &PublicKey) -> quinn::ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned {
-            node: node.clone(),
-            algorithms: provider.signature_verification_algorithms,
-        }))
-        .with_no_client_auth();
-    crypto.alpn_protocols = vec![ALPN.to_vec()];
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
-    quinn::ClientConfig::new(Arc::new(crypto))
+fn ws_door(relay: Arc<Relay<Steady<Context>, SimLink>>) -> Router {
+    async fn upgrade(
+        AxumState(relay): AxumState<Arc<Relay<Steady<Context>, SimLink>>>,
+        upgrade: Upgrade,
+    ) -> axum::response::Response {
+        ws_upgrade(upgrade).on_upgrade(move |socket| relay.serve_ws(socket))
+    }
+    Router::new().route(ROUTE, get(upgrade)).with_state(relay)
 }
 
-#[derive(Debug)]
-struct Pinned {
-    node: PublicKey,
-    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+fn hello(key: &PrivateKey) -> Control {
+    Control::Hello(Hello {
+        chain: GENESIS,
+        scheme: Scheme::Ed25519,
+        key: key.public_key().as_ref().to_vec(),
+    })
 }
 
-impl rustls::client::danger::ServerCertVerifier for Pinned {
-    fn verify_server_cert(
-        &self,
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let meant = halo::quic::key_of(cert).is_some_and(|key| key == self.node);
-        if !meant {
-            return Err(rustls::Error::General("not the node dialed".into()));
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("tls 1.3 only".into()))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        signed: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, signed, &self.algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![rustls::SignatureScheme::ED25519]
-    }
+fn proof(
+    chain: [u8; 32],
+    node: &PublicKey,
+    nonce: [u8; 32],
+    key: &PrivateKey,
+    signer: &PrivateKey,
+) -> Control {
+    let preimage = proof_preimage(&chain, node.as_ref(), &nonce, key.public_key().as_ref());
+    let signature = signer.sign(NAMESPACE, &preimage).as_ref().to_vec();
+    Control::Proof(Proof { signature })
 }
 
+/// A client of a node's relay. What the node sends it waits here by kind, so a test takes a group, a
+/// datagram or a control message whichever came first.
 struct Client {
-    connection: quinn::Connection,
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-    _endpoint: quinn::Endpoint,
+    sends: mpsc::Sender<Message>,
+    control: mpsc::UnboundedReceiver<Control>,
+    groups: mpsc::UnboundedReceiver<Arriving>,
+    datagrams: mpsc::UnboundedReceiver<(DatagramHeader, Vec<u8>)>,
+    session: JoinSet<String>,
+}
+
+/// Where what a node sends a client goes, and the groups it has not ended.
+struct Hears {
+    control: mpsc::UnboundedSender<Control>,
+    groups: mpsc::UnboundedSender<Arriving>,
+    datagrams: mpsc::UnboundedSender<(DatagramHeader, Vec<u8>)>,
+    open: HashMap<(u32, u64), mpsc::UnboundedSender<Part>>,
+}
+
+/// A group on its way to a client: its objects, then how it ended.
+struct Arriving {
+    header: GroupHeader,
+    parts: mpsc::UnboundedReceiver<Part>,
+}
+
+enum Part {
+    Object(Vec<u8>),
+    End(Ending),
+}
+
+/// A group on its way from a client, open until the test ends it.
+struct Leaving {
+    header: GroupHeader,
+    sends: mpsc::Sender<Message>,
+}
+
+async fn session<S>(
+    mut socket: WebSocketStream<S>,
+    mut sent: mpsc::Receiver<Message>,
+    mut hears: Hears,
+) -> String
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut reason = String::new();
+    loop {
+        tokio::select! {
+            Some(message) = sent.recv() => {
+                let _ = socket.send(message).await;
+            }
+            message = socket.next() => match message {
+                Some(Ok(Message::Binary(bytes))) => hears.heard(abi::decode(&bytes).unwrap()),
+                Some(Ok(Message::Close(Some(close)))) => reason = close.reason.to_string(),
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return reason,
+            },
+        }
+    }
+}
+
+impl Hears {
+    fn heard(&mut self, frame: WsFrame) {
+        match frame {
+            WsFrame::Control(control) => {
+                let _ = self.control.send(control);
+            }
+            WsFrame::Datagram { header, payload } => {
+                let _ = self.datagrams.send((header, payload));
+            }
+            WsFrame::Group {
+                header,
+                objects,
+                end,
+            } => self.group(header, objects, end),
+        }
+    }
+
+    fn group(&mut self, header: GroupHeader, objects: Vec<Vec<u8>>, end: Ending) {
+        let key = (header.alias, header.group);
+        let hears = self.open.entry(key).or_insert_with(|| {
+            let (hears, parts) = mpsc::unbounded_channel();
+            let _ = self.groups.send(Arriving { header, parts });
+            hears
+        });
+        for object in objects {
+            let _ = hears.send(Part::Object(object));
+        }
+        if end != Ending::More {
+            let _ = hears.send(Part::End(end));
+            self.open.remove(&key);
+        }
+    }
+}
+
+impl Arriving {
+    async fn part(&mut self) -> Part {
+        let part = self.parts.recv().await;
+        part.expect("the session goes on while its group is open")
+    }
+
+    async fn object(&mut self) -> Vec<u8> {
+        match self.part().await {
+            Part::Object(object) => object,
+            Part::End(end) => panic!("another object, not {end:?}"),
+        }
+    }
+
+    async fn ends_complete(&mut self) -> bool {
+        match self.part().await {
+            Part::End(end) => end == Ending::Complete,
+            Part::Object(object) => panic!("an end, not another object of {} bytes", object.len()),
+        }
+    }
+}
+
+impl Leaving {
+    async fn slice(&self, objects: &[&[u8]], end: Ending) {
+        let frame = WsFrame::Group {
+            header: self.header,
+            objects: objects.iter().map(|object| object.to_vec()).collect(),
+            end,
+        };
+        let _ = self.sends.send(Message::Binary(abi::encode(&frame))).await;
+    }
+
+    async fn object(&self, object: &[u8]) {
+        self.slice(&[object], Ending::More).await;
+    }
+
+    async fn ends(self, end: Ending) {
+        self.slice(&[], end).await;
+    }
 }
 
 impl Client {
     async fn dial(node: &Node) -> Client {
-        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        let connection = endpoint
-            .connect_with(pinned(&node.key), node.door(), "ducktape-live")
-            .unwrap()
-            .await
-            .unwrap();
-        let (send, recv) = connection.open_bi().await.unwrap();
+        let at = format!("ws://node{ROUTE}");
+        let way = sim::way(ws_door(node.relay.clone()));
+        let pipe = way.open(&at.parse().unwrap()).await.unwrap();
+        let (socket, _) = tokio_tungstenite::client_async(at, pipe).await.unwrap();
+        let (sends, sent) = mpsc::channel(1);
+        let (hears_control, control) = mpsc::unbounded_channel();
+        let (hears_groups, groups) = mpsc::unbounded_channel();
+        let (hears_datagrams, datagrams) = mpsc::unbounded_channel();
+        let hears = Hears {
+            control: hears_control,
+            groups: hears_groups,
+            datagrams: hears_datagrams,
+            open: HashMap::new(),
+        };
+        let mut session = JoinSet::new();
+        session.spawn(self::session(socket, sent, hears));
         Client {
-            connection,
-            send,
-            recv,
-            _endpoint: endpoint,
+            sends,
+            control,
+            groups,
+            datagrams,
+            session,
         }
     }
 
-    async fn send(&mut self, control: Control) {
-        let bytes = abi::encode(&control);
-        let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
-        frame.extend(bytes);
-        tokio::io::AsyncWriteExt::write_all(&mut self.send, &frame)
-            .await
-            .unwrap();
+    async fn send_message(&mut self, message: Vec<u8>) {
+        let _ = self.sends.send(Message::Binary(message)).await;
     }
 
-    async fn send_bytes(&mut self, bytes: &[u8]) {
-        write_object(&mut self.send, bytes).await;
+    async fn send(&mut self, control: Control) {
+        self.send_message(abi::encode(&WsFrame::Control(control)))
+            .await;
+    }
+
+    async fn send_bytes(&mut self, control: &[u8]) {
+        const CONTROL: u8 = 0;
+        self.send_message([&[CONTROL], control].concat()).await;
     }
 
     async fn recv(&mut self) -> Control {
-        let Ok(len) = self.recv.read_u32_le().await else {
-            let why = self.connection.closed().await;
-            panic!("the node said no more: {why}");
-        };
-        let mut bytes = vec![0u8; len as usize];
-        self.recv.read_exact(&mut bytes).await.unwrap();
-        abi::decode(&bytes).unwrap()
+        match self.control.recv().await {
+            Some(control) => control,
+            None => panic!("the node said no more: {}", self.why_closed().await),
+        }
+    }
+
+    async fn why_closed(&mut self) -> String {
+        let ended = self.session.join_next().await;
+        ended.expect("a session closes once").unwrap()
     }
 
     async fn hello(&mut self, key: &PrivateKey) {
-        self.send(Control::Hello(Hello {
-            chain: GENESIS,
-            scheme: Scheme::Ed25519,
-            key: key.public_key().as_ref().to_vec(),
-        }))
-        .await;
+        self.send(hello(key)).await;
     }
 
     /// Hello, challenge, proof as `key`, for chain `chain` and node `node`; the node's last word.
@@ -599,9 +708,7 @@ impl Client {
             refused @ Control::Refused { .. } => return refused,
             other => panic!("the node challenges first: {other:?}"),
         };
-        let preimage = proof_preimage(&chain, node.as_ref(), &nonce, key.public_key().as_ref());
-        let signature = proof_of.sign(NAMESPACE, &preimage).as_ref().to_vec();
-        self.send(Control::Proof(Proof { signature })).await;
+        self.send(proof(chain, node, nonce, key, proof_of)).await;
         self.recv().await
     }
 
@@ -674,95 +781,57 @@ impl Client {
         }
     }
 
-    /// A group stream left open after `objects`: the caller finishes or resets it.
-    async fn group_open(&mut self, alias: u32, group: u64, objects: &[&[u8]]) -> quinn::SendStream {
-        let mut stream = self.connection.open_uni().await.unwrap();
-        let header = GroupHeader { alias, group };
-        tokio::io::AsyncWriteExt::write_all(&mut stream, &abi::encode(&header))
-            .await
-            .unwrap();
-        for object in objects {
-            write_object(&mut stream, object).await;
-        }
-        stream
+    async fn group_open(&mut self, alias: u32, group: u64, objects: &[&[u8]]) -> Leaving {
+        let leaving = Leaving {
+            header: GroupHeader { alias, group },
+            sends: self.sends.clone(),
+        };
+        leaving.slice(objects, Ending::More).await;
+        leaving
     }
 
     async fn group(&mut self, alias: u32, group: u64, objects: &[&[u8]]) {
-        let mut stream = self.group_open(alias, group, objects).await;
-        stream.finish().unwrap();
-        stream.stopped().await.unwrap();
+        let leaving = self.group_open(alias, group, objects).await;
+        leaving.ends(Ending::Complete).await;
     }
 
-    /// The next group stream the node opens: its header, its objects, and whether it ended
-    /// complete (FIN) rather than cut short (RESET).
+    async fn arriving(&mut self) -> Arriving {
+        match self.groups.recv().await {
+            Some(arriving) => arriving,
+            None => panic!("the node sent no more: {}", self.why_closed().await),
+        }
+    }
+
     async fn received_group(&mut self) -> (GroupHeader, Vec<Vec<u8>>, bool) {
-        let mut stream = self.connection.accept_uni().await.unwrap();
-        let mut header = [0u8; GroupHeader::LEN];
-        stream.read_exact(&mut header).await.unwrap();
-        let header: GroupHeader = abi::decode(&header).unwrap();
+        let mut arriving = self.arriving().await;
         let mut objects = Vec::new();
-        let complete = loop {
-            match stream.read_u32_le().await {
-                Ok(len) => {
-                    let mut body = vec![0u8; len as usize];
-                    stream.read_exact(&mut body).await.unwrap();
-                    objects.push(body);
-                }
-                Err(error) => break error.kind() == std::io::ErrorKind::UnexpectedEof,
+        let end = loop {
+            match arriving.part().await {
+                Part::Object(object) => objects.push(object),
+                Part::End(end) => break end,
             }
         };
-        (header, objects, complete)
+        (arriving.header, objects, end == Ending::Complete)
     }
 
-    fn datagram(&self, alias: u32, group: u64, object: u32, payload: &[u8]) {
-        let header = DatagramHeader {
-            alias,
-            group,
-            object,
+    async fn datagram(&mut self, alias: u32, group: u64, object: u32, payload: &[u8]) {
+        let frame = WsFrame::Datagram {
+            header: DatagramHeader {
+                alias,
+                group,
+                object,
+            },
+            payload: payload.to_vec(),
         };
-        let frame = [abi::encode(&header), payload.to_vec()].concat();
-        self.connection.send_datagram(frame.into()).unwrap();
+        self.send_message(abi::encode(&frame)).await;
     }
 
-    async fn received_datagram(&self) -> (DatagramHeader, Vec<u8>) {
-        let bytes = self.connection.read_datagram().await.unwrap();
-        let (header, payload) = bytes.split_at(DatagramHeader::LEN);
-        (abi::decode(header).unwrap(), payload.to_vec())
+    async fn received_datagram(&mut self) -> (DatagramHeader, Vec<u8>) {
+        match self.datagrams.recv().await {
+            Some(datagram) => datagram,
+            None => panic!("the node sent no more: {}", self.why_closed().await),
+        }
     }
-}
-
-/// A group stream's header, read off its front.
-async fn read_header(stream: &mut quinn::RecvStream) -> GroupHeader {
-    let mut header = [0u8; GroupHeader::LEN];
-    stream.read_exact(&mut header).await.unwrap();
-    abi::decode(&header).unwrap()
-}
-
-/// The next object on a group stream.
-async fn read_object(stream: &mut quinn::RecvStream) -> Vec<u8> {
-    let len = stream.read_u32_le().await.unwrap();
-    let mut body = vec![0u8; len as usize];
-    stream.read_exact(&mut body).await.unwrap();
-    body
-}
-
-/// How a group stream ends once its objects are read: `true` for FIN (complete), `false` for
-/// a reset (cut short).
-async fn read_end(stream: &mut quinn::RecvStream) -> bool {
-    match stream.read_u32_le().await {
-        Ok(len) => panic!("an end, not another object of {len} bytes"),
-        Err(error) => error.kind() == std::io::ErrorKind::UnexpectedEof,
-    }
-}
-
-/// One object onto a group stream left open.
-async fn write_object(stream: &mut quinn::SendStream, object: &[u8]) {
-    tokio::io::AsyncWriteExt::write_u32_le(stream, object.len() as u32)
-        .await
-        .unwrap();
-    tokio::io::AsyncWriteExt::write_all(stream, object)
-        .await
-        .unwrap();
 }
 
 fn seated(ledger: &Ledger, seed: u64, account: Account) -> PrivateKey {
@@ -786,16 +855,10 @@ fn a_publisher_that_reconnects_keeps_its_subscribers_and_cuts_only_its_open_grou
         bob.subscribe(1, doc.clone(), Start::Next).await;
         old.recv().await;
         // Group 1 is left open on the old connection; bob has its first object in hand.
-        let _open = old.group_open(alias, 1, &[b"a"]).await;
-        let mut cut = bob.connection.accept_uni().await.unwrap();
-        let mut header = [0u8; GroupHeader::LEN];
-        cut.read_exact(&mut header).await.unwrap();
-        let header: GroupHeader = abi::decode(&header).unwrap();
-        assert_eq!(header.group, 1);
-        let len = cut.read_u32_le().await.unwrap();
-        let mut body = vec![0u8; len as usize];
-        cut.read_exact(&mut body).await.unwrap();
-        assert_eq!(body, b"a");
+        old.group_open(alias, 1, &[b"a"]).await;
+        let mut cut = bob.arriving().await;
+        assert_eq!(cut.header.group, 1);
+        assert_eq!(cut.object().await, b"a");
 
         // alice publishes the track again from a new connection: bob is handed over, hears no
         // end, his open group is cut, and the next group comes from the new publication.
@@ -812,10 +875,8 @@ fn a_publisher_that_reconnects_keeps_its_subscribers_and_cuts_only_its_open_grou
             ),
             "the new publisher is told who it inherits"
         );
-        let reset = cut.read_u32_le().await.unwrap_err();
-        assert_ne!(
-            reset.kind(),
-            std::io::ErrorKind::UnexpectedEof,
+        assert!(
+            !cut.ends_complete().await,
             "the group the old connection left open is cut, not finished"
         );
         new.group(again, 2, &[b"b"]).await;
@@ -864,7 +925,7 @@ fn a_seated_key_is_welcomed_as_its_account_and_a_bad_proof_or_an_unseated_key_is
             welcome,
             Welcome {
                 account: 42,
-                datagrams: true
+                datagrams: false
             }
         );
 
@@ -948,67 +1009,16 @@ fn a_session_is_checked_again_in_a_flood_as_at_any_other_time() {
         let turns = turns(1);
         let node = node_in(turns.clone(), GENESIS, context, 1, ledger.clone());
         let (mut alice_session, _) = Client::open(&node, &alice).await;
-        let (bob_session, _) = Client::open(&node, &bob).await;
+        let (mut bob_session, _) = Client::open(&node, &bob).await;
         let mut flood = Flood::of(&turns);
         flood.fills(&Party::Strangers);
         flood.fills(&Party::Unmet);
         node.relay.invalidate(&wrote_identity(42));
         ledger.unseat(&bob);
         node.relay.invalidate(&wrote_identity(43));
-        bob_session.connection.closed().await;
+        bob_session.why_closed().await;
         alice_session.asks_are_settled(1).await;
         flood.over().await;
-    });
-}
-
-#[test]
-fn a_post_quantum_key_is_welcomed_over_quic_and_over_the_websocket() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let signer = mldsa::SigningKey::from_seed(&[5; mldsa::SEED_LEN]);
-        let key = signer.public_key();
-        ledger.accounts.lock().unwrap().insert(key.clone(), 44);
-        let node = node(context, 1, ledger);
-        let hello = Control::Hello(Hello {
-            chain: GENESIS,
-            scheme: Scheme::MlDsa65,
-            key: key.clone(),
-        });
-        let proof_of = |nonce: [u8; 32]| {
-            let preimage = proof_preimage(&GENESIS, node.key.as_ref(), &nonce, &key);
-            Control::Proof(Proof {
-                signature: signer.sign(NAMESPACE, &preimage),
-            })
-        };
-
-        let mut quic = Client::dial(&node).await;
-        quic.send(hello.clone()).await;
-        let Control::Challenge(Challenge { nonce }) = quic.recv().await else {
-            panic!("the node challenges the hello");
-        };
-        quic.send(proof_of(nonce)).await;
-        assert_eq!(
-            quic.recv().await,
-            Control::Welcome(Welcome {
-                account: 44,
-                datagrams: true
-            })
-        );
-
-        let at = ws_door(node.relay.clone()).await;
-        let mut ws = WsClient::dial(at).await;
-        ws.send(WsFrame::Control(hello)).await;
-        let Control::Challenge(Challenge { nonce }) = ws.control().await else {
-            panic!("the node challenges the hello");
-        };
-        ws.send(WsFrame::Control(proof_of(nonce))).await;
-        assert_eq!(
-            ws.control().await,
-            Control::Welcome(Welcome {
-                account: 44,
-                datagrams: false
-            })
-        );
     });
 }
 
@@ -1134,14 +1144,14 @@ fn a_datagram_older_than_the_newest_held_is_dropped_and_counted() {
             }
         );
 
-        alice.datagram(alias, 1, 2, b"newest");
+        alice.datagram(alias, 1, 2, b"newest").await;
         let (header, payload) = bob.received_datagram().await;
         assert_eq!((header.group, header.object), (1, 2));
         assert_eq!(payload, b"newest");
 
         // Older than (1, 2): dropped. Then a newer one, which proves the drop by arriving next.
-        alice.datagram(alias, 1, 1, b"stale");
-        alice.datagram(alias, 1, 3, b"newer");
+        alice.datagram(alias, 1, 1, b"stale").await;
+        alice.datagram(alias, 1, 3, b"newer").await;
         let (header, payload) = bob.received_datagram().await;
         assert_eq!((header.group, header.object), (1, 3));
         assert_eq!(payload, b"newer");
@@ -1162,198 +1172,21 @@ fn a_datagram_older_than_the_newest_held_is_dropped_and_counted() {
     });
 }
 
-// ---- the websocket door ----
-
 #[test]
-fn the_relay_is_gone_once_its_websocket_session_heard_goaway_and_closed() {
+fn the_relay_is_gone_once_its_session_heard_goaway_and_closed() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let alice = seated(&ledger, 11, 42);
         let node = node(context, 1, ledger);
-        let at = ws_door(node.relay.clone()).await;
-        let (mut alice, _) = WsClient::open(at, &node.key, &alice).await;
+        let (mut alice, _) = Client::open(&node, &alice).await;
 
         node.shutdown.send_replace(true);
         let relay = node.relay.clone();
         let gone = tokio::spawn(async move { relay.gone().await });
-        assert_eq!(alice.control().await, GOAWAY);
-        while let Some(Ok(_)) = alice.socket.next().await {}
+        assert_eq!(alice.recv().await, GOAWAY);
+        assert_eq!(alice.why_closed().await, "node_closing");
         gone.await.unwrap();
         assert_eq!(node.relay.inspect(|state| state.gone()).await, Some(true));
-    });
-}
-
-struct WsClient {
-    socket: tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-}
-
-impl WsClient {
-    async fn dial(at: std::net::SocketAddr) -> WsClient {
-        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{at}{ROUTE}"))
-            .await
-            .unwrap();
-        WsClient { socket }
-    }
-
-    async fn send(&mut self, frame: WsFrame) {
-        self.socket
-            .send(Message::Binary(abi::encode(&frame)))
-            .await
-            .unwrap();
-    }
-
-    async fn recv(&mut self) -> WsFrame {
-        loop {
-            let message = self.socket.next().await.unwrap().unwrap();
-            if let Message::Binary(bytes) = message {
-                return abi::decode(&bytes).unwrap();
-            }
-        }
-    }
-
-    async fn control(&mut self) -> Control {
-        match self.recv().await {
-            WsFrame::Control(control) => control,
-            other => panic!("a control message: {other:?}"),
-        }
-    }
-
-    async fn open(
-        at: std::net::SocketAddr,
-        node: &PublicKey,
-        key: &PrivateKey,
-    ) -> (WsClient, Welcome) {
-        let mut client = WsClient::dial(at).await;
-        client
-            .send(WsFrame::Control(Control::Hello(Hello {
-                chain: GENESIS,
-                scheme: Scheme::Ed25519,
-                key: key.public_key().as_ref().to_vec(),
-            })))
-            .await;
-        let Control::Challenge(Challenge { nonce }) = client.control().await else {
-            panic!("the node challenges first");
-        };
-        let preimage = proof_preimage(&GENESIS, node.as_ref(), &nonce, key.public_key().as_ref());
-        let signature = key.sign(NAMESPACE, &preimage).as_ref().to_vec();
-        client
-            .send(WsFrame::Control(Control::Proof(Proof { signature })))
-            .await;
-        let Control::Welcome(welcome) = client.control().await else {
-            panic!("a seated key is welcomed");
-        };
-        (client, welcome)
-    }
-}
-
-async fn ws_door(relay: Arc<Relay<Steady<Context>, SimLink>>) -> std::net::SocketAddr {
-    async fn upgrade(
-        AxumState(relay): AxumState<Arc<Relay<Steady<Context>, SimLink>>>,
-        upgrade: Upgrade,
-    ) -> axum::response::Response {
-        ws_upgrade(upgrade).on_upgrade(move |socket| relay.serve_ws(socket))
-    }
-    let router = Router::new().route(ROUTE, get(upgrade)).with_state(relay);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    at
-}
-
-#[test]
-fn the_same_session_runs_over_the_websocket_door_without_datagrams() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let alice = seated(&ledger, 11, 42);
-        let bob = seated(&ledger, 12, 43);
-        ledger.grant("room", None, Grant::all());
-        let node = node(context, 1, ledger);
-        let at = ws_door(node.relay.clone()).await;
-        let doc = track("room", "doc");
-
-        let (mut alice, welcome) = WsClient::open(at, &node.key, &alice).await;
-        assert_eq!(
-            welcome,
-            Welcome {
-                account: 42,
-                datagrams: false
-            }
-        );
-        let (mut bob, _) = WsClient::open(at, &node.key, &bob).await;
-        alice
-            .send(WsFrame::Control(Control::Publish {
-                request: 1,
-                track: doc.clone(),
-                mode: Mode::Stream,
-                priority: 128,
-            }))
-            .await;
-        let Control::Published { alias, .. } = alice.control().await else {
-            panic!("published");
-        };
-        bob.send(WsFrame::Control(Control::Subscribe {
-            request: 1,
-            track: doc.clone(),
-            from: Start::Next,
-        }))
-        .await;
-        assert!(matches!(bob.control().await, Control::Subscribed { .. }));
-        let header = GroupHeader { alias, group: 3 };
-        alice
-            .send(WsFrame::Group {
-                header,
-                objects: vec![b"a".to_vec(), b"b".to_vec()],
-                end: Ending::Complete,
-            })
-            .await;
-        let mut objects = Vec::new();
-        loop {
-            match bob.recv().await {
-                WsFrame::Group {
-                    header: seen,
-                    objects: more,
-                    end,
-                } => {
-                    assert_eq!(seen.group, header.group);
-                    objects.extend(more);
-                    if end == Ending::Complete {
-                        break;
-                    }
-                }
-                other => panic!("a group slice: {other:?}"),
-            }
-        }
-        assert_eq!(objects, vec![b"a".to_vec(), b"b".to_vec()]);
-        // A group alice cuts reaches bob cut, in the frame: nothing for him to infer.
-        let cut = GroupHeader { alias, group: 4 };
-        alice
-            .send(WsFrame::Group {
-                header: cut,
-                objects: vec![b"c".to_vec()],
-                end: Ending::Cut,
-            })
-            .await;
-        let mut objects = Vec::new();
-        let ending = loop {
-            match bob.recv().await {
-                WsFrame::Group {
-                    header: seen,
-                    objects: more,
-                    end,
-                } => {
-                    assert_eq!(seen.group, cut.group);
-                    objects.extend(more);
-                    match end {
-                        Ending::More => {}
-                        last => break last,
-                    }
-                }
-                other => panic!("a group slice: {other:?}"),
-            }
-        };
-        assert_eq!((objects, ending), (vec![b"c".to_vec()], Ending::Cut));
     });
 }
 
@@ -1816,40 +1649,30 @@ fn a_track_published_on_one_node_reaches_a_subscriber_on_another_over_halo() {
 // ---- one hostile or slow client ----
 
 #[test]
-fn a_websocket_message_over_the_cap_closes_the_socket_and_a_control_over_its_cap_is_malformed() {
+fn a_message_over_the_cap_closes_the_session_and_a_control_over_its_cap_is_malformed() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let alice = seated(&ledger, 11, 42);
         let node = node(context, 1, ledger);
-        let at = ws_door(node.relay.clone()).await;
 
         // Over the message cap: the socket is closed before the relay reads a frame.
-        let (mut big, _) = WsClient::open(at, &node.key, &alice).await;
-        let _ = big
-            .socket
-            .send(Message::Binary(vec![0; 2 * WS_MESSAGE]))
-            .await;
-        let answered = loop {
-            match big.socket.next().await {
-                Some(Ok(Message::Binary(bytes))) => break Some(abi::decode::<WsFrame>(&bytes)),
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break None,
-                Some(Ok(_)) => continue,
-            }
-        };
+        let (mut big, _) = Client::open(&node, &alice).await;
+        big.send_message(vec![0; 2 * WS_MESSAGE]).await;
         assert_eq!(
-            answered, None,
+            big.control.recv().await,
+            None,
             "no frame answers a message the door refuses"
         );
 
         // Within the message cap but over a control message's: malformed, the session closed.
-        let (mut long, _) = WsClient::open(at, &node.key, &alice).await;
-        long.send(WsFrame::Control(Control::Watch {
+        let (mut long, _) = Client::open(&node, &alice).await;
+        long.send(Control::Watch {
             request: 1,
             namespace: "n".repeat(2 << 10),
-        }))
+        })
         .await;
         assert_eq!(
-            long.control().await,
+            long.recv().await,
             Control::Refused {
                 request: 0,
                 code: Code::Malformed
@@ -1900,7 +1723,7 @@ fn a_block_reads_again_only_the_requests_and_keys_whose_rows_it_wrote() {
         ledger.unseat(&alice);
         node.relay.invalidate(&wrote_identity(44));
         node.relay.invalidate(&wrote_identity(42));
-        alice_session.connection.closed().await;
+        alice_session.why_closed().await;
         assert_eq!(
             ledger.account_reads.lock().unwrap().clone(),
             [alice.public_key().as_ref().to_vec()],
@@ -1937,12 +1760,9 @@ fn a_session_closed_by_a_recheck_leaves_the_table_without_the_client_saying_anyt
             }
         );
         assert_eq!(
-            alice_session.connection.closed().await,
-            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
-                error_code: 0u32.into(),
-                reason: "no_account".into(),
-            }),
-            "alice's connection is closed under her, saying why"
+            alice_session.why_closed().await,
+            "no_account",
+            "alice's session is closed under her, saying why"
         );
     });
 }
@@ -1974,7 +1794,7 @@ fn a_key_with_no_account_yet_is_held_at_the_handshake_until_a_block_gives_it_one
             welcomed,
             Control::Welcome(Welcome {
                 account: 77,
-                datagrams: true
+                datagrams: false
             }),
             "held, not refused: the block that seats the key welcomes it"
         );
@@ -2006,27 +1826,6 @@ fn a_handshake_held_for_an_account_hears_the_node_go_away() {
             heard, GOAWAY,
             "a held handshake hears the node go away, not nothing"
         );
-    });
-}
-
-#[test]
-fn a_websocket_closes_with_the_reason_the_node_had() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let alice = seated(&ledger, 11, 42);
-        let node = node(context, 1, ledger.clone());
-        let at = ws_door(node.relay.clone()).await;
-        let (mut client, _) = WsClient::open(at, &node.key, &alice).await;
-        ledger.unseat(&alice);
-        node.relay.invalidate(&wrote_identity(42));
-        let close = loop {
-            match client.socket.next().await {
-                Some(Ok(Message::Ping(_))) => {}
-                Some(Ok(Message::Close(Some(close)))) => break close,
-                other => panic!("the socket's own close, which every client reads: {other:?}"),
-            }
-        };
-        assert_eq!(close.reason, "no_account");
     });
 }
 
@@ -2086,11 +1885,8 @@ fn a_key_that_moves_account_while_its_session_proves_is_closed_once_registered()
             "the stale read welcomes her: {welcomed:?}"
         );
         assert_eq!(
-            client.connection.closed().await,
-            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
-                error_code: 0u32.into(),
-                reason: "no_account".into(),
-            }),
+            client.why_closed().await,
+            "no_account",
             "a block that moved her account while she proved closes her once registered"
         );
     });
@@ -2112,24 +1908,15 @@ fn a_group_in_flight_ends_short_when_its_track_ends() {
         bob.subscribe(1, doc.clone(), Start::Next).await;
         alice.recv().await;
 
-        let _open = alice.group_open(alias, 1, &[b"first"]).await;
+        alice.group_open(alias, 1, &[b"first"]).await;
         // bob is mid-group when the track ends.
-        let mut stream = bob.connection.accept_uni().await.unwrap();
-        let mut header = [0u8; GroupHeader::LEN];
-        stream.read_exact(&mut header).await.unwrap();
-        let len = stream.read_u32_le().await.unwrap();
-        let mut body = vec![0u8; len as usize];
-        stream.read_exact(&mut body).await.unwrap();
-        assert_eq!(body, b"first");
+        let mut group = bob.arriving().await;
+        assert_eq!(group.object().await, b"first");
 
         alice.send(Control::Unpublish { request: 1 }).await;
-        let ended = stream.read_u32_le().await;
-        let reset = ended
-            .as_ref()
-            .is_err_and(|error| error.kind() != std::io::ErrorKind::UnexpectedEof);
         assert!(
-            reset,
-            "the group bob was reading is cut short, not left open: {ended:?}"
+            !group.ends_complete().await,
+            "the group bob was reading is cut short, not left open"
         );
         assert_eq!(
             bob.recv().await,
@@ -2157,10 +1944,8 @@ fn an_object_over_its_cap_is_refused_too_large_and_the_session_goes_on() {
         bob.subscribe(1, doc.clone(), Start::Next).await;
         alice.recv().await;
 
-        let mut stream = alice.group_open(alias, 1, &[]).await;
-        tokio::io::AsyncWriteExt::write_u32_le(&mut stream, MAX_STREAM_OBJECT as u32 + 1)
-            .await
-            .unwrap();
+        let over = vec![0; MAX_STREAM_OBJECT + 1];
+        alice.group_open(alias, 1, &[&over]).await;
         assert_eq!(
             alice.recv().await,
             Control::Refused {
@@ -2168,7 +1953,6 @@ fn an_object_over_its_cap_is_refused_too_large_and_the_session_goes_on() {
                 code: Code::TooLarge
             }
         );
-        drop(stream);
 
         // The session is up: the next group goes through.
         alice.group(alias, 2, &[b"fits"]).await;
@@ -2187,35 +1971,6 @@ fn an_object_over_its_cap_is_refused_too_large_and_the_session_goes_on() {
             .await
             .unwrap();
         assert_eq!(open, 0, "the oversized group left no open-group entry");
-    });
-}
-
-#[test]
-fn a_group_whose_stream_ends_inside_a_length_prefix_is_cut_short() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let alice = seated(&ledger, 11, 42);
-        let bob = seated(&ledger, 12, 43);
-        ledger.grant("room", None, Grant::all());
-        let node = node(context, 1, ledger);
-        let doc = track("room", "doc");
-
-        let (mut alice, _) = Client::open(&node, &alice).await;
-        let (mut bob, _) = Client::open(&node, &bob).await;
-        let alias = alice.publish(1, doc.clone(), Mode::Stream).await;
-        bob.subscribe(1, doc.clone(), Start::Next).await;
-        alice.recv().await;
-
-        let mut open = alice.group_open(alias, 1, &[b"whole"]).await;
-        let mut stream = bob.connection.accept_uni().await.unwrap();
-        assert_eq!(read_header(&mut stream).await.group, 1);
-        assert_eq!(read_object(&mut stream).await, b"whole");
-        // Two of a prefix's four bytes, then FIN: the next object was cut, not the group done.
-        tokio::io::AsyncWriteExt::write_all(&mut open, &[9, 0])
-            .await
-            .unwrap();
-        open.finish().unwrap();
-        assert!(!read_end(&mut stream).await, "the group is cut short");
     });
 }
 
@@ -2284,7 +2039,7 @@ fn data_in_the_wrong_mode_for_its_track_is_refused_malformed() {
 
         let (mut alice, _) = Client::open(&node, &alice).await;
         let alias = alice.publish(1, track("room", "doc"), Mode::Stream).await;
-        alice.datagram(alias, 1, 1, b"not a stream");
+        alice.datagram(alias, 1, 1, b"not a stream").await;
         assert_eq!(
             alice.recv().await,
             Control::Refused {
@@ -2298,7 +2053,7 @@ fn data_in_the_wrong_mode_for_its_track_is_refused_malformed() {
 // ---- the live lane under failure ----
 
 #[test]
-fn a_group_the_publisher_resets_crosses_the_lane_as_cut_short() {
+fn a_group_its_publisher_cuts_crosses_the_lane_as_cut_short() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let alice = seated(&ledger, 11, 42);
@@ -2319,23 +2074,14 @@ fn a_group_the_publisher_resets_crosses_the_lane_as_cut_short() {
         bob.subscribe(2, doc.clone(), Start::Next).await;
         alice.recv().await;
 
-        let mut open = alice.group_open(alias, 1, &[b"partial"]).await;
-        let mut stream = bob.connection.accept_uni().await.unwrap();
-        let mut header = [0u8; GroupHeader::LEN];
-        stream.read_exact(&mut header).await.unwrap();
-        let len = stream.read_u32_le().await.unwrap();
-        let mut body = vec![0u8; len as usize];
-        stream.read_exact(&mut body).await.unwrap();
-        assert_eq!(body, b"partial");
+        let open = alice.group_open(alias, 1, &[b"partial"]).await;
+        let mut group = bob.arriving().await;
+        assert_eq!(group.object().await, b"partial");
 
-        open.reset(0u32.into()).unwrap();
-        let ended = stream.read_u32_le().await;
-        let reset = ended
-            .as_ref()
-            .is_err_and(|error| error.kind() != std::io::ErrorKind::UnexpectedEof);
+        open.ends(Ending::Cut).await;
         assert!(
-            reset,
-            "a reset on one node is a reset on the other, not a clean end: {ended:?}"
+            !group.ends_complete().await,
+            "a cut on one node is a cut on the other, not a clean end"
         );
         first.shutdown.send_replace(true);
         second.shutdown.send_replace(true);
@@ -2561,7 +2307,7 @@ fn a_watcher_hears_the_announces_its_subscribe_patterns_cover() {
 // ---- groups a publisher leaves open ----
 
 #[test]
-fn a_late_joiner_is_offered_no_abandoned_group_and_holds_no_stream_for_it() {
+fn a_late_joiner_is_offered_no_abandoned_group() {
     runtime::Runner::default().start(|context| async move {
         let ledger = Arc::new(Ledger::default());
         let alice = seated(&ledger, 11, 42);
@@ -2572,10 +2318,8 @@ fn a_late_joiner_is_offered_no_abandoned_group_and_holds_no_stream_for_it() {
 
         let (mut alice, _) = Client::open(&node, &alice).await;
         let alias = alice.publish(1, doc.clone(), Mode::Stream).await;
-        let mut stream = alice.group_open(alias, 1, &[b"good"]).await;
-        tokio::io::AsyncWriteExt::write_u32_le(&mut stream, MAX_STREAM_OBJECT as u32 + 1)
-            .await
-            .unwrap();
+        let over = vec![0; MAX_STREAM_OBJECT + 1];
+        alice.group_open(alias, 1, &[b"good", &over]).await;
         assert_eq!(
             alice.recv().await,
             Control::Refused {
@@ -2584,11 +2328,12 @@ fn a_late_joiner_is_offered_no_abandoned_group_and_holds_no_stream_for_it() {
             }
         );
 
-        // The abandoned group has a hole in it: the late joiner is offered nothing of it, and
-        // holds no stream for it; the next group reaches her whole.
         let (mut carol, _) = Client::open(&node, &carol).await;
         let (_, _, latest) = carol.subscribe(1, doc, Start::Latest).await;
-        assert_eq!(latest, None);
+        assert_eq!(
+            latest, None,
+            "a group with a hole in it is offered to nobody"
+        );
         alice.group(alias, 2, &[b"whole"]).await;
         let (header, objects, complete) = carol.received_group().await;
         assert_eq!(
@@ -2647,7 +2392,7 @@ fn a_node_asks_for_a_track_once_and_the_cache_crosses_to_it_but_not_to_a_next_su
         assert_eq!(
             (header.group, objects, complete),
             (1, vec![b"cached".to_vec()], true),
-            "the replay comes after the answer, on its own stream: once erin has it, the cache does"
+            "the replay comes after the answer: once erin has it, the cache does"
         );
 
         // carol asks for the latest on the second node: its own cache, filled by the replay,
@@ -2679,77 +2424,6 @@ fn a_node_asks_for_a_track_once_and_the_cache_crosses_to_it_but_not_to_a_next_su
         );
         first.shutdown.send_replace(true);
         second.shutdown.send_replace(true);
-    });
-}
-
-#[test]
-fn a_publisher_that_skips_ahead_cuts_the_old_group_short_and_the_new_one_goes_on() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let alice = seated(&ledger, 11, 42);
-        let bob = seated(&ledger, 12, 43);
-        ledger.grant("room", None, Grant::all());
-        let node = node(context, 1, ledger);
-        let doc = track("room", "doc");
-
-        let (mut alice, _) = Client::open(&node, &alice).await;
-        let (mut bob, _) = Client::open(&node, &bob).await;
-        let alias = alice.publish(1, doc.clone(), Mode::Stream).await;
-        bob.subscribe(1, doc.clone(), Start::Next).await;
-        alice.recv().await;
-
-        // alice starts group 2 while group 1 is open, then resets group 1; bob reads each
-        // object as it comes, which orders them at the node.
-        let mut one = alice.group_open(alias, 1, &[b"old"]).await;
-        let mut ones = bob.connection.accept_uni().await.unwrap();
-        assert_eq!(read_header(&mut ones).await.group, 1);
-        assert_eq!(read_object(&mut ones).await, b"old");
-        let mut two = alice.group_open(alias, 2, &[b"new"]).await;
-        let mut twos = bob.connection.accept_uni().await.unwrap();
-        assert_eq!(read_header(&mut twos).await.group, 2);
-        assert_eq!(read_object(&mut twos).await, b"new");
-
-        one.reset(0u32.into()).unwrap();
-        assert!(
-            !read_end(&mut ones).await,
-            "group 1 is cut short as alice cut it"
-        );
-        two.finish().unwrap();
-        assert!(read_end(&mut twos).await, "group 2 ends complete");
-    });
-}
-
-#[test]
-fn a_group_whose_first_object_comes_after_a_newer_groups_still_reaches_the_subscriber_whole() {
-    runtime::Runner::default().start(|context| async move {
-        let ledger = Arc::new(Ledger::default());
-        let alice = seated(&ledger, 11, 42);
-        let bob = seated(&ledger, 12, 43);
-        ledger.grant("room", None, Grant::all());
-        let node = node(context, 1, ledger);
-        let doc = track("room", "doc");
-
-        let (mut alice, _) = Client::open(&node, &alice).await;
-        let (mut bob, _) = Client::open(&node, &bob).await;
-        let alias = alice.publish(1, doc.clone(), Mode::Stream).await;
-        bob.subscribe(1, doc.clone(), Start::Next).await;
-        alice.recv().await;
-
-        // Group 2's stream is read first, as when two group streams' readers race.
-        let mut newer = alice.group_open(alias, 2, &[b"newer"]).await;
-        let mut stream = bob.connection.accept_uni().await.unwrap();
-        assert_eq!(read_header(&mut stream).await.group, 2);
-        assert_eq!(read_object(&mut stream).await, b"newer");
-
-        alice.group(alias, 1, &[b"older", b"whole"]).await;
-        let (header, objects, complete) = bob.received_group().await;
-        assert_eq!(
-            (header.group, objects, complete),
-            (1, vec![b"older".to_vec(), b"whole".to_vec()], true),
-            "the older group was never seen before: it is no stale one"
-        );
-        newer.finish().unwrap();
-        assert!(read_end(&mut stream).await);
     });
 }
 
@@ -3092,19 +2766,6 @@ fn linked(context: &Context, ledger: &Arc<Ledger>) -> (Node, Node) {
     (host, carrier)
 }
 
-/// Reads what the node sends a client until it ends the stream.
-async fn ended(client: &mut Client) {
-    loop {
-        let Ok(len) = client.recv.read_u32_le().await else {
-            return;
-        };
-        let mut bytes = vec![0u8; len as usize];
-        if client.recv.read_exact(&mut bytes).await.is_err() {
-            return;
-        }
-    }
-}
-
 #[test]
 fn a_client_proved_for_a_linked_chain_is_carried_to_a_validator_its_link_trusts_as_its_alias() {
     runtime::Runner::default().start(|context| async move {
@@ -3163,7 +2824,7 @@ fn a_carried_session_ends_once_its_link_closes_or_its_key_leaves_its_account_at_
         assert!(matches!(welcomed, Control::Welcome(_)), "{welcomed:?}");
         ledger.unlinks(GENESIS);
         host.relay.grants.tell_all();
-        ended(&mut unlinked).await;
+        unlinked.why_closed().await;
 
         ledger.links_to(GENESIS, &carrier.key);
         let mut disowned = Client::dial(&carrier).await;
@@ -3173,7 +2834,7 @@ fn a_carried_session_ends_once_its_link_closes_or_its_key_leaves_its_account_at_
         assert!(matches!(welcomed, Control::Welcome(_)), "{welcomed:?}");
         ledger.unseat(&alice);
         carrier.relay.invalidate(&wrote_identity(42));
-        ended(&mut disowned).await;
+        disowned.why_closed().await;
         host.shutdown.send_replace(true);
         carrier.shutdown.send_replace(true);
     });

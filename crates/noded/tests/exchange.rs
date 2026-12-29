@@ -4,6 +4,7 @@ use axum::http::StatusCode;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
+use node_client::sim;
 use noded::Client;
 use statesync::{Exchange as _, Failure, Fault as _, Request, Response};
 use tokio::net::TcpListener;
@@ -12,66 +13,64 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
 }
 
-fn refusing() -> (tokio::net::TcpSocket, String) {
+fn refusing() -> (tokio::net::TcpSocket, Client) {
     let unheard = tokio::net::TcpSocket::new_v4().unwrap();
     unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let base = format!("http://{}", unheard.local_addr().unwrap());
-    (unheard, base)
+    (unheard, Client::new(base))
 }
 
-fn synced(base: String) -> noded::Synced {
+fn synced(source: Client) -> noded::Synced {
     let workspace = noded::Workspace::at("no-workspace-yet");
-    noded::Synced::at(Client::new(base), PrivateKey::from_seed(1), &workspace, 0)
+    noded::Synced::at(source, PrivateKey::from_seed(1), &workspace, 0)
 }
 
-async fn failure_of(base: String) -> Failure {
-    let asked = synced(base).exchange(Request::Head).await;
+async fn failure_of(source: Client) -> Failure {
+    let asked = synced(source).exchange(Request::Head).await;
     asked.expect_err("the source answered").failure()
 }
 
-async fn answering(status: StatusCode) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let router = axum::Router::new().fallback(move || async move { status });
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    base
+fn answering(status: StatusCode) -> Client {
+    sim::client(axum::Router::new().fallback(move || async move { status }))
 }
 
 #[test]
 fn a_server_error_is_asked_again() {
     runtime().block_on(async {
-        let base = answering(StatusCode::BAD_GATEWAY).await;
-        assert_eq!(failure_of(base).await, Failure::Transient("source_failed"));
+        let source = answering(StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            failure_of(source).await,
+            Failure::Transient("source_failed")
+        );
     });
 }
 
 #[test]
 fn a_busy_source_is_asked_again() {
     runtime().block_on(async {
-        let base = answering(StatusCode::TOO_MANY_REQUESTS).await;
-        assert_eq!(failure_of(base).await, Failure::Transient("source_busy"));
+        let source = answering(StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(failure_of(source).await, Failure::Transient("source_busy"));
     });
 }
 
 #[test]
 fn a_route_the_source_does_not_serve_is_definite() {
     runtime().block_on(async {
-        let base = answering(StatusCode::NOT_FOUND).await;
-        assert_eq!(failure_of(base).await, Failure::Definite);
+        let source = answering(StatusCode::NOT_FOUND);
+        assert_eq!(failure_of(source).await, Failure::Definite);
     });
 }
 
 #[test]
 fn a_request_an_older_source_does_not_know_is_answered_by_its_refusal() {
     runtime().block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let refusal = abi::Refusal::new(abi::reason::PROTOCOL, "the request does not decode");
         let body = abi::encode(&refusal);
         let router = axum::Router::new()
             .fallback(move || async move { (StatusCode::BAD_REQUEST, body.clone()) });
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let answered = synced(base).exchange(Request::Rules { at: 0 }).await;
+        let answered = synced(sim::client(router))
+            .exchange(Request::Rules { at: 0 })
+            .await;
         assert_eq!(answered.unwrap(), Response::Refused(refusal));
     });
 }
@@ -79,8 +78,6 @@ fn a_request_an_older_source_does_not_know_is_answered_by_its_refusal() {
 #[test]
 fn a_sync_asks_for_a_packed_answer_and_reads_a_plain_one_from_a_source_built_before_the_word() {
     runtime().block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let (plain, packed) = (
             Response::Sync(b"operations".to_vec()),
             Response::SyncZstd(b"a frame of them".to_vec()),
@@ -92,8 +89,7 @@ fn a_sync_asks_for_a_packed_answer_and_reads_a_plain_one_from_a_source_built_bef
             answers.lock().unwrap().next().unwrap()
         });
         let router = axum::Router::new().route("/v1/sync", sync);
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let source = synced(base);
+        let source = synced(sim::client(router));
         let request = Request::Sync {
             program: "ping".into(),
             request: Vec::new(),
@@ -106,8 +102,8 @@ fn a_sync_asks_for_a_packed_answer_and_reads_a_plain_one_from_a_source_built_bef
 #[test]
 fn a_refused_connection_is_asked_again() {
     runtime().block_on(async {
-        let (_unheard, base) = refusing();
-        let failure = failure_of(base).await;
+        let (_unheard, source) = refusing();
+        let failure = failure_of(source).await;
         assert_eq!(failure, Failure::Transient("source_unreachable"));
     });
 }
@@ -123,7 +119,8 @@ fn a_connection_dropped_before_the_answer_is_asked_again() {
                 drop(stream);
             }
         });
-        assert_eq!(failure_of(base).await, Failure::Transient("source_dropped"));
+        let failure = failure_of(Client::new(base)).await;
+        assert_eq!(failure, Failure::Transient("source_dropped"));
     });
 }
 
@@ -149,13 +146,11 @@ fn a_certificate_that_does_not_verify_is_definite() {
                 drop(acceptor.accept(stream).await);
             }
         });
-        assert_eq!(failure_of(base).await, Failure::Definite);
+        assert_eq!(failure_of(Client::new(base)).await, Failure::Definite);
     });
 }
 
-async fn streaming(chunks: Vec<Vec<u8>>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+fn streaming(chunks: Vec<Vec<u8>>) -> Client {
     let router = axum::Router::new().fallback(move || {
         let chunks = chunks.clone();
         async move {
@@ -163,13 +158,12 @@ async fn streaming(chunks: Vec<Vec<u8>>) -> String {
             axum::body::Body::from_stream(futures::stream::iter(parts))
         }
     });
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    base
+    sim::client(router)
 }
 
-async fn streamed(base: String, asked: usize) -> Vec<Result<Option<Vec<u8>>, Failure>> {
+async fn streamed(source: Client, asked: usize) -> Vec<Result<Option<Vec<u8>>, Failure>> {
     let ids = vec![abi::BlobId::Sha1([0; 20]); asked];
-    synced(base)
+    synced(source)
         .stream_blobs(ids)
         .map(|read| read.map_err(|error| error.failure()))
         .collect()
@@ -187,7 +181,7 @@ fn a_blob_answer_read_in_pieces_gives_each_blob_whole() {
         ];
         let bytes = abi::encode(&page);
         let chunks = bytes.chunks(3).map(<[u8]>::to_vec).collect();
-        let read = streamed(streaming(chunks).await, page.len()).await;
+        let read = streamed(streaming(chunks), page.len()).await;
         let expected: Vec<_> = page.into_iter().map(Ok).collect();
         assert_eq!(read, expected);
     });
@@ -199,7 +193,7 @@ fn a_blob_answer_that_ends_before_it_brings_a_blob_is_asked_again() {
         let page = vec![Some(b"first".to_vec())];
         let whole = abi::encode(&page);
         for ended in [0, 4, whole.len() - 3] {
-            let answer = streaming(vec![whole[..ended].to_vec()]).await;
+            let answer = streaming(vec![whole[..ended].to_vec()]);
             let read = streamed(answer, page.len()).await;
             let cut = Err(Failure::Transient("source_dropped"));
             assert_eq!(read, vec![cut], "ended after {ended} bytes");
@@ -207,8 +201,8 @@ fn a_blob_answer_that_ends_before_it_brings_a_blob_is_asked_again() {
     });
 }
 
-async fn hold_failure_of(base: String) -> Failure {
-    match synced(base).hold(None).await {
+async fn hold_failure_of(source: Client) -> Failure {
+    match synced(source).hold(None).await {
         Ok(_) => panic!("the source held a head"),
         Err(error) => error.failure(),
     }
@@ -217,8 +211,8 @@ async fn hold_failure_of(base: String) -> Failure {
 #[test]
 fn a_hold_the_source_fails_is_asked_again() {
     runtime().block_on(async {
-        let base = answering(StatusCode::BAD_GATEWAY).await;
-        let failure = hold_failure_of(base).await;
+        let source = answering(StatusCode::BAD_GATEWAY);
+        let failure = hold_failure_of(source).await;
         assert_eq!(failure, Failure::Transient("source_failed"));
     });
 }
@@ -226,8 +220,8 @@ fn a_hold_the_source_fails_is_asked_again() {
 #[test]
 fn a_hold_whose_connection_is_refused_is_asked_again() {
     runtime().block_on(async {
-        let (_unheard, base) = refusing();
-        let failure = hold_failure_of(base).await;
+        let (_unheard, source) = refusing();
+        let failure = hold_failure_of(source).await;
         assert_eq!(failure, Failure::Transient("source_unreachable"));
     });
 }
@@ -235,8 +229,8 @@ fn a_hold_whose_connection_is_refused_is_asked_again() {
 #[test]
 fn a_hold_on_a_route_the_source_does_not_serve_is_definite() {
     runtime().block_on(async {
-        let base = answering(StatusCode::NOT_FOUND).await;
-        assert_eq!(hold_failure_of(base).await, Failure::Definite);
+        let source = answering(StatusCode::NOT_FOUND);
+        assert_eq!(hold_failure_of(source).await, Failure::Definite);
     });
 }
 
@@ -245,8 +239,8 @@ fn a_hold_answered_without_a_whole_head_is_definite() {
     runtime().block_on(async {
         let page = b"<!DOCTYPE html><html><body>a proxy's page</body></html>".to_vec();
         for answer in [Vec::new(), page] {
-            let base = streaming(vec![answer]).await;
-            assert_eq!(hold_failure_of(base).await, Failure::Definite);
+            let source = streaming(vec![answer]);
+            assert_eq!(hold_failure_of(source).await, Failure::Definite);
         }
     });
 }
@@ -259,8 +253,8 @@ fn a_hold_whose_head_arrives_in_pieces_takes_it_whole() {
         let mut framed = (encoded.len() as u32).to_le_bytes().to_vec();
         framed.extend_from_slice(&encoded);
         let chunks = framed.chunks(3).map(<[u8]>::to_vec).collect();
-        let base = streaming(chunks).await;
-        let held = synced(base).hold(None).await.unwrap();
+        let source = streaming(chunks);
+        let held = synced(source).hold(None).await.unwrap();
         assert_eq!(abi::encode(&held.head), encoded);
         assert_eq!(
             held.hold, None,
@@ -282,8 +276,8 @@ fn a_hold_reads_each_line_after_its_head_and_ends_when_its_answer_does() {
             line.extend_from_slice(&height.to_le_bytes());
             chunks.push(line);
         }
-        let base = streaming(chunks).await;
-        let held = synced(base).hold(None).await.unwrap();
+        let source = streaming(chunks);
+        let held = synced(source).hold(None).await.unwrap();
         held.ending.await;
     });
 }
@@ -295,14 +289,11 @@ fn a_hold_takes_its_number_from_the_answer_header() {
         let encoded = abi::encode(&Response::Refused(refusal));
         let mut framed = (encoded.len() as u32).to_le_bytes().to_vec();
         framed.extend_from_slice(&encoded);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
         let router = axum::Router::new().fallback(move || {
             let framed = framed.clone();
             async move { ([("ducktape-hold", "42")], framed) }
         });
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let held = synced(base).hold(None).await.unwrap();
+        let held = synced(sim::client(router)).hold(None).await.unwrap();
         assert_eq!(abi::encode(&held.head), encoded);
         assert_eq!(held.hold, Some(42));
     });
@@ -327,9 +318,7 @@ fn head_at(height: u64) -> Vec<u8> {
     framed(&abi::encode(&Response::Head(head)))
 }
 
-async fn holding(answers: Vec<Vec<Vec<u8>>>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+fn holding(answers: Vec<Vec<Vec<u8>>>) -> Client {
     let answers = Arc::new(std::sync::Mutex::new(answers.into_iter()));
     let router = axum::Router::new().fallback(move || {
         let answer = answers.lock().unwrap().next();
@@ -339,8 +328,7 @@ async fn holding(answers: Vec<Vec<Vec<u8>>>) -> String {
             axum::body::Body::from_stream(parts.chain(futures::stream::pending()))
         }
     });
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    base
+    sim::client(router)
 }
 
 #[test]
@@ -348,8 +336,8 @@ fn a_hold_past_a_height_waits_for_the_sources_word_of_a_block_above_it() {
     runtime().block_on(async {
         let line = |height: u64| framed(&height.to_le_bytes());
         let behind = vec![head_at(5), line(6), line(7), line(8)];
-        let base = holding(vec![behind, vec![head_at(8)]]).await;
-        let held = synced(base).hold(Some(7)).await.unwrap();
+        let source = holding(vec![behind, vec![head_at(8)]]);
+        let held = synced(source).hold(Some(7)).await.unwrap();
         let Response::Head(head) = held.head else {
             panic!("the source answered no head");
         };
@@ -360,8 +348,8 @@ fn a_hold_past_a_height_waits_for_the_sources_word_of_a_block_above_it() {
 #[test]
 fn a_hold_whose_answer_ends_before_the_block_it_waits_for_is_asked_again() {
     runtime().block_on(async {
-        let base = streaming(vec![head_at(5)]).await;
-        let waited = synced(base).hold(Some(5)).await;
+        let source = streaming(vec![head_at(5)]);
+        let waited = synced(source).hold(Some(5)).await;
         let Err(error) = waited else {
             panic!("the source held a head");
         };
