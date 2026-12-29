@@ -3265,6 +3265,7 @@ dependencies = [
  "state",
  "state-proof",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -111,7 +111,16 @@ pub fn proved(signed: Signed<'static>) -> Proved {
     stamped(signed, first, first - 1)
 }
 
+/// Made on a thread of its own: tokio gives a poll so many turns at its locks, a runtime run within one
+/// shares them, and waits forever for a lock once they are used up.
 pub fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
+    let making = std::thread::spawn(move || made(signed, height, settles));
+    making
+        .join()
+        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
+}
+
+fn made(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
     let seated = abi::encode(&seat_keys(signed.validators));
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -188,3 +197,6 @@ pub fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
         }
     })
 }
+
+#[cfg(test)]
+mod tests;
