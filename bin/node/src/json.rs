@@ -8,13 +8,13 @@ use host::Layer;
 use keyscheme::Signer;
 use node::{Frame, Preconfirm};
 use node_seal::invite::Invite;
-use noded::wire::{Status, Submitted};
+use noded::wire::{Status, Submitted, TxEnd};
 use noded::{Client, Workspace};
 use program_client::{Caller, Section, carried, keep, kept, schema_of, schemas};
 pub use program_client::{guide, reply, unknown};
 use serde_json::{Map, Value, json};
 
-use crate::Sentence as _;
+use crate::{Sentence as _, under_way};
 
 const TOOLS: &str = node_home::names::TOOLS;
 const UNTOLD: &[u8] = b"{}";
@@ -188,13 +188,15 @@ pub struct Sent<'a> {
 
 impl Sent<'_> {
     pub async fn land(&self, client: &Client, frame: &Frame) -> Result<Value, String> {
-        self.landed(frame, client.land(frame).await)
+        let landed = client.land(frame).await;
+        self.over(client, frame, landed).await
     }
 
     pub async fn preconfirm_land(&self, client: &Client, frame: &Frame) -> Result<Value, String> {
         let pooled = client.pool(frame, Preconfirm::On).await.sentence()?;
         let predicted = self.predicted(pooled.prediction)?;
-        let mut landed = self.landed(frame, client.landed(frame, pooled.heads).await)?;
+        let landed = client.landed(frame, pooled.heads).await;
+        let mut landed = self.over(client, frame, landed).await?;
         landed["preconfirmed"] = predicted;
         Ok(landed)
     }
@@ -215,11 +217,13 @@ impl Sent<'_> {
             body: body.clone(),
             proof: Vec::new(),
         };
-        self.landed(&frame, client.land_played(body).await)
+        let landed = client.land_played(body).await;
+        self.over(client, &frame, landed).await
     }
 
-    pub fn landed(
+    async fn over(
         &self,
+        client: &Client,
         frame: &Frame,
         landed: node_client::Result<(u64, Receipt)>,
     ) -> Result<Value, String> {
@@ -233,8 +237,38 @@ impl Sent<'_> {
             }
             Err(error) => return Err(error.to_string()),
         };
-        self.told(receipt, "landed", json!(height))
-            .map_err(|why| format!("landed {height} {why}"))
+        let id = frame.body.submission().id();
+        let end = under_way::end(client, id, height, &receipt).await?;
+        self.landed(height, &hex::encode(id), receipt, end)
+    }
+
+    /// The receipt of an op that goes on past its block says only that it began, so such an op is told
+    /// as under way, or by its end where that has come by now.
+    fn landed(
+        &self,
+        height: u64,
+        id: &str,
+        receipt: Receipt,
+        end: Option<TxEnd>,
+    ) -> Result<Value, String> {
+        let (at, outcome) = match end {
+            None => {
+                return self
+                    .told(receipt, "landed", json!(height))
+                    .map_err(|why| format!("landed {height} {why}"));
+            }
+            Some(TxEnd::Waits) => {
+                let under_way = under_way::by_command(id);
+                return Ok(json!({ "landed": height, "id": id, "under_way": under_way }));
+            }
+            Some(TxEnd::Ended { height, outcome }) => (height, outcome),
+        };
+        let over = Receipt { outcome, ..receipt };
+        let mut told = self
+            .told(over, "landed", json!(height))
+            .map_err(|why| format!("landed {height} ended {at} {why}"))?;
+        told["ended"] = json!(at);
+        Ok(told)
     }
 
     pub async fn submit(
@@ -400,6 +434,7 @@ mod tests {
     use abi::{Outcome, Receipt, Scheme};
     use borsh_json::Interface;
     use commonware_cryptography::{Signer as _, ed25519};
+    use noded::wire::TxEnd;
     use serde_json::{Value, json};
 
     use super::{Sent, signed};
@@ -460,6 +495,42 @@ mod tests {
         };
         let refused = sent.told(rejected, "landed", json!(9)).unwrap_err();
         assert_eq!(refused, "rejected unauthorized: not yours");
+    }
+
+    #[test]
+    fn an_op_that_goes_on_is_told_as_under_way_or_by_its_end_and_never_by_its_receipt() {
+        let interface = ops();
+        let payload = abi::encode(&Op::Count { by: 2 });
+        let sent = Sent {
+            interface: &interface,
+            program: "counter",
+            payload: &payload,
+        };
+        let began = || Receipt {
+            program: "counter".into(),
+            outcome: Outcome::Applied { output: Vec::new() },
+            events: Vec::new(),
+            nested: Vec::new(),
+        };
+        let waits = sent.landed(9, "0a", began(), Some(TxEnd::Waits));
+        assert_eq!(
+            waits.unwrap(),
+            json!({ "landed": 9, "id": "0a", "under_way": "the op goes on past its block and can still be refused; `ducktape ended 0a` says how it stands" })
+        );
+        let ended = |outcome| {
+            let height = 12;
+            sent.landed(9, "0a", began(), Some(TxEnd::Ended { height, outcome }))
+        };
+        let output = abi::encode(&5u64);
+        assert_eq!(
+            ended(Outcome::Applied { output }).unwrap(),
+            json!({ "landed": 9, "ended": 12, "ok": true, "returned": 5 })
+        );
+        let refusal = abi::Refusal::new("trap", "the run spent its fuel");
+        assert_eq!(
+            ended(Outcome::Rejected(refusal)).unwrap_err(),
+            "landed 9 ended 12 rejected trap: the run spent its fuel"
+        );
     }
 
     #[test]

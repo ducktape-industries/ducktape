@@ -1,13 +1,16 @@
 // The block history this node keeps of its newest blocks, a window back from its tip, crosspond's
-// epoch-close and epoch-opening records, which the window keeps, and the signed evidence that outlives
-// it: each validator-set change and the first protocol decision. A read drops the store's lock before any I/O.
+// epoch-close and epoch-opening records, which the window keeps, what became of the ops that wait past
+// their run, and the signed evidence that outlives the window: each validator-set change and the first
+// protocol decision. A read drops the store's lock before any I/O.
 
 mod changes;
+mod ends;
 mod protocol;
 mod summary;
 
 pub(crate) use changes::Signing;
 pub(crate) use changes::gathering::gathering;
+pub(crate) use ends::Outlasting;
 pub(crate) use summary::Summary;
 
 use std::collections::HashSet;
@@ -33,9 +36,11 @@ const OPENING: &[u8] = b"o/";
 
 pub(crate) const WINDOW: u64 = crate::wire::HISTORY_WINDOW;
 
+/// A block to keep. `outlasting` is none for one this node did not run, which it takes on another's word.
 pub(crate) struct Row {
     pub(crate) summary: Summary,
     pub(crate) payloads: Vec<Vec<u8>>,
+    pub(crate) outlasting: Option<Outlasting>,
 }
 
 /// Where a transaction first landed, and the unbroken run of kept blocks that answer was read from.
@@ -100,9 +105,16 @@ impl History {
     }
 
     pub(crate) fn keep_with(&self, row: Row, once_written: impl FnOnce()) -> Result<()> {
-        let Row { summary, payloads } = row;
+        let Row {
+            summary,
+            payloads,
+            outlasting,
+        } = row;
         let height = summary.height();
         let mut batch = WriteBatch::new();
+        if let Some(outlasting) = outlasting {
+            self.follow(&mut batch, height, outlasting)?;
+        }
         let mut placed = HashSet::new();
         for (hash, position) in summary.landed() {
             let key = [PLACE, hash.as_slice()].concat();
@@ -326,6 +338,7 @@ mod tests {
         Row {
             summary: Summary::of(&block, &[]),
             payloads,
+            outlasting: None,
         }
     }
 

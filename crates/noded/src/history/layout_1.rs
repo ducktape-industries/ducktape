@@ -93,6 +93,7 @@ fn an_old_block_summary_reads_whole_and_is_let_go_by_a_new_block() {
     let row = Row {
         summary: Summary::of(&next, &[]),
         payloads: Vec::new(),
+        outlasting: None,
     };
     history.keep(row).unwrap();
     assert!(history.summary(7).unwrap().is_none());

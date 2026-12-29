@@ -11,6 +11,7 @@ use borsh_json::discover::{self, Ask};
 use borsh_json::spoken;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
+use noded::wire::TxEnd;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -19,6 +20,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as
 pub use live::Live;
 
 use crate::told::{self, Codes, one};
+use crate::under_way;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -34,14 +36,39 @@ const AGENTS_ONLY: &str =
 const FILES: &str = "ducktape-industries/files";
 const READ: &str = "files_read";
 const WRITE: &str = "files_write";
+const ENDED: &str = "network_ended";
+
+const ENDED_DESCRIPTION: &str = "How an op stands that network_call answered under_way: one that goes on past its block, because it waits for another program or for a file's bytes, and can still be refused. Answers under_way while it does, then the block it ended in and what it returned; one that was refused is an error with the reason.";
 
 const READ_DESCRIPTION: &str = "Read a file of the network's filesystem as text, from an offset, as much as files answers in one read; `eof` says whether the file goes on. The answer names the snapshot it read, which files_write can take as its base.";
 
 const WRITE_DESCRIPTION: &str = "Write a text file to the network's filesystem as your own account, creating its directories, in one commit: its bytes go up through the node as chunk blobs, then files commits them. A file already there keeps its meta, and its mode unless executable is given. Anyone writes a path that no write list covers; where the path or a folder above it carries a write list, the nearest list decides, and a refusal names it. /home, /shared and each /home/<name> folder itself are the network's; write inside them. Answers the new snapshot and the block that carried it.";
 
+/// An op that a block carried. `end` is what became of it past that block, where `outcome` was not all.
 pub(crate) struct Landed {
+    pub id: String,
     pub height: u64,
     pub outcome: Outcome,
+    pub end: Option<TxEnd>,
+}
+
+impl Landed {
+    /// What the op returned, or none while it goes on.
+    fn output(&self) -> Result<Option<Vec<u8>>, String> {
+        match &self.end {
+            None => applied(&self.outcome).map(Some),
+            Some(TxEnd::Ended { outcome, .. }) => applied(outcome).map(Some),
+            Some(TxEnd::Waits) => Ok(None),
+        }
+    }
+
+    fn under_way(&self) -> Value {
+        json!({ "landed": self.height, "id": self.id, "under_way": asking() })
+    }
+}
+
+fn asking() -> String {
+    under_way::said(&format!("{ENDED} with its id"))
 }
 
 #[derive(Debug)]
@@ -92,6 +119,7 @@ pub(crate) trait Network: Codes {
     async fn whom(&self) -> String;
     async fn query(&self, program: &str, request: Vec<u8>) -> Result<Vec<u8>, String>;
     async fn send(&self, program: &str, payload: Vec<u8>) -> Result<Landed, String>;
+    async fn ended(&self, id: &str, said: String) -> Result<Value, String>;
     async fn put(&self, kind: &str, bodies: Vec<Vec<u8>>) -> Result<Vec<BlobId>, String>;
 }
 
@@ -203,6 +231,7 @@ fn tools() -> Vec<Value> {
             discover::CALL_DESCRIPTION,
             discover::call_input(),
         ),
+        tool(ENDED, ENDED_DESCRIPTION, ended_input()),
         tool(READ, READ_DESCRIPTION, read_input()),
         tool(WRITE, WRITE_DESCRIPTION, write_input()),
     ]
@@ -218,6 +247,13 @@ fn object(properties: Value, required: &[&str]) -> Value {
 
 fn snapshot_input() -> Value {
     json!({ "type": "string", "description": "a snapshot id (64 hex digits) to read at; omitted, the newest" })
+}
+
+fn ended_input() -> Value {
+    object(
+        json!({ "id": { "type": "string", "description": "the op's id, which network_call answered beside under_way" } }),
+        &["id"],
+    )
 }
 
 fn read_input() -> Value {
@@ -266,6 +302,7 @@ async fn call<N: Network>(network: &N, params: Value) -> Result<Value, (i64, Str
         discover::SCHEMA => schema(network, arguments).await,
         discover::QUERY => query(network, arguments).await,
         discover::CALL => send(network, arguments).await,
+        ENDED => ended(network, arguments).await,
         READ => read(network, arguments).await,
         WRITE => write(network, arguments).await,
         other => {
@@ -344,7 +381,9 @@ async fn send<N: Network>(network: &N, arguments: Value) -> Result<Value, String
         .encode_op(&spoken(&asked.op))
         .map_err(|fault| fault.to_string())?;
     let landed = network.send(&asked.program, payload.clone()).await?;
-    let output = applied(landed.outcome)?;
+    let Some(output) = landed.output()? else {
+        return Ok(landed.under_way());
+    };
     let mut answer = interface.returned(&asked.program, &payload, &output);
     if let Value::Object(answer) = &mut answer {
         answer.insert("landed".into(), json!(landed.height));
@@ -352,9 +391,19 @@ async fn send<N: Network>(network: &N, arguments: Value) -> Result<Value, String
     Ok(answer)
 }
 
-fn applied(outcome: Outcome) -> Result<Vec<u8>, String> {
+#[derive(Deserialize)]
+struct EndedArgs {
+    id: String,
+}
+
+async fn ended<N: Network>(network: &N, arguments: Value) -> Result<Value, String> {
+    let asked: EndedArgs = args(ENDED, arguments)?;
+    network.ended(&asked.id, asking()).await
+}
+
+fn applied(outcome: &Outcome) -> Result<Vec<u8>, String> {
     match outcome {
-        Outcome::Applied { output } => Ok(output),
+        Outcome::Applied { output } => Ok(output.clone()),
         Outcome::Rejected(refusal) => {
             Err(format!("rejected {}: {}", refusal.reason, refusal.sentence))
         }
@@ -479,7 +528,10 @@ async fn write<N: Network>(network: &N, arguments: Value) -> Result<Value, Strin
         .encode_op(&commit)
         .map_err(|fault| fault.to_string())?;
     let landed = network.send(FILES, payload.clone()).await?;
-    let returned = files.returned(FILES, &payload, &applied(landed.outcome)?);
+    let Some(output) = landed.output()? else {
+        return Ok(landed.under_way());
+    };
+    let returned = files.returned(FILES, &payload, &output);
     let snapshot = shown(told(&returned, "returned")?);
     Ok(json!({ "snapshot": snapshot, "landed": landed.height }))
 }

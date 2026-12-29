@@ -6,6 +6,7 @@ mod crypto;
 mod held;
 mod limits;
 mod namespace;
+mod outlasting;
 mod parked;
 mod parking;
 mod preparing;
@@ -25,6 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use abi::Roles;
+use abi::kernel::awaits::FrameId;
 use abi::protocol::Beginning;
 use abi::stowed::Stowed;
 use abi::{
@@ -50,6 +52,7 @@ use state::{
 use crate::answers::Answers;
 use crate::clock::{Came, Clock, Work};
 use crate::limits::{Allowance, Meter};
+use crate::outlasting::Outlasting;
 use crate::parked::Waiter;
 use crate::parking::{Run, Segment, Start, Status};
 use crate::reads::Recorder;
@@ -273,13 +276,17 @@ pub struct Block {
 }
 
 /// What a block did: `unbegun` holds the places of the submissions it had no fuel left to begin,
-/// which ran nowhere, so a later block may carry them.
+/// which ran nowhere, so a later block may carry them. `waits` names each of `submissions` whose op is
+/// not over with its run, by its position there and the frame it waits in, and `ended` says how the
+/// frames that no program waits on ended in this block, such an op's own among them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Applied {
     pub height: u64,
     pub admissions: Vec<Receipt>,
     pub submissions: Vec<Receipt>,
     pub unbegun: Vec<usize>,
+    pub waits: Vec<(usize, FrameId)>,
+    pub ended: BTreeMap<FrameId, Outcome>,
     pub records: Vec<hook::Record>,
     pub writes: Arc<Writes>,
     pub root: Root,
@@ -468,6 +475,7 @@ where
     spent: Spent,
     left_unbegun: bool,
     clock: Clock,
+    outlasting: Outlasting,
     meter: Meter,
     protocol: protocol::Protocol,
     layout_from: u64,
@@ -934,6 +942,7 @@ where
             roles: roles.clone(),
             loaded,
             clock: Clock::default(),
+            outlasting: Outlasting::default(),
             meter: Meter::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
@@ -1223,6 +1232,7 @@ where
             roles,
             loaded,
             clock: Clock::default(),
+            outlasting: Outlasting::default(),
             meter: Meter::default(),
             hook_streaks: BTreeMap::new(),
             scheduler_streak: 0,
@@ -1373,6 +1383,7 @@ where
         Source {
             committed: Committed::Live(&self.store),
             clock: Some(&self.clock),
+            outlasting: Some(&self.outlasting),
             meter: Some(&self.meter),
             blobs: &self.blobs,
             listing: self.listing,
@@ -1680,6 +1691,7 @@ where
     pub async fn apply(&mut self, block: Block) -> Result<Applied> {
         let started = self.store.clock().current();
         self.clock.take();
+        self.outlasting = Outlasting::default();
         let expected = self.next_height()?;
         let in_sequence = block.height == expected;
         if !in_sequence {
@@ -1722,6 +1734,7 @@ where
         self.meter.open_step();
         let mut submissions = Vec::new();
         let mut unbegun = Vec::new();
+        let mut waits = Vec::new();
         let mut records = Vec::new();
         let mut slowest: Option<Slowest> = None;
         let mut accounts = Accounts::default();
@@ -1767,6 +1780,9 @@ where
                     receipt
                 }
             };
+            let stands = matches!(receipt.outcome, Outcome::Applied { .. });
+            let parked = self.outlasting.take_parked().filter(|_| stands);
+            waits.extend(parked.map(|frame| (position, frame)));
             submissions.push(receipt);
             let spent = self
                 .store
@@ -1826,6 +1842,7 @@ where
             }
         }
         let stopped = self.code_stopped(&overlay)?;
+        let ended = self.source().ended(&overlay)?;
         let executed = self.store.clock().current();
         let applied = self
             .commit(
@@ -1840,7 +1857,15 @@ where
                 records,
             )
             .await
-            .map(|(applied, commit)| (Applied { unbegun, ..applied }, commit));
+            .map(|(applied, commit)| {
+                let applied = Applied {
+                    unbegun,
+                    waits,
+                    ended,
+                    ..applied
+                };
+                (applied, commit)
+            });
         let committed = self.store.clock().current();
         let (applied, commit) = match applied {
             Ok((applied, commit)) => (Ok(applied), commit),
@@ -4013,6 +4038,8 @@ where
             admissions,
             submissions,
             unbegun: Vec::new(),
+            waits: Vec::new(),
+            ended: BTreeMap::new(),
             records,
             writes: Arc::new(writes),
             root: self.root()?,

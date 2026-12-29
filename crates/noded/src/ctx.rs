@@ -16,8 +16,8 @@ use crate::query::VerifiedAsk;
 use crate::turns::{Asker, Party};
 use crate::view::{Newest, View};
 use crate::wire::{
-    BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk, TxFind,
-    TxFound, TxPage, TxRange, activity,
+    BlockAsk, Blocks, FactsAsk, FactsPage, Finalized, Located, Network, Page, TxAsk, TxEnd,
+    TxEndAsk, TxFind, TxFound, TxPage, TxRange, activity,
 };
 use crate::{Context, Daemon, Error, Result};
 
@@ -368,6 +368,11 @@ impl<E: Context> Ctx<E> {
 
     pub(crate) async fn tx_find(&self, ask: TxFind) -> Result<TxFound> {
         self.reading(|daemon| async move { daemon.tx_find(ask).await })
+            .await
+    }
+
+    pub(crate) async fn tx_end(&self, ask: TxEndAsk) -> Result<Option<TxEnd>> {
+        self.reading(|daemon| async move { daemon.tx_end(ask).await })
             .await
     }
 

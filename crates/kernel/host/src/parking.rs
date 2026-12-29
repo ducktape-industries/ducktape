@@ -1,7 +1,7 @@
 //! Frames that await: the host follows a run that parked on calls, keeps the frame in `$parked`
 //! when no answer is ready, and once the awaits role hands an answer back owes the frame a run of
 //! its own, which `settle` gives it after the submission that answered.
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 use abi::kernel::awaits::{self, Answer, Call, FrameId, Ticket};
@@ -18,6 +18,7 @@ use state::{Checkpoint, Overlay};
 
 use crate::Source;
 use crate::clock::{Came, Owner, Wait, Work};
+use crate::outlasting::Outlasting;
 use crate::parked::{self, Owed, Parked, Waiter};
 use crate::unit::{self, Called, Frame, Resumed, refusal_of};
 use crate::{Error, NETWORK, Result, corrupt, deepest_nesting, namespace, rejected};
@@ -346,6 +347,14 @@ where
             cause: env.cause.clone(),
             waiter: start.waiter,
         };
+        let signed_and_sent = matches!(
+            (&env.origin, &env.cause),
+            (Origin::External(_), Cause::Direct)
+        );
+        let parks_first = start.frame.is_none() && signed_and_sent;
+        if let Some(outlasting) = self.outlasting.filter(|_| parks_first) {
+            outlasting.parked(id);
+        }
         let as_blob = env.height >= self.layout_from;
         parked::save(
             self.committed.reads(),
@@ -405,6 +414,10 @@ where
             return Ok(Run { receipt, status });
         };
         parked::remove(self.committed.reads(), overlay, id)?;
+        let nobody_waits = matches!(start.waiter, Waiter::Nobody);
+        if let Some(outlasting) = self.outlasting.filter(|_| nobody_waits) {
+            outlasting.ended(id, receipt.outcome.clone());
+        }
         let close = abi::kernel::awaits::Ask::Close { frame: id };
         let closed = Box::pin(self.tell_awaits(
             Origin::System,
@@ -500,6 +513,23 @@ where
             true => self.loaded.runs_at(parked),
             false => self.loaded.current(parked, height),
         }
+    }
+
+    /// How the frames nobody waits on ended in this block. One whose end was undone waits still.
+    pub(crate) fn ended(&self, overlay: &Overlay) -> Result<BTreeMap<FrameId, Outcome>> {
+        let view = self.committed.view(vec![overlay]);
+        let mut ended = BTreeMap::new();
+        for (frame, outcome) in self
+            .outlasting
+            .map(Outlasting::take_ended)
+            .unwrap_or_default()
+        {
+            let undone = parked::record(&view, frame)?.is_some();
+            if !undone {
+                ended.insert(frame, outcome);
+            }
+        }
+        Ok(ended)
     }
 
     pub(crate) fn name_by_place(&self, overlay: &mut Overlay) -> Result<()> {

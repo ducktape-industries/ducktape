@@ -93,7 +93,7 @@ fn landed(height: u64) -> Tx {
 fn summarized(height: u64) -> Row {
     let kept = kept(height, vec![landed(height)]);
     let payloads = vec![height.to_le_bytes().to_vec()];
-    row_of(&kept, payloads)
+    row_of(&kept, payloads, None)
 }
 
 fn id_of(height: u64) -> [u8; 32] {

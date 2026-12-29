@@ -5,6 +5,7 @@ use abi::{BlobId, Outcome, Refusal};
 use borsh_json::Interface;
 use borsh_json::discover;
 use borsh_json::tools::{Described, Told};
+use noded::wire::TxEnd;
 use serde_json::{Value, json};
 
 use super::{Landed, Network, serve};
@@ -191,6 +192,7 @@ mod files {
 struct Fake {
     sent: RefCell<Vec<(String, Vec<u8>)>>,
     put: RefCell<Vec<(String, Vec<Vec<u8>>)>>,
+    goes_on: bool,
 }
 
 impl Codes for Fake {
@@ -252,7 +254,16 @@ impl Network for Fake {
                 output: abi::encode(&5u64),
             },
         };
-        Ok(Landed { height: 4, outcome })
+        Ok(Landed {
+            id: "0a".to_owned(),
+            height: 4,
+            outcome,
+            end: self.goes_on.then_some(TxEnd::Waits),
+        })
+    }
+
+    async fn ended(&self, id: &str, said: String) -> Result<Value, String> {
+        Ok(json!({ "id": id, "under_way": said }))
     }
 
     async fn put(&self, kind: &str, bodies: Vec<Vec<u8>>) -> Result<Vec<BlobId>, String> {
@@ -369,6 +380,7 @@ fn a_session_initializes_lists_its_tools_and_answers_each_network_tool() {
             "network_schema",
             "network_query",
             "network_call",
+            "network_ended",
             "files_read",
             "files_write"
         ]
@@ -629,4 +641,27 @@ fn only_an_agent_accounts_key_is_served_and_any_other_is_refused_with_how_to_mak
         "{none}"
     );
     assert!(none.contains("add_key"), "{none}");
+}
+
+#[test]
+fn a_call_that_goes_on_past_its_block_is_under_way_and_asked_about_by_its_id() {
+    let fake = Fake {
+        goes_on: true,
+        ..Fake::default()
+    };
+    let count = json!({ "program": "counter", "op": { "count": { "by": 2 } } });
+    let write = json!({ "path": "/shared/a.md", "content": "hello" });
+    let answers = session(
+        &fake,
+        &[
+            calling(1, "network_call", count),
+            calling(2, "files_write", write),
+            calling(3, "network_ended", json!({ "id": "0a" })),
+        ],
+    );
+    let said = "the op goes on past its block and can still be refused; network_ended with its id says how it stands";
+    let goes_on = json!({ "landed": 4, "id": "0a", "under_way": said });
+    assert_eq!(told(&answers, 1), goes_on);
+    assert_eq!(told(&answers, 2), goes_on);
+    assert_eq!(told(&answers, 3), json!({ "id": "0a", "under_way": said }));
 }

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{Landed, Network};
 use crate::json::{self, Code};
 use crate::told::{Codes, Node};
-use crate::{Sentence as _, salt};
+use crate::{Sentence as _, salt, under_way};
 
 pub struct Live<'a> {
     workspace: &'a Workspace,
@@ -66,10 +66,15 @@ impl Live<'_> {
 
     async fn landed(&self, frame: &Frame) -> Result<Landed, String> {
         match self.client.land(frame).await {
-            Ok((height, receipt)) => Ok(Landed {
-                height,
-                outcome: receipt.outcome,
-            }),
+            Ok((height, receipt)) => {
+                let id = frame.body.submission().id();
+                Ok(Landed {
+                    id: hex::encode(id),
+                    height,
+                    end: under_way::end(self.client, id, height, &receipt).await?,
+                    outcome: receipt.outcome,
+                })
+            }
             Err(node_client::Error::Unlanded) => Err(format!(
                 "unlanded: no block carried frame {} before its anchor aged out",
                 hex::encode(frame.body.submission().id())
@@ -177,6 +182,10 @@ impl Network for Live<'_> {
         let status = self.client.status().await.sentence()?;
         let frame = self.signed(&status, program, payload);
         self.landed(&frame).await
+    }
+
+    async fn ended(&self, id: &str, said: String) -> Result<Value, String> {
+        under_way::ended(self.client, &self.node(), id, said).await
     }
 
     async fn put(&self, kind: &str, bodies: Vec<Vec<u8>>) -> Result<Vec<BlobId>, String> {

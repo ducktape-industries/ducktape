@@ -20,6 +20,7 @@ use state::{Committed, Overlay, Pinned, Reads, Totals, View};
 use crate::answers::Answers;
 use crate::clock::{Came, Clock, Entered, Owner, Work};
 use crate::limits::{Limits, Meter};
+use crate::outlasting::Outlasting;
 use crate::reads::{ReadSet, Recorder};
 use crate::stowed;
 use crate::unit::{self, Brings, Loaded, Runs, World};
@@ -39,6 +40,7 @@ where
 {
     pub(crate) committed: Committed<'a, E>,
     pub(crate) clock: Option<&'a Clock>,
+    pub(crate) outlasting: Option<&'a Outlasting>,
     pub(crate) meter: Option<&'a Meter>,
     pub(crate) blobs: &'a Blobs,
     pub(crate) listing: Listing,
@@ -900,6 +902,7 @@ where
         Source {
             committed: Committed::Pinned(&self.pinned),
             clock: None,
+            outlasting: None,
             meter: None,
             blobs: &self.blobs,
             listing: self.listing,

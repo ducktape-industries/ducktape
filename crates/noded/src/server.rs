@@ -43,8 +43,8 @@ use crate::wire::tells::{self, Tell};
 use crate::wire::{
     Admin, BlockAsk, Blocks, CORE_KIND, CatalogAsk, ConsentAsk, Consented, CoreAsk, CoreOffer,
     CoreSource, FactsAsk, FactsPage, Finalized, Follow, Located, MissingAsk, MissingPage, Page,
-    PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES, Submit, Submitted, TxAsk, TxFind,
-    TxFound, TxPage, TxRange, Writes, route,
+    PartPut, Play, Query, SOCKET_PROTOCOL, SUBMIT_BODY_BYTES, Submit, Submitted, TxAsk, TxEnd,
+    TxEndAsk, TxFind, TxFound, TxPage, TxRange, Writes, route,
 };
 use crate::{Context, Daemon};
 
@@ -333,6 +333,7 @@ fn judged_by_what_they_name<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::BLOBS_SECTIONS, post(blobs_sections::<E>))
         .route(route::BLOBS_SIZES, post(blobs_sizes::<E>))
         .route(route::TX_FIND, post(tx_find::<E>))
+        .route(route::TX_END, post(tx_end::<E>))
         .route(route::PROVE, post(prove::<E>))
         .route(route::PROVE_PINNED, post(prove_pinned::<E>))
         .route(route::QUERY, post(query::<E>))
@@ -2449,6 +2450,23 @@ async fn tx_find<E: Context>(
     let ask = admitted(&ctx, reader, ask, |_| Reading::Frame).await?;
     Ok(match ctx.tx_find(ask).await {
         Ok(found) => Reply::Answered(found),
+        Err(error) => failed(error),
+    })
+}
+
+async fn tx_end<E: Context>(
+    ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
+    Capped(body): Capped,
+) -> Result<Reply<Option<abi::open::Open<TxEnd>>>, Response> {
+    let ctx = ctx.asked_by(asker);
+    let ask: TxEndAsk = match abi::decode(&body) {
+        Ok(ask) => ask,
+        Err(refusal) => return Ok(Reply::Refused(refusal)),
+    };
+    let ask = admitted(&ctx, reader, ask, |_| Reading::Frame).await?;
+    Ok(match ctx.tx_end(ask).await {
+        Ok(end) => Reply::Answered(end.map(abi::open::Open::from)),
         Err(error) => failed(error),
     })
 }

@@ -22,8 +22,8 @@ use crate::wire::{
     self, Ask, BlockAsk, Blocks, Change, CoreAsk, CoreOffer, CoreSource, FactsAsk, FactsPage,
     Finalized, Follow, HaloDoor, HaloSelf, HaloStands, Head, Located, MissingAsk, MissingPage,
     Network, Page, PartPut, PinClose, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER,
-    SessionRoute, Status, Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef,
-    Whereabouts, activity, route,
+    SessionRoute, Status, Submit, Submitted, TxAsk, TxEnd, TxEndAsk, TxFind, TxFound, TxPage,
+    TxRange, TxRef, Whereabouts, activity, route,
 };
 use crate::{Error, Result};
 
@@ -798,12 +798,8 @@ impl Client {
     }
 
     pub async fn tx_find(&self, ask: TxFind) -> Result<TxFound> {
-        let a_node_from_before_the_route = |error: &Error| match error {
-            Error::Failed { status, .. } => *status == 404,
-            _ => false,
-        };
         match self.post(route::TX_FIND, &ask).await {
-            Err(error) if a_node_from_before_the_route(&error) => {
+            Err(error) if from_before_the_route(&error) => {
                 let tx = TxRef::Hash(ask.hash);
                 let located = self.tx(TxAsk { tx, most: ask.most }).await?;
                 Ok(TxFound {
@@ -813,6 +809,16 @@ impl Client {
             }
             answered => answered,
         }
+    }
+
+    /// What became of an op that waited past its own run: none for one that was over with it, and from
+    /// a node that does not know, one from before the route too.
+    pub async fn tx_end(&self, hash: [u8; 32]) -> Result<Option<TxEnd>> {
+        let end: Option<Open<TxEnd>> = match self.post(route::TX_END, &TxEndAsk { hash }).await {
+            Err(error) if from_before_the_route(&error) => None,
+            answered => answered?,
+        };
+        Ok(end.and_then(|end| end.read()))
     }
 
     pub async fn block_facts(&self, ask: FactsAsk) -> Result<FactsPage> {
@@ -1547,6 +1553,10 @@ enum Landing {
     Carried(u64, Receipt),
     AgedOut,
     Waiting,
+}
+
+fn from_before_the_route(error: &Error) -> bool {
+    matches!(error, Error::Failed { status: 404, .. })
 }
 
 fn landing(head: u64, last: u64, found: TxFound) -> Landing {

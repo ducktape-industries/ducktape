@@ -235,7 +235,7 @@ async fn seal(node: &mut TestNode) -> (Block, host::Applied) {
     let Sequenced::Applied { applied, .. } = node.apply(&block).await.unwrap() else {
         panic!("block {} was already applied", block.height);
     };
-    (block, applied)
+    (block, *applied)
 }
 
 fn new(taken: Taken) -> abi::Receipt {

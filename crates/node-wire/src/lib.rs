@@ -13,10 +13,9 @@ pub use setup::{
     ShapesAsk, Waiting, Watching,
 };
 
-use abi::Receipt;
 use abi::chain::{Body, Layer, Preconfirm, Tip};
 use abi::prove::StateProof;
-use abi::{ProgramId, ProgramRoot, Refusal, Root, reason};
+use abi::{ProgramId, ProgramRoot, Receipt, Refusal, Root, reason};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 pub const NODE_CONTRACT: u32 = 13;
@@ -104,6 +103,7 @@ pub mod route {
     pub const BLOCK: &str = "/v1/block";
     pub const TX: &str = "/v1/tx";
     pub const TX_FIND: &str = "/v1/tx/find";
+    pub const TX_END: &str = "/v1/tx/end";
     pub const BLOCK_FACTS: &str = "/v1/blocks/facts";
     pub const TXS: &str = "/v1/txs";
     pub const ACTIVITY: &str = "/v1/activity";
@@ -805,6 +805,21 @@ pub struct TxFind {
 pub struct TxFound {
     pub located: Option<Located>,
     pub covers: Option<Covers>,
+}
+
+/// What became of the transaction of this hash, whose op waited past the run its block gave it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct TxEndAsk {
+    pub hash: [u8; 32],
+}
+
+/// An op that waited past its own run waits still, or ended in the block at `height` with `outcome`,
+/// which is the op's own: its receipt says only what the run before the wait did. A node answers it as
+/// an `Open`, so that a kind may be added.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum TxEnd {
+    Waits,
+    Ended { height: u64, outcome: abi::Outcome },
 }
 
 /// The unbroken run of blocks a node keeps and read for its answer, both ends in it.

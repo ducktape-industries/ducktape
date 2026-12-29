@@ -4208,6 +4208,7 @@ ducktape schema identity --op create_agent  # one op: its shape, what it returns
 ducktape op identity '{"create_agent": {"name": "chief"}}' --land  # send it as JSON; prints the block and what it returned
 ducktape encode identity '{"create_agent": {"name": "chief"}}'  # the bytes that op is sent as, in hex; --raw writes them as they are, for `vote role` and `submit`
 ducktape op identity - --land < op.json   # the op from stdin, which holds one past the length a shell gives an argument; `encode` and `query` read `-` so too
+ducktape ended 5c1d…                    # how an op stands that `op --land` answered `under_way` with this `id`: still under way, or the block it ended in and what it returned
 ducktape submit ping request.bin        # sign a frame with the active wallet and pool it; --preconfirm prints its predicted receipt; --land waits for its block's receipt; both do each for the one frame
 ducktape decode identity 0a0b...        # an op's bytes, as hex, printed as the JSON `op` takes, read by the program's live schema
 ducktape changes ducktape-industries/files  # follow a program's confirmed writes
@@ -4223,7 +4224,7 @@ ducktape wallet recipient               # the key somebody seals a value to for 
 ducktape open <sealed> --to token.txt   # what was sealed to that key, in hex or on stdin, in a new file this user alone reads; --show prints it on a terminal, and a pipe takes its bytes
 ducktape wallet consent --account 18    # the active key's consent to a key joining account 18, as AddKey's JSON
 ducktape wallet consent --node-key --account 75  # identity.key's consent to joining account 75, as AddKey's JSON
-ducktape mcp                            # the Model Context Protocol on stdio for any MCP client: network_schema, network_query, network_call, files_read, files_write, signed by the active key, which must act as an agent account
+ducktape mcp                            # the Model Context Protocol on stdio for any MCP client: network_schema, network_query, network_call, network_ended, files_read, files_write, signed by the active key, which must act as an agent account
 ducktape programs                       # every program and its code blob
 ducktape blob get sha256:…              # a blob's framed bytes
 ducktape blob put code.wasm --kind program --wait  # put a bundle, print its ids, wait until it is held
@@ -4399,7 +4400,7 @@ itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`,
 `/v1/tells/network`, `/v1/access`, `/v1/card`, `/v1/listed`, `/v1/heads`), what the kernel itself needs of a computer that joins
 (`carrier::Read::for_anyone`: the members' keys, the lanes, the coordinators, how its own
 key stands), the validators the state records for each epoch, where that computer's
-trust begins (`prove::scans_validators_alone`), what became of an op it holds the hash of (`/v1/tx/find`), and what a
+trust begins (`prove::scans_validators_alone`), what became of an op it holds the hash of (`/v1/tx/find`, `/v1/tx/end`), and what a
 program declares for anyone in its code's `ducktape.anyone` section
 (`abi::section::anyone`): its queries by tag, and the rows `/v1/prove` proves by their
 whole key, which is how another network meets this one, under a header that from
@@ -5356,6 +5357,16 @@ carries the frame. It then prints `landed <height> applied <output>` or
 `landed <height> rejected <reason>: <sentence>` and the receipt's events, or
 `unlanded` once the chain passes the frame's anchor window with no block
 carrying it, which is how a frame dropped at the check ends.
+An op that calls a program which answers later, or that reads a file's bytes, is not over with the
+run its block gave it: its receipt says `applied` while the op waits, and may still be refused. The
+state tells a program that waits on such a call how it ended, but the key that signed the op is no
+program, so the node keeps that end for it (`/v1/tx/end`, below). `submit --land`, `op --land`
+and `ducktape mcp` never hold on for it. They answer as the frame lands, with `under_way` and the op's id in
+place of an outcome, and `ducktape ended <id>`, or the tool `network_ended`, says how the op stands
+whenever somebody asks: `under_way` still, or the block it `ended` in and what it returned, and it
+fails with the reason where the end is a refusal. This is about the op's own run alone. Work that a
+program goes on with after its op returned, as forge does with a merge in its line, is that program's to
+tell, by a query of its own.
 With `--preconfirm` too, `submit --land` asks for the prediction in that
 one submit and prints it after `pooled <id>`, then waits for the same frame's
 block, so the frame is pooled once; a second `submit` would sign and pool a
@@ -5632,8 +5643,8 @@ A borsh record a node or a halo keeps on its own disk outlives the release that
 wrote it, so each is `stored::Stored` (`crates/kernel/stored`): the state's
 pending row, each namespace's totals, the height of a store that holds packs, the
 core that worked on a store last, the roots it keeps from before a cut and the head
-of a pack of its op logs, history's block summaries, closes, openings, set changes
-and first protocol decision, the activity index's frames and refusals, the workspace's
+of a pack of its op logs, history's block summaries, closes, openings, set changes,
+first protocol decision and what became of the ops that wait, the activity index's frames and refusals, the workspace's
 `network`, `anchor`, `protocol`, `open-founding`, `coordinators`,
 `coordinators-told` and `known-network` files, each network an introducer remembers (`remembered/`) and what the
 links it carried took of a day (`carried-of-a-day`), the light node's trust, the lanes table in a halo's peer
@@ -5688,6 +5699,15 @@ same none for a transaction no block carries and for one in a block the node let
 kept, so a client signs an op again only on a `TxFound` that found nothing and whose `covers` holds
 every height the frame before it could land at (its anchor's height plus 1 to plus 256). Past that,
 whether the frame ran is unknown.
+
+`POST /v1/tx/end` takes a borsh `noded::wire::TxEndAsk` (a transaction's hash) and answers what became of
+an op that waited past its own run, as an `Open<TxEnd>`: `Waits`, or `Ended` with the block it ended in and its outcome. It
+answers none for an op that was over with its own run, and for one it does not know of. A block tells the
+node which of its submissions wait and how the frames nobody waits on ended (`host::Applied`), and
+the history store keeps both (`crates/noded/src/history/ends.rs`): the op that waits for as long as it
+does, its end until the end is 1024 blocks old. Those rows follow the blocks one after another. A node
+that took a later state, or kept a block it did not run, drops them at the next block it runs, since an
+end may have passed that it never heard. The state holds none of this, so nodes may differ in what they answer.
 
 A node keeps its blobs under `blobs/` in the workspace. A blob of up to a
 block's 16 MiB is a zstd record in an append-only segment file (`blobs/seg/`),

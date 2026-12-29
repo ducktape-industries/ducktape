@@ -318,6 +318,8 @@ fn wrote(place: &str, key: Vec<u8>) -> Applied {
         admissions: Vec::new(),
         submissions: Vec::new(),
         unbegun: Vec::new(),
+        waits: Vec::new(),
+        ended: BTreeMap::new(),
         records: Vec::new(),
         writes: Arc::new(writes),
         root: abi::Root([0; 32]),

@@ -262,8 +262,8 @@ The last command prints one long line. Paste it into the app and press Add key.
 
 **Give it the network as tools.** `ducktape mcp` serves the network to any
 product that speaks the Model Context Protocol: `network_schema`,
-`network_query`, `network_call`, `files_read` and `files_write`, each signed as
-the agent's account. Set it as the product's MCP server, with
+`network_query`, `network_call`, `network_ended`, `files_read` and `files_write`,
+each signed as the agent's account. Set it as the product's MCP server, with
 `DUCKTAPE_PASSWORD` in that server's environment:
 
 ```sh

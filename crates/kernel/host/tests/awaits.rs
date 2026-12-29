@@ -700,6 +700,60 @@ fn a_rejected_resume_keeps_what_earlier_submissions_wrote_and_ends_the_frame() {
 }
 
 #[test]
+fn a_block_names_the_ops_that_wait_past_their_run_and_says_how_each_ends() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let waits = |fail| submit("awaiter", plan("oracle", vec![later()], false, fail));
+        let through_another = submit("awaiter", waits_in_a_chain(2));
+        let submissions = vec![
+            submit("echo", note(b"over at once")),
+            waits(false),
+            waits(true),
+            through_another,
+        ];
+        let applied = apply(&mut host, 1, submissions).await;
+        let (positions, waiting): (Vec<usize>, Vec<awaits::FrameId>) =
+            applied.waits.into_iter().unzip();
+        assert_eq!(positions, vec![1, 2, 3]);
+        assert!(applied.ended.is_empty(), "{:?}", applied.ended);
+
+        let applied = apply(&mut host, 2, vec![answer(0, b"A"), answer(1, b"B")]).await;
+        assert!(applied.waits.is_empty(), "{:?}", applied.waits);
+        assert_eq!(applied.ended.len(), 2);
+        let Outcome::Applied { output } = &applied.ended[&waiting[0]] else {
+            panic!("the first op applied: {:?}", applied.ended);
+        };
+        let finished: Finished = abi::decode(output).unwrap();
+        assert_eq!(finished.answers, vec![Ok(b"A".to_vec())]);
+        let failed = Refusal::new(reason::INVALID_INPUT, "asked to fail");
+        assert_eq!(applied.ended[&waiting[1]], Outcome::Rejected(failed));
+
+        let applied = apply(&mut host, 3, vec![answer(3, b"C")]).await;
+        let ended: Vec<awaits::FrameId> = applied.ended.into_keys().collect();
+        assert_eq!(
+            ended,
+            vec![waiting[2]],
+            "a frame a program waits on is its own"
+        );
+    });
+}
+
+#[test]
+fn an_op_that_waits_and_ends_in_one_block_is_named_in_both() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut host = found(context.child("found"), dir.path()).await;
+        let waits = submit("awaiter", plan("oracle", vec![later()], false, false));
+        let applied = apply(&mut host, 1, vec![waits, answer(0, b"A")]).await;
+        let [(0, frame)] = applied.waits[..] else {
+            panic!("the first op waits: {:?}", applied.waits);
+        };
+        assert!(applied.ended.contains_key(&frame), "{:?}", applied.ended);
+    });
+}
+
+#[test]
 fn a_program_that_changes_code_cancels_its_parked_frames() {
     deterministic::Runner::default().start(|context| async move {
         let dir = fixture_wasm::home();

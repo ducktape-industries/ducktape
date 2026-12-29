@@ -95,6 +95,22 @@ fn finding_a_tx_and_the_blocks_read_for_it_follow_the_nodes_field_order() {
 }
 
 #[test]
+fn the_end_of_a_tx_is_framed_so_that_a_kind_added_later_is_one_a_reader_passes_over() {
+    assert_eq!(abi::encode(&TxEndAsk { hash: [9; 32] }), [9; 32]);
+    let read = |bytes: &[u8]| abi::decode::<Option<Open<TxEnd>>>(bytes).unwrap().unwrap();
+    assert_eq!(read(&[1, 1, 0, 0, 0, 0]).read(), Some(TxEnd::Waits));
+    let mut ended = vec![1, 16, 0, 0, 0, 1];
+    ended.extend(7u64.to_le_bytes());
+    ended.extend([0, 2, 0, 0, 0, 5, 6]);
+    let outcome = abi::Outcome::Applied { output: vec![5, 6] };
+    assert_eq!(
+        read(&ended).read(),
+        Some(TxEnd::Ended { height: 7, outcome })
+    );
+    assert_eq!(read(&[1, 1, 0, 0, 0, 2]).read(), None);
+}
+
+#[test]
 fn the_range_reads_follow_the_nodes_field_order() {
     let mut ask = vec![1];
     ask.extend(10u64.to_le_bytes());

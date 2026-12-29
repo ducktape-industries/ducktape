@@ -64,7 +64,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Sequenced {
     Applied {
-        applied: Applied,
+        applied: Box<Applied>,
         carried: Vec<Carried>,
     },
     Replayed,
@@ -372,6 +372,9 @@ where
         for unbegun in applied.unbegun.iter().rev() {
             carried.remove(*unbegun);
         }
-        Ok(Sequenced::Applied { applied, carried })
+        Ok(Sequenced::Applied {
+            applied: Box::new(applied),
+            carried,
+        })
     }
 }

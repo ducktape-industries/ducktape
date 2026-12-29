@@ -3877,8 +3877,13 @@ async fn applied<E: Context>(
             });
             let records = std::mem::take(&mut applied.records);
             let refused = crate::activity::refused(&records, &receipts);
+            let did = crate::blocks::Did {
+                receipts,
+                waits: std::mem::take(&mut applied.waits),
+                ended: std::mem::take(&mut applied.ended),
+            };
             let recorded = daemon
-                .record(node, block, id, ran, Some(receipts), finalization)
+                .record(node, block, id, ran, Some(did), finalization)
                 .await?;
             phases.proposing = recorded.proposing;
             phases.keeping = recorded.keeping;
@@ -3906,7 +3911,7 @@ async fn applied<E: Context>(
         known::anchored(&workspace, &Anchor::Finalized(certificate))?;
     }
     phases.recording = lap.lap();
-    announce(daemon, in_history, state_view, wrote.as_ref());
+    announce(daemon, in_history, state_view, wrote.as_deref());
     phases.publishing += lap.lap();
     let (adopts_a_core, adopts_a_web) = match &wrote {
         Some(applied) => (
@@ -4713,6 +4718,8 @@ mod tests {
             admissions: Vec::new(),
             submissions: Vec::new(),
             unbegun: Vec::new(),
+            waits: Vec::new(),
+            ended: BTreeMap::new(),
             records: Vec::new(),
             writes: Arc::new(state::Writes {
                 programs,

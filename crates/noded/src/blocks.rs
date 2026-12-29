@@ -1,21 +1,22 @@
 //! Block summaries this node records as it applies blocks, served by the
 //! block read routes from the recent window and, past it, from the node's
 //! history store; no route reads the marshal archive.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use abi::Receipt;
+use abi::kernel::awaits::FrameId;
+use abi::{Outcome, Receipt};
 use arc_swap::ArcSwap;
 use chain_frame::finalized::{Certificate, validators_of};
 use commonware_cryptography::sha256;
 use host::{ANCHOR_WINDOW, Submission, SubmissionId};
 use node::{BLOCK_BYTES, Block, Carried, Frame, Node};
 
-use crate::history::{Row, Summary};
+use crate::history::{Outlasting, Row, Summary};
 use crate::wire::{
     BlockAsk, BlockRef, Blocks, Facts, FactsAsk, FactsPage, Finalized, Located, MOST_LISTED, Page,
-    Tx, TxAsk, TxFind, TxFound, TxPage, TxPlace, TxRange, TxRef, TxSummary,
+    Tx, TxAsk, TxEnd, TxEndAsk, TxFind, TxFound, TxPage, TxPlace, TxRange, TxRef, TxSummary,
 };
 use crate::{Context, Daemon, Error, Result};
 
@@ -32,6 +33,13 @@ impl From<Summary> for Kept {
 }
 
 type Ran = Vec<(u32, SubmissionId, Submission)>;
+
+/// What a block's submissions did as this node ran them, `waits` by their positions.
+pub(crate) struct Did {
+    pub(crate) receipts: Vec<Receipt>,
+    pub(crate) waits: Vec<(usize, FrameId)>,
+    pub(crate) ended: BTreeMap<FrameId, Outcome>,
+}
 
 pub(crate) struct Recorded {
     pub(crate) proposing: Duration,
@@ -256,6 +264,11 @@ impl<E: Context> Daemon<E> {
         Ok(TxFound { located, covers })
     }
 
+    pub async fn tx_end(&self, ask: TxEndAsk) -> Result<Option<TxEnd>> {
+        let history = self.history.clone();
+        crate::offload(move || history.end(ask.hash)).await?
+    }
+
     async fn placed(&self, hash: [u8; 32]) -> Result<Option<(u64, u32)>> {
         if let Some(place) = self.recent.place(hash) {
             return Ok(Some(place));
@@ -332,7 +345,7 @@ impl<E: Context> Daemon<E> {
         block: &Block,
         id: sha256::Digest,
         ran: Ran,
-        receipts: Option<Vec<Receipt>>,
+        did: Option<Did>,
         finalization: Option<Certificate>,
     ) -> Result<Recorded> {
         let asked = self.context.current();
@@ -341,6 +354,21 @@ impl<E: Context> Daemon<E> {
             None => None,
         };
         let proposed = self.context.current();
+        let (receipts, outlasting) = match did {
+            Some(Did {
+                receipts,
+                waits,
+                ended,
+            }) => {
+                let hash = |position: usize| ran.get(position).map(|(_, hash, _)| *hash);
+                let waits = waits
+                    .into_iter()
+                    .filter_map(|(position, frame)| Some((frame, hash(position)?)))
+                    .collect();
+                (Some(receipts), Some(Outlasting { waits, ended }))
+            }
+            None => (None, None),
+        };
         let (kept, payloads) = summarize(
             block,
             id,
@@ -349,7 +377,7 @@ impl<E: Context> Daemon<E> {
             ran,
             receipts,
         )?;
-        self.history.keep(row_of(&kept, payloads))?;
+        self.history.keep(row_of(&kept, payloads, outlasting))?;
         let stored = self.context.current();
         self.recent.keep(Arc::new(kept));
         Ok(Recorded {
@@ -569,10 +597,11 @@ pub(crate) fn ran(block: &Block, carried: &[Carried]) -> Result<Ran> {
         .collect()
 }
 
-fn row_of(kept: &Kept, payloads: Vec<Vec<u8>>) -> Row {
+fn row_of(kept: &Kept, payloads: Vec<Vec<u8>>, outlasting: Option<Outlasting>) -> Row {
     Row {
         summary: Summary::of(&kept.block, &kept.frames),
         payloads,
+        outlasting,
     }
 }
 

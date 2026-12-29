@@ -15,6 +15,7 @@ mod sealed;
 mod service;
 mod told;
 mod typed;
+mod under_way;
 #[cfg(unix)]
 mod voted;
 #[cfg(test)]
@@ -48,7 +49,7 @@ use node_home::adopted::{self, Role, Stayed, moves};
 use node_home::{End, Hold, Holder, out};
 use node_seal::invite::Invite as Invited;
 use noded::signalled;
-use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted};
+use noded::wire::{Admin, HaloDoor, OnRouter, Status, Submitted, TxEnd};
 use noded::{
     ArtifactSettings, Client, ConsensusSettings, CpuList, Endpoint, HaloConfig, Joining,
     LoadConfig, LoadSettings, Logs, NodeConfig, Pass, Place, Settings, Source, Upload, Workspace,
@@ -223,7 +224,8 @@ enum Verb {
                  stdin, as `encode --raw` writes them. With \
                  --preconfirm the node also runs it now and prints its predicted receipt; with \
                  --land it waits for the block that carries the frame and prints that block's \
-                 height and receipt, or `unlanded` when no block carried it before its anchor \
+                 height and receipt, or that the op goes on past that block and how `ended` is \
+                 asked for its end, or `unlanded` when no block carried it before its anchor \
                  aged out; with both, it pools the one frame, prints its prediction and then \
                  waits for its block"
     )]
@@ -251,7 +253,8 @@ enum Verb {
         about = "send a program an op written as JSON, in the shape `schema <program> --op <name>` \
                  shows, signed by the active wallet key. Prints JSON: the pooled frame; with \
                  --preconfirm the predicted outcome and what the op returned; with --land the block \
-                 that carried it and what the op returned; with both, that landed answer from \
+                 that carried it and what the op returned, or `under_way` and the op's `id` where it \
+                 goes on past that block, which `ended` takes; with both, that landed answer from \
                  the one frame pooled, its prediction under `preconfirmed`. A rejected or \
                  unlanded op fails"
     )]
@@ -263,6 +266,16 @@ enum Verb {
         preconfirm: bool,
         #[arg(long, help = LAND)]
         land: bool,
+    },
+    #[command(
+        about = "say how an op stands that goes on past its block, because it waits for another \
+                 program or for a file's bytes. Prints JSON: `under_way` while it does, then the \
+                 block it `ended` in and what it returned. An op that ended refused fails, with \
+                 the reason"
+    )]
+    Ended {
+        #[arg(help = "the op's id: `op` prints it under `pooled` and `id`")]
+        id: String,
     },
     #[command(
         about = "print the bytes an op written as JSON is sent as, and send nothing: hex, which \
@@ -335,7 +348,8 @@ enum Verb {
     #[command(
         about = "serve the Model Context Protocol on stdin and stdout, one JSON-RPC message a line, \
                  for any MCP client: network_schema, network_query and network_call over every \
-                 program's live code, and files_read and files_write, each op and query signed by \
+                 program's live code, network_ended for a call that goes on past its block, and \
+                 files_read and files_write, each op and query signed by \
                  the active wallet key, whose password comes from DUCKTAPE_PASSWORD; it refuses a \
                  key that acts as no agent account"
     )]
@@ -1964,6 +1978,16 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             println!("{}", serde_json::to_string_pretty(&told).sentence()?);
             Ok(())
         }
+        Verb::Ended { id } => {
+            let codes = told::Node {
+                workspace,
+                client,
+                signer: || reader(workspace),
+            };
+            let said = under_way::by_command(&id);
+            json::print(&under_way::ended(client, &codes, &id, said).await?);
+            Ok(())
+        }
         Verb::Encode { program, op, raw } => {
             let signer = || reader(workspace);
             let interface = json::followed(workspace, client, signer, &program).await?;
@@ -2498,7 +2522,21 @@ async fn submit_landed(
         }
         Err(error) => return Err(error.to_string()),
     };
-    print_receipt(&format!("landed {height}"), receipt);
+    let id = frame.body.submission().id();
+    match under_way::end(client, id, height, &receipt).await? {
+        None => print_receipt(&format!("landed {height}"), receipt),
+        Some(TxEnd::Waits) => {
+            let said = under_way::by_command(&hex::encode(id));
+            println!("landed {height} under way: {said}");
+        }
+        Some(TxEnd::Ended {
+            height: at,
+            outcome,
+        }) => print_receipt(
+            &format!("landed {height} ended {at}"),
+            Receipt { outcome, ..receipt },
+        ),
+    }
     Ok(())
 }
 
