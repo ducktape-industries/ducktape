@@ -1804,7 +1804,8 @@ pub mod role {
         }
 
         /// A cache line the run leases by its name, seen at `at` in the tree by the steps that
-        /// name it; where a machine lends lines in place, the tree sits at its first line's seat.
+        /// name it. The run builds in its first line: the halo makes and keeps disk room to build that
+        /// one alone, and where a machine lends lines in place, the tree sits at its seat.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct Line {
             pub name: String,

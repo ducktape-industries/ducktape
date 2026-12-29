@@ -3406,8 +3406,9 @@ log and out were kept or not). The host opens the run's log before the run asks
 its node anything, and the log says each thing the run waits for as it begins to
 wait: first, only where another run holds its first line's seat (below), that it
 waits for that run to end, then that it asks its node which chain this is and
-where its members answer. A run handed no node (`DUCKTAPE_NODE`, below) says there
-that it has none and why. The folder holds the run's log, its `steps` and, unless its
+where its members answer, then, where it names lines, that it lays them from the
+cache, which waits for room on a full disk (below). A run handed no node
+(`DUCKTAPE_NODE`, below) says there that it has none and why. The folder holds the run's log, its `steps` and, unless its
 first line seats it (below), its tree. The host writes each of the ask's
 `places` into the tree at its path (one blob's bytes, chunk blobs' bytes
 joined in order, or bytes the ask carries, executable where `exec` says), then
@@ -3722,7 +3723,9 @@ and a halo that starts again clears what was left. Only a run short of room wait
 them to go, before any line empties for it. Each line's
 manifest records the bytes its last build from nothing left, counted in the
 run's own folder and never by the disk's free space, which every other run moves
-too. A run that builds from nothing (no layer on its line) starts only once the
+too. A run builds in its first line; what it names beside it, such as a store of
+fetched sources, asks for no room, however new that line is. A run that builds
+from nothing (no layer on its first line) starts only once the
 free space of the cache's filesystem (statvfs) covers what each run now building
 from nothing, itself included, has still to write: its line's record less what
 its folder already holds. Whether a run builds from nothing is what its lease
@@ -3737,9 +3740,9 @@ what the whole machine had written and empty every line. Where
 runs copy the layer, a lease first makes room for the copy beside what those
 builds have still to write. It copies while no other run makes room, and its run
 builds from nothing where the layer does not fit. The
-last run to end on a line leaves the disk room to build the line again, as much
-as the record says and, where runs copy it, the layer once more, whether it
-added a layer or not: on a disk its line filled,
+last run to end on the line it built in leaves the disk room to build that line
+again, as much as the record says and, where runs copy it, the layer once more,
+whether it added a layer or not: on a disk its line filled,
 every run of the line fails and none would add one. A run whose line others
 still hold empties nothing. One run makes room at a time, so runs
 that begin together each read the free space the one before it left. Short of

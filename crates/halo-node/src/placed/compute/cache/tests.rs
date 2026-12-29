@@ -47,6 +47,7 @@ fn writing(name: &str) -> Leasing {
     Leasing {
         line: name.to_owned(),
         writes: true,
+        builds: true,
     }
 }
 
@@ -54,6 +55,7 @@ fn reading(name: &str) -> Leasing {
     Leasing {
         line: name.to_owned(),
         writes: false,
+        builds: true,
     }
 }
 
@@ -651,6 +653,32 @@ fn a_lines_first_run_empties_the_stalest_lines_until_the_largest_build_from_noth
     assert_eq!(layers_of(&cache, "a"), 0, "a was leased before b");
     assert_eq!(layers_of(&cache, "b"), 1);
     cache.release(short, false).unwrap();
+}
+
+#[test]
+fn a_line_a_run_does_not_build_in_empties_nothing_however_new_it_is() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    written(&cache, "b", 2, TOOK, u64::MAX);
+    let beside = Leasing {
+        builds: false,
+        ..writing("fetched")
+    };
+    let new = cache.leased_with(&beside, || Ok(0)).unwrap();
+    assert_eq!(new.emptied, 0);
+    put_bytes(&new.cache.join("store"), TOOK as usize, 3);
+    drop(cache);
+    let held = std::slice::from_ref(&new);
+    let cache = Cache::opened(root.path(), Lending::Bound, copied, held).unwrap();
+    let going = cache.leased_with(&writing("c"), || Ok(TOOK)).unwrap();
+    assert_eq!(going.emptied, 0, "the new line counts as no build going");
+    cache.release(going, false).unwrap();
+    let ended = ended_in(&cache, new, true, 0);
+    assert_eq!(ended.released, Released::Added(0));
+    assert_eq!(ended.emptied, 0, "it asks for no room to be fetched again");
+    let kept = (layers_of(&cache, "a"), layers_of(&cache, "b"));
+    assert_eq!(kept, (1, 1));
 }
 
 #[test]

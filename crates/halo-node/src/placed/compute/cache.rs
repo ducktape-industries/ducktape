@@ -75,11 +75,12 @@ impl Lending {
     };
 }
 
-/// The line a run leases by its name: the run writes its own copy, and the line keeps it only where `writes`.
+/// The line a run leases by its name: the run writes its own copy, the line keeps it only where `writes`, and the run builds in it only where `builds`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leasing {
     pub line: String,
     pub writes: bool,
+    pub builds: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +125,8 @@ struct Layer {
 pub struct Lease {
     line: LineKey,
     writes: bool,
+    #[serde(default = "every_line_did")]
+    builds: bool,
     layer: Option<u64>,
     run: PathBuf,
     lent: Lent,
@@ -138,6 +141,10 @@ enum Lent {
     Own,
     Line,
     Beside,
+}
+
+fn every_line_did() -> bool {
+    true
 }
 
 /// What a run's end left in its line.
@@ -438,7 +445,7 @@ impl Cache {
             line.lock().map_err(poisoned)?.leases += 1;
         }
         let builds_from_nothing = (held.iter())
-            .filter(|lease| lease.layer.is_none())
+            .filter(|lease| lease.builds && lease.layer.is_none())
             .map(|lease| (lease.cache.clone(), lease.line.clone()))
             .collect();
         Ok(Cache {
@@ -502,7 +509,7 @@ impl Cache {
         let key = LineKey {
             line: leasing.line.clone(),
         };
-        let writes = leasing.writes;
+        let Leasing { writes, builds, .. } = *leasing;
         let line = self.line(&key)?;
         let number = self.runs_leased.fetch_add(1, Ordering::Relaxed);
         let run = self.run_dir(number);
@@ -547,13 +554,13 @@ impl Cache {
             Err(error) => return given_up(&line, &run, None, error),
         };
         let seat = (lent == Lent::Line).then_some(seat);
-        let room = match layer {
-            None => {
+        let room = match (layer, builds) {
+            (None, true) => {
                 let build = (cache.clone(), key.clone());
                 self.builds_from_nothing()?.extend([build]);
                 self.room_made(|| self.left_to_build(), free)
             }
-            Some(_) => Ok(0),
+            (Some(_), _) | (None, false) => Ok(0),
         };
         let emptied = match room {
             Ok(emptied) => to_copy.emptied + emptied,
@@ -565,6 +572,7 @@ impl Cache {
         Ok(Lease {
             line: key,
             writes,
+            builds,
             layer,
             run,
             lent,
@@ -617,7 +625,9 @@ impl Cache {
         to_remove.push(lease.run);
         let mut leaving = self.leaving()?;
         leaving.folders.extend(to_remove);
-        leaving.lines.insert(lease.line);
+        if lease.builds {
+            leaving.lines.insert(lease.line);
+        }
         drop(leaving);
         returned?;
         released

@@ -28,6 +28,7 @@ const ASKED_WRITING: &str = "asked.new";
 const ENDED: &str = "ended";
 const ENDED_WRITING: &str = "ended.new";
 const ASKING: &str = "asking the node where its members answer";
+const LAYING: &str = "laying the run's lines from the cache";
 const NO_NODE: &str = "this run is handed no node: the halo's own API does not answer at 127.0.0.1, and no member names a web address on a port the offer's connect lists";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,6 +321,7 @@ fn leasings(steps: &Steps) -> Vec<Leasing> {
         .map(|(index, line)| Leasing {
             line: line.name.clone(),
             writes: written_by_a_step(steps, index),
+            builds: index == 0,
         })
         .collect()
 }
@@ -557,6 +559,9 @@ async fn finished(
             return let_be(ending);
         }
     };
+    if !steps.lines.is_empty() {
+        let _ = log.line(LAYING);
+    }
     let leased = leased(cache.as_ref(), steps).await;
     let emptied: usize = leased.iter().flatten().map(|lease| lease.emptied).sum();
     if emptied > 0 {
