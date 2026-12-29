@@ -4,6 +4,7 @@
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
+use finding::{Answer, Ask, Named, Turned};
 use halo::{Carries, Config, Coordinator, Halo, Introducer, Queues, Seat};
 use std::net::UdpSocket;
 use std::sync::Arc;
@@ -65,6 +66,16 @@ fn a_coordinator_says_that_a_link_ended_and_not_whose() {
             validator: false,
         }]);
         halo.linked(&coordinator).await;
+        let mut asking = halo.asking(&coordinator).await.unwrap();
+        let unknown = Ask::Find {
+            network: Named::Whole([0; 32]),
+            since: None,
+        };
+        assert_eq!(
+            asking.ask(&unknown).await.unwrap(),
+            Answer::Not(Turned::Unknown),
+            "a coordinator answers over a link it holds itself, and only one it held can end there"
+        );
         halo.coordinate([]);
         let coordinator = coordinator.to_string();
         let line = loop {
