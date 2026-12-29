@@ -146,8 +146,10 @@ from role name to program (`abi::Roles`; the names are constants in
 `abi::role`), so a new role is a new row. A program declares the roles it
 fills where it is published: `roles` on its `[[programs]]` entry at founding,
 and on the change that publishes it after. The programs role keeps the table
-and answers it (`programs::Query::Roles`); the kernel reads it with the
-roster and keeps it in its own state. Founding refuses a role two programs
+and answers it (`programs::Query::Filled`, which also says of each role
+whether it is an office, one a person trusts with more than its program's own
+rows; `Query::Roles` answers the offices alone); the kernel reads it whole with
+the roster and keeps it in its own state. Founding refuses a role two programs
 declare and a table missing a role in `abi::role::REQUIRED` (programs,
 validators, identity, blobs, awaits, halo), naming the role; a roster
 whose table misses one, or names a program the roster does not run, changes
