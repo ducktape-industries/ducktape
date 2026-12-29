@@ -339,6 +339,10 @@ enum Mark {
     Tcp,
     /// The UDP protocol check.
     Udp,
+    /// The `socketpair`'s family check.
+    Pair,
+    /// The Unix `socketpair`'s type check: a datagram one's ends send to any named socket.
+    PairType,
     /// The return that allows the call.
     Allow,
     /// The return that refuses it with EPERM.
@@ -429,6 +433,8 @@ fn filtered(sockets: Sockets) -> Vec<libc::sock_filter> {
     if refuses_listen {
         filter.step(Step::Equal(libc::SYS_listen as u32, To(Mark::Refuse), Next));
     }
+    let pair = libc::SYS_socketpair as u32;
+    filter.step(Step::Equal(pair, To(Mark::Pair), Next));
     filter.step(Step::Equal(libc::SYS_socket as u32, Next, To(Mark::Allow)));
     filter.step(Step::Load(FAMILY_AT));
     if sockets.unix {
@@ -450,6 +456,13 @@ fn filtered(sockets: Sockets) -> Vec<libc::sock_filter> {
         Inet::StreamAndDatagram => {
             typed(&mut filter, Mark::Udp);
             protocol(&mut filter, Mark::Udp, libc::IPPROTO_UDP as u32);
+        }
+    }
+    match sockets.unix {
+        true => paired(&mut filter, Mark::Allow),
+        false => {
+            paired(&mut filter, Mark::PairType);
+            sending_only_to_each_other(&mut filter);
         }
     }
     filter.mark(Mark::Allow);
@@ -476,6 +489,24 @@ fn protocol(filter: &mut Filter, mark: Mark, named: u32) {
     filter.step(Step::Load(PROTOCOL_AT));
     filter.step(Step::Equal(DEFAULT_PROTOCOL, To(Mark::Allow), Next));
     filter.step(Step::Equal(named, To(Mark::Allow), To(Mark::Refuse)));
+}
+
+fn paired(filter: &mut Filter, unix: Mark) {
+    use Go::To;
+    filter.mark(Mark::Pair);
+    filter.step(Step::Load(FAMILY_AT));
+    let family = libc::AF_UNIX as u32;
+    filter.step(Step::Equal(family, To(unix), To(Mark::Refuse)));
+}
+
+fn sending_only_to_each_other(filter: &mut Filter) {
+    use Go::{Next, To};
+    let (stream, seqpacket) = (libc::SOCK_STREAM as u32, libc::SOCK_SEQPACKET as u32);
+    filter.mark(Mark::PairType);
+    filter.step(Step::Load(TYPE_AT));
+    filter.step(Step::And(SOCKET_TYPE_MASK));
+    filter.step(Step::Equal(stream, To(Mark::Allow), Next));
+    filter.step(Step::Equal(seqpacket, To(Mark::Allow), To(Mark::Refuse)));
 }
 
 fn owned(answered: libc::c_long) -> Result<OwnedFd, Refused> {
@@ -672,17 +703,20 @@ mod tests {
     fn each_filter_admits_its_sockets_and_listen_and_refuses_the_rest_on_eperm() {
         let native = super::NATIVE_ARCH;
         let (socket, listen_call) = (libc::SYS_socket as u32, libc::SYS_listen as u32);
+        let pair = libc::SYS_socketpair as u32;
         let (ring, read) = (libc::SYS_io_uring_setup as u32, libc::SYS_read as u32);
         let (inet, inet6, unix) = (
             libc::AF_INET as u32,
             libc::AF_INET6 as u32,
             libc::AF_UNIX as u32,
         );
+        let tipc = libc::AF_TIPC as u32;
         let (stream, datagram, raw) = (
             libc::SOCK_STREAM as u32,
             libc::SOCK_DGRAM as u32,
             libc::SOCK_RAW as u32,
         );
+        let seqpacket = libc::SOCK_SEQPACKET as u32;
         let cloexec = libc::SOCK_CLOEXEC as u32;
         let (tcp, udp_protocol, icmp, udplite) = (
             libc::IPPROTO_TCP as u32,
@@ -719,6 +753,12 @@ mod tests {
                         on(native, socket, [inet, raw, 0]),
                         on(native, socket, [unix, stream, 0]),
                         on(native, socket, [unix, datagram | cloexec, 0]),
+                        on(native, pair, [unix, stream | cloexec, 0]),
+                        on(native, pair, [unix, seqpacket | cloexec, 0]),
+                        on(native, pair, [unix, datagram | cloexec, 0]),
+                        on(native, pair, [unix, raw | cloexec, 0]),
+                        on(native, pair, [tipc, stream, 0]),
+                        on(native, pair, [tipc, datagram, 0]),
                         on(native, listen_call, [0; 3]),
                         on(native, ring, [0; 3]),
                         on(native, super::X32_SYSCALL_BIT | socket, [inet, stream, 0]),
@@ -735,6 +775,12 @@ mod tests {
                         admits(any_inet),
                         admits(own_unix),
                         admits(own_unix),
+                        allow,
+                        allow,
+                        admits(own_unix),
+                        admits(own_unix),
+                        refuse,
+                        refuse,
                         admits(listen),
                         refuse,
                         refuse,
@@ -796,8 +842,13 @@ mod tests {
     #[test]
     fn a_kernel_that_holds_unix_sockets_handles_their_lookup_and_admits_them_and_one_below_refuses()
     {
-        let socket = libc::SYS_socket as u32;
-        let stream = [libc::AF_UNIX as u32, libc::SOCK_STREAM as u32, 0];
+        let unix = libc::AF_UNIX as u32;
+        let stream = [unix, libc::SOCK_STREAM as u32, 0];
+        let datagram = [unix, libc::SOCK_DGRAM as u32, 0];
+        let reaching_a_named_socket = [
+            (libc::SYS_socket as u32, stream),
+            (libc::SYS_socketpair as u32, datagram),
+        ];
         for (abi, holds_unix) in [(4, false), (8, false), (9, true), (10, true)] {
             let kernel = super::Kernel { abi };
             let handled = super::handled_fs(kernel) & super::RESOLVE_UNIX;
@@ -805,13 +856,15 @@ mod tests {
             assert_eq!(handled, expected);
             for net in [Net::default(), Net::Own] {
                 let (_, filter) = super::network(&net, kernel);
-                let admitted = decided(&filter, super::NATIVE_ARCH, socket, stream);
                 let expected = if holds_unix {
                     super::ALLOW
                 } else {
                     super::REFUSE_WITH_EPERM
                 };
-                assert_eq!(admitted, expected, "{net:?}, holds unix {holds_unix}");
+                for (call, args) in reaching_a_named_socket {
+                    let admitted = decided(&filter, super::NATIVE_ARCH, call, args);
+                    assert_eq!(admitted, expected, "{net:?}, abi {abi}, call {call}");
+                }
             }
         }
     }

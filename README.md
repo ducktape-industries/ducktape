@@ -3663,12 +3663,13 @@ ports `connect` lists and its node's, on any host, and bind or listen on none
 unless its network is its own (above); signal no process, and reach no abstract unix
 socket, outside its run (before Linux 6.12 its namespaces alone hold it to these two);
 reach, where the kernel's Landlock answers ABI 9 or later, only the Unix sockets
-the run made itself; and make no socket but a
-stream TCP one, an unnamed `socketpair`, a Unix one from ABI 9, a UDP one in a
-network of its own, or on the host's network a UDP one where Landlock answers
-ABI 10 (Linux 7.2) or later, since a seccomp filter refuses raw and every other
-socket, those below their ABI, `listen` outside a network of its own and
-io_uring, with EPERM. On the host's network Landlock refuses that UDP socket a
+the run made itself; and make no socket but a stream TCP one, a Unix `socketpair`
+(below ABI 9 only a stream or a seqpacket one, since an end of a datagram one sends
+to any named socket the account may write to), a Unix one from ABI 9, a UDP one in a
+network of its own, or on the host's network a UDP one where Landlock answers ABI 10
+(Linux 7.2) or later, since a seccomp filter refuses raw and every other socket,
+those below their ABI, `listen` outside a network of its own and io_uring, with
+EPERM. On the host's network Landlock refuses that UDP socket a
 bind, a connect and a send to any port with EACCES, so it answers interface
 ioctls, as a JDK's `NetworkInterface` asks, and carries no datagram. Below ABI
 9 the run's log begins by saying it makes no Unix socket. A run resolves names

@@ -421,7 +421,7 @@ pub fn confine(
 fn no_unix(backend: Result<sandbox::Backend, sandbox::Refused>) -> Option<String> {
     let backend = backend.ok().filter(|backend| !backend.unix())?;
     Some(format!(
-        "this run makes no Unix socket but a socketpair: this computer confines it by {backend}, and Landlock keeps a run to the Unix sockets it makes itself only from ABI {}, so every other Unix socket the run opens is refused with EPERM",
+        "this run makes no Unix socket but a stream or seqpacket socketpair: this computer confines it by {backend}, and Landlock keeps a run to the Unix sockets it makes itself only from ABI {}, so every other Unix socket the run opens is refused with EPERM",
         sandbox::UNIX_FROM
     ))
 }
