@@ -1508,6 +1508,24 @@ impl Links {
         self.sought_until(key, Peer::direct).await
     }
 
+    /// Whether `key` is away, as far as is known now: of the coordinators that told of it over the link
+    /// this node holds to them, one said last that it holds no link to `key`, and none said another
+    /// thing. One that told nothing counts for nothing, and where none told, `key` is not known to be away.
+    pub fn away(&self, key: &PublicKey) -> bool {
+        let Some(peer) = self.known(key).filter(|peer| !peer.stands()) else {
+            return false;
+        };
+        let mut told_by = self.introducing(key);
+        told_by.retain(|coordinator| {
+            let carrier = self.known(coordinator);
+            carrier.is_some_and(|carrier| carrier.has_told_of(key) == Some(true))
+        });
+        // Read after `has_told_of`, as in `sought_until`.
+        let told = peer.told.borrow();
+        let holds_none = |by: &PublicKey| told.unmet.get(by) == Some(&Unmet::Unlinked);
+        !told_by.is_empty() && told_by.iter().all(holds_none)
+    }
+
     async fn sought_until(
         self: &Arc<Self>,
         key: &PublicKey,
@@ -3648,6 +3666,10 @@ impl Transport for Arc<Links> {
 
     fn holds_link(&self, to: &PublicKey) -> bool {
         self.known(to).is_some_and(|peer| peer.live().is_some())
+    }
+
+    fn away(&self, key: &PublicKey) -> bool {
+        Links::away(self, key)
     }
 
     async fn lane_of(&self, to: &PublicKey, name: &str) -> Result<LaneId, Error> {
@@ -6262,6 +6284,55 @@ mod tests {
             );
             say(&asker, &key, unlinked());
             assert_eq!(sought.await, Err(vec![(key.clone(), Unmet::Unlinked)]));
+        });
+    }
+
+    #[test]
+    fn a_key_is_away_where_a_coordinator_holds_no_link_to_it_and_none_says_otherwise() {
+        runtime::Runner::default().start(|context| async move {
+            let (_coordinator, key, meeting) = coordinated(&context);
+            let asked = PrivateKey::from_seed(2).public_key();
+            let unresolved = Seat {
+                halo: Some("a name with no port".to_owned()),
+                ..seat(PrivateKey::from_seed(3).public_key(), 1)
+            };
+            let alone = started(&context.child("alone"), 4, Vec::new());
+            assert!(!alone.away(&asked), "a key this node does not keep");
+            holding(&alone, &asked, vec![unresolved.clone()]);
+            assert!(!alone.away(&asked), "nobody told where it is");
+            let asker = started(&context.child("asker"), 1, Vec::new());
+            meeting(&asker);
+            asker.linked(&key).await;
+            holding(&asker, &asked, vec![unresolved]);
+            let unlinked = || Said::Unlinked {
+                to: asked.as_ref().to_vec(),
+            };
+            say(&asker, &key, unlinked());
+            assert!(asker.away(&asked));
+            let introduced = Said::Introduced {
+                from: asked.as_ref().to_vec(),
+                addrs: vec!["[2001:db8::7]:9100".to_owned()],
+                reply: false,
+            };
+            say(&asker, &key, introduced);
+            assert!(
+                !asker.away(&asked),
+                "it is on and only this node does not get there"
+            );
+            let declined = Said::Declined {
+                from: asked.as_ref().to_vec(),
+            };
+            say(&asker, &key, declined);
+            assert!(!asker.away(&asked), "it is on and turned this node down");
+            say(&asker, &key, unlinked());
+            assert!(asker.away(&asked));
+            let first = asker.peer(&key).live().unwrap();
+            first.close(0u32.into(), b"gone");
+            linked_anew(&asker, &key, first).await;
+            assert!(
+                !asker.away(&asked),
+                "its coordinator has said nothing yet over the link it goes by now"
+            );
         });
     }
 

@@ -340,6 +340,9 @@ pub mod reason {
     pub const CAPACITY: &str = "capacity";
     /// waiting: the same request succeeds after a point the sentence names.
     pub const NOT_YET: &str = "not_yet";
+    /// nothing here: the computer asked for is off or cut off, and the same request succeeds once it
+    /// is back.
+    pub const AWAY: &str = "away";
     /// nothing: a monotonic counter cannot advance again; permanent.
     pub const EXHAUSTED: &str = "exhausted";
     /// acting as someone else: the actor may not do this to this thing.
@@ -1551,7 +1554,8 @@ pub mod role {
         #[repr(u8)]
         pub enum LaneAsk {
             /// Opens a stream to a peer's node key, reached at the halo address `at` when given;
-            /// answered with its `StreamId`.
+            /// answered with its `StreamId`. Refused as `away` where nobody answered and the peer's
+            /// computer is gone: a coordinator says it holds no link to it, and none that it does.
             Open {
                 lane: String,
                 to: Vec<u8>,

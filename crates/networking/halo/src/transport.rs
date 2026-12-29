@@ -66,6 +66,12 @@ pub trait Transport: Send + Sync + 'static {
         false
     }
 
+    /// Whether those who would hold a link to `key` say now that they hold none. A medium that cannot
+    /// tell says no.
+    fn away(&self, _key: &PublicKey) -> bool {
+        false
+    }
+
     fn outlived(
         &self,
         _to: &PublicKey,

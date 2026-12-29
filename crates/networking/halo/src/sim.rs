@@ -152,6 +152,15 @@ impl Transport for SimLink {
         Ok(ours)
     }
 
+    fn away(&self, key: &PublicKey) -> bool {
+        let inboxes = self
+            .net
+            .inboxes
+            .lock()
+            .expect("the sim lock is never poisoned");
+        !inboxes.contains_key(key)
+    }
+
     async fn accept(&self) -> Option<(PublicKey, SimStream)> {
         self.streams.lock().await.recv().await
     }

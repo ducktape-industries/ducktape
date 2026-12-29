@@ -736,6 +736,11 @@ impl<T: Transport> Streams<T> {
         opened(&self.shared, &self.name, to, class, meta, false).await
     }
 
+    /// Whether `key` is away, as [`Transport::away`] has it.
+    pub fn away(&self, key: &PublicKey) -> bool {
+        self.shared.transport.away(key)
+    }
+
     pub async fn accept(&self) -> Option<Inbound<T::Stream>> {
         self.inbound.lock().await.recv().await
     }

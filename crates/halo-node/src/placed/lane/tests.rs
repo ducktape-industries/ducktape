@@ -4,6 +4,7 @@
 // run says is written to a stream another run let hear it, once both the run and its code are gone.
 use std::sync::{Arc, Mutex};
 
+use abi::reason;
 use abi::role::halo::{Arrived, Batch, Coordinator, Event, HttpAsked, KeptPeer, LaneAsk, StreamId};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -295,6 +296,34 @@ async fn a_stream_the_program_opens_carries_its_meta_and_reads_the_answer() {
     assert_eq!(
         told,
         vec![(net.keys[1].clone(), "far.example:9100".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_does_not_open_is_refused_as_away_only_where_the_peer_is_gone() {
+    let net = net(2);
+    let (lanes, _arrivals, _) = bound(&net);
+    let held = lanes.held(&Feeds::default());
+    let refused = async |lane: &str, to: &PublicKey| {
+        let open = LaneAsk::Open {
+            lane: lane.into(),
+            to: to.as_ref().to_vec(),
+            at: None,
+            meta: Vec::new(),
+        };
+        held.asked(&ask(&open)).await.unwrap_err().reason
+    };
+    let gone = PrivateKey::from_seed(9).public_key();
+    assert_eq!(refused(LIVE, &gone).await, reason::AWAY);
+    assert_eq!(
+        refused(LIVE, &net.keys[1]).await,
+        reason::WRONG_STATE,
+        "it answered that it binds no such lane"
+    );
+    assert_eq!(
+        refused(OTHER, &gone).await,
+        reason::NOT_FOUND,
+        "this end binds no such lane"
     );
 }
 

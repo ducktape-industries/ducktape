@@ -18,7 +18,7 @@ use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Either, Shared as Common};
-use halo::{Class, Datagrams, Ends, Paced, Plane, Seat, Streams, Transport};
+use halo::{Class, Datagrams, Ends, Error, Paced, Plane, Seat, Streams, Transport};
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, ReadHalf,
     WriteHalf,
@@ -354,10 +354,17 @@ impl<T: Transport> Lanes<T> {
         if let Some(at) = at {
             self.peer.peer(peer.clone(), at);
         }
-        let opened = streams
-            .open(&peer, Class::Client, meta)
-            .await
-            .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
+        let opened = match streams.open(&peer, Class::Client, meta).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                let unanswered = matches!(error, Error::Unreachable(_) | Error::Io(_));
+                let code = match unanswered && streams.away(&peer) {
+                    true => reason::AWAY,
+                    false => reason::WRONG_STATE,
+                };
+                return Err(Refusal::new(code, error.to_string()));
+            }
+        };
         let life = Life::stream(&opened);
         Ok(self.shared.adopt(Duplex::Halo(Box::pin(opened)), life))
     }

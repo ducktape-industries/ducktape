@@ -3157,6 +3157,12 @@ each held coordinator as to its own network's, asks it for introductions to the 
 it keeps and takes its introductions as a listed coordinator's, so two networks that
 list different coordinators meet at the one a link names, and a peer kept with no
 address is reached by the punch, or at the web address it tells.
+A `LaneAsk::Open` that nobody answered is refused as `away` where the peer's computer is
+gone as far as anyone can say: a coordinator this node reaches says it holds no link to
+it, and none says otherwise. It goes by what they said last and waits for none of them.
+So a program tells a computer that is off or asleep from one that is on and only not
+reached. That one, a far end that refuses the stream, and a computer no coordinator told
+of are all refused as `wrong_state`.
 A node whose halo program does not answer `Coordinators` keeps the coordinators
 it has.
 A computer that other networks' computers meet has to take one it has never heard of, since a
