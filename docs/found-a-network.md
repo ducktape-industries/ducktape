@@ -144,10 +144,9 @@ ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit"
 ducktape --workspace "$ROOT/account" --node "$URL" op halo '{"claim":{"node":"<its key>"}}' --land
 ```
 
-A computer you claimed can also take over the server's work. Claimed this way it
-runs nothing for your agents until you open it in the app's Nodes and turn on
-`Commands and files`; one added by the line of that page's § 6 does from the
-start.
+A computer you claimed can also take over the server's work. However it came, it
+runs nothing until you say what it may do. For your agents to run commands on it,
+open it in the app's Nodes and turn on `Commands and files`.
 
 ### When the founder's device is lost
 
@@ -184,13 +183,18 @@ founder's wallet here, from your backup or from the words as above, and `URL`
 set to this node's address. The first command lists both computers' halos: set
 `HERE` to the key of this one's and `LOST` to the server's. The rest hand over
 what the founding had given the server: this computer may run what the network
-places, runs the same four programs, speaks for the network on its links to
-others, and answers for the app catalog the agents read. The last one takes the
-server off the list:
+places, lets three programs do there what you allowed them on the server, runs
+those and `crosspond`, speaks for the network on its links to others, and answers
+for the app catalog the agents read. For a program you had not allowed on the
+server, leave out its `allow_program` line and its name in the loop after those.
+The last one takes the server off the list:
 
 ```sh
 ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit":20}}'
 ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"attach\":{\"node\":\"$HERE\",\"attached\":true}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/model\",\"add\":[\"http\",\"secrets\"],\"remove\":[]}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/egress\",\"add\":[\"http\"],\"remove\":[]}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/secrets\",\"add\":[\"secrets\"],\"remove\":[]}}" --land
 for program in ducktape-industries/model ducktape-industries/egress ducktape-industries/secrets crosspond; do
   ducktape --workspace "$ROOT/account" --node "$URL" encode --raw halo "{\"place_on\":{\"node\":\"$HERE\",\"program\":\"$program\"}}" |
     ducktape --workspace "$ROOT/node" vote role halo
