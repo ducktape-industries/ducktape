@@ -277,6 +277,8 @@ struct Link {
     left: Option<Left>,
     silent: quic::Silence,
     answers: mpsc::Sender<Said>,
+    /// The keys a coordinator at its far end said over it where they are, or that they are nowhere.
+    told_of: HashSet<PublicKey>,
     held: Held,
 }
 
@@ -760,6 +762,20 @@ impl Peer {
 
     fn live(&self) -> Option<quinn::Connection> {
         Peer::best(&self.held()).map(|link| link.connection.clone())
+    }
+
+    /// Whether it has told over the link it goes by now where `key` is; none where it is not linked.
+    fn has_told_of(&self, key: &PublicKey) -> Option<bool> {
+        Peer::best(&self.held()).map(|link| link.told_of.contains(key))
+    }
+
+    fn tells_of(&self, link: usize, key: PublicKey) {
+        let is_news = (self.held().iter_mut())
+            .find(|held| held.connection.stable_id() == link)
+            .is_some_and(|held| held.told_of.insert(key));
+        if is_news {
+            self.changed.send_replace(());
+        }
     }
 
     fn over(&self, link: usize) -> Option<(quinn::Connection, Path, mpsc::Sender<Said>)> {
@@ -1477,8 +1493,9 @@ impl Links {
     /// key, or the dial to the web address it is seated at has ended, named here by `key` itself, and
     /// so has the step of each coordinator that could introduce it, named by its own. What a coordinator
     /// says of `key` last is its step: an address it introduced it at earlier is dialed still, but says
-    /// nothing of where `key` is now. It names none once this node's own socket is gone, which is
-    /// `endpoint_lost`'s to tell.
+    /// nothing of where `key` is now. Nor does what it said over a link that is gone: it is asked again
+    /// over the next. It names none once this node's own socket is gone, which is `endpoint_lost`'s to
+    /// tell.
     pub async fn sought(self: &Arc<Self>, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
         self.sought_until(key, Peer::stands).await
     }
@@ -1510,6 +1527,15 @@ impl Links {
             if !self.members.dialable(key) {
                 return Err(Vec::new());
             }
+            let mut coordinators = Vec::new();
+            for coordinator in self.introducing(key) {
+                let carrier = self.peer(&coordinator);
+                woken.push(changes(carrier.changed.subscribe()));
+                woken.push(changes(carrier.ended.subscribe()));
+                let has_told = carrier.has_told_of(key);
+                coordinators.push((coordinator, carrier, has_told));
+            }
+            // Read after `has_told`, which is set once the word is kept: the word it speaks of is in it.
             let whereabouts = self.whereabouts(key, &peer);
             let told = &whereabouts.told;
             let mut unmet = Vec::new();
@@ -1520,21 +1546,19 @@ impl Links {
                     false => asking = true,
                 }
             }
-            for coordinator in self.introducing(key) {
-                let carrier = self.peer(&coordinator);
-                woken.push(changes(carrier.changed.subscribe()));
-                woken.push(changes(carrier.ended.subscribe()));
+            for (coordinator, carrier, has_told) in coordinators {
                 let said_since = told.unmet.get(&coordinator).copied();
-                let step = match (carrier.live(), told.introduced.get(&coordinator)) {
+                let step = match (has_told, told.introduced.get(&coordinator)) {
                     (None, _) => carrier
                         .undialed(&self.whereabouts(&coordinator, &carrier))
                         .then_some(Unmet::Unreached),
-                    (Some(_), Some(at)) if said_since.is_none() => {
+                    (Some(false), _) => None,
+                    (Some(true), Some(at)) if said_since.is_none() => {
                         peer.undialed(&whereabouts).then(|| Unmet::Undialed {
                             inside: self.dials_inside(&at.udp),
                         })
                     }
-                    (Some(_), _) => said_since,
+                    (Some(true), _) => said_since,
                 };
                 match step {
                     Some(step) => unmet.push((coordinator, step)),
@@ -2275,9 +2299,9 @@ impl Links {
                 reply,
                 proof,
             } => self.met(from, link, &who, addrs, reply, Some(proof)),
-            Said::Unlinked { to } => self.told_unmet(from, &to, Unmet::Unlinked),
+            Said::Unlinked { to } => self.told_unmet(from, link, &to, Unmet::Unlinked),
             Said::Decline { to } => self.decline(from, &to),
-            Said::Declined { from: who } => self.told_unmet(from, &who, Unmet::Declined),
+            Said::Declined { from: who } => self.told_unmet(from, link, &who, Unmet::Declined),
             Said::Seen { .. } => {}
             Said::Proven { proof } => {
                 if let Some(peer) = self.known(from) {
@@ -2347,13 +2371,21 @@ impl Links {
         answer
     }
 
-    fn told_unmet(&self, from: &PublicKey, to: &[u8], step: Unmet) {
+    fn told_unmet(&self, from: &PublicKey, link: usize, to: &[u8], step: Unmet) {
         let Ok(to) = PublicKey::decode(Copying(to)) else {
             return;
         };
         let asked = self.members.coordinating(from);
         if let Some(peer) = self.known(&to).filter(|_| asked) {
             peer.unmet(from, step);
+            self.hears_of(from, link, to);
+        }
+    }
+
+    fn hears_of(&self, from: &PublicKey, link: usize, key: PublicKey) {
+        let coordinates = self.members.coordinating(from);
+        if let Some(coordinator) = self.known(from).filter(|_| coordinates) {
+            coordinator.tells_of(link, key);
         }
     }
 
@@ -2395,7 +2427,8 @@ impl Links {
         let asked = coordinated && !known && !place.is_empty();
         let Some(admission) = self.admission.clone().filter(|_| asked) else {
             if vouches {
-                self.take(peers, from, who, place, reply);
+                self.take(peers, from, who.clone(), place, reply);
+                self.hears_of(from, link, who);
             }
             return;
         };
@@ -2409,7 +2442,8 @@ impl Links {
             };
             match (links.let_in_by(verdict), verdict) {
                 (Some(as_whom), _) => {
-                    links.admitted(links.peers(), &from, who, as_whom, place, reply);
+                    links.admitted(links.peers(), &from, who.clone(), as_whom, place, reply);
+                    links.hears_of(&from, link, who);
                 }
                 (None, Verdict::Refused) => links.declined(&from, link, &who),
                 (None, _) => {}
@@ -2633,6 +2667,7 @@ impl Links {
             left: None,
             silent: wire.silent.clone(),
             answers: answers.clone(),
+            told_of: HashSet::new(),
             held: held.clone(),
         };
         let mut peers = self.peers();
@@ -6216,6 +6251,17 @@ mod tests {
                 Err(vec![(key.clone(), Unmet::Unlinked)]),
                 "a key that went away since it was introduced"
             );
+            let first = asker.peer(&key).live().unwrap();
+            first.close(0u32.into(), b"gone");
+            linked_anew(&asker, &key, first).await;
+            let sought = asker.sought(&asked);
+            futures::pin_mut!(sought);
+            assert!(
+                futures::poll!(sought.as_mut()).is_pending(),
+                "it was said over a link that is gone"
+            );
+            say(&asker, &key, unlinked());
+            assert_eq!(sought.await, Err(vec![(key.clone(), Unmet::Unlinked)]));
         });
     }
 
@@ -6317,7 +6363,12 @@ mod tests {
                 });
                 let at = ["203.0.113.7:9100", "192.168.0.7:9100"];
                 let at: Vec<SocketAddr> = at.map(|at| at.parse().unwrap()).to_vec();
-                peer.introduced(&key, at.into());
+                let introduced = Said::Introduced {
+                    from: asked.as_ref().to_vec(),
+                    addrs: control::written(&at),
+                    reply: false,
+                };
+                say(asker, &key, introduced);
                 peer.ended.send_replace(Some(whereabouts(asker, &asked)));
                 asker.sought(&asked).await.unwrap_err()
             };
