@@ -229,13 +229,16 @@ impl Loaded {
         &self.images
     }
 
-    pub fn sweep_images(&self, named: &BTreeSet<BlobId>) {
+    /// Leaves the images of the codes that run, ran just before or are `named`, on the engines a code
+    /// compiles on at `height`.
+    pub fn sweep_images(&self, named: &BTreeSet<BlobId>, height: u64) {
         let codes = self
             .codes()
             .chain(named.iter().copied())
             .map(|code| blob::name_of(&code))
             .collect();
-        let runtimes = [&self.native, &self.counted, &self.bounded];
+        let compiling = self.compiling_at(height).into_iter();
+        let runtimes: Vec<&Runtime> = compiling.map(|rules| self.engine(rules)).collect();
         Runtime::sweep_kept(&self.images, &runtimes, &codes);
     }
 
@@ -294,10 +297,23 @@ impl Loaded {
         }
     }
 
-    /// What code that runs may be asked to run on: the engine of this height, and the two a vote
-    /// on the limits moves it between, `Bounded` for queries too.
+    /// What code that runs is compiled on: the engine of this height, `Bounded`, which answers every
+    /// query, and `Counted` in a network without limits, whose later blocks run on it. Where a vote
+    /// lifts the limits, a code no module is kept of for `Counted` runs there on its `Bounded` one
+    /// (`module`).
     fn running_at(&self, height: u64) -> BTreeSet<Rules> {
-        [self.rules_at(height), Rules::Counted, Rules::Bounded].into()
+        let mut running = BTreeSet::from([self.rules_at(height), Rules::Bounded]);
+        let runs_on_counted = self.limits.is_none() || self.counted_spends();
+        if runs_on_counted {
+            running.insert(Rules::Counted);
+        }
+        running
+    }
+
+    /// Whether a run under `Counted` spends the budget the network was founded with. Only that
+    /// engine's own modules burn it as every node must.
+    fn counted_spends(&self) -> bool {
+        self.counted.limits().fuel.is_some()
     }
 
     /// What a code must compile on before no block compiles it: all it may run on, and the engine
@@ -389,13 +405,44 @@ impl Loaded {
         id: &BlobId,
         blobs: &Layered<'_>,
     ) -> Result<Option<std::result::Result<Code, Fault>>> {
-        compiled_once(
-            self.engine(rules),
-            compiled.under(rules),
-            id,
-            blobs,
-            &self.images,
-        )
+        self.made_once(rules, compiled, id, blobs, || {
+            let Some(body) = code_body(id, blobs)? else {
+                return Ok(None);
+            };
+            let code = blob::name_of(id);
+            let runtime = self.engine(rules);
+            Ok(Some(runtime.load_kept(
+                &body,
+                Side::Chain,
+                &self.images,
+                &code,
+            )))
+        })
+    }
+
+    /// A code under `rules`: what `compiled` holds, else the kept module, else what `making` answers.
+    fn made_once(
+        &self,
+        rules: Rules,
+        compiled: &Compiled,
+        id: &BlobId,
+        blobs: &Layered<'_>,
+        making: impl FnOnce() -> Result<Option<std::result::Result<Code, Fault>>>,
+    ) -> Result<Option<std::result::Result<Code, Fault>>> {
+        let mut held = locked(compiled.under(rules));
+        if let Some(held) = &*held {
+            return Ok(Some(held.clone()));
+        }
+        if blobs.stat(id)?.is_none() {
+            return Ok(None);
+        }
+        let code = blob::name_of(id);
+        let kept = self.engine(rules).kept(Side::Chain, &self.images, &code);
+        let made = match kept {
+            Some(kept) => Some(kept),
+            None => making()?,
+        };
+        Ok(made.map(|made| held.insert(made).clone()))
     }
 
     pub fn load(
@@ -458,6 +505,10 @@ impl Loaded {
         self.module(program, Rules::Bounded, blobs, stage)
     }
 
+    /// The module a run takes. A vote that lifts the limits asks for one under `Counted` of codes
+    /// compiled on `Bounded` alone, and no block waits for them to compile: they run on what is
+    /// there, which counts the same depth and charges nothing in a run without limits. The next
+    /// start compiles them.
     fn module(
         &self,
         program: &str,
@@ -469,9 +520,14 @@ impl Loaded {
             return Ok(None);
         };
         let layered = Layered { stage, blobs };
-        self.compile(rules, compiled, code, &layered)?
-            .ok_or(Error::BlobUnavailable(*code))
-            .map(Some)
+        let lifted = rules == Rules::Counted && !self.counted_spends();
+        let module = match lifted {
+            true => self.made_once(rules, compiled, code, &layered, || {
+                self.compile(Rules::Bounded, compiled, code, &layered)
+            })?,
+            false => self.compile(rules, compiled, code, &layered)?,
+        };
+        module.ok_or(Error::BlobUnavailable(*code)).map(Some)
     }
 
     pub fn admit(&mut self, program: ProgramId, code: BlobId, compiled: Compiled) -> Option<Slot> {
@@ -681,7 +737,8 @@ pub(crate) fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
-fn one_a_core<T: Sync, R: Send>(work: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
+/// What `each` answers of every piece of `work`, in its order, with a thread at work on each core.
+pub fn one_a_core<T: Sync, R: Send>(work: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let next = AtomicUsize::new(0);
     let takes = || {
         std::iter::from_fn(|| {
@@ -712,31 +769,6 @@ fn budget(founded: runtime::Limits, limits: Option<Limits>) -> (u64, u64) {
         Some(limits) => (limits.fuel, limits.memory_bytes),
         None => (u64::MAX, founded.memory_bytes.unwrap_or(u64::MAX)),
     }
-}
-
-fn compiled_once(
-    runtime: &Runtime,
-    cell: &Cell,
-    id: &BlobId,
-    blobs: &Layered<'_>,
-    images: &Path,
-) -> Result<Option<std::result::Result<Code, Fault>>> {
-    let mut compiled = locked(cell);
-    if let Some(compiled) = &*compiled {
-        return Ok(Some(compiled.clone()));
-    }
-    if blobs.stat(id)?.is_none() {
-        return Ok(None);
-    }
-    let code = blob::name_of(id);
-    if let Some(kept) = runtime.kept(Side::Chain, images, &code) {
-        return Ok(Some(compiled.insert(kept).clone()));
-    }
-    let Some(body) = code_body(id, blobs)? else {
-        return Ok(None);
-    };
-    let loaded = runtime.load_kept(&body, Side::Chain, images, &code);
-    Ok(Some(compiled.insert(loaded).clone()))
 }
 
 pub(crate) fn code_body(id: &BlobId, blobs: &Layered<'_>) -> Result<Option<Vec<u8>>> {
@@ -2705,7 +2737,7 @@ mod tests {
             ),
             (COUNTED_FROM, None, vec![Rules::Counted, Rules::Bounded]),
             (METERED_FROM, None, vec![Rules::Counted, Rules::Bounded]),
-            (METERED_FROM, limits, vec![Rules::Counted, Rules::Bounded]),
+            (METERED_FROM, limits, vec![Rules::Bounded]),
         ] {
             let mut loaded = loaded(&dir, limits);
             loaded
@@ -2798,20 +2830,20 @@ mod tests {
         let kept_first = kept(&images);
         assert_eq!(
             kept_first.len(),
-            6,
-            "a module, its digest and what the code was rewritten to, for each engine"
+            3,
+            "a module, its digest and what the code was rewritten to"
         );
         let stamped = stamps(&images);
         let mut again = limited(&dir);
         again.sync(&wanted, &BTreeMap::new(), 1, &blobs).unwrap();
-        again.sweep_images(&BTreeSet::new());
+        again.sweep_images(&BTreeSet::new(), 1);
         assert_eq!(kept(&images), kept_first);
         assert_eq!(stamps(&images), stamped);
         let mut emptied = limited(&dir);
         emptied
             .sync(&BTreeMap::new(), &BTreeMap::new(), 1, &blobs)
             .unwrap();
-        emptied.sweep_images(&BTreeSet::new());
+        emptied.sweep_images(&BTreeSet::new(), 1);
         assert!(kept(&images).is_empty());
     }
 
@@ -2879,6 +2911,63 @@ mod tests {
         assert_eq!(loaded.standing_budget(), 5);
         let runtime = loaded.runtime(METERED_FROM);
         assert_eq!(runtime.limits().memory_bytes, Some(1 << 20));
+        assert_eq!(compiled(&loaded, "a"), vec![Rules::Bounded]);
+    }
+
+    #[test]
+    fn limits_voted_off_run_what_was_compiled_for_them_until_a_start_compiles_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let images = dir.path().join("images");
+        let wanted = BTreeMap::from([("a".to_owned(), code)]);
+        let none = BTreeMap::new();
+        let mut voted = limited(&dir);
+        voted.sync(&wanted, &none, METERED_FROM, &blobs).unwrap();
+        let before = (kept(&images), stamps(&images));
+        voted.set_limits(runtime::Limits::default(), None);
+        for _ in 0..2 {
+            let ran = voted.module_at("a", METERED_FROM, &blobs, &Stage::default());
+            assert!(matches!(ran, Ok(Some(Ok(_)))));
+        }
+        assert_eq!((kept(&images), stamps(&images)), before);
+        let mut started = loaded(&dir, None);
+        started.sync(&wanted, &none, METERED_FROM, &blobs).unwrap();
+        started.sweep_images(&BTreeSet::new(), METERED_FROM);
+        assert_eq!(kept(&images).len(), 2 * before.0.len());
+    }
+
+    #[test]
+    fn a_founded_budget_is_spent_on_the_engine_it_was_founded_on_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let founded = runtime::Limits {
+            fuel: Some(9),
+            memory_bytes: None,
+        };
+        let mut loaded = limited(&dir);
+        loaded.set_limits(founded, Some(Limits::default()));
+        let wanted = BTreeMap::from([("a".to_owned(), code)]);
+        loaded
+            .sync(&wanted, &BTreeMap::new(), METERED_FROM, &blobs)
+            .unwrap();
         assert_eq!(compiled(&loaded, "a"), vec![Rules::Counted, Rules::Bounded]);
+    }
+
+    #[test]
+    fn a_start_removes_the_images_of_an_engine_no_block_of_its_network_runs_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blobs, code) = held(&dir);
+        let images = dir.path().join("images");
+        let wanted = BTreeMap::from([("a".to_owned(), code)]);
+        let none = BTreeMap::new();
+        let mut free = loaded(&dir, None);
+        free.sync(&wanted, &none, METERED_FROM, &blobs).unwrap();
+        let of_two = kept(&images).len();
+        let mut started = limited(&dir);
+        started.sync(&wanted, &none, METERED_FROM, &blobs).unwrap();
+        started.sweep_images(&BTreeSet::new(), METERED_FROM);
+        assert_eq!(2 * kept(&images).len(), of_two);
+        let ran = started.module_at("a", METERED_FROM, &blobs, &Stage::default());
+        assert!(matches!(ran, Ok(Some(Ok(_)))));
     }
 }

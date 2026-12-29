@@ -70,6 +70,7 @@ pub use reads::{ReadSet, Written, written};
 pub use runtime::OUT_OF_FUEL;
 pub use snapshot::{Cost, Hears, Queried, Reached, Snapshot, Source, out_of_fuel};
 pub use state::{LOCAL, Steps, Totals, Wrote};
+pub use unit::one_a_core;
 pub use unit::{Bringing, Brings, Places};
 
 pub const STATE_DIR: &str = "state";
@@ -1102,7 +1103,7 @@ where
                 last.into_iter().map(|entry| entry.code).collect()
             }
         };
-        self.loaded.sweep_images(&codes);
+        self.loaded.sweep_images(&codes, self.next_height()?);
         Ok(())
     }
 

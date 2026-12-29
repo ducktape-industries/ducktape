@@ -1,6 +1,6 @@
 //! A zstd-compressed tar a build names by URL and sha256, downloaded once into a folder of the workspace and kept
 //! there beside the sha256 it was unpacked from, so a later start finds it in place.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -58,19 +58,6 @@ pub fn unpacked(dir: &Path, name: &str) -> Option<String> {
 pub fn removed(folder: &Path) {
     std::fs::remove_file(folder.join(UNPACKED_SUM)).ok();
     std::fs::remove_dir_all(folder).ok();
-}
-
-pub async fn unpacked_once(
-    bytes: bytes::Bytes,
-    sum: String,
-    part: PathBuf,
-    folder: PathBuf,
-) -> Result<()> {
-    let unpacked =
-        tokio::task::spawn_blocking(move || unpack_once(&bytes, &sum, &part, &folder, |_| Ok(())));
-    unpacked
-        .await
-        .map_err(|error| Error::Setup(error.to_string()))?
 }
 
 pub fn unpack_once(

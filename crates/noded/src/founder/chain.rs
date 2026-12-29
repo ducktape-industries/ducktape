@@ -2,7 +2,6 @@
 //! node itself, reached over its own HTTP as any client reaches it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -169,7 +168,8 @@ impl<E: Context> Node<E> {
     }
 
     fn inside(&self, path: &str) -> Result<Option<PathBuf>, String> {
-        let file = match std::fs::canonicalize(self.folder.join(path)) {
+        let named = self.folder.join(path);
+        let file = match std::fs::canonicalize(crate::pack::standing(&named)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("{path}: {error}")),
@@ -178,7 +178,7 @@ impl<E: Context> Node<E> {
         if !in_the_folder {
             return Err(format!("{path} lies outside the pack's founding folder"));
         }
-        Ok(Some(file))
+        Ok(Some(named))
     }
 }
 
@@ -194,7 +194,7 @@ impl<E: Context> Host for Node<E> {
 
     fn procedure(&self) -> Result<Wasm, Phrase> {
         let path = self.folder.join(abi::founding::FILE);
-        let code = match std::fs::read(&path) {
+        let code = match crate::pack::read(&path) {
             Ok(code) => code,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let missing = abi::founding::FILE;
@@ -227,21 +227,15 @@ impl<E: Context> Host for Node<E> {
         let file = self
             .inside(path)?
             .ok_or_else(|| format!("the pack holds no {path}"))?;
-        std::fs::read(&file).map_err(|error| format!("{path}: {error}"))
+        crate::pack::read(&file).map_err(|error| format!("{path}: {error}"))
     }
 
     fn read(&self, path: &str, offset: u64, len: u64) -> Result<Option<Vec<u8>>, String> {
         let Some(file) = self.inside(path)? else {
             return Ok(None);
         };
-        let said = |error: std::io::Error| format!("{path}: {error}");
-        let mut opened = std::fs::File::open(&file).map_err(said)?;
-        let size = opened.metadata().map_err(said)?.len();
-        let from = offset.min(size);
-        let mut bytes = vec![0u8; len.min(size - from) as usize];
-        opened.seek(SeekFrom::Start(from)).map_err(said)?;
-        opened.read_exact(&mut bytes).map_err(said)?;
-        Ok(Some(bytes))
+        let read = crate::pack::read_from(&file, offset, len);
+        read.map(Some).map_err(|error| format!("{path}: {error}"))
     }
 
     fn codes(&self, entries: &[Entry]) -> Result<Vec<Vec<u8>>, String> {

@@ -644,17 +644,18 @@ fn ledger_scripts() -> Vec<(&'static str, Vec<Step>)> {
     ]
 }
 
-async fn deepest_descent(runtime: &Runtime, code: &runtime::Code) -> usize {
+async fn deepest_descent(runtime: &Runtime, code: &runtime::Code, fuel: Option<u64>) -> usize {
     let overflows = |verdict: &Result<abi::ProgramReply, Fault>| matches!(verdict, Err(Fault::Trap(sentence)) if sentence.contains("call stack exhausted"));
     let (mut low, mut high) = (0usize, 4_000_000usize);
     while high - low > 1 {
         let middle = low + (high - low) / 2;
+        let mut left = fuel;
         let verdict = runtime
             .run(
                 code,
                 invocation(ProgramCall::Execute(vec![0; middle])),
                 &mut Bench::default(),
-                &mut Some(LEDGER_FUEL),
+                &mut left,
             )
             .await;
         match overflows(&verdict) {
@@ -833,7 +834,7 @@ async fn ledger() -> String {
     let descends = wat::parse_str(DESCENDS).unwrap();
     let native_descends = runtime.load(&descends).unwrap();
     let counted_descends = counted.load(&descends).unwrap();
-    let deepest = deepest_descent(&counted, &counted_descends).await;
+    let deepest = deepest_descent(&counted, &counted_descends, Some(LEDGER_FUEL)).await;
     lines.push(format!(
         "descent: the longest input the depth count admits is {deepest} bytes"
     ));
@@ -893,8 +894,8 @@ async fn the_count_not_the_native_stack_decides_how_deep_a_run_descends() {
         (runtime::DEPTH_UNITS as usize - entry_cost) / frame_cost - 1 - request_beyond_the_input
     };
     let descents = (
-        deepest_descent(&runtime, &narrow).await,
-        deepest_descent(&runtime, &wide).await,
+        deepest_descent(&runtime, &narrow, Some(LEDGER_FUEL)).await,
+        deepest_descent(&runtime, &wide, Some(LEDGER_FUEL)).await,
     );
     assert_eq!(
         descents,
@@ -1255,4 +1256,58 @@ async fn another_budget_runs_the_code_compiled_before_it() {
         fits.push(verdict.is_ok());
     }
     assert_eq!(fits, [true, false]);
+}
+
+/// Descends as `DESCENDS` does, and moves bytes at each step.
+const DESCENDS_MOVING: &str = r#"
+(module
+  (memory (export "memory") 80)
+  (func (export "alloc") (param i32) (result i32) i32.const 65536)
+  (func $down (param i32) (result i64)
+    (memory.fill (i32.const 0) (i32.const 1) (i32.const 64))
+    (if (result i64) (i32.eqz (local.get 0))
+      (then (i64.const 0))
+      (else (i64.add (i64.const 1) (call $down (i32.sub (local.get 0) (i32.const 1)))))))
+  (func (export "call") (param i32 i32) (result i64)
+    (drop (call $down (local.get 1)))
+    (i64.const 0)))
+"#;
+
+#[tokio::test]
+async fn a_run_without_limits_ends_the_same_on_what_was_compiled_for_limits() {
+    let free = Runtime::counted(Limits::default());
+    let limited = Runtime::bounded(1, 1);
+    let run = async |code: &runtime::Code, call: ProgramCall| {
+        let mut bench = Bench::default();
+        let mut unmetered = None;
+        let verdict = free
+            .run(code, invocation(call), &mut bench, &mut unmetered)
+            .await;
+        format!("{verdict:?} {:?} {unmetered:?}", bench.fuel)
+    };
+    let made = |wasm: &[u8]| (free.load(wasm).unwrap(), limited.load(wasm).unwrap());
+    let (own, other) = made(PROBE);
+    for (name, steps) in ledger_scripts() {
+        let bytes = script(steps);
+        let call = || ProgramCall::Execute(bytes.clone());
+        assert_eq!(
+            run(&own, call()).await,
+            run(&other, call()).await,
+            "probe {name}"
+        );
+    }
+    for (name, moves) in MOVES {
+        let (own, other) = made(&does(moves));
+        let call = || ProgramCall::Execute(Vec::new());
+        assert_eq!(run(&own, call()).await, run(&other, call()).await, "{name}");
+    }
+    for (name, wasm) in [("plain", DESCENDS), ("moving", DESCENDS_MOVING)] {
+        let (own, other) = made(&wat::parse_str(wasm).unwrap());
+        let deepest = deepest_descent(&free, &own, None).await;
+        assert_eq!(
+            deepest_descent(&free, &other, None).await,
+            deepest,
+            "{name}"
+        );
+    }
 }

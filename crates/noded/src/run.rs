@@ -1208,6 +1208,10 @@ async fn start<E: Context>(
         solo: solo_handle,
     });
     crate::placing::place(&daemon);
+    tokio::spawn({
+        let catalog = daemon.catalog.clone();
+        async move { catalog.settled().await }
+    });
     let first = steered.as_ref().map(|(marshal, _, _)| marshal.anchor());
     if let Some(Anchor::Genesis(genesis)) = first
         && tip.height == 0

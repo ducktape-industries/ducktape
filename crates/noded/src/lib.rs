@@ -35,6 +35,7 @@ mod newcomer;
 mod newest_core;
 mod node_halo;
 mod onboarding;
+mod pack;
 mod placing;
 mod pool;
 mod preparing;

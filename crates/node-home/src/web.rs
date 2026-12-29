@@ -2,30 +2,40 @@
 //! start, and the artifact loader the node's settings pair with its pages, answered on the artifact origin's host
 //! under the policy the web app packs beside it: what an artifact may load is the app's to say.
 use std::convert::Infallible;
-use std::io::{Read as _, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use abi::BlobId;
+use async_compression::Level;
+use async_compression::tokio::bufread::{BrotliDecoder, GzipEncoder};
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
+use futures::TryStreamExt as _;
 use node_client::wire::{Artifact, route};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt as _, BufReader};
 use tokio::sync::watch;
-use tower::ServiceExt as _;
+use tokio_util::io::{ReaderStream, StreamReader};
+use tower::{Service, ServiceExt as _};
+use tower_http::services::fs::ServeFileSystemResponseBody;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::ArtifactSettings;
-use crate::{Error, On as _, Result, Settings, Workspace, archive};
+use crate::{Error, On as _, Result, Settings, Workspace, archive, codings};
 
 const OLDER_FOLDER: &str = "web";
 const OLDER_PART: &str = "web.part";
 const FOLDER_PREFIX: &str = "web-";
 const PART: &str = ".part";
 const PAGE: &str = "index.html";
+const BROTLI: &str = "br";
+const GZIP: &str = "gzip";
 const BROTLI_BUFFER: usize = 1 << 16;
 const WORKER: &str = "sw.js";
 const APP: &str = "/app";
@@ -298,7 +308,19 @@ impl Web {
 }
 
 fn folder_of(archive: &BlobId) -> String {
-    format!("{FOLDER_PREFIX}{}", hex::encode(archive.digest()))
+    folder_named(&hex::encode(archive.digest()))
+}
+
+/// The folder an archive of this sha256 is unpacked in, as the archive ships it. An earlier core made
+/// a plain and a gzip copy of each file and serves nothing else, in the folder `made_by_an_earlier_core`
+/// names: each core takes the other's for no page of its own, and places one.
+fn folder_named(sum: &str) -> String {
+    let form = Sha256::digest(format!("as shipped {sum}"));
+    format!("{FOLDER_PREFIX}{}", hex::encode(form))
+}
+
+fn made_by_an_earlier_core(sum: &str) -> String {
+    format!("{FOLDER_PREFIX}{sum}")
 }
 
 fn last_placed(dir: &Path) -> Option<PathBuf> {
@@ -313,8 +335,11 @@ fn last_placed(dir: &Path) -> Option<PathBuf> {
 }
 
 fn is_whole(dir: &Path, name: &str) -> bool {
-    let sum = name.strip_prefix(FOLDER_PREFIX);
-    sum.is_some_and(|sum| archive::unpacked(dir, name).as_deref() == Some(sum))
+    archive::unpacked(dir, name).is_some_and(|sum| {
+        [folder_named(&sum), made_by_an_earlier_core(&sum)]
+            .iter()
+            .any(|known| known == name)
+    })
 }
 
 fn placed(dir: &Path, archive: &BlobId, bytes: &[u8]) -> Result<PathBuf> {
@@ -335,9 +360,10 @@ fn placed(dir: &Path, archive: &BlobId, bytes: &[u8]) -> Result<PathBuf> {
 fn made_a_page(folder: &Path) -> Result<()> {
     let packed = brotli_files_in(folder)?;
     for brotli in packed {
-        plain_and_gzip_beside(&brotli).on(brotli.display())?;
+        unpacks(&brotli).on(brotli.display())?;
     }
-    match folder.join(PAGE).is_file() {
+    let page = folder.join(PAGE);
+    match page.is_file() || brotli_of(&page).is_file() {
         true => Ok(()),
         false => Err(Error::Setup(format!("its archive holds no {PAGE}"))),
     }
@@ -355,7 +381,9 @@ fn brotli_files_in(folder: &Path) -> Result<Vec<PathBuf>> {
                 entry.file_name().display()
             )));
         }
-        let is_brotli = path.extension().is_some_and(|extension| extension == "br");
+        let is_brotli = path
+            .extension()
+            .is_some_and(|extension| extension == BROTLI);
         if kind.is_dir() {
             found.extend(brotli_files_in(&path)?);
         } else if is_brotli {
@@ -365,15 +393,33 @@ fn brotli_files_in(folder: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn plain_and_gzip_beside(brotli: &Path) -> std::io::Result<()> {
-    let packed = std::fs::read(brotli)?;
+/// Where the brotli copy of a page's `file` stands.
+fn brotli_of(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".");
+    name.push(BROTLI);
+    name.into()
+}
+
+/// What a page's `file` holds, plain or in the brotli copy an archive ships alone.
+async fn read(file: &Path) -> io::Result<Vec<u8>> {
+    let brotli = brotli_of(file);
+    let ships_packed = !file.exists() && brotli.is_file();
+    if !ships_packed {
+        return tokio::fs::read(file).await;
+    }
+    let packed = tokio::fs::read(brotli).await?;
     let mut plain = Vec::new();
-    brotli_decompressor::Decompressor::new(&packed[..], BROTLI_BUFFER).read_to_end(&mut plain)?;
-    std::fs::write(brotli.with_extension(""), &plain)?;
-    let gzip = std::fs::File::create(brotli.with_extension("gz"))?;
-    let mut gzip = flate2::write::GzEncoder::new(gzip, flate2::Compression::default());
-    gzip.write_all(&plain)?;
-    gzip.finish().map(drop)
+    BrotliDecoder::new(&packed[..])
+        .read_to_end(&mut plain)
+        .await?;
+    Ok(plain)
+}
+
+fn unpacks(brotli: &Path) -> io::Result<()> {
+    let packed = std::fs::File::open(brotli)?;
+    let mut plain = brotli_decompressor::Decompressor::new(packed, BROTLI_BUFFER);
+    io::copy(&mut plain, &mut io::sink()).map(drop)
 }
 
 fn left_behind(dir: &Path, kept: Option<&str>) {
@@ -458,8 +504,65 @@ async fn answer_page(State(web): State<Web>, request: Request) -> Response {
         .precompressed_br()
         .precompressed_gzip()
         .fallback(page);
-    let answer = files.oneshot(Request::from_parts(parts, body)).await;
-    uncached(answered(answer))
+    uncached(taken_from(files, Request::from_parts(parts, body)).await)
+}
+
+/// A file of the page in a coding whoever asks takes. An archive ships most files as a brotli copy
+/// alone, so a reader that names no brotli, as a browser does to a plain-HTTP node, is sent what that
+/// copy unpacks to.
+async fn taken_from<S>(files: S, request: Request) -> Response
+where
+    S: Service<
+            Request,
+            Response = axum::http::Response<ServeFileSystemResponseBody>,
+            Error = Infallible,
+        >,
+{
+    if codings::taken(request.headers(), BROTLI) {
+        return answered(files.oneshot(request).await);
+    }
+    let takes_gzip = codings::taken(request.headers(), GZIP);
+    let answer = answered(files.oneshot(asking_for_brotli(request)).await);
+    let ships_packed = answer.headers().contains_key(header::CONTENT_ENCODING);
+    match ships_packed {
+        true => unpacked(answer, takes_gzip),
+        false => answer,
+    }
+}
+
+/// The same request to the files. A range it names is one of the unpacked file, so it is answered
+/// whole.
+fn asking_for_brotli(mut request: Request) -> Request {
+    let headers = request.headers_mut();
+    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(BROTLI));
+    headers.remove(header::RANGE);
+    request
+}
+
+fn unpacked(answer: Response, takes_gzip: bool) -> Response {
+    let (mut head, packed) = answer.into_parts();
+    let packed = StreamReader::new(packed.into_data_stream().map_err(io::Error::other));
+    let plain = BrotliDecoder::new(packed);
+    for name in [
+        header::CONTENT_ENCODING,
+        header::CONTENT_LENGTH,
+        header::ACCEPT_RANGES,
+    ] {
+        head.headers.remove(name);
+    }
+    if !takes_gzip {
+        return Response::from_parts(
+            head,
+            Body::from_stream(ReaderStream::with_capacity(plain, BROTLI_BUFFER)),
+        );
+    }
+    head.headers
+        .insert(header::CONTENT_ENCODING, HeaderValue::from_static(GZIP));
+    let gzipped = GzipEncoder::with_quality(BufReader::new(plain), Level::Fastest);
+    Response::from_parts(
+        head,
+        Body::from_stream(ReaderStream::with_capacity(gzipped, BROTLI_BUFFER)),
+    )
 }
 
 fn beneath_app(path: &str) -> &str {
@@ -517,7 +620,7 @@ async fn loader_and_policy(web: &Web) -> std::result::Result<(Loader, HeaderValu
             format!("this node's web app does not say what an artifact may load: {why}"),
         )
     };
-    let policy = tokio::fs::read(folder.join(POLICY))
+    let policy = read(&folder.join(POLICY))
         .await
         .map_err(|error| unsaid(error.to_string()))?;
     let policy =
@@ -540,7 +643,7 @@ async fn loader_file(Loader(folder): Loader, file: &str, request: Request) -> Re
     let served = ServeFile::new(folder.join(file))
         .precompressed_br()
         .precompressed_gzip();
-    answered(served.oneshot(request).await)
+    taken_from(served, request).await
 }
 
 async fn answer_pages(State(pairing): State<Arc<Pairing>>) -> Response {

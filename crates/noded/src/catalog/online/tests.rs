@@ -10,7 +10,7 @@ use node_home::release::{self, signed::RELEASE_NS};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use super::{Fetch, Online, RELEASE};
+use super::{Fetch, Online, PACKED, RELEASE};
 use crate::catalog::Shelf;
 use crate::wire::{CORE_KIND, CatalogAsk};
 
@@ -150,13 +150,13 @@ async fn a_founding_reads_the_folder_of_the_pack_the_channel_names_now() {
     let workspace = tempfile::tempdir().unwrap();
     let online = Online::new(channel(&served).await, workspace.path());
     let founds = online.newest().await.unwrap();
-    let code = std::fs::read(founds.folder().join("chat.wasm")).unwrap();
+    let code = crate::pack::read(&founds.folder().join("chat.wasm")).unwrap();
     assert_eq!(code, b"code of chat 1");
 
     let second = pack("code of chat 2");
     release(&served, &named(&second), second);
     let founds = online.newest().await.unwrap();
-    let code = std::fs::read(founds.folder().join("chat.wasm")).unwrap();
+    let code = crate::pack::read(&founds.folder().join("chat.wasm")).unwrap();
     assert_eq!(code, b"code of chat 2");
 }
 
@@ -343,14 +343,91 @@ async fn whoever_began_a_read_and_gives_up_leaves_it_to_those_who_still_wait() {
     assert_eq!(offered_code(&listed), code_id("code of chat"));
 }
 
+fn sum_of(name: &str) -> String {
+    name["programs-".len()..name.len() - ".tar.zst".len()].to_owned()
+}
+
 fn placed_in(dir: &std::path::Path, code: &str) -> (String, String) {
     let packed = pack(code);
     let name = named(&packed);
-    let sum = name["programs-".len()..name.len() - ".tar.zst".len()].to_owned();
+    let sum = sum_of(&name);
     let part = dir.join(format!("{sum}.part9"));
-    let folder = dir.join(&sum);
-    crate::archive::unpack_once(&packed, &sum, &part, &folder, |_| Ok(())).unwrap();
+    let folder = dir.join(format!("{sum}{PACKED}"));
+    super::unpack(&packed, &sum, &part, &folder).unwrap();
     (name, sum)
+}
+
+/// Places a pack as an earlier core does: its codes plain, in the folder its sha256 names.
+fn placed_plain_in(dir: &std::path::Path, code: &str) -> (String, std::path::PathBuf) {
+    let packed = pack(code);
+    let name = named(&packed);
+    let sum = sum_of(&name);
+    let folder = dir.join(&sum);
+    let part = dir.join(format!("{sum}.part9"));
+    crate::archive::unpack_once(&packed, &sum, &part, &folder, |_| Ok(())).unwrap();
+    std::fs::write(dir.join("current"), &sum).unwrap();
+    (name, folder)
+}
+
+fn founds_from(home: &std::path::Path, folder: &std::path::Path) {
+    let folder = folder.canonicalize().unwrap();
+    let earlier = include_str!("../../founder/chain/layout_1/found_unmarked.hex");
+    let earlier = hex::decode(earlier.trim()).unwrap();
+    let pack = abi::encode(&"pack".to_owned());
+    let found = earlier.strip_suffix(pack.as_slice()).unwrap();
+    let saved = [found, &abi::encode(&folder.display().to_string())].concat();
+    std::fs::write(home.join("open-founding"), saved).unwrap();
+}
+
+#[tokio::test]
+async fn a_pack_keeps_its_codes_packed_and_puts_them_whole() {
+    let served = Served::default();
+    let code = "code of chat ".repeat(1000);
+    let packed = pack(&code);
+    release(&served, &named(&packed), packed);
+    let workspace = tempfile::tempdir().unwrap();
+    let online = Online::new(channel(&served).await, workspace.path());
+    let shelf = online.newest().await.unwrap();
+    assert_eq!(offered_code(&shelf), code_id(&code));
+    assert!(!shelf.folder().join("chat.wasm").exists());
+    let kept = shelf.folder().join("chat.wasm.zst").metadata().unwrap();
+    assert!(kept.len() < code.len() as u64 / 3);
+    let framed = blob::frame(host::CODE_KIND, code.as_bytes()).unwrap();
+    let entry = blob::contract::Entry::of(&framed).unwrap();
+    assert_eq!(shelf.framed_for(&[entry]).unwrap(), framed);
+}
+
+#[tokio::test]
+async fn a_pack_an_earlier_core_left_plain_is_packed_once_and_read_with_no_channel() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join("apps");
+    let (_, plain) = placed_plain_in(&dir, "code of chat");
+    let nothing = channel(&Served::default()).await;
+    for _ in 0..2 {
+        let online = Online::new(nothing.clone(), workspace.path());
+        online.settled().await;
+        let held = online.newest().await.unwrap();
+        assert_eq!(offered_code(&held), code_id("code of chat"));
+        assert!(held.folder().join("chat.wasm.zst").is_file());
+        assert!(!plain.exists());
+    }
+}
+
+#[tokio::test]
+async fn a_pack_an_open_founding_reads_stays_as_it_is_until_the_founding_ends() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join("apps");
+    let (_, plain) = placed_plain_in(&dir, "code of chat");
+    founds_from(workspace.path(), &plain);
+    let nothing = channel(&Served::default()).await;
+    let online = Online::new(nothing, workspace.path());
+    let held = online.newest().await.unwrap();
+    assert_eq!(held.folder(), plain);
+    assert!(plain.join("chat.wasm").is_file());
+    let home = crate::Workspace::at(workspace.path());
+    home.forget_founding().unwrap();
+    Online::new(unread(), workspace.path()).settled().await;
+    assert!(!plain.exists());
 }
 
 #[test]
@@ -366,8 +443,9 @@ fn a_pack_the_channel_moved_past_is_not_installed_and_the_kept_pack_stays_whole(
     assert_eq!(offered_code(&installed), code_id("code of chat 3"));
     let late = online.0.install(old, old_sum.clone()).unwrap();
     assert!(Arc::ptr_eq(&late, &installed));
-    assert!(dir.join(&new_sum).join("chat.wasm").is_file());
-    assert!(!dir.join(&old_sum).exists());
+    let folder = |sum: &str| dir.join(format!("{sum}{PACKED}"));
+    assert!(folder(&new_sum).join("chat.wasm.zst").is_file());
+    assert!(!folder(&old_sum).exists());
     let current = std::fs::read_to_string(dir.join("current")).unwrap();
     assert_eq!(current, new_sum);
 }
@@ -431,17 +509,12 @@ fn a_catalog_change_keeps_the_pack_named_by_an_open_founding() {
     let online = Online::new(unread(), home.path());
     let dir = home.path().join("apps");
     let (_, old_sum) = placed_in(&dir, "original");
-    let folder = dir.join(old_sum).canonicalize().unwrap();
-    let earlier = include_str!("../../founder/chain/layout_1/found_unmarked.hex");
-    let earlier = hex::decode(earlier.trim()).unwrap();
-    let pack = abi::encode(&"pack".to_owned());
-    let found = earlier.strip_suffix(pack.as_slice()).unwrap();
-    let saved = [found, &abi::encode(&folder.display().to_string())].concat();
-    std::fs::write(home.path().join("open-founding"), saved).unwrap();
+    let folder = dir.join(format!("{old_sum}{PACKED}"));
+    founds_from(home.path(), &folder);
     let (pack, sum) = placed_in(&dir, "next");
     *online.0.named.lock().unwrap() = Some(pack.clone());
     online.0.install(pack, sum).unwrap();
-    assert!(folder.join("chat.wasm").is_file());
+    assert!(folder.join("chat.wasm.zst").is_file());
     workspace.forget_founding().unwrap();
     let (pack, sum) = placed_in(&dir, "later");
     *online.0.named.lock().unwrap() = Some(pack.clone());

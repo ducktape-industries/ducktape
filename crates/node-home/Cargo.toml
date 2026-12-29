@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 abi = { workspace = true }
 arc-swap = { workspace = true }
+async-compression = { version = "0.4", features = ["brotli", "gzip", "tokio"] }
 axum = { version = "0.8" }
 borsh = { workspace = true }
 brotli-decompressor = "6"
@@ -16,7 +17,6 @@ commonware-cryptography = { workspace = true }
 ducklink = { workspace = true }
 ducktape-home = { workspace = true }
 ed25519-dalek = { workspace = true }
-flate2 = "1"
 futures = { workspace = true }
 hex = "0.4"
 libc = "0.2"
@@ -35,6 +35,7 @@ tar = "0.4"
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt", "signal", "sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8"
 toml_edit = "0.22"
 tower = { version = "0.5", features = ["util"] }
@@ -48,5 +49,6 @@ zstd = { workspace = true }
 axum = { version = "0.8", features = ["ws"] }
 chain-frame = { workspace = true }
 commonware-runtime = { workspace = true }
+flate2 = "1"
 rustix = { workspace = true, features = ["stdio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }

@@ -5,6 +5,7 @@
 pub mod adopted;
 pub mod archive;
 mod built;
+pub mod codings;
 mod config;
 pub mod cpus;
 mod hold;

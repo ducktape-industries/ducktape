@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures::TryStreamExt as _;
+use node_home::codings;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 const BROTLI_QUALITY: i32 = 5;
@@ -85,36 +86,18 @@ fn codable(answer: &Response) -> bool {
     let settled = [header::CONTENT_ENCODING, header::CONTENT_RANGE]
         .iter()
         .any(|name| headers.contains_key(name));
-    let kept = said(headers, header::CACHE_CONTROL)
+    let kept = codings::said(headers, header::CACHE_CONTROL)
         .any(|directive| directive.trim().eq_ignore_ascii_case(NO_TRANSFORM));
     let size = answer.body().size_hint().exact();
     let shrinks = size.is_none_or(|size| size >= LEAST_THAT_SHRINKS);
     shrinks && !settled && !kept
 }
 
-fn said(headers: &HeaderMap, name: header::HeaderName) -> impl Iterator<Item = &str> {
-    let values = headers.get_all(name).iter();
-    values
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-}
-
-fn takes(entry: &str, coding: &str) -> bool {
-    let mut said = entry.split(';').map(str::trim);
-    let named = said
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case(coding));
-    let refused = said
-        .filter_map(|said| said.strip_prefix("q="))
-        .any(|weight| weight.parse() == Ok(0.0));
-    named && !refused
-}
-
 impl Coding {
     fn taken(headers: &HeaderMap) -> Option<Coding> {
-        [Coding::Brotli, Coding::Gzip].into_iter().find(|coding| {
-            said(headers, header::ACCEPT_ENCODING).any(|entry| takes(entry, coding.name()))
-        })
+        [Coding::Brotli, Coding::Gzip]
+            .into_iter()
+            .find(|coding| codings::taken(headers, coding.name()))
     }
 
     fn name(self) -> &'static str {

@@ -272,7 +272,8 @@ impl Founding {
         let programs = self
             .programs
             .iter()
-            .map(|program| {
+            .zip(read_each(base, self.programs.iter().map(|program| &program.code)))
+            .map(|(program, code)| {
                 let given = self.params.iter().find(|(id, _)| *id == program.id);
                 let params = match (given, founded(self.founder.as_ref(), program), &program.params) {
                     (Some((_, given)), _, _) => given.clone(),
@@ -294,7 +295,7 @@ impl Founding {
                 };
                 Ok(FoundingProgram {
                     program: program.id.clone(),
-                    code: std::fs::read(base.join(&program.code))?,
+                    code: code?,
                     params,
                     roles: program.roles.clone(),
                 })
@@ -303,10 +304,11 @@ impl Founding {
         let blobs = self
             .blobs
             .iter()
-            .map(|blob| {
+            .zip(read_each(base, self.blobs.iter().map(|blob| &blob.code)))
+            .map(|(blob, bytes)| {
                 Ok(FoundingBlob {
                     name: blob.name.clone(),
-                    bytes: std::fs::read(base.join(&blob.code))?,
+                    bytes: bytes?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -325,6 +327,14 @@ impl Founding {
             founder: self.founder.clone(),
         })
     }
+}
+
+fn read_each<'a>(
+    base: &Path,
+    files: impl Iterator<Item = &'a PathBuf>,
+) -> Vec<std::io::Result<Vec<u8>>> {
+    let files: Vec<PathBuf> = files.map(|file| base.join(file)).collect();
+    host::one_a_core(&files, |file| crate::pack::read(file))
 }
 
 fn founded(founder: Option<&Founder>, program: &Program) -> Option<Vec<u8>> {

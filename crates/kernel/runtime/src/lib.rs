@@ -104,9 +104,13 @@ impl Side {
     }
 }
 
+/// A code as an engine compiled it. A runtime runs what its own engine made, and one without a budget
+/// also what an engine that meters made of the same code: those runs count the same depth and pay
+/// nothing.
 #[derive(Clone)]
 pub struct Code {
     module: Module,
+    made_by: Recipe,
     linked: Option<InstancePre<Data>>,
     fresh: Arc<OnceCell<Vec<u8>>>,
     side: Side,
@@ -560,6 +564,7 @@ impl Runtime {
             .and_then(|linker| linker.instantiate_pre(&module).ok());
         Code {
             module,
+            made_by: self.recipe(),
             linked,
             fresh: Arc::new(OnceCell::new()),
             side,
@@ -700,7 +705,8 @@ impl Runtime {
         if self.ending.came() {
             return Err(Fault::Trap(INTERRUPTED.into()));
         }
-        if let Some(fuel) = *fuel {
+        if code.made_by.metered {
+            let fuel = fuel.unwrap_or(u64::MAX);
             store.set_fuel(fuel).map_err(load(FUEL_UNSET))?;
         }
         let instance = match &code.linked {
@@ -708,7 +714,7 @@ impl Runtime {
                 .instantiate_async(&mut store)
                 .await
                 .map_err(instantiation),
-            None => linker(engine, self.rules)?
+            None => linker(engine, code.made_by.rules)?
                 .instantiate_async(&mut store, &code.module)
                 .await
                 .map_err(instantiation),

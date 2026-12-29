@@ -54,6 +54,34 @@ struct Beside {
     file: PathBuf,
 }
 
+/// A file of the folder, by its name and the kind of blob a network keeps it as.
+struct Listing {
+    name: String,
+    kind: String,
+    path: PathBuf,
+}
+
+impl Listing {
+    fn code(name: String, path: PathBuf) -> Listing {
+        let kind = host::CODE_KIND.to_owned();
+        Listing { name, kind, path }
+    }
+
+    fn held(&self) -> Result<Held> {
+        let Listing { name, kind, path } = self;
+        let bytes = crate::pack::read(path)
+            .map_err(|error| Error::Setup(format!("{}: {error}", path.display())))?;
+        let framed = blob::frame(kind, &bytes).map_err(Error::Refused)?;
+        let entry = blob::contract::Entry::of(&framed)
+            .ok_or_else(|| Error::Setup(format!("{name}'s framed bytes do not parse")))?;
+        Ok(Held {
+            name: name.clone(),
+            entry,
+            path: path.clone(),
+        })
+    }
+}
+
 struct Held {
     name: String,
     entry: blob::contract::Entry,
@@ -61,15 +89,6 @@ struct Held {
 }
 
 impl Held {
-    fn of(name: String, kind: &str, path: PathBuf) -> Result<Held> {
-        let bytes = std::fs::read(&path)
-            .map_err(|error| Error::Setup(format!("{}: {error}", path.display())))?;
-        let framed = blob::frame(kind, &bytes).map_err(Error::Refused)?;
-        let entry = blob::contract::Entry::of(&framed)
-            .ok_or_else(|| Error::Setup(format!("{name}'s framed bytes do not parse")))?;
-        Ok(Held { name, entry, path })
-    }
-
     fn packed(&self) -> Packed {
         Packed {
             name: self.name.clone(),
@@ -110,7 +129,7 @@ pub fn shapes_in(folder: &Path, asked: &ShapesAsk) -> Result<Vec<Shape>> {
     let wanted = (catalog.programs.iter()).filter(|entry| asked.programs.contains(&entry.id));
     let mut shapes = Vec::new();
     for entry in wanted {
-        let code = std::fs::read(catalog.base.join(&entry.code))?;
+        let code = crate::pack::read(&catalog.base.join(&entry.code))?;
         shapes.extend(shape::shape_of(&entry.id, &code));
     }
     Ok(shapes)
@@ -127,10 +146,12 @@ impl Shelf {
     pub fn read(folder: &Path) -> Result<Shelf> {
         let listed = Listed::read(&manifest(folder)?)?;
         let catalog = Catalog::read(folder)?;
-        let shelved = catalog.shelved(&listed)?;
-        let (offered, mut held): (Vec<Offered>, Vec<Held>) = shelved.into_iter().unzip();
-        held.extend(guests(folder)?);
-        held.extend(catalog.beside()?);
+        let mut files = catalog.codes();
+        files.extend(guests(folder)?);
+        files.extend(catalog.beside());
+        let held = host::one_a_core(&files, Listing::held);
+        let held = held.into_iter().collect::<Result<Vec<Held>>>()?;
+        let offered = catalog.offered(&listed, &held)?;
         let onboarding = crate::onboarding::read(folder)?;
         Ok(Shelf {
             folder: folder.to_owned(),
@@ -179,7 +200,7 @@ impl Shelf {
                     format!("this node's pack holds no {} {:?}", wanted.kind, wanted.id),
                 ));
             };
-            let bytes = std::fs::read(&held.path).map_err(|error| {
+            let bytes = crate::pack::read(&held.path).map_err(|error| {
                 Refusal::new(
                     abi::reason::NOT_FOUND,
                     format!("{}: {error}", held.path.display()),
@@ -219,13 +240,14 @@ fn paged<'a, T>(
     Ok((page, next))
 }
 
-fn guests(folder: &Path) -> Result<Vec<Held>> {
+fn guests(folder: &Path) -> Result<Vec<Listing>> {
     let mut guests = Vec::new();
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let name = crate::pack::named(&file);
         if name.ends_with(GUEST) {
-            guests.push(Held::of(name, host::CODE_KIND, entry.path())?);
+            guests.push(Listing::code(name.to_owned(), folder.join(name)));
         }
     }
     guests.sort_by(|one, other| one.name.cmp(&other.name));
@@ -280,19 +302,27 @@ impl Catalog {
         needed
     }
 
-    fn beside(&self) -> Result<Vec<Held>> {
-        let blobs = self.blobs.iter();
-        blobs
-            .map(|blob| Held::of(blob.name.clone(), &blob.kind, self.base.join(&blob.file)))
+    fn beside(&self) -> impl Iterator<Item = Listing> + '_ {
+        self.blobs.iter().map(|blob| Listing {
+            name: blob.name.clone(),
+            kind: blob.kind.clone(),
+            path: self.base.join(&blob.file),
+        })
+    }
+
+    fn codes(&self) -> Vec<Listing> {
+        let programs = self.programs.iter();
+        programs
+            .map(|entry| Listing::code(entry.id.clone(), self.base.join(&entry.code)))
             .collect()
     }
 
-    fn shelved(&self, listed: &Listed) -> Result<Vec<(Offered, Held)>> {
+    /// What is offered of each program, its code held as `held` lists the `codes` first.
+    fn offered(&self, listed: &Listed, held: &[Held]) -> Result<Vec<Offered>> {
         self.programs
             .iter()
-            .map(|entry| {
-                let path = self.base.join(&entry.code);
-                let held = Held::of(entry.id.clone(), host::CODE_KIND, path)?;
+            .zip(held)
+            .map(|(entry, held)| {
                 let params = match &entry.params {
                     Some(path) => std::fs::read(self.base.join(path))?,
                     None => Vec::new(),
@@ -303,7 +333,7 @@ impl Catalog {
                     .filter(|other| self.needs_of(&other.id).contains(&entry.id))
                     .map(|other| other.id.clone())
                     .collect();
-                let offered = Offered {
+                Ok(Offered {
                     id: entry.id.clone(),
                     title: entry.title.clone(),
                     summary: entry.summary.clone(),
@@ -316,8 +346,7 @@ impl Catalog {
                     code: held.entry.id,
                     code_len: held.entry.len,
                     params,
-                };
-                Ok((offered, held))
+                })
             })
             .collect()
     }

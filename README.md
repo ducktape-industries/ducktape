@@ -1282,8 +1282,8 @@ to an app whose key the setup code proves, introduced by the coordinators its wo
 address). The network it founds starts with that list, an empty file's none included; a workspace
 with no such file starts it with the pack's own `coordinators.toml`, and a pack without one with none. The web app
 is served under `/app/`, where `/` and `/app` send with their query, before and
-after founding, with
-its brotli and gzip copies: a path beneath `/app` that names no file reads
+after founding, in
+brotli, gzip or as it is, as its reader takes it: a path beneath `/app` that names no file reads
 `index.html`, `/app/artifact/` answers nothing, and every answer carries
 `Cache-Control: no-cache`. It is `--web DIR`, else `web` beside the binary,
 else the archive the network's validators voted for (valset's `web`, a blob of
@@ -1292,10 +1292,11 @@ restart, so a new web app needs no node release. A node of a network that voted
 for none, and one waiting to be set up, takes `web.tar.zst` each time it starts
 from the programs pack a founding would read (`--programs`, else the release
 channel's newest), and serves the page it had until then; the founding votes
-for that same page. An archive is a zstd tar holding a brotli copy of
-each file (`<file>.br`), of which the node makes the file and its gzip copy, and
-holds no link. The node listens first and unpacks it into the workspace's
-`web-<digest>` folder, which a later start finds in place. The page before stays
+for that same page. An archive is a zstd tar holding a brotli copy alone of
+each file (`<file>.br`), and what is packed already (its grammars) as it is, and
+holds no link. The node listens first and unpacks it as it is into a
+`web-<sha256>` folder of the workspace, which a later start finds in place: a reader
+that names no brotli is sent what the copy unpacks to, as it is asked for. The page before stays
 up until the next one is unpacked whole, so an archive that never arrives, or
 holds no `index.html`, takes no page down. The log says which page is served and
 where it came from (`web_placed`), and which was not placed and why
@@ -1353,7 +1354,9 @@ what the catalog offers only `picked`, every required program and all they need
 else `programs` beside the binary, else the newest programs pack of the release
 channel the build names (`DUCKTAPE_PUBLISHED`, whose `release.signed.json` names the pack
 by its sha256, the pack `Onboarding` reads; no build names a pack of its own),
-downloaded, checked against its sha256 and unpacked into the workspace's `apps`.
+downloaded, checked against its sha256 and unpacked into the workspace's `apps`,
+each code in it packed with zstd beside its name (`chat.wasm.zst`, `crates/noded/src/pack.rs`).
+A node that starts packs those an earlier core left plain.
 That file is `{ "manifest", "signature", "handovers" }`: the manifest's text, and the publisher's
 ed25519 signature over `ducktape:node-release` followed by that text. A build pins one key
 (`DUCKTAPE_RELEASE_KEY` at build, else ducktape's `RELEASE_KEY`), and each handover
@@ -5445,6 +5448,14 @@ remembers every record gets 327 MB.
 
 A node keeps each program's compiled module under `images/` in the workspace
 (and a halo the code of its slots, under `images/` in its home),
+on the engines its blocks and queries run on. A network with limits, which a founding
+sets, runs both on the engine that meters, `Bounded`, and keeps what that one compiled alone. One
+without them runs its blocks on `Counted` (one still below the height that begins at, on `Native` until
+then) and its queries on `Bounded`, and keeps them all. Once a vote lifts
+the limits, a code compiled on `Bounded` alone runs on that module, which counts the same depth and charges
+nothing in a run without limits, so no block waits for a compile; the next start compiles it on `Counted`. A
+network founded with a frame budget of its own keeps both at all times, since each engine's code burns another
+amount of it. A module lies
 in a folder named by the fingerprint of the wasmtime engine that compiled it
 (`Engine::precompile_compatibility_hash`), as a file named by the code's blob id
 and the sha256 of the wasm it compiled, with its own sha256 beside it in a
@@ -5471,8 +5482,8 @@ before its first block. After that it happens beside the chain, in the node's pr
 (`crates/noded/src/preparing/`): when the programs program moves it asks which
 changes that bring code were asked for since it asked last (`Waiting`), and for
 all that wait once another program fills a role, and it has each of their codes,
-one that runs already too, compiled for every engine the node may
-use, those with limits and those without, by a process of its own (`ducktape prepare`, hidden: one thread, the lowest priority, the wasm
+one that runs already too, compiled for every engine the network
+runs code on, by a process of its own (`ducktape prepare`, hidden: one thread, the lowest priority, the wasm
 on its stdin). The process writes the modules here, or the refusal of a code that
 is no valid wasm (`.invalid`), and where the node is seated the node then signs. A
 valid code that this computer's compiler makes no module of is kept as that

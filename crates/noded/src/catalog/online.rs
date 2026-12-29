@@ -10,7 +10,7 @@ use abi::Refusal;
 use arc_swap::ArcSwapOption;
 use node_home::release::{Channel, FILE as RELEASE};
 use serde::Deserialize;
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 use self::joined::Joined;
 use super::Shelf;
@@ -23,6 +23,9 @@ pub use offer::Framed;
 const FOLDER: &str = node_home::names::APPS;
 const CURRENT: &str = "current";
 const PART: &str = ".part";
+/// What the name of a pack's folder ends with where its codes stand packed. An earlier core reads
+/// them plain, in a folder named by the pack's sha256 alone, and takes no other for its own.
+const PACKED: &str = ".packed";
 const PACK_PREFIX: &str = "programs-";
 const PACK_SUFFIX: &str = ".tar.zst";
 const MB: u64 = 1_000_000;
@@ -58,6 +61,7 @@ struct Inner {
     attempts: AtomicU64,
     /// By its pack's name, or `CURRENT` for the one the disk held.
     shelves: Joined<Result<Arc<Shelf>, Refusal>>,
+    settled: OnceCell<()>,
     taking: tokio::sync::Mutex<()>,
     fetch: watch::Sender<Fetch>,
 }
@@ -74,6 +78,7 @@ impl Online {
             named: Mutex::new(None),
             attempts: AtomicU64::new(0),
             shelves: Joined::default(),
+            settled: OnceCell::new(),
             taking: tokio::sync::Mutex::new(()),
             fetch: watch::channel(Fetch::Reading).0,
         }))
@@ -87,8 +92,23 @@ impl Online {
         self.0.fetch.subscribe()
     }
 
+    /// Packs the codes of the pack this node offers where an earlier core left them plain. It is done
+    /// once, before a pack is read.
+    pub async fn settled(&self) {
+        let settling = || async {
+            let inner = self.0.clone();
+            let settled = tokio::task::spawn_blocking(move || inner.settle()).await;
+            let settled = settled.unwrap_or_else(|error| Err(std::io::Error::other(error)));
+            if let Err(error) = settled {
+                tracing::warn!(target: "ducktape::catalog", event = "pack_left_plain", %error, "the programs pack this node offers keeps its codes plain; the next start packs them");
+            }
+        };
+        self.0.settled.get_or_init(settling).await;
+    }
+
     pub async fn newest(&self) -> Result<Arc<Shelf>, Refusal> {
         self.0.told(Fetch::Reading);
+        self.settled().await;
         let pack = match self.0.read().await {
             Ok(release) => release.pack.clone(),
             Err(unread) => return self.held(unread).await,
@@ -161,8 +181,7 @@ impl Inner {
     }
 
     async fn placed(&self, pack: &str, sum: &str, sha256: &[u8; 32]) -> Result<(), Refusal> {
-        let whole = crate::archive::unpacked(&self.dir, sum).is_some_and(|kept| kept == sum);
-        if whole {
+        if self.folder_of(sum).is_some() {
             return Ok(());
         }
         let url = format!("{}/{pack}", self.channel.at());
@@ -177,17 +196,67 @@ impl Inner {
         self.told(Fetch::Unpacking);
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         let part = self.dir.join(format!("{sum}{PART}{attempt}"));
-        let folder = self.dir.join(sum);
-        crate::archive::unpacked_once(bytes, sum.to_owned(), part, folder)
+        let folder = self.dir.join(format!("{sum}{PACKED}"));
+        let sum = sum.to_owned();
+        let unpacking = move || unpack(&bytes, &sum, &part, &folder);
+        tokio::task::spawn_blocking(unpacking)
             .await
+            .map_err(|error| refused(error.to_string()))?
             .map_err(|error| refused(error.to_string()))
+    }
+
+    /// The name of the folder that holds the pack `sum` whole.
+    fn folder_of(&self, sum: &str) -> Option<String> {
+        let whole = |folder: &String| {
+            let kept = crate::archive::unpacked(&self.dir, folder);
+            kept.is_some_and(|kept| kept == sum)
+        };
+        [format!("{sum}{PACKED}"), sum.to_owned()]
+            .into_iter()
+            .find(whole)
+    }
+
+    fn current(&self) -> Option<String> {
+        let current = std::fs::read_to_string(self.dir.join(CURRENT)).ok()?;
+        Some(current.trim().to_owned())
+    }
+
+    /// The folder is renamed first: from then on it is one whose codes stand plain or packed, so a
+    /// stop leaves it whole and the next start goes on.
+    fn settle(&self) -> std::io::Result<()> {
+        let Some(sum) = self.current() else {
+            return Ok(());
+        };
+        let Some(folder) = self.folder_of(&sum).map(|name| self.dir.join(name)) else {
+            return Ok(());
+        };
+        let founds = self
+            .founded_from()
+            .is_none_or(|active| active.is_some_and(|active| is_same(&active, &folder)));
+        if founds {
+            return Ok(());
+        }
+        let packed = self.dir.join(format!("{sum}{PACKED}"));
+        let is_plain = folder != packed;
+        if is_plain {
+            std::fs::remove_dir_all(&packed).ok();
+            std::fs::rename(&folder, &packed)?;
+        }
+        crate::pack::pack(&packed)
+    }
+
+    /// The folder an open founding reads, or none where that is not known.
+    fn founded_from(&self) -> Option<Option<PathBuf>> {
+        let home = self.dir.parent()?;
+        crate::founder::Open::pack(&crate::Workspace::at(home)).ok()
     }
 
     fn install(&self, pack: String, sum: String) -> Result<Arc<Shelf>, Refusal> {
         if !self.names(&pack) {
             return self.moved_past(&pack);
         }
-        let read = Shelf::read(&self.dir.join(&sum));
+        let folder = self.folder_of(&sum).unwrap_or_else(|| sum.clone());
+        let read = Shelf::read(&self.dir.join(&folder));
         let named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
         let latest = named.as_deref() == Some(pack.as_str());
         if !latest {
@@ -201,7 +270,7 @@ impl Inner {
             shelf: shelf.clone(),
         };
         self.kept.store(Some(Arc::new(kept)));
-        let aside = self.set_aside(&sum);
+        let aside = self.set_aside(&folder);
         drop(named);
         for folder in aside {
             std::fs::remove_dir_all(folder).ok();
@@ -210,15 +279,13 @@ impl Inner {
     }
 
     fn held(&self, unread: Refusal) -> Result<Arc<Shelf>, Refusal> {
-        let current = std::fs::read_to_string(self.dir.join(CURRENT)).ok();
-        let Some(sum) = current.map(|sum| sum.trim().to_owned()) else {
+        let Some(sum) = self.current() else {
             return Err(unread);
         };
-        let whole = crate::archive::unpacked(&self.dir, &sum).is_some_and(|kept| kept == sum);
-        if !whole {
+        let Some(folder) = self.folder_of(&sum) else {
             return Err(unread);
-        }
-        let shelf = Arc::new(Shelf::read(&self.dir.join(&sum)).map_err(unread_shelf)?);
+        };
+        let shelf = Arc::new(Shelf::read(&self.dir.join(folder)).map_err(unread_shelf)?);
         let _named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(kept) = self.kept_shelf() {
             return Ok(kept);
@@ -257,13 +324,7 @@ impl Inner {
             return Vec::new();
         };
         let mut aside = Vec::new();
-        let Some(home) = self.dir.parent() else {
-            return aside;
-        };
-        let Ok(active) = crate::founder::Open::pack(&crate::Workspace::at(home)) else {
-            return aside;
-        };
-        let Ok(dir) = self.dir.canonicalize() else {
+        let Some(active) = self.founded_from() else {
             return aside;
         };
         for entry in entries.flatten() {
@@ -272,7 +333,10 @@ impl Inner {
             if !superseded {
                 continue;
             }
-            if active.as_ref() == Some(&dir.join(entry.file_name())) {
+            let founds = active
+                .as_deref()
+                .is_some_and(|active| is_same(active, &entry.path()));
+            if founds {
                 continue;
             }
             let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
@@ -305,6 +369,22 @@ impl Inner {
             ))
         })
     }
+}
+
+/// Unpacks a pack with its codes packed, whole and once.
+fn unpack(archive: &[u8], sum: &str, part: &Path, folder: &Path) -> crate::Result<()> {
+    let packed = |part: &Path| {
+        let packed = crate::pack::pack(part);
+        packed.map_err(|error| node_home::Error::Setup(format!("{}: {error}", part.display())))
+    };
+    Ok(crate::archive::unpack_once(
+        archive, sum, part, folder, packed,
+    )?)
+}
+
+fn is_same(one: &Path, other: &Path) -> bool {
+    let (one, other) = (one.canonicalize(), other.canonicalize());
+    one.is_ok_and(|one| other.is_ok_and(|other| one == other))
 }
 
 fn sweep_parts(dir: &Path) {

@@ -1,5 +1,8 @@
+use std::io::Read as _;
+
 use axum::body::Body;
 use axum::extract::MatchedPath;
+use axum::http::HeaderName;
 use axum::routing::post;
 
 use super::*;
@@ -30,11 +33,15 @@ impl Answer {
 }
 
 async fn asked(router: &Router, host: &str, path: &str) -> Answer {
-    let request = Request::builder()
-        .uri(path)
-        .header(header::HOST, host)
-        .body(Body::empty())
-        .unwrap();
+    asked_with(router, path, &[(header::HOST, host)]).await
+}
+
+async fn asked_with(router: &Router, path: &str, headers: &[(HeaderName, &str)]) -> Answer {
+    let mut request = Request::builder().uri(path);
+    for (name, value) in headers {
+        request = request.header(name, *value);
+    }
+    let request = request.body(Body::empty()).unwrap();
     let answer = router.clone().oneshot(request).await.unwrap();
     let status = answer.status();
     let headers = answer.headers().clone();
@@ -61,15 +68,36 @@ fn built_page() -> tempfile::TempDir {
 }
 
 fn packed(files: &[(&str, &str)]) -> Vec<u8> {
+    archived(files.iter().map(|(path, text)| (*path, text.as_bytes())))
+}
+
+fn archived<'a>(files: impl Iterator<Item = (&'a str, &'a [u8])>) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
-    for (path, text) in files {
+    for (path, bytes) in files {
         let mut head = tar::Header::new_gnu();
-        head.set_size(text.len() as u64);
+        head.set_size(bytes.len() as u64);
         head.set_mode(0o644);
         head.set_cksum();
-        tar.append_data(&mut head, path, text.as_bytes()).unwrap();
+        tar.append_data(&mut head, path, bytes).unwrap();
     }
     zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap()
+}
+
+const THE_PAGE: &str = "the page, in brotli alone";
+const THE_SCRIPT: &str = "the script, in brotli alone";
+const THE_LOADER: &str = "the loader, in brotli alone";
+const THE_NOTE: &str = "a note that ships as it is";
+
+/// A web app as its archive ships it: brotli copies, and what goes as it is.
+fn shipped() -> Vec<u8> {
+    let files = [
+        ("index.html.br", brotli(THE_PAGE)),
+        ("lib/app.js.br", brotli(THE_SCRIPT)),
+        ("artifact/index.html.br", brotli(THE_LOADER)),
+        ("artifact/policy.br", brotli(PACKED_POLICY)),
+        ("plain.txt", THE_NOTE.into()),
+    ];
+    archived(files.iter().map(|(path, bytes)| (*path, &bytes[..])))
 }
 
 fn brotli(text: &str) -> Vec<u8> {
@@ -80,10 +108,9 @@ fn brotli(text: &str) -> Vec<u8> {
     stream
 }
 
-fn gunzipped(path: &Path) -> String {
+fn gunzipped(packed: &[u8]) -> String {
     let mut text = String::new();
-    let file = std::fs::File::open(path).unwrap();
-    flate2::read::GzDecoder::new(file)
+    flate2::read::GzDecoder::new(packed)
         .read_to_string(&mut text)
         .unwrap();
     text
@@ -400,23 +427,10 @@ fn a_folder_page_is_placed_from_the_start_and_the_home_keeps_no_older_web_folder
 }
 
 #[tokio::test]
-async fn an_archive_is_placed_with_the_copies_its_brotli_files_make_and_a_later_start_serves_it() {
+async fn an_archive_is_placed_as_it_ships_and_a_later_start_serves_it() {
     let home = tempfile::tempdir().unwrap();
     let workspace = Workspace::at(home.path().to_path_buf());
-    let mut tar = tar::Builder::new(Vec::new());
-    let files = [
-        ("index.html.br", "the page"),
-        ("lib/app.js.br", "the script"),
-    ];
-    for (path, text) in files {
-        let bytes = brotli(text);
-        let mut head = tar::Header::new_gnu();
-        head.set_size(bytes.len() as u64);
-        head.set_mode(0o644);
-        head.set_cksum();
-        tar.append_data(&mut head, path, &bytes[..]).unwrap();
-    }
-    let bytes = zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap();
+    let bytes = shipped();
     let web = Web::start(&workspace, None, None);
     assert_eq!(web.placement(), Placement::Unnamed);
     web.awaits("the first");
@@ -427,11 +441,10 @@ async fn an_archive_is_placed_with_the_copies_its_brotli_files_make_and_a_later_
     web.place(archive(7), bytes, "the first").await;
     let folder = home.path().join(folder_of(&archive(7)));
     assert_eq!(web.placement(), placed_at(&folder, "the first"));
-    for (file, text) in [("index.html", "the page"), ("lib/app.js", "the script")] {
-        let plain = std::fs::read_to_string(folder.join(file)).unwrap();
-        assert_eq!(plain, text);
-        assert_eq!(gunzipped(&folder.join(format!("{file}.gz"))), text);
+    for file in ["index.html", "lib/app.js"] {
         assert!(folder.join(format!("{file}.br")).is_file());
+        assert!(!folder.join(file).exists());
+        assert!(!folder.join(format!("{file}.gz")).exists());
     }
     let again = Web::start(&workspace, None, None);
     let before = placed_at(&folder, "the one this node served before");
@@ -440,6 +453,87 @@ async fn an_archive_is_placed_with_the_copies_its_brotli_files_make_and_a_later_
     assert_eq!(again.placement(), before);
     assert!(again.keeps(&archive(7), "the vote's"));
     assert_eq!(again.placement(), placed_at(&folder, "the vote's"));
+}
+
+#[tokio::test]
+async fn whoever_asks_is_sent_a_file_in_a_coding_they_take() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(home.path().to_path_buf());
+    let web = Web::start(&workspace, None, Some(pairing()));
+    web.place(archive(7), shipped(), "the first").await;
+    let served = web.served(Router::new());
+    let files = [
+        ("/app/", THE_PAGE),
+        ("/app/a/view", THE_PAGE),
+        ("/app/lib/app.js", THE_SCRIPT),
+        ("/app/plain.txt", THE_NOTE),
+    ];
+    for (path, text) in files {
+        let ships_packed = path != "/app/plain.txt";
+        let brotli_sent = asked_with(&served, path, &[(header::ACCEPT_ENCODING, "gzip, br")]).await;
+        match ships_packed {
+            true => {
+                assert_eq!(brotli_sent.headers[header::CONTENT_ENCODING], "br");
+                assert_eq!(brotli_sent.body, brotli(text));
+            }
+            false => assert_eq!(brotli_sent.text(), text),
+        }
+        for taken in ["gzip, deflate", "gzip, br;q=0"] {
+            let gzipped = asked_with(&served, path, &[(header::ACCEPT_ENCODING, taken)]).await;
+            match ships_packed {
+                true => {
+                    assert_eq!(gzipped.headers[header::CONTENT_ENCODING], "gzip");
+                    assert_eq!(gunzipped(&gzipped.body), text);
+                }
+                false => assert_eq!(gzipped.text(), text),
+            }
+        }
+        let ranged = [(header::RANGE, "bytes=2-3")];
+        for headers in [&[][..], &ranged[..]] {
+            let plain = asked_with(&served, path, headers).await;
+            assert_eq!(plain.status, StatusCode::OK);
+            assert_eq!(plain.headers.get(header::CONTENT_ENCODING), None);
+            assert_eq!(plain.text(), text);
+        }
+    }
+    let host = pairing().host;
+    let loader = asked(&served, &host, "/").await;
+    assert_eq!(loader.text(), THE_LOADER);
+    let policy = &loader.headers[header::CONTENT_SECURITY_POLICY];
+    assert_eq!(policy, PACKED_POLICY);
+}
+
+#[tokio::test]
+async fn a_page_an_earlier_core_placed_is_served_until_the_same_one_is_placed_as_it_ships() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(home.path().to_path_buf());
+    let sum = hex::encode(archive(7).digest());
+    let earlier = home.path().join(made_by_an_earlier_core(&sum));
+    std::fs::create_dir(&earlier).unwrap();
+    for (name, text) in [(".sha256", sum.as_str()), (PAGE, "the page it made")] {
+        std::fs::write(earlier.join(name), text).unwrap();
+    }
+    let web = Web::start(&workspace, None, None);
+    let served = web.served(Router::new());
+    assert_eq!(
+        asked(&served, "h", "/app/").await.text(),
+        "the page it made"
+    );
+    assert!(!web.keeps(&archive(7), "the vote's"));
+    web.place(archive(7), shipped(), "the vote's").await;
+    assert_eq!(asked(&served, "h", "/app/").await.text(), THE_PAGE);
+    assert!(!earlier.exists());
+}
+
+#[test]
+fn an_earlier_core_takes_the_folder_for_an_older_page_and_places_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = placed(home.path(), &archive(7), &shipped()).unwrap();
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    let kept = archive::unpacked(home.path(), name).unwrap();
+    assert_eq!(kept, hex::encode(archive(7).digest()));
+    assert_ne!(name, made_by_an_earlier_core(&kept));
+    assert!(is_web_folder(name));
 }
 
 #[tokio::test]
