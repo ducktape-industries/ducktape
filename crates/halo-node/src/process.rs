@@ -18,7 +18,7 @@ use crate::reach::{Source, Vouch};
 
 mod words;
 
-pub use words::{Lent, words};
+pub use words::{ByHand, KeptBy, Lent, words};
 
 #[derive(Clone, Debug, Default)]
 pub struct Bootstrap {
@@ -286,7 +286,7 @@ pub fn left(workspace: &Workspace) -> Result<(), String> {
     workspace.leave_as_halo_node(&[book]).map_err(said)
 }
 
-/// How a halo that the service manager just started stands once it stands somewhere.
+/// How a halo that was just started stands once it stands somewhere.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Settled {
     /// The network lists it.
@@ -298,35 +298,62 @@ pub enum Settled {
     Ended(String),
 }
 
-pub fn settled(
+/// Waits until the network lists the halo that `base` leads to, and answers how it stands: none once `over` answers that
+/// it ended for good, as whoever keeps it running knows. One of its runs that ends before, or that becomes another core
+/// in its place, cuts the ask, and the run that follows is asked at the same address.
+pub fn listed(
     workspace: &Workspace,
-    base: String,
+    base: &str,
     halo: &Workspace,
-    pid: u32,
-) -> Result<Settled, String> {
+    over: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<Option<HaloStands>, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(said)?;
-    let (tell, gone) = oneshot::channel();
+    let (tell, told) = oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tell.send(node_home::service::exited(pid));
+        if over().is_ok() {
+            let _ = tell.send(());
+        }
     });
-    let listed = runtime.block_on(async {
+    runtime.block_on(async {
         let listed = async {
-            let node = node_client::Client::new(base);
-            node.listed().await.map_err(said)?;
-            let at = halo.http().map_err(said)?;
-            let halo = node_client::Client::new(format!("http://{at}"));
-            halo.halo_stands().await.map_err(said)
+            loop {
+                match stands(base, halo).await {
+                    Ok(stands) => return Ok(Some(stands)),
+                    Err(error) if !error.is_dropped() => return Err(said(error)),
+                    Err(_) if workspace.unlisted().is_some() => return Ok(None),
+                    Err(_) => {}
+                }
+            }
         };
         tokio::select! {
             listed = listed => listed,
-            _ = gone => Err(ENDED.to_owned()),
+            Ok(()) = told => Ok(None),
         }
-    });
-    match listed {
-        Ok(stands) => Ok(Settled::Listed(stands)),
+    })
+}
+
+async fn stands(base: &str, halo: &Workspace) -> node_client::Result<HaloStands> {
+    node_client::Client::new(base).listed().await?;
+    let at = halo.http();
+    let at = at.map_err(|error| node_client::Error::Setup(said(error)))?;
+    let halo = node_client::Client::new(format!("http://{at}"));
+    halo.halo_stands().await
+}
+
+/// Waits until the halo that `base` leads to stands somewhere, or until `exited` answers that the process that keeps it,
+/// or runs it, has ended: a kernel that can't watch a process says nothing of its end.
+pub fn settled(
+    workspace: &Workspace,
+    base: String,
+    halo: &Workspace,
+    exited: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<Settled, String> {
+    match listed(workspace, &base, halo, exited) {
+        Ok(Some(stands)) => Ok(Settled::Listed(stands)),
+        Ok(None) => ended(workspace, ENDED.to_owned()),
         Err(why) => ended(workspace, why),
     }
 }
@@ -529,7 +556,7 @@ fn coordinated(workspace: &Workspace, flags: &Settings, hold: &Hold) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use super::{End, Ended, RunBy, end_of};
+    use super::{End, Ended, HaloStands, RunBy, end_of};
 
     fn unasked() -> crate::Vouch {
         std::sync::Arc::new(|_, _| panic!("nothing asked for the account's word"))
@@ -646,6 +673,101 @@ mod tests {
             assert!(workspace.identity().is_ok(), "a new key is minted");
             assert_eq!(run(by_itself), stays_out, "the join was not made");
         }
+    }
+
+    /// Answers as a halo that its network lists does, one ask after another.
+    fn listed(http: std::net::TcpListener, stands: HaloStands) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        for asked in http.incoming() {
+            let mut asked = asked.unwrap();
+            let mut lines = BufReader::new(&asked).lines().map(Result::unwrap);
+            let route = lines.next().unwrap();
+            lines.find(String::is_empty).unwrap();
+            let body = match route.contains(crate::LISTED) {
+                true => abi::hex(&stands.key).into_bytes(),
+                false => abi::encode(&stands),
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+                body.len()
+            );
+            let answer = [head.into_bytes(), body].concat();
+            asked.write_all(&answer).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_halo_stands_where_its_network_lists_it_also_where_its_process_cannot_be_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = node_home::Workspace::at(dir.path());
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = http.local_addr().unwrap();
+        workspace.write_http(at).unwrap();
+        let stands = HaloStands {
+            key: vec![0xab; 32],
+            owned: true,
+            lacks: Vec::new(),
+        };
+        let answers = stands.clone();
+        std::thread::spawn(move || listed(http, answers));
+        let unwatched = || Err("this kernel watches no process".to_owned());
+        let settled = super::settled(&workspace, format!("http://{at}"), &workspace, unwatched);
+        assert_eq!(settled, Ok(super::Settled::Listed(stands)));
+    }
+
+    #[test]
+    fn a_halo_whose_run_ends_as_it_is_asked_is_asked_again_in_the_run_that_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = node_home::Workspace::at(dir.path());
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = http.local_addr().unwrap();
+        workspace.write_http(at).unwrap();
+        let stands = HaloStands {
+            key: vec![0xab; 32],
+            owned: true,
+            lacks: Vec::new(),
+        };
+        let answers = stands.clone();
+        std::thread::spawn(move || {
+            drop(http.accept().unwrap());
+            listed(http, answers);
+        });
+        let goes_on = || Err("it is kept running".to_owned());
+        let settled = super::settled(&workspace, format!("http://{at}"), &workspace, goes_on);
+        assert_eq!(settled, Ok(super::Settled::Listed(stands)));
+    }
+
+    #[test]
+    fn a_halo_that_ends_since_the_network_took_it_off_is_asked_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = node_home::Workspace::at(dir.path());
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", http.local_addr().unwrap());
+        let ends = workspace.clone();
+        let asked = std::thread::spawn(move || {
+            let asked = http.accept().unwrap();
+            ends.mark_unlisted(crate::GONE).unwrap();
+            drop(asked);
+            http
+        });
+        let unwatched = || Err("this kernel watches no process".to_owned());
+        let settled = super::settled(&workspace, base, &workspace, unwatched);
+        let unlisted = super::Settled::Unlisted(crate::GONE.to_owned());
+        assert_eq!(settled, Ok(unlisted));
+        let http = asked.join().unwrap();
+        http.set_nonblocking(true).unwrap();
+        let again = http.accept().unwrap_err().kind();
+        assert_eq!(again, std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn a_halo_whose_process_ends_before_its_network_lists_it_stands_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = node_home::Workspace::at(dir.path());
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", silent.local_addr().unwrap());
+        let settled = super::settled(&workspace, base, &workspace, || Ok(()));
+        assert_eq!(settled, Ok(super::Settled::Ended(super::ENDED.to_owned())));
     }
 
     #[test]

@@ -6,6 +6,10 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod typed;
+
+pub use typed::typed;
+
 const LOCAL: &str = "local";
 const NODES: &str = "nodes";
 const HALOS: &str = "halos";
@@ -77,9 +81,14 @@ fn root_from(root: Option<OsString>, home: Option<OsString>) -> Result<PathBuf, 
         None => {
             let home =
                 home.ok_or("cannot resolve the ducktape home — set $DUCKTAPE_HOME or $HOME")?;
-            Ok(PathBuf::from(home).join(".ducktape"))
+            Ok(usual_root(Path::new(&home)))
         }
     }
+}
+
+/// The ducktape home of the person whose own home is `home`, where nothing overrides it.
+fn usual_root(home: &Path) -> PathBuf {
+    home.join(".ducktape")
 }
 
 fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {

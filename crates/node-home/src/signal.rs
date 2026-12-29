@@ -1,5 +1,7 @@
 //! The stop this process is asked for, by SIGTERM or SIGINT on Unix, Ctrl-C elsewhere, or by its own
 //! caller: heard while it serves, and kept until it ends or becomes another program.
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static ASKED: AtomicBool = AtomicBool::new(false);
@@ -7,6 +9,8 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 static IS_HEARD: AtomicBool = AtomicBool::new(false);
 #[cfg(unix)]
 static KEPT: AtomicU32 = AtomicU32::new(0);
+#[cfg(unix)]
+static HANDED_ON_BEFORE: Mutex<Option<Unheard>> = Mutex::new(None);
 
 #[cfg(unix)]
 const STOPS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGINT];
@@ -74,18 +78,42 @@ pub(crate) fn at_a_stop(then: impl FnOnce() + Send + 'static) -> std::io::Result
     Ok(())
 }
 
-/// Hands each stop this process is asked for on to the child it keeps, and keeps that one was asked.
+/// While it lasts, each stop this process is asked for goes on to the child it keeps, and is kept as asked; then one
+/// ends this process at once.
 #[cfg(unix)]
-pub(crate) fn handed_on() -> std::io::Result<()> {
-    let hand_on = || {
-        stop_asked();
-        stop_the_kept();
-    };
-    for stop in STOPS {
-        // SAFETY: the handler stores into one atomic, reads another and calls kill
-        unsafe { signal_hook_registry::register(stop, hand_on) }?;
+pub(crate) struct HandedOn(());
+
+#[cfg(unix)]
+impl HandedOn {
+    pub(crate) fn from_now() -> std::io::Result<HandedOn> {
+        if let Some(unheard) = handed_on_before().take() {
+            drop(unheard);
+            return Ok(HandedOn(()));
+        }
+        let hand_on = || {
+            stop_asked();
+            stop_the_kept();
+        };
+        for stop in STOPS {
+            // SAFETY: the handler stores into one atomic, reads another and calls kill
+            unsafe { signal_hook_registry::register(stop, hand_on) }?;
+        }
+        Ok(HandedOn(()))
     }
-    Ok(())
+}
+
+#[cfg(unix)]
+impl Drop for HandedOn {
+    fn drop(&mut self) {
+        *handed_on_before() = Some(Unheard::from_now());
+    }
+}
+
+#[cfg(unix)]
+fn handed_on_before() -> std::sync::MutexGuard<'static, Option<Unheard>> {
+    HANDED_ON_BEFORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Names the child each stop from now on goes to, and one asked before it was named.

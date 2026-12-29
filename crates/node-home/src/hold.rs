@@ -1,6 +1,6 @@
 //! A workspace's hold: the lock on its `hold` file that one process keeps while it works there,
 //! and the record beside it, `hold.toml`, of who keeps it, how far a node came and how it ended.
-//! Beside them stand `turn`, the lock whoever starts, stops or installs the node keeps while it does,
+//! Beside them stand `turn`, the lock whoever starts, stops or installs the node or halo keeps while it does,
 //! with the process started last, and two words about a node that is down: `stopped-in-app`, that it was
 //! stopped to stay so, and `starts-again`, the process that whoever stopped it is about to start anew.
 //! A node that `start` started runs under a keeper: the hold is that process's, which hands it to each node it runs.
@@ -417,6 +417,12 @@ impl Turn {
     pub(crate) fn started(&self) -> Result<Option<u32>> {
         let kept = std::fs::read_to_string(&self.path).on(self.path.display())?;
         Ok(kept.parse().ok().filter(|pid| is_there(*pid)))
+    }
+
+    /// Whether the process started last is one that `record` names, there still or gone.
+    pub(crate) fn started_last(&self, record: &Record) -> Result<bool> {
+        let kept = std::fs::read_to_string(&self.path).on(self.path.display())?;
+        Ok(record.names(&kept))
     }
 }
 

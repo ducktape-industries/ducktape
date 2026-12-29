@@ -14,8 +14,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use halo_node::process::{Bootstrap, Ended, RunBy};
 use node_home::adopted::{self, Role};
-use node_home::service::{self, LOG, Unit};
-use node_home::{Holder, Place, Settings, Workspace};
+use node_home::service::{self, LOG, Refused, Unit};
+use node_home::{Holder, Place, Settings, Workspace, lifetime};
 
 #[derive(Parser)]
 #[command(
@@ -94,9 +94,11 @@ struct Cli {
 enum Verb {
     #[command(
         about = "bring this computer into the network of an invite and keep its halo running \
-                 under the OS's service manager: it is a computer of the account the invite is for \
-                 from then on, at once or once that account says yes. Said again on a computer \
-                 that is in, it starts the halo afresh, which looks again at what the computer can do"
+                 under the OS's service manager, or, where none answers, in this terminal until \
+                 it is stopped: it is a computer of the account the invite is for from then on, at \
+                 once or once that account says yes. Said again on a computer that is in, with the \
+                 invite or without, it starts the halo afresh, which looks again at what the \
+                 computer can do"
     )]
     Join {
         #[arg(
@@ -110,9 +112,10 @@ enum Verb {
         through: Vec<String>,
         #[arg(
             value_name = "INVITE",
-            help = "the text of the invite made for this computer, in quotes"
+            help = "the text of the invite made for this computer, in quotes; a computer that is \
+                    in a network needs none"
         )]
-        invite: String,
+        invite: Option<String>,
     },
     #[command(
         subcommand,
@@ -144,7 +147,8 @@ enum Verb {
 enum ServiceVerb {
     #[command(
         about = "register this workspace's halo with the service manager, run with the peers, \
-                 chain id and owner given here, and start it; it starts again at each login. \
+                 chain id and owner given here, and start it; it starts again at each login. One \
+                 that a terminal runs ends only once its service is defined. \
                  Prints JSON: the address the halo answers at and `stops_at_logout`: why it \
                  would stop when this account logs out, or null"
     )]
@@ -228,7 +232,7 @@ fn execute(cli: Cli) -> Result<(), Ended> {
     }
     match cli.verb {
         Some(Verb::Join { through, invite }) => {
-            Ok(join::join(&workspace, &flags, &invite, through)?)
+            join::join(&workspace, &flags, invite.as_deref(), through)
         }
         Some(Verb::Service(verb)) => Ok(serviced(
             &workspace,
@@ -246,10 +250,9 @@ fn execute(cli: Cli) -> Result<(), Ended> {
         None => {
             let handed = service::handed()?;
             let hold = match handed.hold {
-                Some(hold) => workspace.handed_hold(hold),
-                None => workspace.hold(Holder::Run),
-            }
-            .map_err(said)?;
+                Some(hold) => workspace.handed_hold(hold).map_err(said)?,
+                None => lifetime::hold_for_a_halo(&workspace)?,
+            };
             halo_node::process::run(
                 &workspace,
                 cli.web.as_deref(),
@@ -277,9 +280,10 @@ fn serviced(
     let id = service::service_id(&dir);
     match verb {
         ServiceVerb::Install => {
-            let http = install(workspace, flags, bootstrap, web, relay, &dir, id)?;
+            let (unit, _) = unit(workspace, flags, bootstrap, web, relay, &dir, id)?;
+            install(workspace, &unit).map_err(said)?;
             let installed = serde_json::json!({
-                "address": format!("http://{http}"),
+                "address": format!("http://{}", unit.http),
                 "stops_at_logout": node_home::stops_at_logout(),
             });
             println!("{installed}");
@@ -291,7 +295,8 @@ fn serviced(
     }
 }
 
-fn install(
+/// The workspace's halo as whatever keeps it runs it, and where it is to answer.
+fn unit(
     workspace: &Workspace,
     flags: &Settings,
     bootstrap: &Bootstrap,
@@ -299,13 +304,12 @@ fn install(
     relay: Option<SocketAddr>,
     dir: &Path,
     id: String,
-) -> Result<SocketAddr, String> {
+) -> Result<(Unit, Place), String> {
     if let Some(why) = workspace.unlisted() {
         return Err(why);
     }
     bootstrap.over(workspace.halo_node().map_err(said)?)?;
     let (http, _) = node_home::settle_sockets(workspace, flags).map_err(said)?;
-    let http = http.at();
     let binary = std::env::current_exe().map_err(said)?;
     let mut arguments = vec![
         binary.display().to_string(),
@@ -337,12 +341,17 @@ fn install(
     let unit = Unit {
         id,
         arguments,
-        http,
+        http: http.at(),
         log: dir.join(LOG),
     };
+    Ok((unit, http))
+}
+
+/// Has the service manager keep the halo; one that runs in a terminal ends only once its service is defined.
+fn install(workspace: &Workspace, unit: &Unit) -> Result<(), Refused> {
+    let turn = workspace.turn().map_err(said)?;
     service::keep_private(&unit.log)?;
-    service::install(&unit, || Ok(())).map_err(said)?;
-    Ok(http)
+    service::install(unit, || lifetime::make_way_for_a_halo(workspace, &turn))
 }
 
 fn said(error: impl std::fmt::Display) -> String {

@@ -593,8 +593,18 @@ impl NodeHalo {
     }
 }
 
-pub(crate) async fn answered(halo: watch::Receiver<NodeHalo>) -> Answer {
-    answer(listed(halo).await)
+/// A node that ends answers nobody: its end cuts what it was asked, and the node that follows answers whoever asks again.
+pub(crate) async fn answered(mut halo: watch::Receiver<NodeHalo>) -> Answer {
+    let stands = halo
+        .wait_for(|state| *state != NodeHalo::Unlisted)
+        .await
+        .ok()
+        .filter(|state| !matches!(**state, NodeHalo::Ended(_)))
+        .map(|state| state.registration());
+    match stands {
+        Some(registration) => answer(registration),
+        None => std::future::pending().await,
+    }
 }
 
 fn answer(registration: std::result::Result<Vec<u8>, NotListed>) -> Answer {
@@ -615,7 +625,7 @@ mod tests {
 
     use super::{
         Ending, Holder, LocalMember, NodeHalo, OwnHalo, Owner, Registration, Served, Start, answer,
-        apart, ended_serving, followed, listed, over, ready, settled, start, start_again,
+        answered, apart, ended_serving, followed, listed, over, ready, settled, start, start_again,
         started_until_over, written,
     };
 
@@ -902,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn a_halo_that_ends_after_serving_ends_the_node_with_its_reason_and_listed_says_it() {
+    fn a_halo_that_ends_after_serving_ends_the_node_with_its_reason_and_no_reader_hears_more() {
         let why = "the node's halo stopped serving: the halo's QUIC endpoint stopped taking links";
         let lost = Ending::Failed(why.to_owned());
         let (sender, receiver) = tokio::sync::watch::channel(listed_now());
@@ -911,15 +921,17 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(runtime.block_on(ended_serving(receiver)), lost);
-        let answered = answer(NodeHalo::Ended(lost).registration());
-        assert_eq!(
-            answered,
-            (
-                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                None,
-                why.to_owned()
-            )
-        );
+        for ends in [Some(&sender), None] {
+            let state = tokio::sync::watch::Sender::new(NodeHalo::Unlisted);
+            let asked = ends.unwrap_or(&state).subscribe();
+            drop(state);
+            let unanswered = runtime.block_on(async {
+                let answered = answered(asked);
+                tokio::pin!(answered);
+                futures::poll!(answered).is_pending()
+            });
+            assert!(unanswered);
+        }
     }
 
     #[test]

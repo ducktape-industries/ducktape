@@ -1,6 +1,6 @@
 //! A workspace's process kept running by the OS's service manager (launchd on macOS, systemd
-//! --user elsewhere) or started apart by `ducktape start`, either way handed its HTTP socket, and
-//! by start its hold, so it answers from the moment it starts: the node's and the halo's.
+//! --user elsewhere) or by a process of ours, started apart by `ducktape start` or at a terminal by `halo
+//! join`: each hands it its HTTP socket, and ours its hold, so it answers from the moment it starts.
 //! `run` has the manager run it where it does not, `start` anew where nothing keeps its workspace.
 use std::ffi::{CStr, OsString};
 use std::io::ErrorKind;
@@ -36,9 +36,17 @@ pub enum Standing {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     #[error("{0}")]
-    NoManager(String),
+    NoManager(NoManager),
     #[error("{0}")]
     Failed(String),
+}
+
+/// That no service manager answers here, and what its person can do to have it answer, where it is one that would.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{why}")]
+pub struct NoManager {
+    pub why: String,
+    pub answers_once_they: Option<&'static str>,
 }
 
 impl From<String> for Refused {
@@ -683,8 +691,8 @@ mod manager {
     use std::path::PathBuf;
 
     use super::{
-        LAUNCHD_FILES, Refused, Registered, SOCKET, Standing, Unit, home, launchd_arguments,
-        launchd_label, ran, remove,
+        LAUNCHD_FILES, NoManager, Refused, Registered, SOCKET, Standing, Unit, home,
+        launchd_arguments, launchd_label, ran, remove,
     };
 
     pub fn name(id: &str) -> String {
@@ -752,6 +760,7 @@ mod manager {
         if standing_as_defined {
             return Ok(());
         }
+        answers().map_err(Refused::NoManager)?;
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -761,6 +770,15 @@ mod manager {
         make_way()?;
         load(&unit.id)?;
         Ok(())
+    }
+
+    /// launchd keeps an account's services only while that account is logged in at the Mac's screen.
+    fn answers() -> Result<(), NoManager> {
+        let answered = ran("launchctl", &["print", &domain()]);
+        answered.map(drop).map_err(|why| NoManager {
+            why: format!("launchd keeps this running only once this account is logged in at this Mac's screen: {why}"),
+            answers_once_they: Some("log in to this account at this Mac's screen"),
+        })
     }
 
     fn load(id: &str) -> Result<(), String> {
@@ -782,7 +800,7 @@ mod manager {
     pub fn start(id: &str, make_way: impl FnOnce() -> Result<(), String>) -> Result<u32, String> {
         let is_loaded = loaded(id);
         if !is_loaded {
-            ran("launchctl", &["print", &domain()])?;
+            answers().map_err(|none| none.to_string())?;
         }
         make_way()?;
         if is_loaded {
@@ -980,8 +998,8 @@ mod manager {
     use std::path::PathBuf;
 
     use super::{
-        Refused, Registered, SYSTEMD_FILES, Standing, Unit, home, ran, remove, systemd_arguments,
-        systemd_service_name as service, systemd_socket_name as socket,
+        NoManager, Refused, Registered, SYSTEMD_FILES, Standing, Unit, home, ran, remove,
+        systemd_arguments, systemd_service_name as service, systemd_socket_name as socket,
     };
 
     pub fn name(id: &str) -> String {
@@ -1037,14 +1055,22 @@ mod manager {
             })
         }
 
-        fn answers(&self) -> Result<(), String> {
+        fn answers(&self) -> Result<(), NoManager> {
             let answered = (self.ask)(&["show", "--property=Version"]);
             answered.map(drop).map_err(|why| match self.runs_here {
-                true => format!(
-                    "systemd --user answers only a session this account opened itself, over ssh or at the desktop and \
-                     not through su or sudo: {why}"
-                ),
-                false => format!("this computer runs no systemd to keep a service with: {why}"),
+                true => NoManager {
+                    why: format!(
+                        "systemd --user answers only a session this account opened itself, over ssh or at the desktop \
+                         and not through su or sudo: {why}"
+                    ),
+                    answers_once_they: Some(
+                        "log in to this account itself, over ssh or at the desktop and not through su or sudo",
+                    ),
+                },
+                false => NoManager {
+                    why: format!("this computer runs no systemd to keep a service with: {why}"),
+                    answers_once_they: None,
+                },
             })
         }
 
@@ -1154,7 +1180,7 @@ mod manager {
         }
     }
 
-    fn left_as_it_was(service: &str, why: &str) -> String {
+    fn left_as_it_was(service: &str, why: &NoManager) -> String {
         format!("this workspace is kept running as {service}, which was left as it is: {why}")
     }
 

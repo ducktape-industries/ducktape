@@ -49,6 +49,7 @@ async fn failure_or_loss_of_the_node_halo_stops_founding_without_minting_a_recip
             Some(NodeHalo::Off | NodeHalo::Unkeyed | NodeHalo::Unowned)
         );
         let set_so = runs_none.then_some(RUNS_NONE);
+        let ends = matches!(failure, Some(NodeHalo::Ended(_)) | None);
         let (listing, receiver) = watch::channel(NodeHalo::Unlisted);
         let opening = genesis_of(&workspace, &validator, receiver.clone());
         tokio::pin!(opening);
@@ -60,9 +61,17 @@ async fn failure_or_loss_of_the_node_halo_stops_founding_without_minting_a_recip
         let Err(crate::Error::Setup(why)) = opening.await else {
             panic!("a failed registration must stop founding");
         };
+        let http = answered(receiver);
+        tokio::pin!(http);
+        let said = futures::poll!(&mut http);
         assert_eq!(
-            answered(receiver).await,
-            (StatusCode::SERVICE_UNAVAILABLE, set_so, why)
+            said,
+            match ends {
+                true => std::task::Poll::Pending,
+                false => {
+                    std::task::Poll::Ready((StatusCode::SERVICE_UNAVAILABLE, set_so, why))
+                }
+            }
         );
         assert!(matches!(
             workspace.halo().identity(),

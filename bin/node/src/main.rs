@@ -341,7 +341,8 @@ enum Verb {
     #[cfg(unix)]
     #[command(
         about = "bring this computer into the network of an invite as a full node, which keeps a \
-                 copy of everything in it, and keep it running under the OS's service manager; it \
+                 copy of everything in it, and keep it running under the OS's service manager, or, \
+                 where none answers, as `start` does; it \
                  is lent too, as a computer of the account the invite is for, at once or once that \
                  account says yes. Said again on a computer that keeps a copy, it starts the node \
                  afresh"

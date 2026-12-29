@@ -3,8 +3,10 @@
 //! mend it; stopped; watched to its end. Starts, stops and installs of one workspace go one at a time.
 //!
 //! Its keeper is the process `start` started, on the same program: it holds the workspace and the HTTP socket for good,
-//! runs the node as its own child and hands it both, so a node that goes away comes back at the address it had.
+//! runs the node as its own child and hands it both, so a node that goes away comes back at the address it had. A
+//! process at a terminal keeps a halo the same way, where no service manager does.
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::OpenOptions;
 use std::net::{SocketAddr, TcpListener};
@@ -13,12 +15,13 @@ use std::process::{Child, Command, Stdio};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 
-use crate::adopted::{Role, moves};
+use crate::adopted::Role;
+use crate::adopted::moves::{self, Moves};
 use crate::hold::{Turn, is_there};
 use crate::release::{self, Channel, Placed};
 use crate::service::{self, LOG, Standing, Unit};
 use crate::{
-    End, Error, Hold, Holder, Keeping, NodeEnded, Phase, Record, Settings, Workspace,
+    End, Error, Hold, Holder, Keeping, NodeEnded, Phase, Place, Record, Settings, Workspace,
     settle_sockets, signal,
 };
 
@@ -311,51 +314,131 @@ pub fn is_keeper(workspace: &Workspace) -> Result<bool, String> {
 
 /// Keeps the workspace's node running until it has ended for good.
 pub fn keep(workspace: &Workspace) -> Result<(), String> {
+    let program = std::env::current_exe().map_err(on("this program's own path"))?;
     let handed = service::handed()?;
     let (Some(http), Some(hold)) = (handed.http, handed.hold) else {
         return Err("nobody handed this process a node to keep".to_owned());
     };
-    signal::handed_on().map_err(said)?;
+    let stops = signal::HandedOn::from_now().map_err(said)?;
     let hold = workspace.handed_hold(hold).map_err(said)?;
-    let kept = kept(workspace, &http, &hold);
-    if let Err(why) = &kept {
-        let said_so = hold.ended(End::Failed { said: why.clone() });
-        said_so.map_err(said)?;
-    }
-    drop(http);
-    kept
+    let keeper = Keeper {
+        workspace,
+        role: Role::Node,
+        program,
+        arguments: std::env::args_os().skip(1).collect(),
+        log: None,
+        http,
+        hold,
+        _stops: stops,
+    };
+    keeper.keeps().map(drop)
 }
 
-fn kept(workspace: &Workspace, http: &TcpListener, hold: &Hold) -> Result<(), String> {
-    let program = std::env::current_exe().map_err(on("this program's own path"))?;
-    let cores = || moves::read(workspace.dir(), Role::Node).map_err(said);
-    loop {
-        let began = cores()?;
-        hold.starts().map_err(said)?;
-        let mut command = Command::new(&program);
-        command.args(std::env::args_os().skip(1));
+/// Runs a workspace's node or halo as its own child, and again for as long as a new start may mend it. A stop that this
+/// process is asked for goes on to that child.
+pub struct Keeper<'a> {
+    workspace: &'a Workspace,
+    role: Role,
+    program: PathBuf,
+    arguments: Vec<OsString>,
+    /// Where the child's words go, for a keeper whose own go to a person.
+    log: Option<PathBuf>,
+    http: TcpListener,
+    hold: Hold,
+    _stops: signal::HandedOn,
+}
+
+impl<'a> Keeper<'a> {
+    /// This process as the keeper of the workspace's halo, for as long as it lasts, at the terminal of whoever started it:
+    /// it runs `unit`, whose words go to its log. A halo that ran there ends first.
+    pub fn here(workspace: &'a Workspace, unit: Unit, http: Place) -> Result<Self, String> {
+        let turn = workspace.turn().map_err(said)?;
+        make_way_for_a_halo(workspace, &turn)?;
+        let hold = taken_by_a_halo(workspace, &turn)?;
+        let mut words = unit.arguments.into_iter();
+        let program = words.next().ok_or("the halo's line names no program")?;
+        Ok(Self {
+            workspace,
+            role: Role::Halo,
+            program: PathBuf::from(program),
+            arguments: words.map(OsString::from).collect(),
+            log: Some(unit.log),
+            http: bound(workspace, http)?,
+            hold,
+            _stops: signal::HandedOn::from_now().map_err(said)?,
+        })
+    }
+
+    pub fn address(&self) -> Result<SocketAddr, String> {
+        self.http.local_addr().map_err(said)
+    }
+
+    /// Runs it until it has ended for good, and answers how.
+    pub fn keeps(&self) -> Result<NodeEnded, String> {
+        let kept = self.kept();
+        if let Err(why) = &kept {
+            let said_so = self.hold.ended(End::Failed { said: why.clone() });
+            said_so.map_err(said)?;
+        }
+        kept
+    }
+
+    /// Whether this process was asked to stop, and what it keeps with it.
+    pub fn is_asked(&self) -> bool {
+        signal::is_asked()
+    }
+
+    fn cores(&self) -> Result<Option<Moves>, String> {
+        moves::read(self.workspace.dir(), self.role).map_err(said)
+    }
+
+    fn kept(&self) -> Result<NodeEnded, String> {
+        loop {
+            let began = self.cores()?;
+            let child = self.started()?;
+            if !self.goes_on(child, began)? {
+                let record = self.workspace.written().map_err(said)?;
+                return Ok(NodeEnded::of(record.as_ref()));
+            }
+        }
+    }
+
+    fn started(&self) -> Result<Child, String> {
+        self.hold.starts().map_err(said)?;
+        let mut command = Command::new(&self.program);
+        command.args(&self.arguments);
+        if let Some(log) = &self.log {
+            written_to(&mut command, log)?;
+        }
         service::kept_by_this(&mut command);
-        service::hand_over(&mut command, http, hold.handed().map_err(said)?)?;
-        let mut node = command.spawn().map_err(on(program.display()))?;
-        signal::keeps(Some(node.id()));
-        ended(&node).map_err(on(program.display()))?;
+        service::hand_over(&mut command, &self.http, self.hold.handed().map_err(said)?)?;
+        let child = command.spawn().map_err(on(self.program.display()))?;
+        signal::keeps(Some(child.id()));
+        Ok(child)
+    }
+
+    /// Waits until the child, started on the record `began`, has ended, and answers whether it is to be started again.
+    fn goes_on(&self, mut child: Child, began: Option<Moves>) -> Result<bool, String> {
+        ended(&child).map_err(on(self.program.display()))?;
         signal::keeps(None);
-        node.wait().map_err(on(program.display()))?;
-        let record = workspace.written().map_err(said)?;
+        child.wait().map_err(on(self.program.display()))?;
+        let record = self.workspace.written().map_err(said)?;
         let is_asked = signal::is_asked();
         let is_over = record.as_ref().is_some_and(Record::is_over);
         let goes_on = match NodeEnded::of(record.as_ref()) {
             _ if is_asked => !is_over,
             NodeEnded::Crashed | NodeEnded::Outdated(_) => true,
-            NodeEnded::Failed(_) => moves::next_is_another(began, cores()?.as_ref()),
+            NodeEnded::Failed(_) => moves::next_is_another(began, self.cores()?.as_ref()),
             NodeEnded::Asked => false,
         };
-        if !goes_on || !hold.is_kept_on().map_err(said)? {
-            return Ok(());
+        let is_kept_on = goes_on && self.hold.is_kept_on().map_err(said)?;
+        if !is_kept_on {
+            return Ok(false);
         }
         if is_asked {
-            return hold.ended(End::Asked).map_err(said);
+            self.hold.ended(End::Asked).map_err(said)?;
         }
+        Ok(!is_asked)
     }
 }
 
@@ -424,6 +507,38 @@ fn started_last(
     match turn.started().map_err(said)? {
         Some(pid) => Ok(Some(pid)),
         None => the_managers(),
+    }
+}
+
+/// Takes the workspace for the halo that this process runs, and nothing beside it.
+pub fn hold_for_a_halo(workspace: &Workspace) -> Result<Hold, String> {
+    let turn = workspace.turn().map_err(said)?;
+    taken_by_a_halo(workspace, &turn)
+}
+
+fn taken_by_a_halo(workspace: &Workspace, turn: &Turn) -> Result<Hold, String> {
+    let hold = workspace.hold(Holder::Run).map_err(said)?;
+    turn.starts(std::process::id()).map_err(said)?;
+    Ok(hold)
+}
+
+/// Ends the halo that still runs in the workspace, for another start to come right after. Only one whose process runs
+/// nothing beside it is ended, as [`hold_for_a_halo`] says it does: an app or a node that hosts its halo is in use for
+/// more than that.
+pub fn make_way_for_a_halo(workspace: &Workspace, turn: &Turn) -> Result<(), String> {
+    let record = match workspace.keeping().map_err(said)? {
+        Keeping::Free(_) => return Ok(()),
+        Keeping::Kept(record) => record,
+    };
+    let dir = workspace.dir().display();
+    let record =
+        record.ok_or_else(|| format!("{dir}: its hold is being taken and names no process yet"))?;
+    match turn.started_last(&record).map_err(said)? {
+        true => ends(workspace, &record),
+        false => Err(format!(
+            "process {} uses {dir} already: stop that one first",
+            record.process()
+        )),
     }
 }
 
@@ -590,29 +705,37 @@ fn launched(
     hold: &Hold,
 ) -> Result<(SocketAddr, Child), String> {
     let (http, _) = settle_sockets(workspace, &Settings::default()).map_err(said)?;
-    let named = http.at();
-    let http = http.tcp().map_err(on(named))?;
-    let address = http.local_addr().map_err(on(named))?;
-    workspace
-        .write_http(address)
-        .map_err(on(workspace.dir().display()))?;
-    let log = dir.join(LOG);
-    service::keep_private(&log)?;
-    let output = OpenOptions::new()
-        .append(true)
-        .open(&log)
-        .map_err(on(log.display()))?;
-    let errors = output.try_clone().map_err(on(log.display()))?;
+    let http = bound(workspace, http)?;
+    let address = http.local_addr().map_err(said)?;
     let mut command = Command::new(program);
-    command
-        .args(run_arguments(workspace, dir)?)
-        .stdin(Stdio::null())
-        .stdout(output)
-        .stderr(errors);
+    command.args(run_arguments(workspace, dir)?);
+    written_to(&mut command, &dir.join(LOG))?;
     service::set_apart(&mut command);
     service::hand_over(&mut command, &http, hold.handed().map_err(said)?)?;
     let node = command.spawn().map_err(on(program.display()))?;
     Ok((address, node))
+}
+
+/// The socket the workspace answers on from now on, which whoever asks there finds written.
+fn bound(workspace: &Workspace, http: Place) -> Result<TcpListener, String> {
+    let bound = http.tcp().map_err(on(http.at()))?;
+    let address = bound.local_addr().map_err(on(http.at()))?;
+    workspace
+        .write_http(address)
+        .map_err(on(workspace.dir().display()))?;
+    Ok(bound)
+}
+
+/// Has the program read nothing, and write all it says to `log`.
+fn written_to(command: &mut Command, log: &Path) -> Result<(), String> {
+    service::keep_private(log)?;
+    let output = OpenOptions::new()
+        .append(true)
+        .open(log)
+        .map_err(on(log.display()))?;
+    let errors = output.try_clone().map_err(on(log.display()))?;
+    command.stdin(Stdio::null()).stdout(output).stderr(errors);
+    Ok(())
 }
 
 fn setup_code(workspace: &Workspace) -> Result<Option<String>, String> {

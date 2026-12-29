@@ -6,7 +6,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 
 use crate::{
-    Listing, Registration, TAKEN_OFF, answered_listed, answered_stands, opened, reachable_base,
+    HOSTS_NOTHING, Listing, Registration, TAKEN_OFF, answered_listed, answered_stands, opened,
+    reachable_base,
 };
 
 #[tokio::test]
@@ -19,6 +20,7 @@ async fn listed_names_a_listed_halo_and_says_why_one_that_stands_on_is_not_where
             registration: registration.subscribe(),
             key: vec![7; 32],
             ends_once_off_the_list,
+            hosts: true,
             lacks: tokio::sync::watch::Sender::new(None),
         }))
     };
@@ -40,6 +42,35 @@ async fn listed_names_a_listed_halo_and_says_why_one_that_stands_on_is_not_where
 }
 
 #[tokio::test]
+async fn a_run_that_is_over_answers_nobody_and_one_that_hosts_nothing_says_so() {
+    let registration = tokio::sync::watch::Sender::new(Registration::Unasked);
+    let listing = |hosts| {
+        State(Listing {
+            registration: registration.subscribe(),
+            key: vec![7; 32],
+            ends_once_off_the_list: true,
+            hosts,
+            lacks: tokio::sync::watch::Sender::new(Some(Vec::new())),
+        })
+    };
+    let (hosts, hosts_nothing) = (listing(true), listing(false));
+    let (listed, stands) = (answered_listed(hosts.clone()), answered_stands(hosts));
+    tokio::pin!(listed, stands);
+    assert!(futures::poll!(&mut listed).is_pending());
+    assert!(futures::poll!(&mut stands).is_pending());
+    drop(registration);
+    assert!(futures::poll!(&mut listed).is_pending());
+    assert!(futures::poll!(&mut stands).is_pending());
+    let (status, why) = answered_listed(hosts_nothing.clone()).await;
+    assert_eq!(
+        (status, why.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, HOSTS_NOTHING)
+    );
+    let stands_nowhere = answered_stands(hosts_nothing).await;
+    assert_eq!(stands_nowhere, (status, why.into_bytes()));
+}
+
+#[tokio::test]
 async fn stands_waits_for_the_list_and_the_tried_computer_and_says_its_key_its_owner_and_its_lacks()
 {
     let tried = tokio::sync::watch::Sender::new(None);
@@ -49,6 +80,7 @@ async fn stands_waits_for_the_list_and_the_tried_computer_and_says_its_key_its_o
             registration: registration.subscribe(),
             key: vec![7; 32],
             ends_once_off_the_list: false,
+            hosts: true,
             lacks: tried.clone(),
         }))
     };

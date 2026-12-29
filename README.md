@@ -1165,8 +1165,23 @@ invite's key (`[invited]` in `halo-node.toml`), never the secret. The halo lists
 of the network's halo program names (`register_invited`), so the computer is its owner's with nothing
 more to say, or asks them where the invite says it does; a halo program that reads no such op is sent
 `Register`, and the owner claims the computer (halo's `Claim`). Said again on the same computer the verb
-joins nothing and uses no invite: it starts the halo afresh, which tries again what the computer can do,
-as after a missing package was installed. A join that is refused leaves no workspace it made. The network's halo program names what was refused of
+joins nothing and uses no invite, so `halo join` alone does: it starts the halo afresh, which tries again
+what the computer can do, as after a missing package was installed.
+
+Where no service manager answers, as in a container without systemd, in a session reached by `su`, or on a
+Mac at whose screen the account is not logged in, the verb keeps the halo itself, at the terminal it was
+said in: it is the keeper of `halo --workspace <workspace>`, its child, as `start`'s keeper is of a node's
+(above), from the child's first start on, with its words in `service.log`. It ends with a halo that was
+stopped or that failed for good, and a stop it is asked for or the terminal closing ends both. So a script
+that says the line there waits until it is stopped. Once the network lists the computer the verb says how
+long this lasts and prints the command that starts the halo again: `halo join`, which keeps it as the line
+did, while a plain `halo` runs it with nothing to start it again. It says what the person can do to have a
+service manager answer, where this computer has one. The verb and `halo
+service install` end a halo that runs in another terminal once the way is clear for theirs. That is one
+whose process is a halo and nothing else, which it says by naming itself in the workspace's `turn`; a
+program that hosts its halo, an app or a node, is named and left running.
+
+A join that is refused leaves no workspace it made. The network's halo program names what was refused of
 the invite after it: used by another computer first, withdrawn, made for a person. The halo then ends as
 one that was taken off does (below). It refuses a folder that holds a node, whose own halo lends the
 computer.
@@ -1189,8 +1204,9 @@ line of JSON, `address`.
 `halo service status`, `stop` and `uninstall` act as `ducktape service`'s do.
 `GET /v1/listed` on a halo's HTTP answers 200 with the halo's key, in hex, once the halo program
 lists it as owned by, or asking, its owner, and waits until then. It answers 503 at once from a
-halo with no light node, which hosts nothing. One the network took off its list ends (below), and its
-end is the answer.
+halo with no light node, which hosts nothing. A run that ends answers nothing more, whether the network took
+it off its list (below), it lost its endpoint or it becomes another core: its end cuts the ask, and
+the run that follows answers whoever asks again.
 `GET /v1/halo/stands` waits the same way and answers `node_wire::HaloStands`: its key, whether the owner has
 it or is still asked, and what its computer cannot do, each grant with why.
 
@@ -1250,8 +1266,8 @@ start, or the network took it off its list. The first three are a node set to ru
 operator sets it otherwise, and its answer says so in the header `ducktape-halo: none`
 (`node_wire::HALO_HEADER`). Any other 503 is of a halo the node does run and that is not listed now, so no
 reader takes it for a computer without one. It follows the halo for as long as it serves,
-so a removal later answers 503 too. Such a halo leaves the node running, whatever kept it
-from starting: a folder another process holds, or a `halo-node.toml` it refuses
+so a removal later answers 503 too. A node that ends answers nothing more, as a halo's run does (above).
+Such a halo leaves the node running, whatever kept it from starting: a folder another process holds, or a `halo-node.toml` it refuses
 before it serves (a grant misspelt, a CPU in `run_cpus` it may not use). While a founding is open, its Restart
 starts that halo again. While the network lists that halo, or once it lost its
 endpoint, its end is the node's: the node stops with the halo's reason, so its
@@ -1625,7 +1641,7 @@ ducktape run --join 'duck://#<LETTERS>' --invite <hex>   # both behind routers
 node running: `<invite>` is an invite for a computer in a text a node signed, as `halo join '<invite>'` takes it, and
 `<node invite>` a validator's, as `--invite` does. `--through` names members as it does there, for the
 copy too. It joins the node's own halo by the first invite, so the computer is lent from the node and is one of its owner's, copies the network, gives the node its
-service, waits until the network lists the halo, and says in sentences what came of each; of its log,
+service, or, where no service manager answers, starts it as `ducktape start` does and prints that command, waits until the network lists the halo, and says in sentences what came of each; of its log,
 errors alone reach the terminal. The first
 invite is used up as the node first runs. A join cut off before the copy was whole starts over when it
 is said again with the same two texts, and leaves the key the network enrolled; one refused before
@@ -2092,7 +2108,8 @@ computer's programs the node API (below), and runs the program code placed on it
 within the grants its owner allows (halo's `Allow`, the node's own `w/<node>`
 row, read through its light node; with none, all it accepts but `loopback`). It exits 75
 (EX_TEMPFAIL) when it loses every endpoint to its network, which starting it
-again mends, and 1 on any other failure. The service `halo service install` writes starts it again after either.
+again mends, and 1 on any other failure. The service `halo service install` writes starts it again after either,
+and `halo join` where it keeps the halo itself after the first alone, or where the next start runs another core.
 On stdout it says `key <hex>` (its node key) and then `http <url>` (the address
 it serves), a line each, for whatever runs it. A program may run
 a halo in its own process instead, through the same `halo_node::process::run`

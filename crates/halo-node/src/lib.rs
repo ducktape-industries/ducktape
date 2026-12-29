@@ -226,6 +226,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         registration: registration.subscribe(),
         key: key.public_key().as_ref().to_vec(),
         ends_once_off_the_list,
+        hosts: light.is_some(),
         lacks: tokio::sync::watch::Sender::new(None),
     };
     let lacks = listing.lacks.clone();
@@ -356,6 +357,7 @@ struct Listing {
     registration: tokio::sync::watch::Receiver<Registration>,
     key: Vec<u8>,
     ends_once_off_the_list: bool,
+    hosts: bool,
     lacks: tokio::sync::watch::Sender<Option<Vec<(String, String)>>>,
 }
 
@@ -369,11 +371,21 @@ fn listed_routes(listing: Listing) -> Router {
 async fn answered_stands(
     axum::extract::State(mut listing): axum::extract::State<Listing>,
 ) -> (axum::http::StatusCode, Vec<u8>) {
+    if !listing.hosts {
+        let why = HOSTS_NOTHING.as_bytes().to_vec();
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, why);
+    }
     let mut tried = listing.lacks.subscribe();
-    let told = tried.wait_for(Option::is_some).await;
-    let lacks = told.ok().and_then(|told| told.clone());
-    let listed = listing.registration.wait_for(|at| at.is_listed()).await;
-    let owned = listed.map(|at| *at == Registration::Held);
+    let lacks = tried
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|told| told.clone());
+    let owned = listing
+        .registration
+        .wait_for(|at| at.is_listed())
+        .await
+        .map(|at| *at == Registration::Held);
     match (lacks, owned) {
         (Some(lacks), Ok(owned)) => {
             let stands = HaloStands {
@@ -383,30 +395,37 @@ async fn answered_stands(
             };
             (axum::http::StatusCode::OK, abi::encode(&stands))
         }
-        _ => (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+        _ => cut_by_the_end_of_this_run().await,
     }
+}
+
+const HOSTS_NOTHING: &str = "this halo hosts no placements, so it never lists itself";
+
+/// A run that is over answers nobody: its end cuts what it was asked, and the run that follows answers whoever asks again.
+async fn cut_by_the_end_of_this_run<T>() -> T {
+    std::future::pending().await
 }
 
 async fn answered_listed(
     axum::extract::State(mut listing): axum::extract::State<Listing>,
 ) -> (axum::http::StatusCode, String) {
+    let is_not = |why: &str| (axum::http::StatusCode::SERVICE_UNAVAILABLE, why.to_owned());
+    if !listing.hosts {
+        return is_not(HOSTS_NOTHING);
+    }
     let settled = listing
         .registration
         .wait_for(|at| *at != Registration::Unasked);
-    let why = match settled.await.map(|at| *at) {
+    match settled.await.map(|at| *at) {
         Ok(Registration::Asked | Registration::Held) => {
             let listed = node_client::wire::listed_as(&listing.key);
-            return (axum::http::StatusCode::OK, listed);
+            (axum::http::StatusCode::OK, listed)
         }
-        Ok(Registration::TakenOff) => match listing.ends_once_off_the_list {
-            true => return std::future::pending().await,
-            false => TAKEN_OFF,
-        },
-        Ok(Registration::Unasked) | Err(_) => {
-            "this halo hosts no placements, so it never lists itself"
+        Ok(Registration::TakenOff) if !listing.ends_once_off_the_list => is_not(TAKEN_OFF),
+        Ok(Registration::TakenOff | Registration::Unasked) | Err(_) => {
+            cut_by_the_end_of_this_run().await
         }
-    };
-    (axum::http::StatusCode::SERVICE_UNAVAILABLE, why.to_owned())
+    }
 }
 
 pub fn reachable_base(bound: std::net::SocketAddr) -> String {

@@ -40,7 +40,7 @@ fn answered(mut command: impl Iterator<Item = OsString>) -> Result<u8, String> {
         .next()
         .ok_or("it was told no program to run".to_owned())?;
     let said = |error: std::io::Error| format!("{}: {error}", program.display());
-    signal::handed_on().map_err(said)?;
+    let _stops = signal::HandedOn::from_now().map_err(said)?;
     let mut child = Command::new(&program).args(command).spawn().map_err(said)?;
     service::lets_go_of_what_it_was_handed().map_err(said)?;
     signal::keeps(Some(child.id()));

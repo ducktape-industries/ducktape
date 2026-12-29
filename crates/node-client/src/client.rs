@@ -1429,6 +1429,11 @@ impl Error {
             | Error::Setup(_) => None,
         }
     }
+
+    /// Whether the connection ended before it brought an answer, as one to a process that ends does.
+    pub fn is_dropped(&self) -> bool {
+        self.transient() == Some("source_dropped")
+    }
 }
 
 pub fn known<T>(sent: Result<T>) -> Result<()> {

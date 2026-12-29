@@ -1,12 +1,13 @@
 //! `ducktape join '<invite>' '<node invite>'`: this computer made a full node of the invite's network, its node kept
-//! running and the computer lent to the account the invite is for, told at the terminal in sentences. Said again there, it
-//! starts the node afresh, or the copy over where that was cut off.
-use halo_node::process::{self, Bootstrap, Lent, Settled};
-use node_home::{Holder, Workspace, lifetime, service};
+//! running and the computer lent to the account the invite is for, told at the terminal in sentences. Where no service
+//! manager answers, the node runs as `ducktape start` runs it, until the computer restarts. Said again there, it starts
+//! the node afresh, or the copy over where that was cut off.
+use halo_node::process::{self, Bootstrap, ByHand, KeptBy, Lent, Settled};
+use node_home::service::{self, Refused};
+use node_home::{Holder, Workspace, lifetime};
 use noded::{Joining, Settings, Source};
 
 use crate::lifetime::this_program;
-use crate::service::not_installed;
 use crate::{JoinArgs, Sentence as _, at_most, joined_first};
 
 const ERRORS_ALONE: &str = "error";
@@ -26,7 +27,8 @@ pub fn join(
         Lent::WithACopy
     };
     workspace.forget_unlisted().sentence()?;
-    told(&network(workspace)?, lent, kept_running(workspace)?)
+    let (by_hand, settled) = kept_running(workspace)?;
+    told(&network(workspace)?, lent, by_hand, settled)
 }
 
 fn network(workspace: &Workspace) -> Result<String, String> {
@@ -115,17 +117,38 @@ fn lent(workspace: &Workspace, invite: &str, through: Vec<String>) -> Result<(),
     process::joined(&halo, &bootstrap)
 }
 
-fn kept_running(workspace: &Workspace) -> Result<Settled, String> {
+/// Has the node run on, and answers what its person does to start it again, where no service manager does.
+fn kept_running(workspace: &Workspace) -> Result<(Option<ByHand>, Settled), String> {
     let dir = service::workspace_dir(workspace.dir())?;
     let program = this_program()?;
-    let kept = service::stop(&service::service_id(&dir))
-        .and_then(|()| lifetime::install(workspace, &program).map_err(not_installed));
-    let kept = kept.map_err(|why| format!("the copy of the network is here, but {why}"))?;
-    let base = format!("http://{}", kept.address);
-    process::settled(workspace, base, &workspace.halo(), kept.pid)
+    let installed = service::stop(&service::service_id(&dir))
+        .map_err(Refused::from)
+        .and_then(|()| lifetime::install(workspace, &program));
+    let (by_hand, running) = match installed {
+        Err(Refused::NoManager(none)) => {
+            let by_hand = ByHand {
+                again: ducktape_home::typed(&program, &dir, &["start".to_owned()]),
+                manager_answers_once_they: none.answers_once_they,
+            };
+            let ended = lifetime::stop(workspace);
+            let started = ended.and_then(|_| lifetime::start(workspace, &program));
+            (Some(by_hand), started)
+        }
+        installed => (None, installed.map_err(|why| why.to_string())),
+    };
+    let node = running.map_err(|why| format!("the copy of the network is here, but {why}"))?;
+    let base = format!("http://{}", node.address);
+    let exited = move || service::exited(node.pid);
+    let settled = process::settled(workspace, base, &workspace.halo(), exited)?;
+    Ok((by_hand, settled))
 }
 
-fn told(network: &str, lent: Lent, settled: Settled) -> Result<(), String> {
+fn told(
+    network: &str,
+    lent: Lent,
+    by_hand: Option<ByHand>,
+    settled: Settled,
+) -> Result<(), String> {
     let stands = match settled {
         Settled::Listed(stands) => stands,
         Settled::Unlisted(why) | Settled::Ended(why) => {
@@ -135,8 +158,15 @@ fn told(network: &str, lent: Lent, settled: Settled) -> Result<(), String> {
         }
     };
     let computer = node_home::computer_name();
-    let stops = node_home::stops_at_logout();
-    for line in process::words(network, &computer, lent, stops, &stands) {
+    let stops_at_logout = node_home::stops_at_logout();
+    let kept = match by_hand {
+        None => KeptBy::Service { stops_at_logout },
+        Some(by_hand) => KeptBy::Itself {
+            stops_at_logout,
+            by_hand,
+        },
+    };
+    for line in process::words(network, &computer, lent, &kept, &stands) {
         println!("{line}");
     }
     Ok(())
