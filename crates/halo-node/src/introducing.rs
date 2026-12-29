@@ -1,6 +1,6 @@
 //! What `halo coordinate` keeps in its workspace as an introducer: each network it knows in a file of
-//! its own, what the links it carried took of the day, and which key last went each way that only an
-//! older build goes, written once a day at most.
+//! its own, what the links it carried took of the day, and the day somebody last went each way that
+//! only an older build goes. Nothing of it names whoever came and registered nothing.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -75,14 +75,14 @@ pub(crate) fn introducer(
             let kept = spends.keep_carried(&Carried { day, bytes });
             kept.map_err(std::io::Error::other)
         }),
-        older: Box::new(move |old, key| {
+        older: Box::new(move |old| {
             let (way, (day, _)) = (way(old), today());
             let mut gone = gone.lock().unwrap_or_else(PoisonError::into_inner);
             if gone.insert(way, day) == Some(day) {
                 return;
             }
-            if let Err(error) = counts.went_older_way(way, &abi::hex(key.as_ref())) {
-                tracing::warn!(target: "ducktape::halo", event = "older_way_unkept", way, %error, "which key went an older build's way could not be written");
+            if let Err(error) = counts.went_older_way(way) {
+                tracing::warn!(target: "ducktape::halo", event = "older_way_unkept", way, %error, "the day an older build's way was last gone could not be written");
             }
         }),
     })

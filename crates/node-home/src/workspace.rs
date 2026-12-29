@@ -620,11 +620,11 @@ impl Workspace {
         self.write_record(CARRIED, carried)
     }
 
-    /// Which key went `way` last, a way only an older build goes, in a file whose date says when.
-    pub fn went_older_way(&self, way: &str, key: &str) -> Result<()> {
+    /// That somebody went `way`, a way only an older build goes: an empty file whose date says when.
+    pub fn went_older_way(&self, way: &str) -> Result<()> {
         let folder = self.dir.join(OLDER_WAYS);
         std::fs::create_dir_all(&folder).on(folder.display())?;
-        whole::replace(&folder.join(way), format!("{key}\n").as_bytes())
+        whole::replace(&folder.join(way), &[])
     }
 
     pub fn clear_unfounded(&self, left: &[&str]) -> Result<()> {

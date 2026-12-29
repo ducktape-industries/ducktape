@@ -55,7 +55,6 @@ wasmparser = { workspace = true }
 
 [dev-dependencies]
 finding = { workspace = true, features = ["testkit"] }
-header-fixture = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 halo = { workspace = true, features = ["sim"] }
 rustix = { workspace = true, features = ["net"] }

@@ -97,14 +97,13 @@ fn text_no_node_gave_enters_nothing() {
 }
 
 #[test]
-fn the_key_that_last_went_an_older_builds_way_is_named_in_a_file_of_that_way() {
+fn a_way_an_older_build_went_leaves_an_empty_file_that_names_nobody() {
     let dir = tempfile::tempdir().unwrap();
     let introducer = introducer(&Workspace::at(dir.path()), CARRIES, 1).unwrap();
-    let key = header_fixture::key(2);
-    let key = commonware_cryptography::Signer::public_key(&key);
-    (introducer.older)(Old::Proves, &key);
     let ways = dir.path().join("older-ways");
-    let named = std::fs::read_to_string(ways.join("proves")).unwrap();
-    assert_eq!(named.trim(), abi::hex(key.as_ref()));
+    std::fs::create_dir(&ways).unwrap();
+    std::fs::write(ways.join("proves"), b"the key an earlier core wrote").unwrap();
+    (introducer.older)(Old::Proves);
+    assert_eq!(std::fs::read(ways.join("proves")).unwrap(), b"");
     assert!(!ways.join("links").exists());
 }

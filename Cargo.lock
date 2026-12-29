@@ -3185,7 +3185,6 @@ dependencies = [
  "git-remote-duck",
  "halo",
  "halo-lane",
- "header-fixture",
  "hex",
  "host",
  "ignore",

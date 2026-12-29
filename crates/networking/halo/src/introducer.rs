@@ -70,7 +70,7 @@ impl Introducer {
             carries,
             spent: Spent::default(),
             keep_spent: Box::new(|_| Ok(())),
-            older: Box::new(|_, _| {}),
+            older: Box::new(|_| {}),
         }
     }
 }

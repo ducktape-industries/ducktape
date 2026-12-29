@@ -566,6 +566,10 @@ pub fn end_of(ran: &Result<(), Ended>) -> End {
     }
 }
 
+/// What a coordinator logs unless told otherwise, which names nobody who links to it: quinn's own
+/// warning of a send that failed says the address it was for.
+const COORDINATOR_LOG: &str = "info,quinn_udp=off";
+
 pub fn coordinate(
     workspace: &Workspace,
     flags: &Settings,
@@ -593,7 +597,7 @@ fn coordinated(
         .log
         .clone()
         .or(workspace.settings().map_err(said)?.log);
-    let log = log.unwrap_or_else(|| node_home::DEFAULT_LOG.to_string());
+    let log = log.unwrap_or_else(|| COORDINATOR_LOG.to_string());
     let workspace = workspace.clone();
     let runtime = Config::new().with_storage_directory(workspace.runtime_dir());
     Runner::new(runtime).start(|mut context| async move {

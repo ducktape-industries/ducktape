@@ -2330,6 +2330,9 @@ computer that runs the network has it forgotten, and once none of them was conne
 One whose first block names no computers is entered once by its operator with `halo introduce <CARD>`, the text
 `ducktape card` prints on a computer that runs the network, after that network chose the coordinator; one it had
 forgotten is entered again.
+Whoever comes and registers nothing is named nowhere on its disk, nor by what it logs unless `--log` asks for more:
+`older-ways/` holds an empty file for each way that only an older build goes (`halo`'s `Old`), and the date of the
+file says when somebody last did.
 
 Whoever has the link asks an introducer for the network (`Halo::look_up`) and takes the card only as `finding` says
 it may, then asks to be carried to the computer the card names (`Halo::introduced_by`). The introducer joins a stream

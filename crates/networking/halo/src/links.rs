@@ -32,6 +32,7 @@ use routes::public;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
+use tracing::field::DisplayValue;
 
 use crate::asking::{self, Asking, Unasked};
 use crate::control::{self, Place, Said};
@@ -1136,8 +1137,8 @@ pub enum Old {
     Proves,
 }
 
-/// Hears of each, for whoever runs a coordinator to learn when no key does either any more.
-pub type Older = Box<dyn Fn(Old, &PublicKey) + Send + Sync>;
+/// Hears of each and of no key, for whoever runs a coordinator to learn when neither is gone any more.
+pub type Older = Box<dyn Fn(Old) + Send + Sync>;
 
 /// The keys this node knows, held. A key is taken in under one hold and forgotten under one, with all
 /// that is said of it, so one that asks while it is being forgotten is known anew and never by half.
@@ -1275,9 +1276,14 @@ impl Links {
         self.older.is_some()
     }
 
-    fn older(&self, old: Old, key: &PublicKey) {
+    /// `key` as a line of the log names it: not at all where strangers link, as at a coordinator.
+    fn named<'a>(&self, key: &'a PublicKey) -> Option<DisplayValue<&'a PublicKey>> {
+        (!self.coordinates()).then(|| tracing::field::display(key))
+    }
+
+    fn older(&self, old: Old) {
         if let Some(older) = &self.older {
-            older(old, key);
+            older(old);
         }
     }
 
@@ -2349,7 +2355,7 @@ impl Links {
     ) -> Option<Said> {
         let to = PublicKey::decode(Copying(to)).ok()?;
         if proof.is_some() {
-            self.older(Old::Proves, from);
+            self.older(Old::Proves);
         }
         let peers = self.peers();
         let (connection, over, answers) = peers.get(from)?.over(link)?;
@@ -2678,7 +2684,7 @@ impl Links {
         let session = piped.as_ref().map(|piped| piped.session.clone());
         let relayed_from = piped.as_ref().and_then(|piped| piped.from);
         if !quic::introduces(&connection) {
-            self.older(Old::Links, key);
+            self.older(Old::Links);
         }
         let (answers, answered) = mpsc::channel(1);
         let link = Link {
@@ -3296,7 +3302,8 @@ async fn carried(
     if let Some(links) = links.upgrade() {
         let why = connection.close_reason();
         let relay = session.as_deref().and_then(Session::end);
-        tracing::info!(target: "ducktape::halo", %peer, reason = ?why, ?relay, "halo lost a link to a member");
+        let peer_named = links.named(&peer);
+        tracing::info!(target: "ducktape::halo", peer = peer_named, reason = ?why, ?relay, "halo lost a link to a member");
         links.lost(&peer, &connection);
     }
 }
@@ -5404,7 +5411,7 @@ mod tests {
                 udp.into(),
                 1,
                 crate::reach::Https::shared(),
-                Box::new(|_, _| {}),
+                Box::new(|_| {}),
             )
             .unwrap();
             let port = coordinator.udp().unwrap().port();
@@ -5826,7 +5833,7 @@ mod tests {
             udp.into(),
             1,
             crate::reach::Https::shared(),
-            Box::new(|_, _| {}),
+            Box::new(|_| {}),
         )
         .unwrap();
         let port = coordinator.udp().unwrap().port();
@@ -5853,7 +5860,7 @@ mod tests {
                 quic.unwrap(),
                 Queues::default(),
                 crate::reach::Https::shared(),
-                Some(Box::new(|_, _| {})),
+                Some(Box::new(|_| {})),
                 None,
                 Arc::default(),
             );
@@ -5877,8 +5884,8 @@ mod tests {
                 std::net::UdpSocket::bind("127.0.0.1:0").unwrap().into(),
                 1,
                 crate::reach::Https::shared(),
-                Box::new(move |old, key| {
-                    let _ = heard.send((old, key.clone()));
+                Box::new(move |old| {
+                    let _ = heard.send(old);
                 }),
             )
             .unwrap();
@@ -5894,10 +5901,7 @@ mod tests {
             let link = older.dial(&coordinator.me, at).await.unwrap();
             let mut stream = begun(&link).await.unwrap();
             coordinator.linked(&computer.public_key()).await;
-            assert_eq!(
-                hearing.recv().await,
-                Some((Old::Links, computer.public_key()))
-            );
+            assert_eq!(hearing.recv().await, Some(Old::Links));
             let proven = Said::IntroduceProven {
                 to: newer.me.as_ref().to_vec(),
                 addrs: vec!["198.51.100.2:4433".into()],
@@ -5905,10 +5909,7 @@ mod tests {
                 proof: b"proof".to_vec(),
             };
             control::write(&mut stream, &proven).await.unwrap();
-            assert_eq!(
-                hearing.recv().await,
-                Some((Old::Proves, computer.public_key()))
-            );
+            assert_eq!(hearing.recv().await, Some(Old::Proves));
         });
     }
 
@@ -5984,7 +5985,7 @@ mod tests {
                 behind(Kind::Open, 9).into(),
                 1,
                 crate::reach::Https::shared(),
-                Box::new(|_, _| {}),
+                Box::new(|_| {}),
             )
             .unwrap();
             let listed = Seat {
@@ -6228,7 +6229,7 @@ mod tests {
                 router(Kind::Open, 9).behind(9100).unwrap().into(),
                 1,
                 crate::reach::Https::shared(),
-                Box::new(|_, _| {}),
+                Box::new(|_| {}),
             )
             .unwrap();
             let listed = Seat {
