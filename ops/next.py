@@ -3,15 +3,16 @@
 `motion NEEDS REPOSITORY COMMIT` prints the vote that gives the network the node and halo each platform's job built, short
 of `previous`. `ran NODE CHANNEL COMMIT OUT` passes where that very core is the one the network of NODE voted for last, it has
 signed as it with no validator gone back or away, and the dispatch says (DISPATCH_PAYLOAD) what others need it for, and
-leaves in OUT CHANNEL's release.json, whose pack that core goes out beside; `beside CHANNEL OFFERED COMMIT TIME OUT` hands on
+leaves in OUT CHANNEL's release.json, whose pack that core goes out beside, and the programs commit in it; `beside CHANNEL OFFERED COMMIT TIME OUT` hands on
 that very pack, recorded for the core of COMMIT, so a release moves the core or what networks are founded with, never both;
 `same NODE CHANNEL NEEDS` where what each platform's job built again is, byte for byte, what that vote named. Which core a
-network runs is its valset's to say, never one node's. A core CHANNEL offers already passes both and leaves nothing, so
-the newest programs or web app go out beside it. ops/README.md § A ducktape release."""
+network runs is its valset's to say, never one node's. A core CHANNEL offers already passes both where the
+dispatch names a commit of programs, which `ran` leaves alone: beside it goes a new pack, founding networks with that one. ops/README.md § A ducktape release."""
 import contextlib
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -79,7 +80,11 @@ def motion(needs, repository, commit):
 
 def ran(node, channel, commit, out):
     release = json.loads(got(f"{channel}/release.json"))
+    said, founds_with = os.environ.get("DISPATCH_PAYLOAD", "").strip(), Path(out, "programs.commit")
     if release["commit"] == commit:
+        if not re.fullmatch("[0-9a-f]{40}", said):
+            sys.exit("the channel offers this core already, so the dispatch makes a new pack beside it: its payload is the full commit of programs' main new networks are founded with from now on, the newest whose founding.toml names no program stable-codes lacks and asks no op of one that its listed code doesn't know")
+        founds_with.write_text(said + "\n")
         return
     with valset(node, release) as asked:
         turns = asked("turns") or {"source": None}
@@ -90,8 +95,9 @@ def ran(node, channel, commit, out):
         sys.exit(f"a validator went back from core {commit}: {turns['failed']['why']}")
     if not turns["signed"] or turns["away"]:
         sys.exit(f"this network is still moving to core {commit}: a validator has yet to sign as it or to come back")
-    if not os.environ.get("DISPATCH_PAYLOAD", "").strip():
+    if not said:
         sys.exit("say in the dispatch's payload what other networks need this core for: the hole it closes, what is broken for them, or that it is the finished one")
+    founds_with.write_text(release["programs"] + "\n")
     Path(out, "release.json").write_text(json.dumps(release) + "\n")
 
 

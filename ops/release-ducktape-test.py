@@ -1,4 +1,4 @@
-"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which what counts it waits for, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, where `ran` left the channel's release `codes` and `founding` make nothing, `programs` hands on the pack that release names and what is made of programs is made at the commit in it, and every job of the release wants a machine that may build what ships."""
+"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which what counts it waits for, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, what is made of programs is made at the commit `ran` left, where it left the channel's release too `codes` and `founding` make nothing and `programs` hands on the pack that release names, and every job of the release wants a machine that may build what ships."""
 import functools
 import hashlib
 import http.server
@@ -126,7 +126,7 @@ class Served(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def packs(offered=None):
+def packs(offered=None, founds_with=lambda released: released):
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         needs, work, core = root / "needs", root / "work", root / "core"
@@ -145,10 +145,15 @@ def packs(offered=None):
             (web / name).write_text(text)
         for name in (SCRIPT.name, "next.py"):
             shutil.copy(SCRIPT.with_name(name), core / "ops" / name)
-        for repository in (work / "tools", released, core):
+        for repository in (work / "tools", released, core, work / "programs"):
             for asked in (["init", "-q"], ["add", "."], ["commit", "-qm", "listed"]):
                 git(repository, *asked, GIT_COMMITTER_DATE="1792500000 +0000")
         commits = {made: git(repository, "rev-parse", "HEAD") for made, repository in (("anchors", work / "tools"), ("codes", released), ("commit", core))}
+        (needs / "ran" / "programs.commit").write_text(founds_with(git(work / "programs", "rev-parse", "HEAD")) + "\n")
+        (work / "programs" / "Makefile").write_text(MAKEFILE.replace("cat ", "echo -n 'newer programs, ' | cat - "))
+        git(work / "programs", "commit", "-qam", "newer")
+        forge = (work / "programs").rename(root / "forge")
+        git(work, "clone", "-q", "--depth", "1", f"file://{forge}", "programs")
         if offered:
             (root / "channel" / offered["pack"]).write_text(OFFERED)
             (needs / "ran" / "release.json").write_text(json.dumps(offered))
@@ -162,15 +167,13 @@ def packs(offered=None):
             }
             for step, folder in (("codes", needs / "codes"), ("founding", needs / "founding"), ("programs", root / "out")):
                 subprocess.run([core / "ops" / SCRIPT.name, step, folder], env=env, check=True, stdout=subprocess.DEVNULL)
-                if step == "founding":
-                    (work / "programs" / "Makefile").unlink()
             channel.shutdown()
         made = [file.name for step in ("codes", "founding") for file in (needs / step).iterdir()]
         (pack,) = (root / "out").glob("programs-*.tar.zst")
         return pack.read_text(), json.loads((root / "out" / "release.json").read_text()), commits, made
 
 
-def source(beside=None):
+def source(founds_with=lambda earlier, newest: earlier):
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         env = {**os.environ, "NEEDS": str(root / "needs"), "WORK": temp, "TMPDIR": temp, **PLAIN}
@@ -186,15 +189,14 @@ def source(beside=None):
             git(root, "clone", "-q", "--depth", "1", f"file://{forge}", name)
             tips[name] = git(forge, "rev-parse", "HEAD~1"), git(forge, "rev-parse", "HEAD")
         history = {name: [newest, first] for name, (first, newest) in tips.items()}
-        if beside:
-            named = beside(tips["programs"][0])
-            history["programs"] = [named]
-            (root / "needs" / "ran").mkdir(parents=True)
-            (root / "needs" / "ran" / "release.json").write_text(json.dumps({"programs": named}))
+        named = founds_with(*tips["programs"])
+        (root / "needs" / "ran").mkdir(parents=True)
+        (root / "needs" / "ran" / "programs.commit").write_text(named + "\n")
         (root / "core" / "ops").mkdir()
         script = root / "core" / "ops" / SCRIPT.name
         shutil.copy(SCRIPT, script)
         subprocess.run([script, "source", str(root / "out")], env=env, check=True)
+        history["programs"] = history["programs"][history["programs"].index(named):]
         serves = functools.partial(Served, directory=root / "out")
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serves) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -219,12 +221,14 @@ packed, record, commits, made = packs(offered=CHANNEL)
 assert (packed, made) == (OFFERED, []), f"a new core goes out beside the pack the channel names: {packed}, {made}"
 assert record == {**CHANNEL, "commit": commits["commit"], "time": 1792500000}, record
 source()
-source(beside=lambda earlier: earlier)
-try:
-    source(beside=lambda earlier: "0" * 40)
-    raise AssertionError("a commit that programs' main does not hold is no source of a release")
-except subprocess.CalledProcessError as refused:
-    assert "source" in refused.cmd
+source(founds_with=lambda earlier, newest: newest)
+for made_of_programs in (lambda: packs(founds_with=lambda released: "0" * 40), lambda: source(founds_with=lambda *tips: "0" * 40)):
+    try:
+        made_of_programs()
+    except subprocess.CalledProcessError as refused:
+        assert {"founding", "source"} & set(map(str, refused.cmd)), refused.cmd
+    else:
+        raise AssertionError("a commit that programs' main does not hold founds nobody")
 asked = {NAMED: (APPS.format(at="7.3"), 3), "--at 7.3 --choose all": (AI, 3)}
 done = {**asked, "--at 7.5 --choose later": ("The network is made.", 0)}
 finished, told = founds(done)

@@ -1,4 +1,4 @@
-"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already, and leaves the channel's release for a new core alone; `next.py beside` hands on the very pack that release names, recorded for the new core; `next.py same` only the very files that vote or the channel names; and `next.py motion` names every platform's files as the network keeps them and what they were built from."""
+"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already and the dispatch names a commit of programs, and leaves the channel's release and the programs commit in it for a new core, and that commit alone for the other; `next.py beside` hands on the very pack that release names, recorded for the new core; `next.py same` only the very files that vote or the channel names; and `next.py motion` names every platform's files as the network keeps them and what they were built from."""
 import hashlib
 import http.server
 import json
@@ -84,10 +84,17 @@ def built(folder, words="", inputs={}, **other):
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, tempfile.TemporaryDirectory() as temp:
     threading.Thread(target=channel.serve_forever, daemon=True).start()
     root, at = pathlib.Path(temp), ["http://node", f"http://127.0.0.1:{channel.server_port}"]
-    offered = root / "release.json"
-    assert said("ran", *at, OFFERED, temp, turns=json.dumps({"turns": None})) == (0, "", ""), "nothing newer goes out, so nobody is asked"
-    assert not offered.exists(), "the newest programs go out beside a core the channel offers"
+    offered, founds_with = root / "release.json", root / "programs.commit"
+    for unnamed in ("", WHY, "main", NEITHER[:12]):
+        refused(["full commit of programs' main", "stable-codes"], "ran", *at, OFFERED, temp, why=unnamed)
+    assert not founds_with.exists()
+    assert said("ran", *at, OFFERED, temp, why=NEITHER, turns=json.dumps({"turns": None})) == (0, "", ""), "nothing newer goes out, so nobody is asked"
+    assert founds_with.read_text() == NEITHER + "\n"
+    assert not offered.exists(), "a new pack goes out beside a core the channel offers"
+    founds_with.unlink()
     assert said("ran", *at, VOTED, temp, why=WHY) == (0, "", "")
+    assert founds_with.read_text() == PACKED["programs"] + "\n"
+    founds_with.unlink()
     handed = root / "programs"
     handed.mkdir()
     assert said("beside", at[1], offered, VOTED, "6", handed) == (0, "", "")
@@ -104,7 +111,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, temp
     refused(["went back", "it hung"], "ran", *at, VOTED, temp, why=WHY, turns=turns(failed={"key": "aa", "why": "it hung"}))
     for moving in ({"signed": False}, {"away": [{"key": "aa", "decision": 20}]}):
         refused(["still moving"], "ran", *at, VOTED, temp, why=WHY, turns=turns(**moving))
-    assert not offered.exists()
+    assert not offered.exists() and not founds_with.exists()
     first = built(root / "first", inputs={"macos-aarch64": {"DUCKTAPE_APPLE_TOOLS": "clang-1"}})
     assert said("same", *at, first) == (0, "", "")
     assert said("same", *at, built(root / "offered", "old "), turns=json.dumps({"turns": None})) == (0, "", "")
