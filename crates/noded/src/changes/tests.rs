@@ -18,6 +18,14 @@ fn head(height: u64) -> Head {
     }
 }
 
+/// What a block changed that left no row as it was.
+fn every_row(writes: &Writes) -> host::Written {
+    let programs = writes.programs.iter();
+    programs
+        .map(|(program, slots)| (program.clone(), slots.keys().cloned().collect()))
+        .collect()
+}
+
 fn wrote(height: u64, program: Option<&str>) -> Wrote<E> {
     let mut writes = Writes::default();
     if let Some(program) = program {
@@ -27,6 +35,7 @@ fn wrote(height: u64, program: Option<&str>) -> Wrote<E> {
     Wrote {
         head: head(height),
         root: abi::Root([0; 32]),
+        changed: Arc::new(every_row(&writes)),
         writes: Arc::new(writes),
         places: Arc::default(),
         view: None,
@@ -254,13 +263,15 @@ fn wrote_keys(height: u64, writes: &[(&str, &str)]) -> Wrote<E> {
             .or_default()
             .insert(key.as_bytes().to_vec(), value);
     }
+    let writes = Writes {
+        programs,
+        local: Default::default(),
+    };
     Wrote {
         head: head(height),
         root: abi::Root([0; 32]),
-        writes: Arc::new(Writes {
-            programs,
-            local: Default::default(),
-        }),
+        changed: Arc::new(every_row(&writes)),
+        writes: Arc::new(writes),
         places: Arc::default(),
         view: None,
     }
@@ -306,6 +317,29 @@ fn a_watch_socket_that_pulls_late_gets_every_block_since_merged_into_one_then_wa
         assert_eq!(merged.height, 3);
         assert!(merged.writes.is_empty());
     });
+}
+
+#[test]
+fn a_row_written_as_it_was_is_told_and_moves_no_standing_query() {
+    let (changes, mut fanout) = Changes::<E>::new(network());
+    let pull = changes.pull_on(Arc::default(), "probe".into(), false, Watched::Confirmed);
+    let nothing_moved = host::Written::from([("probe".to_owned(), BTreeSet::new())]);
+    changes.wrote(Wrote {
+        changed: Arc::new(nothing_moved.clone()),
+        ..wrote_keys(1, &[("probe", "as it was")])
+    });
+    step(&mut fanout);
+    let mut merged = pull.next();
+    step(&mut fanout);
+    let merged = (&mut merged).now_or_never().unwrap().unwrap();
+    assert!(merged.writes.contains_key(b"as it was".as_slice()));
+    assert_eq!(merged.written, nothing_moved);
+    let mut read_a_row = host::ReadSet::default();
+    read_a_row.point("probe", b"as it was");
+    assert!(!read_a_row.touched(&merged.written));
+    let mut read_the_root = host::ReadSet::default();
+    read_the_root.whole("probe");
+    assert!(read_the_root.touched(&merged.written));
 }
 
 #[test]

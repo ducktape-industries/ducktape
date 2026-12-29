@@ -33,7 +33,8 @@ pub use place::{commitments, copies, discard, unreadable};
 pub use receiving::Receiving;
 pub use state_proof::Op;
 pub use storage::{
-    Landed, OpenTo, RESERVED_PREFIX, Reads, Stood, Storage, Totals, reserved, valid_program_id,
+    Changed, Landed, OpenTo, RESERVED_PREFIX, Reads, Stood, Storage, Totals, reserved,
+    valid_program_id,
 };
 pub use sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
 pub use view::View;
@@ -621,6 +622,7 @@ where
         let Landed {
             writes: written,
             stood,
+            changed,
         } = self.storage.commit(height, writes)?;
         let stored = Instant::now();
         let keys = written.programs.values().map(BTreeMap::len).sum();
@@ -647,6 +649,7 @@ where
             keys,
             slowest,
             stood: Arc::new(stood),
+            changed: Arc::new(changed),
         })
     }
 }
@@ -658,6 +661,7 @@ pub struct Wrote {
     pub keys: usize,
     pub slowest: Option<(ProgramId, Steps)>,
     pub stood: Arc<Stood>,
+    pub changed: Arc<Changed>,
 }
 
 /// Runs each program's task on a thread of its own and waits for them all.

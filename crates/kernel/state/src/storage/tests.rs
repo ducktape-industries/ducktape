@@ -66,25 +66,32 @@ fn a_row_that_comes_and_goes_inside_a_block_is_written_nowhere() {
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::open(dir.path()).unwrap();
     storage.recount("app").unwrap();
-    let held = [("changed", Some("1")), ("deleted", Some("1"))];
+    let held = [
+        ("changed", Some("1")),
+        ("deleted", Some("1")),
+        ("same", Some("1")),
+    ];
     storage.commit(1, block(&held, &[])).unwrap();
 
     let written_before = storage.db().stats().visible_seqno;
-    let moved = [("changed", Some("2")), ("deleted", None)];
+    let moved = [
+        ("changed", Some("2")),
+        ("deleted", None),
+        ("same", Some("1")),
+    ];
     let passing = [("passing", None)];
     let writes = block(&[moved.as_slice(), &passing].concat(), &passing);
     let landed = storage.commit(2, writes).unwrap();
     let kept = block(&moved, &[]);
     assert_eq!(landed.writes, kept);
     let named = |keys: &[&str]| keys.iter().map(|key| key.as_bytes().to_vec()).collect();
-    let stood = [
-        ("app", named(&["changed", "deleted"])),
-        ("quiet", named(&[])),
-    ];
-    let stood: BTreeMap<String, BTreeSet<Vec<u8>>> = stood
-        .map(|(program, keys)| (program.to_owned(), keys))
-        .into();
-    assert_eq!(landed.stood, stood);
+    let by_program = |app: &[&str]| -> BTreeMap<String, BTreeSet<Vec<u8>>> {
+        [("app", named(app)), ("quiet", named(&[]))]
+            .map(|(program, keys)| (program.to_owned(), keys))
+            .into()
+    };
+    assert_eq!(landed.stood, by_program(&["changed", "deleted", "same"]));
+    assert_eq!(landed.changed, by_program(&["changed", "deleted"]));
     assert_eq!(storage.pending().unwrap(), Some(Pending::of(2, &kept)));
     let app = storage.read_whole("app").unwrap();
     assert_eq!(storage.counted("app").unwrap(), Some(app));

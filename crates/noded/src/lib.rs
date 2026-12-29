@@ -594,12 +594,13 @@ impl<E: Context> Daemon<E> {
             height: applied.height,
             writes: applied.writes.clone(),
         });
-        let heard = sessions::Heard::applied(applied.height, applied.writes.clone());
+        let heard = sessions::Heard::applied(applied.height, applied.changed.clone());
         let _ = self.sessions.send(heard);
         self.changes.wrote(Wrote {
             head,
             root: applied.root,
             writes: applied.writes.clone(),
+            changed: applied.changed.clone(),
             places: applied.places.clone(),
             view: self.confirmed_at(applied.height),
         });

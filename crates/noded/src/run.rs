@@ -5004,6 +5004,7 @@ mod tests {
                 programs,
                 local: BTreeMap::new(),
             }),
+            changed: Arc::default(),
             root: abi::Root([0; 32]),
             places: Arc::default(),
         }

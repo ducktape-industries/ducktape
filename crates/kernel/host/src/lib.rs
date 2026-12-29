@@ -55,7 +55,7 @@ use crate::limits::{Allowance, Meter};
 use crate::outlasting::Outlasting;
 use crate::parked::Waiter;
 use crate::parking::{Run, Segment, Start, Status};
-use crate::reads::Recorder;
+use crate::reads::{Recorder, every_key_written};
 use crate::unit::{Compiled, Emitted, Frame, Loaded, Rulings, Slot, World, refusal_of};
 
 pub use answering::{ReadsMoved, Responders};
@@ -69,7 +69,7 @@ pub use namespace::{
 };
 pub use parking::PAGE_FUEL;
 pub use preparing::{Listed, Preparing, Wanted};
-pub use reads::{ReadSet, Written, written};
+pub use reads::{ReadSet, Written};
 pub use runtime::OUT_OF_FUEL;
 pub use snapshot::{Cost, Hears, Queried, Reached, Snapshot, Source, out_of_fuel};
 pub use state::{LOCAL, Steps, Stood, Totals, Wrote};
@@ -289,6 +289,8 @@ pub struct Applied {
     pub ended: BTreeMap<FrameId, Outcome>,
     pub records: Vec<hook::Record>,
     pub writes: Arc<Writes>,
+    /// Of what it wrote, the rows it left other than they were.
+    pub changed: Arc<Written>,
     pub root: Root,
     pub places: Arc<Places>,
 }
@@ -430,7 +432,7 @@ impl Settled {
         let Settled::Until { lands, reads } = self else {
             return Settled::Stale;
         };
-        match reads.touched(&written(writes)) {
+        match reads.touched(&every_key_written(writes)) {
             true => Settled::Stale,
             false => Settled::Until { lands, reads },
         }
@@ -4054,6 +4056,7 @@ where
             ended: BTreeMap::new(),
             records,
             writes: Arc::new(writes),
+            changed: wrote.changed.clone(),
             root: self.root()?,
             places: Arc::new(self.loaded.places().clone()),
         };

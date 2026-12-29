@@ -652,6 +652,7 @@ fn wrote(height: u64) -> Wrote<E> {
         head: head(height),
         root: abi::Root([0; 32]),
         writes: Arc::default(),
+        changed: Arc::default(),
         places: Arc::default(),
         view: None,
     }

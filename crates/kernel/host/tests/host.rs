@@ -5451,7 +5451,7 @@ fn wrote_one(program: &str, key: &str) -> host::Written {
     host::Written::from([(program.to_owned(), keys)])
 }
 
-async fn watched(host: &Host<Ctx>, steps: Vec<Step>) -> host::ReadSet {
+async fn answered(host: &Host<Ctx>, steps: Vec<Step>) -> (Vec<u8>, host::ReadSet) {
     let snapshot = host.snapshot().unwrap();
     let source = snapshot.source();
     let origin = Origin::External(SIGNER.to_vec());
@@ -5459,8 +5459,11 @@ async fn watched(host: &Host<Ctx>, steps: Vec<Step>) -> host::ReadSet {
         .watch(Layer::Confirmed, TIME, origin, "probe", script(steps))
         .await
         .unwrap();
-    answer.unwrap();
-    reads
+    (answer.unwrap(), reads)
+}
+
+async fn watched(host: &Host<Ctx>, steps: Vec<Step>) -> host::ReadSet {
+    answered(host, steps).await.1
 }
 
 #[test]
@@ -5531,6 +5534,77 @@ fn a_watched_query_records_each_key_it_read_each_range_its_scans_covered_and_the
         assert!(reversed.touched(&wrote_one("probe", "k/4")));
         assert!(reversed.touched(&wrote_one("probe", "k/3")));
         assert!(!reversed.touched(&wrote_one("probe", "k/2")));
+    });
+}
+
+#[test]
+fn a_block_changes_a_row_a_query_read_where_its_answer_moves_and_nowhere_else() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut host = found(context, "net", dir.path(), standard()).await;
+        let delete = |key: &[u8]| op(HostOp::Delete(key.to_vec()));
+        let asked = || {
+            let first_two = op(HostOp::Scan(Scan::prefix(b"k/").limit(2)));
+            vec![get(b"a"), get(b"missing"), first_two]
+        };
+        let held = vec![set(b"a", b"1"), set(b"k/1", b"v"), set(b"k/3", b"v")];
+        host.apply(block(1, vec![submit("probe", script(held))]))
+            .await
+            .unwrap();
+        let blocks = [
+            (false, "as it was", vec![set(b"a", b"1")]),
+            (
+                false,
+                "changed and put back",
+                vec![set(b"a", b"2"), set(b"a", b"1")],
+            ),
+            (
+                false,
+                "deleted and made again as it was",
+                vec![delete(b"a"), set(b"a", b"1")],
+            ),
+            (
+                true,
+                "as it was and then changed",
+                vec![set(b"a", b"1"), set(b"a", b"2")],
+            ),
+            (
+                true,
+                "deleted and made again otherwise",
+                vec![delete(b"a"), set(b"a", b"3")],
+            ),
+            (true, "deleted", vec![delete(b"a")]),
+            (true, "made again a block later", vec![set(b"a", b"3")]),
+            (false, "deleted, never there", vec![delete(b"missing")]),
+            (
+                false,
+                "made and deleted",
+                vec![set(b"missing", b"1"), delete(b"missing")],
+            ),
+            (true, "a range gains a row", vec![set(b"k/2", b"v")]),
+            (
+                false,
+                "a row past the last of a full range",
+                vec![set(b"k/4", b"v")],
+            ),
+            (true, "a range loses a row", vec![delete(b"k/1")]),
+            (
+                false,
+                "a range gains and loses a row",
+                vec![set(b"k/2a", b"v"), delete(b"k/2a")],
+            ),
+        ];
+        let (mut said, mut reads) = answered(&host, asked()).await;
+        for (height, (moves, what, steps)) in (2..).zip(blocks) {
+            let applied = host
+                .apply(block(height, vec![submit("probe", script(steps))]))
+                .await
+                .unwrap();
+            assert_eq!(reads.touched(&applied.changed), moves, "{what}");
+            let (says, read) = answered(&host, asked()).await;
+            assert_eq!(says != said, moves, "{what}");
+            (said, reads) = (says, read);
+        }
     });
 }
 

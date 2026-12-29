@@ -130,11 +130,24 @@ impl Stored for StretchReader {
 /// Of the rows a block wrote or deleted, by program, those that were there before it.
 pub type Stood = BTreeMap<ProgramId, BTreeSet<Vec<u8>>>;
 
+/// Of the rows a block wrote or deleted, by program, those it left other than they were. Each program
+/// it wrote to is named, though with none.
+pub type Changed = BTreeMap<ProgramId, BTreeSet<Vec<u8>>>;
+
 /// What a block wrote.
 #[derive(Debug)]
 pub struct Landed {
     pub writes: Writes,
     pub stood: Stood,
+    pub changed: Changed,
+}
+
+/// What a block's keys do to one namespace.
+#[derive(Default)]
+struct Rewritten {
+    moved: Moved,
+    stood: BTreeSet<Vec<u8>>,
+    changed: BTreeSet<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -277,29 +290,27 @@ impl Reads {
             .transpose()
     }
 
-    /// What `keys` move of a namespace's rows, which takes out of them each deletion of a row the
+    /// What `keys` do to a namespace's rows, which takes out of them each deletion of a row the
     /// store does not hold.
-    fn moved(
-        &self,
-        program: &str,
-        keys: &mut BTreeMap<Vec<u8>, Slot>,
-    ) -> Result<(Moved, BTreeSet<Vec<u8>>)> {
-        let mut moved = Moved::default();
-        let mut stood = BTreeSet::new();
+    fn rewritten(&self, program: &str, keys: &mut BTreeMap<Vec<u8>, Slot>) -> Result<Rewritten> {
+        let mut rewritten = Rewritten::default();
         let names: Vec<Vec<u8>> = keys.keys().map(|key| namespaced(program, key)).collect();
         let mut held = self.raw_many(&names)?.into_iter();
         keys.retain(|key, slot| {
             let before = held.next().flatten();
             if let Some(before) = &before {
-                moved.went.came(key, before);
-                stood.insert(key.clone());
+                rewritten.moved.went.came(key, before);
+                rewritten.stood.insert(key.clone());
             }
             if let Some(value) = slot {
-                moved.came.came(key, value);
+                rewritten.moved.came.came(key, value);
+            }
+            if before != *slot {
+                rewritten.changed.insert(key.clone());
             }
             before.is_some() || slot.is_some()
         });
-        Ok((moved, stood))
+        Ok(rewritten)
     }
 
     pub(crate) fn raw(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -380,13 +391,15 @@ impl Storage {
     /// inside the block. A program left with no row stays named, since every block that names a
     /// program moves its root.
     pub fn commit(&self, height: u64, mut writes: Writes) -> Result<Landed> {
-        let mut stood = BTreeMap::new();
+        let (mut stood, mut changed) = (Stood::new(), Changed::new());
         let mut now = self.reads.counting.now();
         let mut meanwhile = Moved::default();
         let mut batch = WriteBatch::new();
         for (program, keys) in &mut writes.programs {
-            let (moved, held) = self.moved(program, keys)?;
-            stood.insert(program.clone(), held);
+            let rewritten = self.rewritten(program, keys)?;
+            let moved = rewritten.moved;
+            stood.insert(program.clone(), rewritten.stood);
+            changed.insert(program.clone(), rewritten.changed);
             if let Some(standing) = self.counted(program)? {
                 let totals = standing.after(moved);
                 batch.put(totals_key(program), stored::encode(&totals));
@@ -404,7 +417,11 @@ impl Storage {
         batch.put(PENDING, stored::encode(&Pending::of(height, &writes)));
         self.write_durably(batch)?;
         now.follow(meanwhile);
-        Ok(Landed { writes, stood })
+        Ok(Landed {
+            writes,
+            stood,
+            changed,
+        })
     }
 
     pub fn flush(&self) -> Result<()> {

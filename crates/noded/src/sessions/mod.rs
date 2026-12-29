@@ -1,4 +1,4 @@
-//! The node's sessions worker: it follows the sessions role's list by what each applied block wrote
+//! The node's sessions worker: it follows the sessions role's list by what each applied block changed
 //! (`listing.rs`), claims the rooms this member's turn reaches, leads the ones the role names it for
 //! (`leader.rs`), checks the others' commits (`checker.rs`) and tells the role why it stopped leading.
 mod arrivals;
@@ -19,7 +19,7 @@ use abi::carrier::sessions;
 use abi::session::{Row, Session};
 use abi::{BlobId, ProgramId, role};
 use commonware_runtime::Handle;
-use state::Writes;
+use host::Written;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use chain::{Handed, Telling, listed, speaks, submit};
@@ -36,8 +36,8 @@ const TARGET: &str = "ducktape::sessions";
 pub(crate) struct Heard(Event);
 
 enum Event {
-    /// A block the writer applied, with everything it wrote.
-    Applied { height: u64, writes: Arc<Writes> },
+    /// A block the writer applied, with every row it changed.
+    Applied { height: u64, changed: Arc<Written> },
     /// What this node's own work on a session came to.
     Of(Session, News),
 }
@@ -49,8 +49,8 @@ enum News {
 }
 
 impl Heard {
-    pub(crate) fn applied(height: u64, writes: Arc<Writes>) -> Heard {
-        Heard(Event::Applied { height, writes })
+    pub(crate) fn applied(height: u64, changed: Arc<Written>) -> Heard {
+        Heard(Event::Applied { height, changed })
     }
 
     fn of(session: Session, news: News) -> Heard {
@@ -109,7 +109,7 @@ async fn work<E: Context>(daemon: Arc<Daemon<E>>, mut heard: mpsc::UnboundedRece
     };
     while let Some(Heard(event)) = heard.recv().await {
         match event {
-            Event::Applied { height, writes } => worker.applied(height, &writes).await,
+            Event::Applied { height, changed } => worker.applied(height, &changed).await,
             Event::Of(session, news) => worker.hears(&session, news).await,
         }
     }
@@ -201,8 +201,8 @@ impl<E: Context> Worker<E> {
         }
     }
 
-    async fn applied(&mut self, height: u64, writes: &Writes) {
-        self.listing.wrote(height, &host::written(writes));
+    async fn applied(&mut self, height: u64, changed: &Written) {
+        self.listing.wrote(height, changed);
         let Err(error) = self.block(height).await else {
             self.unread = 0;
             return;

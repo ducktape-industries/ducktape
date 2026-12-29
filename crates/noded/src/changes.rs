@@ -179,6 +179,7 @@ pub(crate) struct Wrote<E: Context> {
     pub(crate) head: Head,
     pub(crate) root: abi::Root,
     pub(crate) writes: Arc<Writes>,
+    pub(crate) changed: Arc<host::Written>,
     pub(crate) places: Arc<host::Places>,
     pub(crate) view: Option<Arc<View<E>>>,
 }
@@ -515,6 +516,7 @@ fn written<E: Context>(fanout: &mut Fanout<E>, wrote: Wrote<E>) -> Flow {
         root: wrote.root,
         closes,
         writes: wrote.writes,
+        changed: wrote.changed,
     };
     if let Some(reconciled) = fanout.showing.block(heard) {
         tell(fanout, &reconciled);
@@ -731,8 +733,8 @@ impl<E: Context> Merged<E> {
         self.step = wrote.head.height;
         self.reading = wrote.view.clone().map(Reading::Confirmed);
         self.closes |= closes;
-        for (written, slots) in &wrote.writes.programs {
-            self.bytes += bytes_newly_noted(&mut self.written, written, slots.keys());
+        for (written, keys) in wrote.changed.iter() {
+            self.bytes += bytes_newly_noted(&mut self.written, written, keys.iter());
         }
         let place = wrote.places.of(program);
         let Some(slots) = place.and_then(|place| wrote.writes.programs.get(place)) else {

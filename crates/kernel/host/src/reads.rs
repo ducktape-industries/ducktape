@@ -14,7 +14,9 @@ use crate::query::Rows;
 
 pub type Written = BTreeMap<ProgramId, BTreeSet<Vec<u8>>>;
 
-pub fn written(writes: &Writes) -> Written {
+/// Every key a block wrote, a row it leaves as it was among them: what was read inside the block may
+/// have read that row otherwise. What was read between blocks goes by the rows a block changed.
+pub(crate) fn every_key_written(writes: &Writes) -> Written {
     writes
         .programs
         .iter()

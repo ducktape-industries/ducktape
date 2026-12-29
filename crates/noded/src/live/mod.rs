@@ -1168,17 +1168,16 @@ async fn session<E: crate::Context, M: Medium>(
     tracing::info!(target: "ducktape::live", event = "live_session_closed", account, path = link.path, reason, "a live session closed");
 }
 
-/// What a block's writes move in the relay: the rooms whose grants it wrote, under every id their
-/// program goes by, and the rows it wrote where keys and links are named.
+/// What a block moves in the relay: the rooms whose grants it changed, under every id their
+/// program goes by, and the rows it changed where keys and links are named.
 struct Moved {
     granted: Dirty,
     speakers: Written,
 }
 
 fn moved(network: &Network, applied: &Applied) -> Moved {
-    let written = &applied.writes.programs;
     let mut granted = Dirty::default();
-    for (place, keys) in written {
+    for (place, keys) in applied.changed.iter() {
         for (room, whose) in grants::rooms_granted(keys) {
             for program in applied.places.ids(place) {
                 let namespace = format!("{}/{program}/{room}", network.id);
@@ -1189,8 +1188,8 @@ fn moved(network: &Network, applied: &Applied) -> Moved {
     let mut speakers = Written::new();
     for program in network.name_speakers() {
         let place = applied.places.of(program).unwrap_or(program);
-        if let Some(keys) = written.get(place) {
-            speakers.insert(place.to_owned(), keys.keys().cloned().collect());
+        if let Some(keys) = applied.changed.get(place) {
+            speakers.insert(place.to_owned(), keys.clone());
         }
     }
     Moved { granted, speakers }

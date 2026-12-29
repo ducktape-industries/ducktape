@@ -3491,7 +3491,7 @@ Sessions: a room's program declares a room's session to the program bound to the
 role (`abi::session`, `program::session::declare`), and a member node runs it off chain from
 that program's own code (`crates/noded/src/sessions/`). The node reads the role's list of sessions
 in pages once when it starts (`Read::Sessions`), keeps with each page what it was answered from
-(`host::ReadSet`), and reads a page again only once an applied block wrote some of that
+(`host::ReadSet`), and reads a page again only once an applied block changed some of that
 (`sessions/listing.rs`), so a room nobody plays in costs it nothing. An open one is claimed by each
 member in its turn (members ranked by sha256 of program, room and key, one commit period a
 place), and the one the role names leads it. The leader runs the code in its own process,
@@ -4446,7 +4446,7 @@ that judges reads says `reads` in `/v1/status` capabilities. The node judges
 a query, a change stream (`/v1/changes`) or a watch (`/v1/watch`) of a
 program by whether its reader may read that program, a socket as it opens and
 again before each block it is told, each standing query at every run (one it refused
-runs again once a block writes what that judging stands on), and the
+runs again once a block changes what that judging stands on), and the
 program list by the same rules. Under read lists, blocks, frames, activity and the
 sync routes are open to a reader every
 list admits and to a member, and so are the node's own records (logs, health,
@@ -5468,7 +5468,7 @@ never reads as a program that did nothing, whose lists are empty. A node from be
   who reads what is told nowhere: an `account`'s key or reader key, a `halo` of a member or a coordinator, the halo of a linked
   `network`, a `stranger` (a key nobody here is known by, or none), a `program` through `$reads`, or the `node` itself, such as
   to judge who may read. `way` is `once` for one asked for one answer, `standing` for the first answer of one left on
-  `/v1/watch`, `rerun` for one that ran again as something it had read was written, and `same` for a rerun
+  `/v1/watch`, `rerun` for one that ran again as something it had read was changed, and `same` for a rerun
   that answered what it had last answered, which nobody needed. The time runs from the query's start to its end, with what it
   waited for the disk. What a query asked other programs is a part of it. A scan runs no program, and what the
   writer asks the roles' programs as it goes from one block to the next is the writer's time: neither is in a row.
@@ -5539,8 +5539,9 @@ the scan filled its limit), each program it read whole (`Root`), what every
 query it asked read, and the code of each program it ran. For each block that
 writes the program or moves an answer, the node sends one
 `Pushed::Block { height, root, writes, answers }`: `answers` holds each
-standing query whose read set the block wrote, run again at that block's
-view, whose answer or refusal differs from the last one sent. A socket holds at most one
+standing query whose read set the block changed, run again at that block's
+view, whose answer or refusal differs from the last one sent. A row that a block writes as it was, or that comes and goes
+inside one, runs no query again; a `Root` moves with every block that writes to its program. A socket holds at most one
 unsent block: until the client can take it, newer blocks merge into it (their
 writes joined, the newer value winning) and no query runs again.
 `Outcome::Moved` says the node could not run the query (out of fuel, code it

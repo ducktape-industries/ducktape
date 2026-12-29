@@ -307,12 +307,8 @@ impl Chain for Ledger {
     }
 }
 
-/// The block that wrote `key` at `place`, as the daemon tells the relay of it.
+/// The block that changed `key` at `place`, as the daemon tells the relay of it.
 fn wrote(place: &str, key: Vec<u8>) -> Applied {
-    let writes = state::Writes {
-        programs: BTreeMap::from([(place.to_owned(), BTreeMap::from([(key, None)]))]),
-        local: BTreeMap::new(),
-    };
     Applied {
         height: 1,
         admissions: Vec::new(),
@@ -321,7 +317,8 @@ fn wrote(place: &str, key: Vec<u8>) -> Applied {
         waits: Vec::new(),
         ended: BTreeMap::new(),
         records: Vec::new(),
-        writes: Arc::new(writes),
+        writes: Arc::default(),
+        changed: Arc::new([(place.to_owned(), [key].into())].into()),
         root: abi::Root([0; 32]),
         places: Arc::default(),
     }

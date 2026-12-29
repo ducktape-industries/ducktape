@@ -415,13 +415,13 @@ pub struct Place<'a> {
     pub room: &'a str,
 }
 
-pub fn rooms_granted<V>(keys: &BTreeMap<Vec<u8>, V>) -> Vec<(&str, Whose)> {
+pub fn rooms_granted(keys: &BTreeSet<Vec<u8>>) -> Vec<(&str, Whose)> {
     [live::TABLE, live::NODES]
         .iter()
         .flat_map(|table| {
             let table = format!("{table}/").into_bytes();
             let from = keys.range(table.clone()..);
-            from.map_while(move |(key, _)| key.strip_prefix(table.as_slice()))
+            from.map_while(move |key| key.strip_prefix(table.as_slice()))
         })
         .filter_map(granted_by)
         .collect()
@@ -1067,9 +1067,8 @@ mod tests {
             live::nodes_key("private", 43),
             b"lively".to_vec(),
         ];
-        let written = keys.map(|key| (key, ())).into();
         assert_eq!(
-            rooms_granted(&written),
+            rooms_granted(&keys.into()),
             [
                 ("field", Whose::Everyone),
                 ("general/sub", Whose::Accounts([42].into())),

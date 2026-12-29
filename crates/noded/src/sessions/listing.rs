@@ -1,5 +1,5 @@
 //! The sessions role's list as this node last read it, in pages: a page is read again only once a
-//! block wrote something it was answered from, and what comes of it is the sessions that changed.
+//! block changed something it was answered from, and what comes of it is the sessions that changed.
 use std::collections::BTreeMap;
 
 use abi::session::{Row, Session};

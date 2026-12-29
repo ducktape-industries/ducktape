@@ -3114,6 +3114,7 @@ mod tests {
             },
             root: abi::Root([0; 32]),
             writes: Default::default(),
+            changed: Default::default(),
             places: Default::default(),
             view: None,
         }

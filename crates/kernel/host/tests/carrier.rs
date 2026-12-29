@@ -14,7 +14,7 @@ use fixture_halo as halo;
 use fixture_wasm::{ACCESS, AWAITS, BLOBS as BLOBS_PROGRAM, HALO, IDENTITY, PROGRAMS, VALSET};
 use host::{
     Applied, Block, BlockId, Cost, Founding, Genesis, Hears, Host, Layer, Limits, Submission, Tip,
-    Written, written,
+    Written,
 };
 
 const SIGNER: &[u8] = b"signer";
@@ -303,6 +303,6 @@ fn what_a_role_answers_the_node_is_moved_by_the_rows_it_read_and_by_no_other() {
             .apply(block(1, carrier::PROGRAM, register(ACCOUNT)))
             .await
             .unwrap();
-        assert!(reads.touched(&written(&applied.writes)));
+        assert!(reads.touched(&applied.changed));
     });
 }

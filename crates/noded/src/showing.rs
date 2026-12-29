@@ -14,6 +14,7 @@ pub(crate) struct Heard {
     pub(crate) root: Root,
     pub(crate) closes: bool,
     pub(crate) writes: Arc<Writes>,
+    pub(crate) changed: Arc<Written>,
 }
 
 pub(crate) struct Rebuilt<V> {
@@ -130,6 +131,10 @@ fn moved(told: &Overlay, paired: &[Heard], flushed: &Overlay) -> (Written, Writt
             }
         }
     }
+    let changed = |program: &str, key: &[u8]| {
+        let mut changed = paired.iter().filter_map(|heard| heard.changed.get(program));
+        changed.any(|keys| keys.contains(key))
+    };
     let mut candidates: BTreeSet<(ProgramId, Vec<u8>)> = confirmed.keys().cloned().collect();
     for entry in told.entries().chain(flushed.entries()) {
         candidates.insert((entry.program.to_owned(), entry.key.to_vec()));
@@ -138,9 +143,10 @@ fn moved(told: &Overlay, paired: &[Heard], flushed: &Overlay) -> (Written, Writt
     for candidate in candidates {
         let (program, key) = &candidate;
         let before = told.get(program, key);
-        let after = flushed
-            .get(program, key)
-            .or_else(|| confirmed.get(&candidate).copied());
+        let still_flushed = flushed.get(program, key);
+        let after = still_flushed.or_else(|| confirmed.get(&candidate).copied());
+        let predicted = before.is_some() || still_flushed.is_some();
+        let is_as_it_was = !predicted && !changed(program, key);
         let shown_as_it_was = before.is_some() && before == after;
         let keys = match (shown_as_it_was, confirmed.contains_key(&candidate)) {
             (false, _) => &mut moved,
@@ -148,7 +154,10 @@ fn moved(told: &Overlay, paired: &[Heard], flushed: &Overlay) -> (Written, Writt
             (true, false) => continue,
         };
         let (program, key) = candidate;
-        keys.entry(program).or_default().insert(key);
+        let keys = keys.entry(program).or_default();
+        if !is_as_it_was {
+            keys.insert(key);
+        }
     }
     (moved, landed_as_told)
 }
@@ -191,10 +200,12 @@ mod tests {
     fn heard(height: u64, pairs: &[(&str, Option<&str>)]) -> Heard {
         let mut writes = Writes::default();
         writes.programs.insert("chat".to_owned(), slots(pairs));
+        let changed = pairs.iter().map(|(key, _)| key.as_bytes().to_vec());
         Heard {
             height,
             root: Root([height as u8; 32]),
             closes: false,
+            changed: Arc::new([("chat".to_owned(), changed.collect())].into()),
             writes: Arc::new(writes),
         }
     }
@@ -253,6 +264,30 @@ mod tests {
         assert_eq!(keys(&reconciled.landed_as_told), ["same"]);
         assert_eq!(reconciled.block.map(|block| block.height), Some(2));
         assert_eq!(reconciled.view, 2);
+    }
+
+    #[test]
+    fn a_row_a_block_wrote_as_it_was_moves_nothing_unless_it_was_told_otherwise() {
+        let left_as_they_were = |height| Heard {
+            changed: Arc::new(Written::from([("chat".to_owned(), BTreeSet::new())])),
+            ..heard(height, &[("quiet", Some("1")), ("told", Some("2"))])
+        };
+        let mut showing = Showing::default();
+        showing.frame(1, &flushed(&[("told", Some("9"))]), 0);
+        assert!(showing.block(left_as_they_were(2)).is_none());
+        let reconciled = showing.rebuilt(rebuilt(2, &[])).unwrap();
+        assert_eq!(keys(&reconciled.moved), ["told"]);
+        assert!(showing.block(left_as_they_were(3)).is_none());
+        let reconciled = showing.rebuilt(rebuilt(3, &[])).unwrap();
+        assert_eq!(keys(&reconciled.moved), Vec::<String>::new());
+        assert!(
+            reconciled.moved.contains_key("chat"),
+            "whoever read the program's root is told that a block wrote there"
+        );
+        assert!(showing.block(heard(4, &[("quiet", Some("2"))])).is_none());
+        assert!(showing.block(left_as_they_were(5)).is_none());
+        let reconciled = showing.rebuilt(rebuilt(5, &[])).unwrap();
+        assert_eq!(keys(&reconciled.moved), ["quiet"]);
     }
 
     #[test]

@@ -210,8 +210,10 @@ under `ops/`.
   size), in the batch that moved it. An older release moves the rows and not
   the fact, so one that stands anywhere else is read whole again, never
   believed.
-- A reader that keeps an answer reads it again only when a block wrote a row it
-  was read from (`host::ReadSet`).
+- A reader that keeps an answer reads it again only when a block changed a row it
+  was read from (`host::ReadSet`, `Applied::changed`). One that read inside a block
+  goes by every row the block wrote (`Settled` in `crates/kernel/host/src/lib.rs`),
+  since a row left as it was may have stood otherwise as it read.
 - A write or a delete with no bound on its size goes to the store in batches of a
   bounded size, whose source is bounded too (a page of a scan, a step of a log):
   the store refuses a batch past its record limit, and what one holds in memory
