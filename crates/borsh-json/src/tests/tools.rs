@@ -229,7 +229,22 @@ fn a_network_schema_ask_is_one_of_seven_and_a_mixed_one_says_what_to_give() {
     assert!(Ask::of(None, None, None, None, Some(true), None).is_err());
     assert!(Ask::of(poll(), some("Open"), None, Some(true), None, None).is_err());
     assert!(Ask::of(poll(), some("Open"), some("Poll"), None, None, None).is_err());
-    assert!(Ask::of(poll(), None, None, None, Some(true), some("## Voting")).is_err());
+    assert_eq!(
+        Ask::of(poll(), None, None, None, Some(true), some("## Voting")),
+        Ok(Ask::Heading("poll".into(), "## Voting".into()))
+    );
+    assert!(
+        Ask::of(
+            poll(),
+            None,
+            None,
+            Some(true),
+            Some(true),
+            some("## Voting")
+        )
+        .is_err()
+    );
+    assert!(Ask::of(poll(), some("Open"), None, None, None, some("## Voting")).is_err());
 }
 
 #[test]

@@ -125,8 +125,8 @@ impl Ask {
             (Some(op), None, false, false, None) => Ok(Ask::Op(program, op)),
             (None, Some(query), false, false, None) => Ok(Ask::Query(program, query)),
             (None, None, false, true, None) => Ok(Ask::Guide(program)),
-            (None, None, false, false, Some(heading)) => Ok(Ask::Heading(program, heading)),
-            _ => Err("network_schema gives a program's index, one op, one query, the whole program, its guide's headings or one section of its guide: give at most one of op, query, whole, guide and heading".into()),
+            (None, None, false, _, Some(heading)) => Ok(Ask::Heading(program, heading)),
+            _ => Err("network_schema gives a program's index, one op, one query, the whole program, its guide's headings or one section of its guide: give one of op, query and whole, or guide, or a heading of the guide".into()),
         }
     }
 }
