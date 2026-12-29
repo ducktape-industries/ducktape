@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
 
 use abi::{
     Cause, CryptoOp, CryptoReply, Entry, Env, HostOp, HostReply, Invocation, ItemRef, Message,
@@ -6,6 +7,7 @@ use abi::{
 };
 use fixture_probe::{Reply, Step};
 use fixture_wasm::PROBE;
+use futures::FutureExt as _;
 use runtime::{Fault, Host, Limits, Runtime, Side};
 use sha2::{Digest as _, Sha256};
 
@@ -1183,6 +1185,84 @@ async fn the_tables_of_a_bounded_run_count_against_its_memory() {
             Err(Fault::Trap("the run trapped: unreachable".into()))
         )
     );
+}
+
+const PAST_ANY_COMPUTER: u64 = 1 << 56;
+
+fn asks_for_more_than_any_computer_has() -> [(&'static str, Vec<u8>); 3] {
+    let asks = |first_pages: u64, body: &str| {
+        wat::parse_str(format!(
+            r#"
+(module
+  (memory (export "memory") i64 {first_pages})
+  (table $refs i64 1 funcref)
+  (func (export "alloc") (param i32) (result i32) i32.const 0)
+  (func (export "call") (param i32 i32) (result i64)
+    {body}
+    (unreachable)))
+"#
+        ))
+        .unwrap()
+    };
+    let pages = PAST_ANY_COMPUTER / 65536;
+    let elements = PAST_ANY_COMPUTER / 8;
+    let grows = format!("(drop (memory.grow (i64.const {pages})))");
+    let fills = format!("(drop (table.grow $refs (ref.null func) (i64.const {elements})))");
+    [
+        ("a memory it grows", asks(1, &grows)),
+        ("a table it grows", asks(1, &fills)),
+        ("the memory it starts with", asks(pages, "")),
+    ]
+}
+
+const LIMIT_PAST_ANY_COMPUTER: u64 = 2 * PAST_ANY_COMPUTER;
+
+async fn run_once(runtime: &Runtime, wasm: &[u8]) -> Result<abi::ProgramReply, Fault> {
+    let code = runtime.load(wasm).unwrap();
+    let call = invocation(ProgramCall::Execute(Vec::new()));
+    let mut fuel = runtime.limits().fuel;
+    runtime
+        .run(&code, call, &mut Bench::default(), &mut fuel)
+        .await
+}
+
+#[tokio::test]
+async fn a_computer_that_refuses_a_run_memory_its_networks_limit_allows_ends_the_node() {
+    let runtime = Runtime::bounded(u64::MAX, LIMIT_PAST_ANY_COMPUTER);
+    for (what, wasm) in asks_for_more_than_any_computer_has() {
+        let run = AssertUnwindSafe(run_once(&runtime, &wasm)).catch_unwind();
+        let ended = run.await.expect_err(what);
+        let said = ended.downcast_ref::<String>().expect(what);
+        assert!(
+            said.starts_with("this computer refused a run memory that its network's limit allows"),
+            "{what}: {said}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn where_no_limit_covers_all_a_run_holds_it_is_told_what_its_computer_refused() {
+    let limits = Limits {
+        fuel: None,
+        memory_bytes: Some(LIMIT_PAST_ANY_COMPUTER),
+    };
+    let without_a_limit = Runtime::bounded(u64::MAX, u64::MAX);
+    let from_before_tables_counted = Runtime::counted(limits);
+    let on_a_halo = Runtime::new(limits);
+    for runtime in [without_a_limit, from_before_tables_counted, on_a_halo] {
+        for (what, wasm) in asks_for_more_than_any_computer_has() {
+            let verdict = run_once(&runtime, &wasm).await;
+            assert!(verdict.is_err(), "{what}: {verdict:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_growth_past_what_the_memorys_type_holds_is_refused_and_ends_no_node() {
+    let runtime = Runtime::bounded(u64::MAX, LIMIT_PAST_ANY_COMPUTER);
+    let grows =
+        does("(if (i32.ne (memory.grow (i32.const 65535)) (i32.const -1)) (then (unreachable)))");
+    assert_eq!(run_once(&runtime, &grows).await, Ok(Ok(())));
 }
 
 #[tokio::test]

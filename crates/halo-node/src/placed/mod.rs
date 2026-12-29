@@ -71,7 +71,7 @@ use futures::StreamExt as _;
 use node_client::Client;
 use node_client::wire::Head;
 use node_home::Invited;
-use node_home::adopted::{self, Role, moves};
+use node_home::adopted::{self, Role, Tells, moves};
 use runtime::Side;
 use tokio::sync::{mpsc, watch};
 
@@ -690,7 +690,12 @@ impl Host {
             tracing::warn!(target: TARGET, event = "moves_unread", %error, "the workspace does not say which core it went back from");
             None
         });
-        let runs = adopted::runs(crate::EXECUTES, None, went_back, true);
+        let tells = Tells {
+            went_back,
+            starts_again: true,
+            ..Tells::default()
+        };
+        let runs = adopted::runs(crate::EXECUTES, tells);
         let answer = self.told(&runs).await;
         if telling::is_heard(&answer) {
             self.keeps_that_it_works();

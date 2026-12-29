@@ -1,7 +1,7 @@
 //! A network's protocol record, as the program filling the validators role keeps it and the kernel
-//! reads it: how the network started, each upgrade its vote adopted, the binaries of each version and
-//! whose turn it is to move to them. And what its genesis block says it began with, which its id is
-//! the digest of beside its name and its time.
+//! reads it: how the network started, each upgrade its vote adopted, the binaries of each version,
+//! whose turn it is to move to them, and the members it waits for to seat them as validators. And what
+//! its genesis block says it began with, which its id is the digest of beside its name and its time.
 use crate::open::Open;
 use crate::version::Version;
 use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize};
@@ -11,6 +11,7 @@ pub const CHANGES: &str = "protocol/change/";
 pub const LATEST: &str = "protocol/latest";
 pub const CORES: &str = "protocol/core/";
 pub const TURNS: &str = "protocol/turns";
+pub const AWAITED: &str = "protocol/awaited/";
 const BEGINNING: &[u8] = b"\xffducktape:founding";
 
 pub fn change_key(from: u64) -> Vec<u8> {
@@ -19,6 +20,10 @@ pub fn change_key(from: u64) -> Vec<u8> {
 
 pub fn core_key(version: u64) -> Vec<u8> {
     [CORES.as_bytes(), &version.to_be_bytes()].concat()
+}
+
+pub fn awaited_key(member: &[u8]) -> Vec<u8> {
+    [AWAITED.as_bytes(), member].concat()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -176,6 +181,13 @@ pub struct Away {
 pub struct Failed {
     pub key: Vec<u8>,
     pub why: String,
+}
+
+/// The block from which on a member's word that it caught up (`carrier::Runs::caught_up`) seats it
+/// as a validator. A reader takes the value from the row's bytes with `open::read`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+pub struct Awaited {
+    pub since: u64,
 }
 
 pub fn opening(at: u64, epoch_length: u64) -> Option<u64> {

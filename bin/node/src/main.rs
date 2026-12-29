@@ -1041,7 +1041,7 @@ enum BlobVerb {
 
 #[derive(Subcommand)]
 enum VoteVerb {
-    #[command(about = "seat a resident as a validator")]
+    #[command(about = "seat a resident as a validator, once its node says that it caught up")]
     Promote { key: String },
     #[command(about = "unseat a validator; it stays a resident")]
     Demote { key: String },
@@ -2201,10 +2201,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                     println!("{}", became(height, &decision)?);
                 }
                 (Some("enacted"), _) => println!("enacted at block {height}"),
-                (_, Some(counted)) => println!(
-                    "counted {} of {} at block {height}",
-                    counted["votes"], counted["needed"]
-                ),
+                (_, Some(counted)) => println!("{}", stands(height, counted)),
                 _ => println!("voted at block {height}; valset answered {answered}"),
             }
             Ok(())
@@ -2592,6 +2589,17 @@ async fn decision(
     let layer = Layer::Preconfirmed;
     let answer = json::ask(client, &identity, &status, program, request, layer).await?;
     json::reply(&valset, program, &answer)
+}
+
+fn stands(height: u64, counted: &serde_json::Value) -> String {
+    let (votes, needed) = (&counted["votes"], &counted["needed"]);
+    let is_passed = votes.as_u64() >= needed.as_u64();
+    match is_passed {
+        true => format!(
+            "passed at block {height} with {votes} of {needed}; it takes effect once the computer it names says that it caught up"
+        ),
+        false => format!("counted {votes} of {needed} at block {height}"),
+    }
 }
 
 fn became(height: u64, decision: &serde_json::Value) -> Result<String, String> {
@@ -3625,6 +3633,13 @@ mod tests {
         ] {
             assert!(super::declared(role(unread)).is_err());
         }
+    }
+
+    #[test]
+    fn a_vote_that_passed_and_waits_for_a_computer_is_told_from_one_that_wants_votes() {
+        let counted = |votes| serde_json::json!({ "votes": votes, "needed": 2 });
+        assert_eq!(super::stands(12, &counted(1)), "counted 1 of 2 at block 12");
+        assert!(super::stands(12, &counted(2)).starts_with("passed at block 12 with 2 of 2;"));
     }
 
     #[test]

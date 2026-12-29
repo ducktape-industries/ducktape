@@ -104,6 +104,15 @@ impl Votes {
             .is_some_and(|(signed, judged)| signed > judged)
     }
 
+    /// Whether a quorum of the validators signed the block at `height`, or one past it, that this
+    /// node applied.
+    pub fn a_quorum_signed(&self, height: u64) -> bool {
+        let book = self.book();
+        let seated = book.seated.len();
+        let signed = book.signed.values().filter(|signed| **signed >= height);
+        seated > 0 && signed.count() >= N3f1::quorum(seated) as usize
+    }
+
     pub fn knows_the_others(&self, now: SystemTime) -> bool {
         let (seated, skip_timeout) = {
             let book = self.book();
@@ -310,6 +319,23 @@ mod tests {
         seated.vote(&votes, 3, 7, block(5));
         assert_eq!(seated.height(&votes, 3), Some(5));
         assert_eq!(seated.height(&votes, 0), None, "a validator not heard");
+    }
+
+    #[test]
+    fn a_quorum_signed_the_block_once_enough_votes_for_it_or_a_later_one_count_here() {
+        let seated = Seated::new();
+        let votes = seated.votes();
+        votes.applied(block(5), 5);
+        seated.vote(&votes, 0, 7, block(5));
+        seated.vote(&votes, 1, 7, block(5));
+        assert!(!votes.a_quorum_signed(5), "two of four");
+        seated.vote(&votes, 2, 8, block(6));
+        assert!(!votes.a_quorum_signed(5), "block 6 is not applied here");
+        votes.applied(block(6), 6);
+        assert!(votes.a_quorum_signed(5));
+        assert!(!votes.a_quorum_signed(6), "one of four");
+        votes.clear();
+        assert!(!votes.a_quorum_signed(0), "no engine, so no quorum");
     }
 
     #[test]

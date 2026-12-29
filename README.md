@@ -1095,7 +1095,10 @@ started as.
 A node tells valset what it runs, and a halo the halo program: the commit it was
 built from (none for a build that names none), the voted blob it became (none
 for a file a person put there) and the highest protocol it executes, whenever
-that differs from what is recorded. The network takes that from
+that differs from what is recorded. A node says beside it which block it had applied as it
+heard a quorum of the validators sign it (`Runs::caught_up`): once, and again each time
+valset waits for that word before it seats the node as a validator (`abi::protocol::Awaited`,
+the row `protocol/awaited/<key>`), which each node looks for at every block. The network takes that from
 `abi::version::Version::Running` on; below it nothing is told. Both programs keep the bytes they
 were told (`Open`, `docs/growing-shapes.md`), so a node of a later build is not recorded short. A
 network, a node or a program older than the question is an expected answer, not a fault: it is said once,
@@ -1780,7 +1783,9 @@ a stranger needs an invite a validator signed: `ducktape invite` prints one,
 good for one enrollment for 72 hours (`--hours`). The node that signed it takes
 it back with `ducktape withdraw-invite <hex>`, giving the invite as it was
 printed; valset refuses that once someone enrolled with it. Validators vote with
-`ducktape vote promote|demote|remove <key>`, `ducktape vote open|close` (the
+`ducktape vote promote|demote|remove <key>` (a promotion that has its votes seats the
+computer once its node says that it caught up, and until then the network runs on without
+it), `ducktape vote open|close` (the
 door), `ducktape vote queries signed|open|closed` (whom the network answers: any key
 that signs, unsigned queries too, or its own accounts and computers alone),
 `ducktape vote role <role> <op>`, which runs `op` on the program bound
@@ -2013,6 +2018,13 @@ piece it read last costs neither. The prices are one table,
 cannot pay is refused as a `trap`, "the run spent its fuel", and undoes its own writes. Tables count
 against `memory_bytes`, a length a run names is checked against its memory before a byte of it is
 copied, and a program asks the kernel only inside a run, never as it is instantiated.
+
+From `Version::Limits` on, a limit alone refuses a run memory (`crates/kernel/runtime/src/memory.rs`). A
+computer can still refuse what the limit allows, where its owner bounds what processes may map or it hands
+out no more than it has. Its node then ends and says so, for no other node would come to that run's result.
+A computer that hands out more than it has ends the node itself once a run fills it. So a network's
+`memory_bytes` belongs well below the memory of its smallest validator. Without a limit what a run is
+refused is each computer's own answer, so two validators can come to different results.
 
 A block spends `block_fuel` in five steps, each on an equal share and what the ones before left:
 the programs role's changes, the submissions with the answers they gave, the scheduled runs, the

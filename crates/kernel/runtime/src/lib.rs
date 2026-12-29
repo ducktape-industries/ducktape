@@ -4,6 +4,7 @@ mod frames;
 pub mod heap;
 mod image;
 mod kept;
+mod memory;
 mod perf;
 pub mod prepare;
 pub mod price;
@@ -22,10 +23,11 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use depth::{Bulk, Charges, Counted};
 use futures::future::{Either, select};
 use kept::{Kept, Known, Refused};
+use memory::Held;
 use tokio::sync::{OnceCell, mpsc, oneshot};
 use wasmtime::{
-    AsContextMut, Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel,
-    ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, WasmBacktraceDetails,
+    AsContextMut, Caller, Config, Engine, InstancePre, Linker, Memory, Module, OptLevel, Store,
+    WasmBacktraceDetails,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -137,7 +139,7 @@ pub struct Suspended {
 
 impl Suspended {
     fn held(&self) -> u64 {
-        let tables = self.store.data().limiter.tables;
+        let tables = self.store.data().limiter.tables();
         (self.memory.data_size(&self.store) + tables) as u64
     }
 }
@@ -251,42 +253,6 @@ struct Data {
     metered: bool,
     rules: Rules,
     version: u64,
-}
-
-struct Held {
-    memories: StoreLimits,
-    tables_most: usize,
-    tables: usize,
-}
-
-impl ResourceLimiter for Held {
-    fn memory_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        self.memories.memory_growing(current, desired, maximum)
-    }
-
-    fn table_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        let added = desired
-            .saturating_sub(current)
-            .saturating_mul(size_of::<usize>());
-        let held = self.tables.saturating_add(added);
-        let most = maximum.unwrap_or(usize::MAX);
-        let fits = desired <= most && held <= self.tables_most;
-        if !fits {
-            return Ok(false);
-        }
-        self.tables = held;
-        Ok(true)
-    }
 }
 
 fn warn_unswept(root: &Path, error: &io::Error) {
@@ -674,25 +640,13 @@ impl Runtime {
             return Err(Fault::Trap(OUT_OF_FUEL.into()));
         }
         let (requests, inbox) = mpsc::unbounded_channel();
-        let mut builder = StoreLimitsBuilder::new();
-        if let Some(bytes) = self.limits.memory_bytes {
-            builder = builder.memory_size(bytes as usize);
-        }
-        let table_bytes = match self.rules {
-            Rules::Native | Rules::Counted => None,
-            Rules::Bounded => self.limits.memory_bytes,
-        };
         let engine = code.module.engine();
         let mut store = Store::new(
             engine,
             Data {
                 requests,
                 pending: Vec::new(),
-                limiter: Held {
-                    memories: builder.build(),
-                    tables_most: table_bytes.map_or(usize::MAX, |bytes| bytes as usize),
-                    tables: 0,
-                },
+                limiter: Held::under(self.limits, self.rules),
                 parked: false,
                 served: false,
                 metered: self.limits.fuel.is_some(),
@@ -710,19 +664,20 @@ impl Runtime {
             store.set_fuel(fuel).map_err(load(FUEL_UNSET))?;
         }
         let instance = match &code.linked {
-            Some(linked) => linked
-                .instantiate_async(&mut store)
-                .await
-                .map_err(instantiation),
-            None => linker(engine, code.made_by.rules)?
-                .instantiate_async(&mut store, &code.module)
-                .await
-                .map_err(instantiation),
+            Some(linked) => linked.instantiate_async(&mut store).await,
+            None => {
+                linker(engine, code.made_by.rules)?
+                    .instantiate_async(&mut store, &code.module)
+                    .await
+            }
         };
         if fuel.is_some() {
             *fuel = Some(store.get_fuel().map_err(load(FUEL_UNREAD))?);
         }
-        let instance = instance?;
+        let instance = instance.map_err(|error| {
+            store.data().limiter.hold_to_the_limit(&error);
+            instantiation(error)
+        })?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| Fault::Load("program exports no memory".into()))?;
@@ -859,14 +814,14 @@ async fn call(
     let ptr = alloc
         .call_async(&mut *store, request.len() as u32)
         .await
-        .map_err(trap)?;
+        .map_err(|error| ended(store, error))?;
     memory
         .write(&mut *store, ptr as usize, &request)
         .map_err(|_| Fault::Protocol(format!("alloc handed back {ptr}, outside its memory")))?;
     let packed = entry
         .call_async(&mut *store, (ptr, request.len() as u32))
         .await
-        .map_err(trap)?;
+        .map_err(|error| ended(store, error))?;
     let bytes = packed as u32;
     spend(&mut *store, price::asked(bytes)).map_err(trap)?;
     let reply = read(&memory, store, (packed >> 32) as u32, bytes)
@@ -896,6 +851,11 @@ const IMAGE_TOO_BIG: &str = "the image does not fit its memory";
 
 fn load(sentence: &'static str) -> impl FnOnce(wasmtime::Error) -> Fault {
     move |_| Fault::Load(sentence.into())
+}
+
+fn ended(store: &Store<Data>, error: wasmtime::Error) -> Fault {
+    store.data().limiter.hold_to_the_limit(&error);
+    trap(error)
 }
 
 fn instantiation(error: wasmtime::Error) -> Fault {

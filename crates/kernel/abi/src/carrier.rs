@@ -88,6 +88,9 @@ pub struct Runs {
     /// Whether this halo's computer starts again when the halo role's program asks it to
     /// ([`role::halo::STARTS_AGAIN`]). A node leaves that to its halo.
     pub starts_again: Later<bool>,
+    /// The block a node had applied as it heard a quorum of the validators sign it. It says so once,
+    /// and again each time its network waits for it (`protocol::Awaited`).
+    pub caught_up: Later<Option<u64>>,
 }
 
 /// A core a node or a halo became and did not stay.
@@ -573,6 +576,7 @@ mod tests {
             leaves: Later(None),
             went_back: Later(None),
             starts_again: Later(true),
+            caught_up: Later(None),
         };
         let told = |length: usize| {
             let mut bytes = crate::encode(&runs);

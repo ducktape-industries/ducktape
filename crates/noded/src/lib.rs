@@ -415,6 +415,17 @@ impl<E: Context> Daemon<E> {
         Ok(seated.is_some_and(|seated| seated.contains(&self.identity.to_vec())))
     }
 
+    /// The block from which on the network waits for this node's word that it caught up.
+    pub(crate) fn awaited(&self) -> Result<Option<u64>> {
+        let view = self.view()?;
+        let source = view.source();
+        let validators = source.role(abi::role::VALIDATORS)?;
+        let key = abi::protocol::awaited_key(&self.identity);
+        let row = source.get(Layer::Confirmed, validators, &key)?;
+        let awaited = row.and_then(|row| abi::open::read::<abi::protocol::Awaited>(&row));
+        Ok(awaited.map(|awaited| awaited.since))
+    }
+
     pub(crate) fn now(&self) -> u64 {
         self.context.date_ms()
     }

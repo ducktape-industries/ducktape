@@ -1,6 +1,8 @@
 // What this node tells of itself in its own valset member record: at each epoch, that it reads stated
 // frames, naming to the mesh every member that says the same; and what it runs, once it did its work
-// here. What the validators program does not answer is said once, and again when its answer changes.
+// here, with the block it had caught up to: once, and again each time the network waits for that word
+// to seat it as a validator. What the validators program does not answer is said once, and again when
+// its answer changes.
 
 use std::sync::Arc;
 
@@ -13,7 +15,7 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::authenticated::lookup::Declared;
 use host::Layer;
 use node::{Frame, Preconfirm, Signing as _, Taken};
-use node_home::adopted::{self, Role, moves};
+use node_home::adopted::{self, Role, Tells, moves};
 
 use crate::leaving::Word;
 use crate::{Context, Daemon, Result, Workspace, offload};
@@ -58,6 +60,38 @@ fn heard(speaking: &Speaking, me: &[u8]) -> Heard {
     }
 }
 
+/// This node reads its record once an epoch and each time one of these moves, and tells what the
+/// record lacks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Says {
+    leaves: Option<Word>,
+    /// The block from which on the network waits for its word that it caught up.
+    awaited: Option<u64>,
+    /// The block it had applied as it heard a quorum of the validators sign it, since then.
+    caught_up: Option<u64>,
+}
+
+impl Says {
+    fn next(self, tip: u64, leaves: Option<Word>, awaited: Option<u64>, is_signed: bool) -> Says {
+        let stands = self.caught_up.filter(|_| self.awaited == awaited);
+        let counts = is_signed && awaited.is_none_or(|since| tip >= since);
+        Says {
+            leaves,
+            awaited,
+            caught_up: stands.or(counts.then_some(tip)),
+        }
+    }
+
+    /// The word its record is to hold where it holds `told`.
+    fn caught_up(&self, told: Option<u64>) -> Option<u64> {
+        let is_waited_for = self.awaited.is_some_and(|since| told < Some(since));
+        match told {
+            Some(told) if !is_waited_for => Some(told),
+            _ => self.caught_up.or(told),
+        }
+    }
+}
+
 pub(crate) async fn speaking<E: Context>(
     daemon: Arc<Daemon<E>>,
     declared: Declared<PublicKey>,
@@ -68,17 +102,22 @@ pub(crate) async fn speaking<E: Context>(
     }
     let mut tips = daemon.tips.subscribe();
     let mut leaves = daemon.leaves.subscribe();
+    let mut votes = daemon.votes.changes();
     let mut work = Work {
         opened_at: *tips.borrow(),
         is_validator: true,
         done: false,
     };
     let mut epoch = None;
+    let mut says = Says::default();
     let mut told = None;
     let mut unanswered = Unanswered::default();
     loop {
         let tip = *tips.borrow_and_update();
-        let leaves_for = *leaves.borrow_and_update();
+        votes.mark_unchanged();
+        let is_signed = daemon.votes.a_quorum_signed(tip);
+        let awaited = daemon.awaited().unwrap_or(says.awaited);
+        says = says.next(tip, *leaves.borrow_and_update(), awaited, is_signed);
         let now = daemon.network.epoch_after(tip);
         let is_a_new_epoch = epoch != Some(now);
         if is_a_new_epoch {
@@ -91,14 +130,16 @@ pub(crate) async fn speaking<E: Context>(
         if just_did_its_work {
             keeps_that_it_works(&workspace);
         }
-        let is_owed = told != Some(leaves_for) && work.can_be_told(&daemon);
+        let is_owed = told != Some(says) && work.can_be_told(&daemon);
         if is_owed {
-            told = Some(leaves_for);
-            says_what_it_runs(&daemon, &workspace, leaves_for, &mut unanswered.runs).await;
+            told = Some(says);
+            says_what_it_runs(&daemon, &workspace, says, &mut unanswered.runs).await;
         }
+        let listens = says.caught_up.is_none();
         let ended = tokio::select! {
             moved = tips.changed() => moved.is_err(),
             moved = leaves.changed() => moved.is_err(),
+            moved = votes.changed(), if listens => moved.is_err(),
         };
         if ended {
             return;
@@ -192,7 +233,7 @@ async fn hear<E: Context>(
 async fn says_what_it_runs<E: Context>(
     daemon: &Daemon<E>,
     workspace: &Workspace,
-    leaves: Option<Word>,
+    says: Says,
     said: &mut Option<Refusal>,
 ) {
     let went_back = moves::went_back(workspace.dir(), Role::Node).unwrap_or_else(|error| {
@@ -204,13 +245,19 @@ async fn says_what_it_runs<E: Context>(
         );
         None
     });
-    let decision = leaves.map(|word| word.decision);
-    let runs = adopted::runs(host::protocol::CURRENT, decision, went_back, false);
     let key = daemon.identity.to_vec();
     let refusal = match read(daemon, Read::Runs { key }).await {
         Ok(Ok(Answer::Runs(told))) => {
             *said = None;
-            if is_untold(told.as_ref(), &runs, leaves) {
+            let before = told.as_ref().and_then(Open::read);
+            let tells = Tells {
+                leaves: says.leaves.map(|word| word.decision),
+                went_back,
+                starts_again: false,
+                caught_up: says.caught_up(before.and_then(|before| before.caught_up.0)),
+            };
+            let runs = adopted::runs(host::protocol::CURRENT, tells);
+            if is_untold(told.as_ref(), &runs, says.leaves) {
                 tell(daemon, Act::Runs(runs)).await;
             }
             return;
@@ -384,14 +431,48 @@ mod tests {
                 stands,
             })
         };
-        let goes_on = adopted::runs(9, None, None, false);
-        let leaves = adopted::runs(9, Some(2), None, false);
+        let runs = |leaves| {
+            let tells = Tells {
+                leaves,
+                ..Tells::default()
+            };
+            adopted::runs(9, tells)
+        };
+        let (goes_on, leaves) = (runs(None), runs(Some(2)));
         assert!(is_untold(None, &goes_on, None));
         assert!(!is_untold(Some(&goes_on), &goes_on, None));
         assert!(is_untold(Some(&goes_on), &leaves, word(false)));
         assert!(is_untold(Some(&leaves), &leaves, word(false)));
         assert!(!is_untold(Some(&leaves), &leaves, word(true)));
         assert!(is_untold(Some(&leaves), &goes_on, None));
+    }
+
+    #[test]
+    fn a_node_says_once_that_it_caught_up_and_again_each_time_the_network_waits_for_it() {
+        let unheard = Says::default().next(7, None, None, false);
+        assert_eq!(unheard.caught_up(None), None, "it heard no quorum yet");
+        let follows = unheard.next(8, None, None, true);
+        assert_eq!(follows.caught_up(None), Some(8));
+        let later = follows.next(9, None, None, true);
+        assert_eq!(later, follows, "nothing new to say at the next block");
+        assert_eq!(later.caught_up(Some(3)), Some(3), "its record stands");
+
+        let waited_for = later.next(40, None, Some(40), false);
+        assert_eq!(waited_for.caught_up(Some(8)), Some(8), "it says nothing");
+        let answers = waited_for.next(41, None, Some(40), true);
+        assert_eq!(answers.caught_up(Some(8)), Some(41));
+        assert_eq!(answers.caught_up(Some(41)), Some(41));
+        let again = answers.next(50, None, Some(50), true);
+        assert_eq!(again.caught_up(Some(41)), Some(50));
+        let seated = again.next(51, None, None, true);
+        assert_eq!(seated.caught_up(Some(50)), Some(50));
+    }
+
+    #[test]
+    fn a_word_from_before_the_network_waits_for_it_answers_nothing() {
+        let early = Says::default().next(39, None, Some(40), true);
+        assert_eq!(early.caught_up, None);
+        assert_eq!(early.next(40, None, Some(40), true).caught_up, Some(40));
     }
 
     #[test]

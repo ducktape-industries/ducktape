@@ -326,13 +326,17 @@ fn started_with() -> std::io::Result<PathBuf> {
     Ok(FILE.get_or_init(|| file).clone())
 }
 
-pub fn runs(
-    protocol: u64,
-    leaves: Option<u64>,
-    went_back: Option<Try>,
-    starts_again: bool,
-) -> Open<Runs> {
-    let went_back = went_back.and_then(|tried| match tried.step {
+/// What a node or a halo tells of itself that its build does not say.
+#[derive(Default)]
+pub struct Tells {
+    pub leaves: Option<u64>,
+    pub went_back: Option<Try>,
+    pub starts_again: bool,
+    pub caught_up: Option<u64>,
+}
+
+pub fn runs(protocol: u64, tells: Tells) -> Open<Runs> {
+    let went_back = tells.went_back.and_then(|tried| match tried.step {
         Step::Failed { why } => Some(WentBack {
             core: tried.core,
             decision: tried.decision,
@@ -344,9 +348,10 @@ pub fn runs(
         commit: crate::build_commit().and_then(commit),
         core: running(),
         protocol,
-        leaves: Later(leaves),
+        leaves: Later(tells.leaves),
         went_back: Later(went_back),
-        starts_again: Later(starts_again),
+        starts_again: Later(tells.starts_again),
+        caught_up: Later(tells.caught_up),
     };
     let past = abi::encode(&runs).len().saturating_sub(Runs::BYTES);
     if let Some(back) = &mut runs.went_back.0 {
@@ -1011,20 +1016,23 @@ mod tests {
 
     #[test]
     fn why_a_core_was_left_is_told_within_what_a_network_keeps() {
-        let failed = |why: &str| {
-            Some(Try {
+        let tells = |leaves, why: &str| Tells {
+            leaves,
+            went_back: Some(Try {
                 core: blob(2),
                 decision: Some(4),
                 executes_before: 3,
                 step: Step::Failed {
                     why: why.to_owned(),
                 },
-            })
+            }),
+            starts_again: true,
+            caught_up: Some(7),
         };
-        let told = runs(9, None, failed(&"가".repeat(Runs::BYTES)), true);
+        let told = runs(9, tells(None, &"가".repeat(Runs::BYTES)));
         assert_eq!(Runs::told(&told), Ok(()));
-        let told = runs(9, Some(4), failed("no disk"), true);
-        let told = told.read().unwrap();
+        let told = runs(9, tells(Some(4), "no disk")).read().unwrap();
+        assert_eq!(told.caught_up, Later(Some(7)));
         assert_eq!(told.leaves, Later(Some(4)));
         assert_eq!(told.went_back.0.unwrap().why, "no disk");
     }
