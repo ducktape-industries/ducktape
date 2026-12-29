@@ -412,8 +412,9 @@ runs as no one (`None`). A program may send a message as another account
 (`Message.acting`, the program SDK's `emit_as`): the host asks the identity role
 `Runs { program, account }` and runs the message as that account only when
 the role answers with it, so a program account whose script calls a program
-acts through that program with no key held anywhere, and no program acts as a
-person's account. Each role program's interface is its
+acts through that program with no key held anywhere. For a person's account the
+role answers so to nobody but itself, for an op that person let somebody send as
+them (programs `docs/roles.md`). Each role program's interface is its
 contract crate in the programs repository (`crates/system/<name>/contract`, `crates/app/<name>/contract`);
 abi keeps only what the kernel and the carrier send it (`abi::kernel`, `abi::carrier`), and the walk
 through them is programs `docs/roles.md`.
