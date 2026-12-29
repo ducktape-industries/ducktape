@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chain_frame::block::Block;
+use chain_frame::block::{Block, Form};
 use chain_frame::finalized::{Anchor, Certificate};
 use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
@@ -38,8 +38,8 @@ const ARCHIVES: [&str; 5] = [
 struct Held(mpsc::UnboundedSender<(Arc<Block>, Exact)>);
 
 impl Chain for Held {
-    async fn supports(&self, _: u64) -> bool {
-        true
+    async fn form(&self, _: u64) -> Option<Form> {
+        Some(Form::Whole)
     }
 
     async fn propose(&mut self, _: Arc<Block>, _: impl Ancestry<Block>, _: u64) -> Option<Block> {

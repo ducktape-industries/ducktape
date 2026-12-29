@@ -152,6 +152,8 @@ is the message's kind:
 - A list says nothing of what consensus proposed. A validator hands followers the block of a round
   when its own engine names it and the round's leader listed it, once a round.
 - A maker answers for a block it listed, and for no other it holds.
+- A list makes a block as a whole block's bytes do, so one of a heading's lines
+  (`chain_frame::block`) makes none, though a heading has the id of a block.
 - A list that turns out wrong is dropped and its sender is not blocked: it costs the round what a
   leader that sends nothing costs it.
 - An ask that was refused or whose link ended is asked again over the next link. One that was

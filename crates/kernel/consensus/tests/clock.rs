@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use chain_frame::block::{Block, Digest};
+use chain_frame::block::{Block, Digest, Form, Settled};
 use chain_frame::finalized::Anchor;
 use clock::Steady;
 use commonware_consensus::Application as _;
@@ -48,11 +48,12 @@ const ON_TIME: Duration = Duration::from_millis(120 * BLOCK_TIME);
 #[derive(Clone)]
 struct Dating {
     delivered: mpsc::UnboundedSender<Arc<Block>>,
+    form: Form,
 }
 
 impl Chain for Dating {
-    async fn supports(&self, _: u64) -> bool {
-        true
+    async fn form(&self, _: u64) -> Option<Form> {
+        Some(self.form)
     }
 
     async fn propose(
@@ -72,7 +73,8 @@ impl Chain for Dating {
 
 fn dating() -> (Dating, mpsc::UnboundedReceiver<Arc<Block>>) {
     let (delivered, deliveries) = mpsc::unbounded();
-    (Dating { delivered }, deliveries)
+    let form = Form::Whole;
+    (Dating { delivered, form }, deliveries)
 }
 
 /// What a node measures its waits on: its steady clock, or the computer's own, as commonware's
@@ -128,15 +130,30 @@ fn cadence() -> Cadence {
 }
 
 fn app(validators: usize) -> App<Ctx, Dating> {
-    let (chain, _) = dating();
     let unsettled = Opening {
         first: 0,
         settled: None,
     };
+    opened(dating().0, validators, unsettled)
+}
+
+/// A validator of the epoch whose first block is at `first`, once its chain asks for a form: of the
+/// one its network is founded in, which holds the genesis block, or of one that opens after it.
+fn asked_for(form: Form, first: u64) -> App<Ctx, Dating> {
+    let (mut chain, _) = dating();
+    chain.form = form;
+    let settled = first.checked_sub(1).map(|height| Settled {
+        height,
+        root: [7; 32],
+    });
+    opened(chain, 4, Opening { first, settled })
+}
+
+fn opened(chain: Dating, validators: usize, opening: Opening) -> App<Ctx, Dating> {
     App::new(
         chain,
         Pace::new(cadence()).among(validators),
-        unsettled,
+        opening,
         consensus::Votes::default(),
     )
 }
@@ -160,8 +177,12 @@ fn digested(block: Block) -> Digested<Block> {
 }
 
 async fn proposed(context: &Ctx, parent: &Block) -> Block {
+    proposed_by(app(4), context, parent).await
+}
+
+async fn proposed_by(mut app: App<Ctx, Dating>, context: &Ctx, parent: &Block) -> Block {
     let ancestry = ancestry::from_iter([digested(parent.clone())]);
-    let block = app(4)
+    let block = app
         .propose((context.child("propose"), round(parent)), ancestry, ())
         .await
         .unwrap();
@@ -170,9 +191,12 @@ async fn proposed(context: &Ctx, parent: &Block) -> Block {
 
 async fn votes(context: &Ctx, validators: usize, parent: &Block, time: u64) -> bool {
     let block = Block::next(parent.tip(), time, Vec::new());
-    let ancestry = ancestry::from_iter([digested(block), digested(parent.clone())]);
-    app(validators)
-        .verify((context.child("verify"), round(parent)), ancestry)
+    votes_of(app(validators), context, parent, &block).await
+}
+
+async fn votes_of(mut app: App<Ctx, Dating>, context: &Ctx, parent: &Block, block: &Block) -> bool {
+    let ancestry = ancestry::from_iter([digested(block.clone()), digested(parent.clone())]);
+    app.verify((context.child("verify"), round(parent)), ancestry)
         .await
 }
 
@@ -334,6 +358,27 @@ fn a_parent_dated_at_the_end_of_time_still_has_a_next_block() {
         let parent = Block::genesis(NETWORK, u64::MAX);
         let block = proposed(&context, &parent).await;
         assert_eq!(block.time, u64::MAX);
+    });
+}
+
+#[test]
+fn the_first_block_voted_for_has_the_form_asked_for_and_every_later_one_the_form_of_its_parent() {
+    deterministic::Runner::default().start(|context| async move {
+        let genesis = Block::genesis(NETWORK, 0);
+        let forms = [(Form::Whole, Form::Headed), (Form::Headed, Form::Whole)];
+        for (opens, (form, other)) in [0, 1].into_iter().flat_map(|at| forms.map(|of| (at, of))) {
+            let asked_for = |form| asked_for(form, opens);
+            let first = proposed_by(asked_for(form), &context, &genesis).await;
+            assert_eq!((first.height, first.form), (1, form));
+            assert!(votes_of(asked_for(form), &context, &genesis, &first).await);
+            assert!(!votes_of(asked_for(other), &context, &genesis, &first).await);
+
+            let mut second = proposed_by(asked_for(other), &context, &first).await;
+            assert_eq!(second.form, form);
+            assert!(votes_of(asked_for(other), &context, &first, &second).await);
+            second.form = other;
+            assert!(!votes_of(asked_for(other), &context, &first, &second).await);
+        }
     });
 }
 

@@ -243,7 +243,10 @@ impl Lists {
     fn built(&mut self, number: u64) -> Option<Step> {
         let coming = self.let_go(number)?;
         let (from, round, id) = (coming.from.clone(), coming.round, coming.id);
-        let block = coming.block();
+        let Some(block) = coming.block() else {
+            refused(&from, &id, "heading");
+            return None;
+        };
         let digest = block.digest();
         if digest != id {
             refused(&from, &id, "wrong_id");
@@ -311,15 +314,14 @@ impl Coming {
         true
     }
 
-    fn block(self) -> Block {
-        let mut block = self.head;
-        block.frames = (self.slots.into_iter())
+    fn block(self) -> Option<Block> {
+        let frames = (self.slots.into_iter())
             .filter_map(|slot| match slot {
                 Slot::Here(frame) => Some(frame),
                 Slot::Lacking { .. } => None,
             })
             .collect();
-        block
+        self.head.holding(frames)
     }
 }
 

@@ -1,11 +1,13 @@
 //! The state root each applied block left, from the floor of the epoch the next block is in, and
 //! the protocol schedule the newest left: consensus stamps and checks proposals with the roots, and
-//! asks the schedule whether this binary executes a height once the decisions governing it apply.
+//! asks the schedule which form the blocks of an epoch that opens at a height have, if this binary
+//! executes that height, once the decisions governing it apply.
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use abi::version::Version;
 use host::protocol::{Schedule, governing};
-use node::Settled;
+use node::{Form, Settled};
 use tokio::sync::watch;
 
 pub struct Settling {
@@ -58,15 +60,23 @@ impl Settling {
         roots.get(&height).copied()
     }
 
-    pub async fn supports(&self, height: u64, epoch_length: u64) -> bool {
+    /// An epoch is headed once the version runs the block before its first, which for the epoch a
+    /// network is founded in is genesis. A core that can't run that block never learns who validates
+    /// the epoch, so it asks no peer for the epoch's blocks, which it couldn't match to their
+    /// certificates.
+    pub async fn form(&self, height: u64, epoch_length: u64) -> Option<Form> {
         if let Some(last) = governing(height, epoch_length) {
             let mut applied = self.applied.subscribe();
             if applied.wait_for(|tip| *tip >= last).await.is_err() {
-                return false;
+                return None;
             }
         }
         let schedule = *self.schedule();
-        schedule.execution(height).is_ok()
+        schedule.execution(height).ok()?;
+        match schedule.runs(height.checked_sub(1)?, Version::Headed) {
+            true => Some(Form::Headed),
+            false => Some(Form::Whole),
+        }
     }
 
     fn schedule(&self) -> MutexGuard<'_, Schedule> {

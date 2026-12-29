@@ -1,4 +1,5 @@
 use abi::chain::Tip;
+use abi::prove::RESERVED;
 use chain_frame::block::{Block, Settled};
 
 use super::{Opening, Unopened};
@@ -126,6 +127,30 @@ fn an_opening_carrying_two_records_is_refused() {
 fn an_opening_whose_record_is_not_its_last_frame_is_refused() {
     let block = block(FIRST, vec![held().frame(), vec![1]]);
     assert_eq!(opening().admits(&block), Err(Unopened::Misplaced));
+}
+
+#[test]
+fn no_block_that_would_read_as_a_heading_or_a_headed_block_is_admitted() {
+    let rests = [
+        vec![],
+        vec![vec![1]],
+        vec![held().frame()],
+        vec![vec![1], held().frame()],
+    ];
+    for root in [[0; 32], [9; 32]] {
+        let line = Settled {
+            height: RESERVED,
+            root,
+        }
+        .frame();
+        for rest in &rests {
+            let frames = [vec![line.clone()], rest.clone()].concat();
+            for height in [FIRST, FIRST + 1] {
+                let admitted = opening().admits(&block(height, frames.clone()));
+                assert!(admitted.is_err(), "{height} {frames:?}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -37,8 +37,8 @@ const NAME: &str = "pond";
 struct Told(mpsc::UnboundedSender<u64>);
 
 impl Chain for Told {
-    async fn supports(&self, _: u64) -> bool {
-        true
+    async fn form(&self, _: u64) -> Option<Form> {
+        Some(Form::Whole)
     }
 
     async fn propose(&mut self, _: Arc<Block>, _: impl Ancestry<Block>, _: u64) -> Option<Block> {
@@ -289,6 +289,7 @@ fn a_nodes_own_blocks_are_its_rounds_too_where_the_archive_has_yet_to_reach_the_
             height: 2,
             root: root.0,
         });
+        third.form = Form::Headed;
         let another = Block::next(second.tip(), 4, Vec::new());
         let blocks = [first(), second.clone(), third.clone(), another];
         verified(&context, &blocks[..3]).await;

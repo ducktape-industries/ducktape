@@ -8,6 +8,12 @@ pub const NETWORK: &str = "$network";
 
 pub const SETTLED: &[u8] = b"\xffducktape:settled";
 
+/// The height of the settled records that are no block's own: a heading's first line, whose root is
+/// the one of the block's frames, and the mark a headed block is written with. It is reserved
+/// because no validator of any version votes for a block that holds a record of a height above the
+/// block's.
+pub const RESERVED: u64 = u64::MAX;
+
 const VALIDATORS: &str = "validators/";
 
 pub fn validators_key(epoch: u64) -> Vec<u8> {
@@ -81,6 +87,7 @@ pub enum CertificateKind {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Header {
     pub kind: CertificateKind,
+    /// The bytes the certificate's payload is the digest of: a block whole, or its heading.
     pub block: Vec<u8>,
     pub certificate: Vec<u8>,
     pub roots: Vec<(u32, ProgramRoot)>,

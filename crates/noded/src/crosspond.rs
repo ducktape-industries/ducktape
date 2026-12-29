@@ -1,6 +1,7 @@
-//! What the node records at each epoch close and each height a later block stamps, with that block,
-//! the view of each close until a later height is stamped, and the proofs it builds from them. `run.rs`
-//! writes a close as it applies its block and opens it as the block that stamps it is final.
+//! What the node records at each epoch close and each height a later block stamps, with the heading of
+//! that block, the view of each close until a later height is stamped, and the proofs it builds from
+//! them. `run.rs` writes a close as it applies its block and opens it as the block that stamps it is
+//! final.
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -238,7 +239,7 @@ impl<V> Closes<V> {
         let height = settled.height;
         let opened = self.open(Opened {
             height,
-            block: block.encode().to_vec(),
+            block: block.heading().to_vec(),
             certificate: certificate.encode().to_vec(),
         })?;
         if !opened {

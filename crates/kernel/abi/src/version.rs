@@ -66,6 +66,10 @@ versions! {
     /// Programs whose changes need each other land as one, all of them or none.
     AsOne,
     Closed,
+    /// A block's id is the digest of a heading of fixed size, which names its frames by one root: from
+    /// the first epoch that opens after a block has run under it, and in a network founded with it from
+    /// the block after genesis.
+    Headed,
 }
 
 impl Version {
@@ -105,6 +109,7 @@ mod tests {
             (21, "Rooted"),
             (22, "AsOne"),
             (23, "Closed"),
+            (24, "Headed"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

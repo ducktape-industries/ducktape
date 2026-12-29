@@ -2042,11 +2042,11 @@ impl<E: Context> Clone for Participant<E> {
 }
 
 impl<E: Context> Chain for Participant<E> {
-    fn supports(&self, height: u64) -> impl std::future::Future<Output = bool> + Send {
+    fn form(&self, height: u64) -> impl std::future::Future<Output = Option<node::Form>> + Send {
         self.heard.went_on();
         let settling = self.settling.clone();
         let epoch_length = self.epoch_length;
-        async move { settling.supports(height, epoch_length).await }
+        async move { settling.form(height, epoch_length).await }
     }
 
     async fn propose(

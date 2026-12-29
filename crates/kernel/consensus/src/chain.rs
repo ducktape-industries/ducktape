@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{self, Poll};
 
-use chain_frame::block::{Block, Digest, Settled};
+use chain_frame::block::{Block, Digest, Form, Settled};
 use clock::Dates;
 use commonware_actor::Feedback;
 use commonware_consensus::marshal::Update;
@@ -25,7 +25,9 @@ use crate::pace::{Dated, Pace};
 use crate::votes::Votes;
 
 pub trait Chain: Clone + Send + Sync + 'static {
-    fn supports(&self, height: u64) -> impl Future<Output = bool> + Send;
+    /// The form an epoch has whose first block to be voted for is at a height, or none where this build
+    /// executes no block there.
+    fn form(&self, height: u64) -> impl Future<Output = Option<Form>> + Send;
     fn propose(
         &mut self,
         parent: Arc<Block>,
@@ -215,6 +217,20 @@ impl<E, C: Clone> Clone for App<E, C> {
 }
 
 impl<E, C: Chain> App<E, C> {
+    /// An epoch's blocks have the form of the first its validators vote for: in the one a network is
+    /// founded in, the block after genesis. A node that comes back on a core from before a form fetches
+    /// by epoch up to the height where its core stops, which may lie inside one, and it has to read all
+    /// it fetches.
+    async fn form_after(&self, parent: &Block) -> Option<Form> {
+        let height = parent.height.checked_add(1)?;
+        let asked = self.chain.form(height).await?;
+        let first_voted_for = self.opening.first.max(1);
+        match height == first_voted_for {
+            true => Some(asked),
+            false => Some(parent.form),
+        }
+    }
+
     pub fn new(chain: C, pace: Pace, opening: Opening, votes: Votes) -> App<E, C> {
         App {
             chain,
@@ -294,16 +310,14 @@ where
         _: (),
     ) -> Option<Digested<Block>> {
         let parent = ancestry.next().await?.inner_shared();
-        let supported = self.chain.supports(parent.height.checked_add(1)?).await;
-        if !supported {
-            return None;
-        }
+        let form = self.form_after(&parent).await?;
         let rest = self.pace.rest(&parent, context.date_ms());
         if !rest.is_zero() {
             context.sleep(rest).await;
         }
         let time = self.pace.writes(&parent, context.date_ms());
         let mut block = self.chain.propose(parent, ancestry, time).await?;
+        block.form = form;
         let opens = self.opening.sealing(block.height);
         let stamps = || self.opening.stamps(block.height, self.chain.settled_tip()?);
         let sealing = opens.or_else(stamps);
@@ -327,7 +341,19 @@ where
         };
         let arrived = context.date_ms();
         let (block, parent) = (block.inner(), parent.inner());
-        if !self.chain.supports(block.height).await {
+        let Some(form) = self.form_after(parent).await else {
+            return false;
+        };
+        let formed = block.form == form;
+        if !formed {
+            tracing::warn!(
+                target: "ducktape::consensus",
+                event = "block_form_refused",
+                height = block.height,
+                carried = ?block.form,
+                held = ?form,
+                "the node refused a proposal in another form than its epoch has"
+            );
             return false;
         }
         let follows = block.follows(parent);

@@ -1080,6 +1080,9 @@ takes it only as the validators' records prove it (`/v1/prove`, checked from the
 epoch the node stopped in), and goes on as it: a newer core executes every older
 version, so it applies the blocks the node missed. A validator comes back the same
 way, since a version begins once a quorum executes it, not every validator.
+A computer that is new to the network can't: a state of a height its binary does not
+execute doesn't open, so it ends with `upgrade required`, which names the version, and
+joins once it is started as a build that executes it.
 A node that keeps no source, as the one its network was founded on, cannot read
 that: away through more than one core, it waits until a member serves the one its
 own state names. Its owner stops it, sets `follow_core = false`, says
@@ -1858,7 +1861,9 @@ writer has applied block (h-1)/E*E - 1 (E the epoch length; nothing to wait for
 in the first two epochs' openings), then answers whether its binary executes the
 version in force at h. A trailing writer is waited for, never a reason to
 refuse; a binary that does not speak that version neither proposes h nor votes
-for it.
+for it. The same answer for the first block an epoch's validators vote for says
+which form that epoch's blocks have (`Version::Headed` below), and each later
+block has its parent's.
 What a frame or a program may ask grows by version too. `abi::began::LATER` names
 each signature scheme, host op and carried act that began after version 2, with
 the version it began at, and the kernel decodes a block's asks under the version
@@ -1939,6 +1944,25 @@ old code of the others.
 `Version::Closed` lets the validators close the network's reads (`validators::QueryPolicy::Closed`,
 "Who may read what a node answers" below): a node from before it reads that policy as none it knows
 and would go on answering anyone, so no network says it before every node knows it.
+`Version::Headed` makes a block's id the digest of its heading and no more (`node::Block::heading`): its
+height, parent and time, the root of a binary Merkle tree (commonware `bmt`) over the digest of each of
+its frames, and the settled record it ends with. So what shows a block to a light node or to another
+network (`/v1/prove`, `/v1/prove/changes`, a link's letters) is about 160 bytes however much the block
+carries and holds none of its frames, where below it the block goes whole. A header signed below it stays
+whole for good, such as that of a change of the validators from then. The heading is laid out as a small
+block of the form before it, so a reader from before this version, on whatever network, checks it as it
+checks those. An epoch's blocks all have the form its first block has:
+the headed ones begin with the first epoch that opens after a block has run under the version, so an
+epoch that opens at the very height the version begins at is still whole. A node that was away meanwhile,
+on a core from before the version, can't run the block before a headed epoch, so it never learns who
+validates one and asks no peer for its blocks, which it couldn't match to their certificates. It reads
+every block up to the height its core stops at, and the ones its peers send it from after that as blocks
+nobody asked it about. For that a headed block is written with a mark before its own frames, 58 bytes
+that don't count toward what a block carries: a settled record of a reserved height (`prove::RESERVED`),
+which no version has a validator vote for. A heading begins with such a record too, so neither is ever a
+block of the form before. The genesis block is whole on any version, since its id is made from the
+network's facts. A network founded at this version has headed blocks from height 1, where no core from
+before it can follow; one founded earlier has whole ones all through its first epoch.
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -2982,8 +3006,9 @@ keep the connection the lower key opened.
 
 A browser page of any origin may call the `--http` surface: every `/v1`
 answer carries `Access-Control-Allow-Origin: *` and a preflight is answered,
-with no credentials. Reads are public, and a write is a signed frame that
-carries its own authority, so an origin proves nothing a node would check.
+with no credentials. A read is answered by the key that signs it, as the
+network's query policy says, and a write is a signed frame that carries its own
+authority, so an origin proves nothing a node would check.
 
 Halo is the network members move blobs over. It runs QUIC on UDP, apart
 from the mesh. A member's direct halo address is the `host:port` other members
@@ -4365,7 +4390,8 @@ key stands), the validators the state records for each epoch, where that compute
 trust begins (`prove::scans_validators_alone`), what became of an op it holds the hash of (`/v1/tx/find`), and what a
 program declares for anyone in its code's `ducktape.anyone` section
 (`abi::section::anyone`): its queries by tag, and the rows `/v1/prove` proves by their
-whole key, which is how another network meets this one. The code of a program that
+whole key, which is how another network meets this one, under a header that from
+`Version::Headed` on holds none of a block's frames. The code of a program that
 declares something is itself served (`/v1/blobs` and the routes under it that read one) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
 lets its bearer join and read nothing before. Over a link an introducer carried, any network tells a key it does not
@@ -5810,7 +5836,7 @@ program's name, root or size, only how many programs the tree holds and, from
 the opened leaves' positions, how many sort before each opened program.
 The answer is the header of the newest close the node holds with the block that
 settled it (an epoch's close with its opening block, or a later height a block
-stamps) and, for
+stamps), that block whole or, from `Version::Headed`, its heading, and, for
 each row, the write the program's log held at that close with its op proof, or
 `Absent`, `Unheld` (the node's log starts past it) or `Before(n)`: a page of
 the log held no write of it, ask again with `before: n`. A row's latest write is

@@ -10,7 +10,7 @@ use commonware_cryptography::ed25519::certificate::Certificate;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_utils::Participant;
 use host::Tip;
-use node::{BLOCK_BYTES, Block, Digest, Frame, MESSAGE_BYTES, Settled};
+use node::{BLOCK_BYTES, Block, Digest, Form, Frame, MESSAGE_BYTES, Settled};
 
 const RESOLVER_FRAMING: usize = 8 + 1 + 5;
 
@@ -90,6 +90,7 @@ fn the_widest_backfill_reply_fits_one_mesh_message() {
         height: u64::MAX,
         root: [0xff; 32],
     });
+    block.form = Form::Headed;
     let reply = (finalization_signed_by_every_member(), block);
     assert!(RESOLVER_FRAMING + reply.encode_size() <= MESSAGE_BYTES as usize);
 }

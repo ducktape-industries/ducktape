@@ -1,5 +1,5 @@
 use abi::chain::Tip;
-use chain_frame::block::BLOCK_BYTES;
+use chain_frame::block::{BLOCK_BYTES, Form, Settled};
 use commonware_codec::Encode as _;
 use commonware_consensus::types::{Epoch, View};
 use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519};
@@ -71,11 +71,37 @@ fn credited(peer: &PublicKey, link: u64) -> Fate<PublicKey> {
 fn a_list_whose_frames_have_all_arrived_is_the_block_at_once_with_nothing_asked() {
     let (mut lists, _, _kept) = over(&[1, 2, 3]);
     let mut whole = block(&[1, 2, 3, 2]);
-    whole.settle(chain_frame::block::Settled {
+    whole.settle(Settled {
         height: 1,
         root: [9; 32],
     });
-    assert_eq!(built(lists.listed(member(1), list(&whole))), whole);
+    for form in [Form::Whole, Form::Headed] {
+        whole.form = form;
+        assert_eq!(built(lists.listed(member(1), list(&whole))), whole);
+    }
+}
+
+#[test]
+fn a_list_of_a_headings_lines_makes_no_block_though_it_has_the_blocks_id() {
+    let (mut lists, _, _kept) = over(&[1]);
+    let mut headed = block(&[1]);
+    headed.form = Form::Headed;
+    let heading = headed.heading();
+    let line = Settled {
+        height: 0,
+        root: [0; 32],
+    };
+    let forged = List {
+        round: ROUND,
+        id: Sha256::hash(&[&heading]),
+        head: block(&[]).encode(),
+        parts: vec![Part::Whole(
+            heading.slice(heading.len() - line.frame().len()..),
+        )],
+    };
+    assert_eq!(forged.id, headed.digest());
+    assert!(lists.listed(member(2), forged).is_empty());
+    assert_eq!(built(lists.listed(member(1), list(&headed))), headed);
 }
 
 #[test]

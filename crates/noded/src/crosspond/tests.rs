@@ -4,7 +4,7 @@ use commonware_consensus::simplex::scheme::ed25519::Scheme;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
 use commonware_consensus::types::{Epoch, Round, View};
 use commonware_cryptography::certificate::Signers;
-use commonware_cryptography::{Digestible as _, Signer as _, ed25519};
+use commonware_cryptography::{Digestible as _, Hasher as _, Sha256, Signer as _, ed25519};
 use commonware_utils::ordered::Set;
 use futures::FutureExt as _;
 
@@ -322,6 +322,28 @@ fn a_final_block_opens_the_close_it_stamps_before_the_node_has_a_close_of_its_ow
     assert_eq!(opening.certificate, certificate.encode().to_vec());
     let newest = closes.newest().unwrap();
     assert_eq!((newest.closed.height, newest.view), (17, 170));
+}
+
+#[test]
+fn a_headed_block_opens_its_close_with_its_heading_alone_and_no_byte_of_what_it_carries() {
+    let dir = tempfile::tempdir().unwrap();
+    let closes = opened(dir.path());
+    viewed(&closes, &[17]);
+    let mut block = stamping(18, Some(17));
+    let said = b"what somebody wrote";
+    let holds_it = |bytes: &[u8]| bytes.windows(said.len()).any(|run| run == said);
+    block.form = node::Form::Headed;
+    block.frames.insert(0, said.repeat(4_000).into());
+    assert!(holds_it(&block.encode()));
+    let certificate = finalized(&block);
+    let (_, opening) = closes.opened_by(&block, &certificate).unwrap().unwrap();
+    assert_eq!(Sha256::hash(&[&opening.block]), block.digest());
+    let (kept, newest) = (closes.opening(17).unwrap(), closes.newest().unwrap());
+    for proven_with in [&opening, &kept, &newest.opened] {
+        assert!(proven_with.block.len() < 200, "{}", proven_with.block.len());
+        assert!(!holds_it(&proven_with.block));
+        assert!(!holds_it(&proven_with.certificate));
+    }
 }
 
 #[test]

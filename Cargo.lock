@@ -1045,6 +1045,7 @@ dependencies = [
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-storage",
  "commonware-utils",
  "keyscheme",
  "stored",

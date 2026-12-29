@@ -1,17 +1,50 @@
+//! A block, its bytes and its id. Under `Form::Whole` the id is the digest of all its bytes. Under
+//! `Form::Headed` it is the digest of its heading, itself the bytes of a small `Whole` block, so a
+//! reader of either checks the id one way and needs no more of a headed block than that.
 use abi::chain::Tip;
 use abi::protocol::Beginning;
-use abi::prove::SETTLED;
+use abi::prove::{RESERVED, SETTLED};
 use bytes::{BufMut, Bytes};
-use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt};
+use commonware_codec::{
+    Buf, Encode as _, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write, varint::UInt,
+};
 use commonware_consensus::Heightable;
 use commonware_consensus::types::Height;
 use commonware_cryptography::{Digestible, Hasher as _, Sha256, sha256};
+use commonware_storage::bmt::Builder;
 
 pub type Digest = sha256::Digest;
 
 pub use abi::BLOCK_BYTES;
 const ENVELOPE_BYTES: usize = 1 << 17;
 pub const MESSAGE_BYTES: u32 = (BLOCK_BYTES + ENVELOPE_BYTES) as u32;
+
+/// The frame a headed block is written with before its own, a name where a settled record has a root.
+/// A build from before `Form::Headed` reads such a block as one more of its own, under an id nobody
+/// asks it for, and blames nobody for it.
+const MARK: Settled = Settled {
+    height: RESERVED,
+    root: *b"ducktape:headed\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+};
+
+/// What a block's id is the digest of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// The block's bytes.
+    Whole,
+    /// The block's heading: its height, parent and time, the root of its body and the settled record
+    /// it ends with.
+    Headed,
+}
+
+impl Form {
+    fn mark(self) -> Option<Bytes> {
+        match self {
+            Form::Whole => None,
+            Form::Headed => Some(Bytes::from(MARK.frame())),
+        }
+    }
+}
 
 /// How much of what a block carries may be with its maker alone. Its line hands that to each of the
 /// other validators before the block has its votes: at 2 Mbit/s to 99 of them in 26 s, of the 31 s a
@@ -56,6 +89,7 @@ impl Settled {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
+    pub form: Form,
     pub height: u64,
     pub parent: Digest,
     pub time: u64,
@@ -73,7 +107,7 @@ pub struct Filling {
 impl Filling {
     pub fn of(block: &Block) -> Filling {
         Filling {
-            size: block.encode_size(),
+            size: block.counted_size(),
             frames: block.frames.len(),
             lacked: 0,
         }
@@ -115,6 +149,7 @@ impl Filling {
 impl Block {
     pub fn genesis(network: &[u8], time: u64) -> Block {
         Block {
+            form: Form::Whole,
             height: 0,
             parent: Sha256::hash(&[network]),
             time,
@@ -131,6 +166,7 @@ impl Block {
 
     pub fn next(parent: Tip, time: u64, frames: Vec<Vec<u8>>) -> Block {
         Block {
+            form: Form::Whole,
             height: parent.height + 1,
             parent: sha256::Digest(parent.id),
             time,
@@ -181,11 +217,22 @@ impl Block {
     /// The block with none of its frames.
     pub fn head(&self) -> Block {
         Block {
+            form: self.form,
             height: self.height,
             parent: self.parent,
             time: self.time,
             frames: Vec::new(),
         }
+    }
+
+    /// The block with these frames in place of its own, unless they are the lines of a heading. Those
+    /// have the id of the block the heading is of, and whoever holds blocks by their ids would take
+    /// them for it.
+    pub fn holding(self, frames: Vec<Bytes>) -> Option<Block> {
+        let first = frames.first().and_then(|frame| Settled::read(frame));
+        let lines = first.is_some_and(|record| record.height == RESERVED);
+        let heading = self.form == Form::Whole && lines;
+        (!heading).then_some(Block { frames, ..self })
     }
 
     pub fn records(&self) -> impl Iterator<Item = (usize, Settled)> + '_ {
@@ -212,51 +259,57 @@ impl Block {
 
     pub fn follows(&self, parent: &Block) -> bool {
         let not_backdated = self.time >= parent.time;
-        let carried = self.encode_size() <= BLOCK_BYTES;
+        let carried = self.counted_size() <= BLOCK_BYTES;
         not_backdated && carried
     }
-}
 
-impl Write for Block {
-    fn write(&self, writer: &mut impl BufMut) {
-        UInt(self.height).write(writer);
-        self.parent.write(writer);
-        UInt(self.time).write(writer);
-        self.frames.write(writer);
+    /// The bytes the block's id is the digest of, which `light` reads the block from.
+    pub fn heading(&self) -> Bytes {
+        let heading = match self.form {
+            Form::Whole => return self.encode(),
+            Form::Headed => Block {
+                form: Form::Whole,
+                height: self.height,
+                parent: self.parent,
+                time: self.time,
+                frames: self.heading_lines(),
+            },
+        };
+        heading.encode()
     }
-}
 
-impl Read for Block {
-    type Cfg = ();
-
-    fn read_cfg(reader: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
-        let height = UInt::read(reader)?.into();
-        let parent = Digest::read(reader)?;
-        let time = UInt::read(reader)?.into();
-        let unbounded = RangeCfg::from(0..=usize::MAX);
-        let frames = Vec::<Bytes>::read_cfg(reader, &(unbounded, unbounded))?;
-        Ok(Block {
-            height,
-            parent,
-            time,
-            frames,
-        })
+    fn heading_lines(&self) -> Vec<Bytes> {
+        let settles = (self.frames.last()).is_some_and(|last| Settled::read(last).is_some());
+        let (body, record) = (self.frames).split_at(self.frames.len() - usize::from(settles));
+        let mut tree = Builder::<Sha256>::new(body.len());
+        for frame in body {
+            tree.add(&Sha256::hash(&[frame]));
+        }
+        let body = Settled {
+            height: RESERVED,
+            root: tree.build().root().0,
+        };
+        let mut lines = vec![Bytes::from(body.frame())];
+        lines.extend_from_slice(record);
+        lines
     }
-}
 
-impl EncodeSize for Block {
-    fn encode_size(&self) -> usize {
+    fn counted_size(&self) -> usize {
         UInt(self.height).encode_size()
             + self.parent.encode_size()
             + UInt(self.time).encode_size()
             + self.frames.encode_size()
     }
-}
 
-impl Digestible for Block {
-    type Digest = Digest;
+    fn mark_size(&self) -> usize {
+        let Some(mark) = self.form.mark() else {
+            return 0;
+        };
+        let counted = (self.frames.len() + 1).encode_size() - self.frames.len().encode_size();
+        counted + mark.encode_size()
+    }
 
-    fn digest(&self) -> Digest {
+    fn whole_digest(&self) -> Digest {
         let mut head = Vec::new();
         UInt(self.height).write(&mut head);
         self.parent.write(&mut head);
@@ -270,6 +323,65 @@ impl Digestible for Block {
             hasher.update(&length).update(frame);
         }
         hasher.finalize().1
+    }
+}
+
+impl Write for Block {
+    fn write(&self, writer: &mut impl BufMut) {
+        let mark = self.form.mark();
+        UInt(self.height).write(writer);
+        self.parent.write(writer);
+        UInt(self.time).write(writer);
+        (usize::from(mark.is_some()) + self.frames.len()).write(writer);
+        for frame in mark.iter().chain(&self.frames) {
+            frame.write(writer);
+        }
+    }
+}
+
+impl Read for Block {
+    type Cfg = ();
+
+    fn read_cfg(reader: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
+        let height = UInt::read(reader)?.into();
+        let parent = Digest::read(reader)?;
+        let time = UInt::read(reader)?.into();
+        let unbounded = RangeCfg::from(0..=usize::MAX);
+        let mut frames = Vec::<Bytes>::read_cfg(reader, &(unbounded, unbounded))?;
+        let marked = frames.first() == Form::Headed.mark().as_ref();
+        let form = match marked {
+            true => Form::Headed,
+            false => Form::Whole,
+        };
+        if marked {
+            frames.remove(0);
+        }
+        let head = Block {
+            form,
+            height,
+            parent,
+            time,
+            frames: Vec::new(),
+        };
+        let heading = Error::Invalid("Block", "a heading stands for a block");
+        head.holding(frames).ok_or(heading)
+    }
+}
+
+impl EncodeSize for Block {
+    fn encode_size(&self) -> usize {
+        self.mark_size() + self.counted_size()
+    }
+}
+
+impl Digestible for Block {
+    type Digest = Digest;
+
+    fn digest(&self) -> Digest {
+        match self.form {
+            Form::Whole => self.whole_digest(),
+            Form::Headed => Sha256::hash(&[&self.heading()]),
+        }
     }
 }
 

@@ -27,8 +27,8 @@ impl Drop for Building {
 }
 
 impl Chain for Building {
-    async fn supports(&self, _: u64) -> bool {
-        true
+    async fn form(&self, _: u64) -> Option<Form> {
+        Some(Form::Whole)
     }
 
     async fn propose(

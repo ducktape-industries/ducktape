@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chain_frame::block::{Block, Settled};
+use chain_frame::block::{Block, Form, Settled};
 use chain_frame::finalized::{Anchor, Certificate, OwnBlocks as _, Vouched};
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
@@ -38,8 +38,8 @@ struct Taking {
 }
 
 impl Chain for Taking {
-    async fn supports(&self, _: u64) -> bool {
-        true
+    async fn form(&self, _: u64) -> Option<Form> {
+        Some(Form::Headed)
     }
 
     async fn propose(
@@ -378,6 +378,7 @@ fn a_nodes_own_blocks_vouch_for_a_state_whose_block_they_hold_and_whose_root_the
             height: first.height,
             root: root.0,
         });
+        third.form = Form::Headed;
         let runtime = std::path::Path::new("no mark");
         let own = Finalized::open(&context, NAME, runtime).await.unwrap();
         let own = own.keep(&[first.clone(), second.clone(), third]).await;

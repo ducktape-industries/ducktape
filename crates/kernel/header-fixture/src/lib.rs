@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use abi::prove::{CertificateKind, Found, Header, NETWORK, Proved, Proven, StateProof};
 use abi::{ProgramRoot, Root};
-use chain_frame::block::{Block, Digest, Settled as Sealed};
+use chain_frame::block::{Block, Digest, Form, Settled as Sealed};
 use commonware_codec::Encode as _;
 use commonware_consensus::simplex::scheme::ed25519::Scheme as Simplex;
 use commonware_consensus::simplex::types::{Finalization, Finalize, Proposal};
@@ -111,16 +111,32 @@ pub fn proved(signed: Signed<'static>) -> Proved {
     stamped(signed, first, first - 1)
 }
 
+pub fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
+    stamped_by(Form::Whole, b"a frame", signed, height, settles)
+}
+
 /// Made on a thread of its own: tokio gives a poll so many turns at its locks, a runtime run within one
 /// shares them, and waits forever for a lock once they are used up.
-pub fn stamped(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
-    let making = std::thread::spawn(move || made(signed, height, settles));
+pub fn stamped_by(
+    form: Form,
+    frame: &'static [u8],
+    signed: Signed<'static>,
+    height: u64,
+    settles: u64,
+) -> Proved {
+    let making = std::thread::spawn(move || made(form, frame, signed, height, settles));
     making
         .join()
         .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
 }
 
-fn made(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
+fn made(
+    form: Form,
+    frame: &'static [u8],
+    signed: Signed<'static>,
+    height: u64,
+    settles: u64,
+) -> Proved {
     let seated = abi::encode(&seat_keys(signed.validators));
     deterministic::Runner::default().start(|context| async move {
         let dir = tempfile::tempdir().unwrap();
@@ -156,10 +172,11 @@ fn made(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
         ];
         let (roots, roots_proof) = roots::open(&programs, &[NETWORK, PROGRAM]).unwrap();
         let mut block = Block {
+            form,
             height,
             parent: Sha256::hash(&[b"the block before".as_slice()]),
             time: 1_000 + height,
-            frames: vec![b"a frame".to_vec().into()],
+            frames: vec![frame.into()],
         };
         block.settle(Sealed {
             height: settles,
@@ -183,7 +200,7 @@ fn made(signed: Signed<'static>, height: u64, settles: u64) -> Proved {
         Proved {
             header: Header {
                 kind: CertificateKind::Ed25519SimplexFinalize,
-                block: block.encode().to_vec(),
+                block: block.heading().to_vec(),
                 certificate: certificate(&signed, &block),
                 roots,
                 roots_proof,

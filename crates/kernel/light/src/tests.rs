@@ -1,8 +1,10 @@
 use abi::Root;
 use abi::version::Version;
 use commonware_cryptography::Digestible as _;
-use header_fixture::{EPOCH_LENGTH, HIDDEN, NAME, PROGRAM, Signed, proved, seat_keys, stamped};
-use node::Block;
+use header_fixture::{
+    EPOCH_LENGTH, HIDDEN, NAME, PROGRAM, Signed, proved, seat_keys, stamped, stamped_by,
+};
+use node::{Block, Form};
 
 use super::*;
 
@@ -205,6 +207,39 @@ fn a_block_inside_the_epoch_that_stamps_an_earlier_height_is_accepted() {
 }
 
 #[test]
+fn a_headed_blocks_heading_is_read_as_a_whole_block_is_and_no_larger_for_a_larger_block() {
+    let trust = trusting(0, &[1, 2, 3, 4]);
+    let first = EPOCH_LENGTH;
+    let of = |form, frame| {
+        let signed = Signed::by(1, &[1, 2, 3, 4]);
+        stamped_by(form, frame, signed, first + 2, first)
+    };
+    const SMALL: &[u8] = &[1];
+    const LARGE: &[u8] = &[1; 1 << 20];
+    let whole = trust.read(PROGRAM, &of(Form::Whole, SMALL)).unwrap();
+    let headed = [SMALL, LARGE].map(|frame| of(Form::Headed, frame));
+    for proved in &headed {
+        assert_eq!(trust.read(PROGRAM, proved).unwrap(), whole);
+    }
+    let [small, large] = headed.map(|proved| proved.header.block);
+    assert_eq!(small.len(), large.len());
+    assert_ne!(small, large);
+}
+
+#[test]
+fn a_heading_that_names_another_body_than_the_signed_one_is_refused() {
+    let trust = trusting(0, &[1, 2, 3, 4]);
+    let first = EPOCH_LENGTH;
+    let of = |frame| {
+        let signed = Signed::by(1, &[1, 2, 3, 4]);
+        stamped_by(Form::Headed, frame, signed, first + 2, first)
+    };
+    let mut proved = of(b"signed");
+    proved.header.block = of(b"another").header.block;
+    forged_with(trust.read(PROGRAM, &proved), "finalizes another block");
+}
+
+#[test]
 fn a_block_that_stamps_its_own_height_is_refused() {
     let trust = trusting(0, &[1, 2, 3, 4]);
     let first = EPOCH_LENGTH;
@@ -272,7 +307,12 @@ fn a_network_id_made_from_its_facts_is_the_digest_of_the_block_its_node_founds()
     let id = |beginning: Option<&Beginning>| genesis(&Local, NAME.as_bytes(), time, beginning);
     let block = Block::genesis(NAME.as_bytes(), time);
     assert_eq!(id(None), block.digest().0);
-    for version in [Version::First, Version::Stowed, Version::Rooted] {
+    for version in [
+        Version::First,
+        Version::Stowed,
+        Version::Rooted,
+        Version::Headed,
+    ] {
         let beginning = beginning(version, &[3, 1, 2]);
         let block = Block::founded(NAME.as_bytes(), time, &beginning);
         assert_eq!(id(Some(&beginning)), block.digest().0, "{version:?}");

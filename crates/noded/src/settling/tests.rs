@@ -1,5 +1,6 @@
+use abi::version::Version;
 use host::protocol::{Activation, CURRENT, OLDEST, Schedule};
-use node::Settled;
+use node::{Form, Settled};
 
 use super::Settling;
 
@@ -54,18 +55,18 @@ async fn a_height_waits_for_the_decisions_that_govern_it_never_for_its_parent() 
         from: 9,
     });
     let settling = std::sync::Arc::new(Settling::new(at(2), current()));
-    assert!(settling.supports(4, 4).await);
+    assert!(settling.form(4, 4).await.is_some());
     let waiting = tokio::spawn({
         let settling = settling.clone();
-        async move { settling.supports(9, 4).await }
+        async move { settling.form(9, 4).await }
     });
     tokio::task::yield_now().await;
     settling.applied(at(3), 0, current());
-    assert!(settling.supports(8, 4).await);
+    assert!(settling.form(8, 4).await.is_some());
     assert!(!waiting.is_finished());
     settling.applied(at(7), 0, upgraded);
-    assert!(!waiting.await.unwrap());
-    assert!(settling.supports(8, 4).await);
+    assert!(waiting.await.unwrap().is_none());
+    assert!(settling.form(8, 4).await.is_some());
 }
 
 #[tokio::test]
@@ -79,8 +80,30 @@ async fn a_network_created_at_the_oldest_version_proposes_on_both_sides_of_its_u
         from: 5,
     });
     let settling = Settling::new(at(2), created);
-    assert!(settling.supports(3, 4).await);
-    assert!(settling.supports(4, 4).await);
+    assert!(settling.form(3, 4).await.is_some());
+    assert!(settling.form(4, 4).await.is_some());
     settling.applied(at(3), 0, upgraded);
-    assert!(settling.supports(5, 4).await);
+    assert!(settling.form(5, 4).await.is_some());
+}
+
+#[tokio::test]
+async fn an_epoch_has_headed_blocks_once_their_version_runs_the_block_before_it() {
+    let running = |version, from| {
+        let version = version as u64;
+        Schedule::initial(Activation { version, from })
+    };
+    for (founded_at, form) in [
+        (Version::Closed, Form::Whole),
+        (Version::Headed, Form::Headed),
+    ] {
+        let founded = Settling::new(at(0), running(founded_at, 0));
+        assert_eq!(founded.form(1, 4).await, Some(form));
+    }
+    let settling = Settling::new(at(2), running(Version::Closed, 0));
+    assert_eq!(settling.form(4, 4).await, Some(Form::Whole));
+    settling.applied(at(7), 0, running(Version::Headed, 8));
+    assert_eq!(settling.form(8, 4).await, Some(Form::Whole));
+    assert_eq!(settling.form(12, 4).await, Some(Form::Headed));
+    settling.applied(at(8), 0, running(Version::Headed, 7));
+    assert_eq!(settling.form(8, 4).await, Some(Form::Headed));
 }

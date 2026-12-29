@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use chain_frame::block::Block;
+use chain_frame::block::{Block, Form};
 use chain_frame::finalized::Anchor;
 use commonware_cryptography::{Signer as _, ed25519};
 use commonware_p2p::simulated;
@@ -30,12 +30,23 @@ const SLOW: Duration = Duration::from_millis(100);
 const OUTAGE: Duration = Duration::from_millis(2 * BLOCK_TIME);
 const OUTAGE_PAST_THE_SKIP_TIMEOUT: Duration = Duration::from_millis(60 * BLOCK_TIME);
 
+/// The first height that asks for a headed block, so a network here goes from one form to the other
+/// at its next epoch.
+const HEADED: u64 = 3;
+
+fn form_of(height: u64) -> Form {
+    match height < HEADED {
+        true => Form::Whole,
+        false => Form::Headed,
+    }
+}
+
 #[derive(Clone)]
 struct Applying(mpsc::UnboundedSender<Arc<Block>>);
 
 impl Chain for Applying {
-    async fn supports(&self, _: u64) -> bool {
-        true
+    async fn form(&self, height: u64) -> Option<Form> {
+        Some(form_of(height))
     }
 
     async fn propose(
@@ -120,6 +131,9 @@ async fn validate(
         .await
         .unwrap();
     while let Some(block) = blocks.next().await {
+        let opens = network.first(block.height / network.epoch_length);
+        let first_voted_for = opens.max(1).min(block.height);
+        assert_eq!(block.form, form_of(first_voted_for));
         if network.closes_an_epoch(block.height) {
             context.sleep(enters_late_by).await;
             membership
