@@ -340,17 +340,20 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   `spent`, and `costs` is what one run and one query of each kind cost, the numbers a chart is drawn from. A program's
   runs and time are the sum of its kinds'. The newest day alone also keeps what the next is counted from: `told`, the
   node's sums, and `least`, the cheapest each kind stayed at. A day told as `used` holds sums by program, and nothing is
-  held to it. The record is made only as a release is, so what a day with none spent is in the next release's day. What
-  a node spent after a release asked it and before it starts again, for that release or for anything else, is in none,
-  so a day tells what a run cost and never how much the network did.
-- It fails the check, so whoever dispatched the release hears of it, where one run or one query of a kind cost twice
-  its cheapest two days in a row, the day of this release and the last day before it. What one day costs is also what
-  was asked that day, so a day of heavy pushes, or of what an upgrade moves, is over before anything is said, and what
-  stays is said a day later. The cheapest is held the same way: it falls only to what a kind cost at most on two days in
-  a row, so one light day is no measure of the ones after it. What was said is then what the next days are held to, so a
-  growth is said once and one that came slowly is said too, however many days it took. Where most kinds of run take
-  twice their time at once, it says that the node slowed, names none and holds each to that much more from then on. A
-  kind with fewer than 200 runs or queries in a day is not judged by that day.
+  held to it. The record is made only as a release is, and what was spent between two is the day's that most of it fell
+  on. What a node spent after a release asked it and before it starts again, for that release or for anything else, is
+  in none, so a day tells what a run cost and never how much the network did.
+- It fails the check, so whoever dispatched the release hears of it, where one run or one query of a kind cost twice its
+  cheapest two days in a row. A day is judged once, when it is over, by the first release of a later one: until then
+  what it cost is what a few hours were asked, and those around midnight would count as two days. What one day costs is
+  also what was asked that day, so a day of heavy pushes, or of what an upgrade moves, is over before anything is said,
+  and what stays is said once its second day is. The cheapest is held the same way: it falls only to what a kind cost at
+  most on two days in a row, so one light day is no measure of the ones after it. What was said is then what the next
+  days are held to, so a growth is said once and one that came slowly is said too, however many days it took. A kind
+  that took less than a hundredth of what all runs, or all queries, took on one of the two days is not named, since
+  nobody would notice what it grew by, and is still held to its cheapest when it takes more. Where most kinds of run
+  take twice their time at once, it says that the node slowed, names none and holds each to that much more from then on.
+  A kind with fewer than 200 runs or queries in a day is not judged by that day.
 - `mirror` does not need the check, so nothing it says holds a release back.
 
 ## The tests' disk
