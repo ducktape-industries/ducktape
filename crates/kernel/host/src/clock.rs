@@ -88,11 +88,12 @@ impl Wait {
 }
 
 /// Runs and their time: their own, and their waits while they were what ran. A query a program answers
-/// another is a run, and so is each part of one that parked. `instances` is what making and dropping
-/// the instance each ran in took.
+/// another is a run, and so is each part of one that parked. `refused` are the runs that answered a
+/// refusal or faulted, `instances` is what making and dropping the instance each ran in took.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ran {
     pub runs: u64,
+    pub refused: u64,
     pub own: Duration,
     pub state: Duration,
     pub blobs: Duration,
@@ -105,6 +106,7 @@ pub struct Ran {
 impl Ran {
     pub fn add(&mut self, other: &Ran) {
         self.runs += other.runs;
+        self.refused += other.refused;
         self.own += other.own;
         self.state += other.state;
         self.blobs += other.blobs;
@@ -314,6 +316,10 @@ impl Clock {
         ticking.owners.pop();
     }
 
+    pub fn refused(&self, work: Work) {
+        self.ticking().inside.runs.entry(work).or_default().refused += 1;
+    }
+
     pub fn framed(&self, came: Came, work: Work, spent: Duration) {
         let mut ticking = self.ticking();
         let framed = ticking.inside.frames.entry((came, work)).or_default();
@@ -508,6 +514,20 @@ mod tests {
             BTreeMap::from([(&"chat".to_owned(), ran(3))])
         );
         assert_eq!(inside.total().total(), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_refused_run_is_one_of_the_runs_of_its_kind() {
+        let (clock, at) = (Clock::default(), a_block());
+        for from in [0, 10] {
+            clock.enter_at(program("chat"), at(from));
+            clock.leave_at(at(from + 5));
+        }
+        clock.refused(op("chat", 0));
+        let inside = clock.take();
+        let ran = &inside.runs[&op("chat", 0)];
+        assert_eq!((ran.runs, ran.refused), (2, 1));
+        assert_eq!(inside.total().refused, 1);
     }
 
     #[test]

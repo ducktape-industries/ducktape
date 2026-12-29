@@ -288,17 +288,23 @@ impl Client {
     }
 
     pub async fn build(&self) -> Result<Option<String>> {
-        match self.health(None).await? {
+        match self.health(None, &[]).await? {
             (StatusCode::OK, body) => Ok(built(&body)),
             (status, body) => Err(unanswered(status, &body)),
         }
     }
 
-    pub async fn health(&self, since: Option<u64>) -> Result<(StatusCode, Vec<u8>)> {
-        let since = since.map(|since| format!("?since={since}"));
-        let asked = &format!("{}{}", route::HEALTH, since.unwrap_or_default());
+    pub async fn health(
+        &self,
+        since: Option<u64>,
+        counted: &[String],
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let since = since.map(|since| ("since", since.to_string()));
+        let counted = (!counted.is_empty()).then(|| ("counted", counted.join(",")));
+        let asked: &Vec<(&str, String)> = &since.into_iter().chain(counted).collect();
         self.answering(move |used| async move {
-            let request = self.read(self.http()?.get(self.url(asked)), &used).await?;
+            let request = self.http()?.get(self.url(route::HEALTH)).query(asked);
+            let request = self.read(request, &used).await?;
             let response = request.send().await?;
             let status = response.status();
             let body = response.bytes().await?;

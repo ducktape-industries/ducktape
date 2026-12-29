@@ -852,7 +852,7 @@ pub mod role {
     /// pauses or closes a pinned lane.
     pub mod halo {
         use crate::AccountNumber;
-        use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize};
+        use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
 
         /// The lane byte on the wire: a stream hello's first byte, a
         /// datagram's first byte.
@@ -1161,6 +1161,37 @@ pub mod role {
         #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct HealthAsk {
             pub since: Option<u64>,
+        }
+
+        pub const HEALTH_COUNTED: &str = "health.counted";
+
+        /// `HealthAsk` with the lists of `/v1/health?counted=` by name; a node without one answers 400.
+        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct HealthCounted {
+            pub since: Option<u64>,
+            pub counted: Vec<String>,
+        }
+
+        pub const HALO_COUNTED: &str = "halo.counted";
+
+        /// What a halo did since it started, its links and what it may still write, answered in an `Open`.
+        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct HaloCounted {
+            pub runs: Vec<PlacedRuns>,
+            pub landed: u64,
+            pub landing_us: u64,
+            pub links: u64,
+            pub links_relayed: u64,
+            pub links_ended: u64,
+            pub disk_free: Option<u64>,
+        }
+
+        /// The runs of one program placed on this halo that ended, and how many of them ended refused.
+        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct PlacedRuns {
+            pub program: ProgramId,
+            pub ended: u64,
+            pub refused: u64,
         }
 
         pub const HTTP: &str = "http";

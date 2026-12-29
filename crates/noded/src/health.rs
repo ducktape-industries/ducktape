@@ -191,6 +191,15 @@ impl<E: Context> Daemon<E> {
         let store = self.blobs.store().clone();
         let kept = move || Ok::<_, blob::Error>((store.usage()?, store.retention().lingering()));
         let (usage, lingering) = crate::offload(kept).await??;
+        let weighed = wanted.filter(|wanted| wanted.lists.contains(&List::Stored));
+        let stored = match weighed.cloned() {
+            Some(wanted) => {
+                let view = view.clone();
+                let weigh = move || crate::storage::by_program(&view, &wanted);
+                Some(crate::offload(weigh).await??)
+            }
+            None => None,
+        };
         Ok(Ok(Health {
             network: self.descriptor.network.clone(),
             contract: NODE_CONTRACT,
@@ -219,6 +228,7 @@ impl<E: Context> Daemon<E> {
             routes: wanted
                 .filter(|wanted| wanted.lists.contains(&List::Routes))
                 .map(|_| self.spending.told()),
+            stored,
             memory: held(view.source().most_held()),
             members,
             halo: self.halo.connected().into_iter().map(halo_linked).collect(),
@@ -379,8 +389,9 @@ fn lists_in(names: &str) -> std::result::Result<BTreeSet<List>, String> {
         "tables" => Ok(List::Tables),
         "queries" => Ok(List::Queries),
         "routes" => Ok(List::Routes),
+        "stored" => Ok(List::Stored),
         _ => Err(format!(
-            "counted={names}: the lists are frames, runs, questions, tables, queries and routes, with commas between"
+            "counted={names}: the lists are frames, runs, questions, tables, queries, routes and stored, with commas between"
         )),
     };
     names.split(',').map(list).collect()
@@ -767,6 +778,8 @@ mod tests {
         assert_eq!(read("counted=queries"), asked(None, queries));
         let routes = wanted(&[List::Routes], None);
         assert_eq!(read("counted=routes"), asked(None, routes));
+        let stored = wanted(&[List::Stored], None);
+        assert_eq!(read("counted=stored"), asked(None, stored));
         for all in [
             "since=42&program=pond/chat&counted=runs,frames",
             "since=42&program=pond%2Fchat&counted=runs%2Cframes",

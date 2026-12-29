@@ -5,6 +5,16 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use commonware_cryptography::ed25519::PrivateKey;
 
+async fn request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut read = Vec::new();
+    while !read.windows(4).any(|end| end == b"\r\n\r\n") {
+        let mut chunk = [0; 1024];
+        let n = stream.read(&mut chunk).await.unwrap();
+        read.extend_from_slice(&chunk[..n]);
+    }
+    read
+}
+
 async fn scripted(answers: Vec<(u16, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -13,12 +23,7 @@ async fn scripted(answers: Vec<(u16, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
     tokio::spawn(async move {
         for (status, body) in answers {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut read = Vec::new();
-            while !read.windows(4).any(|end| end == b"\r\n\r\n") {
-                let mut chunk = [0; 1024];
-                let n = stream.read(&mut chunk).await.unwrap();
-                read.extend_from_slice(&chunk[..n]);
-            }
+            request(&mut stream).await;
             counted.fetch_add(1, Ordering::SeqCst);
             let head = format!(
                 "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -285,6 +290,26 @@ fn a_stream_the_node_ended_or_dropped_is_asked_again_and_one_it_does_not_serve_i
 }
 
 #[tokio::test]
+async fn a_health_names_the_block_it_counts_from_and_the_lists_it_wants() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = Client::new(format!("http://{}", listener.local_addr().unwrap()));
+    let lists = ["runs", "stored"].map(str::to_owned);
+    let answered = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let asked = String::from_utf8(request(&mut stream).await).unwrap();
+        let answer = b"HTTP/1.1 200 X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        stream.write_all(answer).await.unwrap();
+        asked.lines().next().unwrap().to_owned()
+    };
+    let (health, asked) = tokio::join!(client.health(Some(9), &lists), answered);
+    assert_eq!(health.unwrap(), (StatusCode::OK, b"{}".to_vec()));
+    assert_eq!(
+        asked,
+        "GET /v1/health?since=9&counted=runs%2Cstored HTTP/1.1"
+    );
+}
+
+#[tokio::test]
 async fn a_health_is_the_nodes_own_answer_and_a_refused_reader_is_told_apart_from_it() {
     let no_such_block = br#"{"error":"block 9 is not kept"}"#.to_vec();
     let refused = Refusal::new(reason::UNAUTHORIZED, "only people here read");
@@ -296,14 +321,14 @@ async fn a_health_is_the_nodes_own_answer_and_a_refused_reader_is_told_apart_fro
     .await;
     let client = Client::new(base);
     assert_eq!(
-        client.health(None).await.unwrap(),
+        client.health(None, &[]).await.unwrap(),
         (StatusCode::OK, b"{}".to_vec())
     );
     assert_eq!(
-        client.health(Some(9)).await.unwrap(),
+        client.health(Some(9), &[]).await.unwrap(),
         (StatusCode::BAD_REQUEST, no_such_block)
     );
-    let outside = client.health(None).await;
+    let outside = client.health(None, &[]).await;
     assert!(matches!(outside, Err(Error::Refused(why)) if why == refused));
     assert_eq!(asked.load(Ordering::SeqCst), 3);
 }

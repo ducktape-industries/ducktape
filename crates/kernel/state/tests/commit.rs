@@ -425,3 +425,43 @@ fn refused(row: Vec<u8>) {
         );
     });
 }
+
+#[test]
+fn a_commit_says_which_of_the_rows_it_wrote_were_there_before() {
+    let dir = tempfile::tempdir().unwrap();
+    deterministic::Runner::default().start(|context| async move {
+        let storage = Storage::open(dir.path()).unwrap();
+        let mut store = Store::open(context.child("store"), "s", storage, [APP.to_owned()])
+            .await
+            .unwrap();
+        let writes = |rows: &[(&[u8], Option<&[u8]>)]| Writes {
+            programs: BTreeMap::from([(
+                APP.to_owned(),
+                rows.iter()
+                    .map(|(key, value)| (key.to_vec(), value.map(<[u8]>::to_vec)))
+                    .collect(),
+            )]),
+            local: Default::default(),
+        };
+        let first = writes(&[(b"changed", Some(b"1")), (b"deleted", Some(b"1"))]);
+        let wrote = store.commit(1, first).await.unwrap();
+        let stood = |wrote: &state::Wrote| -> Vec<Vec<u8>> {
+            wrote
+                .stood
+                .get(APP)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(stood(&wrote), Vec::<Vec<u8>>::new());
+        let second = writes(&[
+            (b"changed", Some(b"2")),
+            (b"deleted", None),
+            (b"fleeting", None),
+            (b"new", Some(b"2")),
+        ]);
+        let wrote = store.commit(2, second).await.unwrap();
+        assert_eq!(stood(&wrote), [b"changed".to_vec(), b"deleted".to_vec()]);
+    });
+}

@@ -69,7 +69,7 @@ pub use preparing::{Listed, Preparing, Wanted};
 pub use reads::{ReadSet, Written, written};
 pub use runtime::OUT_OF_FUEL;
 pub use snapshot::{Cost, Hears, Queried, Reached, Snapshot, Source, out_of_fuel};
-pub use state::{LOCAL, Steps, Totals, Wrote};
+pub use state::{LOCAL, Steps, Stood, Totals, Wrote};
 pub use unit::one_a_core;
 pub use unit::{Bringing, Brings, Places};
 

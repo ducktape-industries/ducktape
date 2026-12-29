@@ -235,6 +235,35 @@ fn a_block_tells_its_frames_questions_reads_and_instances_by_what_each_was_for()
 }
 
 #[test]
+fn a_block_tells_which_of_its_runs_were_refused() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let (mut host, _): (Host<Ctx>, _) =
+            Host::found(context, "net", dir.path(), block_id(0), genesis(None))
+                .await
+                .unwrap();
+        let sent = vec![
+            ("probe", vec![set(b"1")]),
+            ("probe", vec![set(b"2"), Step::Fail("undone".to_owned())]),
+        ];
+        let applied = host.apply(block(1, sent)).await.unwrap();
+        assert!(matches!(
+            applied.submissions[1].outcome,
+            Outcome::Rejected(_)
+        ));
+        let inside = host.spent().execute.inside.clone();
+        let ran = |steps: u8| {
+            let ran = &inside.runs[&Work {
+                program: "probe".to_owned(),
+                purpose: Purpose::Op(steps),
+            }];
+            (ran.runs, ran.refused)
+        };
+        assert_eq!((ran(1), ran(2)), ((1, 0), (1, 1)));
+    });
+}
+
+#[test]
 fn a_frame_affords_as_many_of_one_question_as_of_different_ones() {
     deterministic::Runner::default().start(|context| async move {
         let dir = fixture_wasm::home();

@@ -93,11 +93,14 @@ impl Stored for Writer {
     const RECORD: &'static str = "the core that worked on a store last";
 }
 
+/// Of the rows a block wrote or deleted, by program, those that were there before it.
+pub type Stood = BTreeMap<ProgramId, BTreeSet<Vec<u8>>>;
+
 /// What a block wrote.
 #[derive(Debug)]
 pub struct Landed {
     pub writes: Writes,
-    pub stood: BTreeMap<ProgramId, BTreeSet<Vec<u8>>>,
+    pub stood: Stood,
 }
 
 #[derive(Clone)]

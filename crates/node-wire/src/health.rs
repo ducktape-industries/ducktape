@@ -30,6 +30,8 @@ pub struct Health {
     pub queries: Option<Vec<Answered>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<Vec<Served>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<Vec<Stored>>,
     /// The most memory one run of each program held since then, most first.
     #[serde(default)]
     pub memory: Vec<Held>,
@@ -260,12 +262,15 @@ pub struct Framed {
     pub us: u64,
 }
 
-/// Runs of one kind, at any depth of any frame, with the time that was theirs as [`Ran`] splits it.
+/// Runs of one kind, at any depth of any frame, how many of them were refused or faulted, and the time
+/// that was theirs as [`Ran`] splits it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worked {
     #[serde(flatten)]
     pub kind: Kind,
     pub runs: u64,
+    #[serde(default)]
+    pub refused: u64,
     pub own_us: u64,
     pub state_us: u64,
     pub blobs_us: u64,
@@ -291,8 +296,8 @@ pub struct Asked {
 }
 
 /// One table by the prefix the program's code declares, none for the rows under no declared one: the
-/// keys and scans the program asked for, whoever had them, and the rows its blocks left written or
-/// deleted, with the bytes of their keys and values.
+/// keys and scans the program asked for, whoever had them, and the rows its blocks left written, of
+/// which `added` were not there before, or deleted, with the bytes of their keys and values.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Table {
     #[serde(serialize_with = "shown")]
@@ -302,7 +307,18 @@ pub struct Table {
     pub scans: u64,
     pub scanned: u64,
     pub written: u64,
+    #[serde(default)]
+    pub added: u64,
     pub deleted: u64,
+    pub bytes: u64,
+}
+
+/// How many rows a program keeps, and the bytes of their keys and values.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stored {
+    #[serde(serialize_with = "shown")]
+    pub program: String,
+    pub rows: u64,
     pub bytes: u64,
 }
 

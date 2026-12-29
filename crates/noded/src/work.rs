@@ -13,7 +13,7 @@ use abi::{BlobId, ProgramId, Purpose};
 use borsh::BorshDeserialize;
 use borsh::schema::{BorshSchemaContainer, Definition};
 use host::clock::{Asked, Came, Framed, Read, Work};
-use host::{Inside, Places, Ran};
+use host::{Inside, Places, Ran, Stood};
 use state::Writes;
 use tokio::sync::{mpsc, watch};
 
@@ -37,6 +37,7 @@ pub(crate) type Step = (&'static str, &'static str);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Wrote {
     pub(crate) writes: Arc<Writes>,
+    pub(crate) stood: Arc<Stood>,
     pub(crate) places: Arc<Places>,
 }
 
@@ -63,12 +64,19 @@ struct Counts {
     tables: BTreeMap<(ProgramId, Option<String>), Used>,
 }
 
+/// A row as a block left it, and whether it was there before.
+struct Row<'a> {
+    value: Option<&'a [u8]>,
+    stood: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Used {
     gets: u64,
     scans: u64,
     scanned: u64,
     written: u64,
+    added: u64,
     deleted: u64,
     bytes: u64,
 }
@@ -88,6 +96,7 @@ pub(crate) enum List {
     Tables,
     Queries,
     Routes,
+    Stored,
 }
 
 /// What a program's code names its ops, its queries and its tables, a table by the prefix of its keys.
@@ -142,15 +151,29 @@ impl Block {
         ran.chain(sent_to)
             .chain(asked)
             .chain(read)
-            .chain(wrote.map(|(program, _)| program))
+            .chain(wrote)
             .collect()
     }
 }
 
 impl Wrote {
-    fn programs(&self) -> impl Iterator<Item = (&str, &BTreeMap<Vec<u8>, Option<Vec<u8>>>)> {
-        let written = self.writes.programs.iter();
-        written.map(|(place, rows)| (self.places.runs_at(place), rows))
+    fn programs(&self) -> impl Iterator<Item = &str> {
+        let written = self.writes.programs.keys();
+        written.map(|place| self.places.runs_at(place))
+    }
+
+    fn rows(&self) -> impl Iterator<Item = (&str, &[u8], Row<'_>)> {
+        self.writes.programs.iter().flat_map(|(place, rows)| {
+            let program = self.places.runs_at(place);
+            let stood = self.stood.get(place);
+            rows.iter().map(move |(key, value)| {
+                let row = Row {
+                    value: value.as_deref(),
+                    stood: stood.is_some_and(|stood| stood.contains(key)),
+                };
+                (program, key.as_slice(), row)
+            })
+        })
     }
 }
 
@@ -255,15 +278,9 @@ impl Known {
                 counts.tables.entry(table).or_default().read(read);
             }
         }
-        for (program, rows) in block.wrote.iter().flat_map(Wrote::programs) {
-            for (key, value) in rows {
-                let table = self.table(program, key);
-                counts
-                    .tables
-                    .entry(table)
-                    .or_default()
-                    .wrote(key, value.as_deref());
-            }
+        for (program, key, row) in block.wrote.iter().flat_map(Wrote::rows) {
+            let table = self.table(program, key);
+            counts.tables.entry(table).or_default().wrote(key, row);
         }
         counts
     }
@@ -346,12 +363,16 @@ impl Used {
         }
     }
 
-    fn wrote(&mut self, key: &[u8], value: Option<&[u8]>) {
-        self.bytes += (key.len() + value.map_or(0, <[u8]>::len)) as u64;
+    fn wrote(&mut self, key: &[u8], Row { value, stood }: Row<'_>) {
         match value {
-            Some(_) => self.written += 1,
-            None => self.deleted += 1,
+            Some(_) => {
+                self.written += 1;
+                self.added += u64::from(!stood);
+            }
+            None if stood => self.deleted += 1,
+            None => return,
         }
+        self.bytes += (key.len() + value.map_or(0, <[u8]>::len)) as u64;
     }
 
     fn add(&mut self, other: &Used) {
@@ -359,6 +380,7 @@ impl Used {
         self.scans += other.scans;
         self.scanned += other.scanned;
         self.written += other.written;
+        self.added += other.added;
         self.deleted += other.deleted;
         self.bytes += other.bytes;
     }
@@ -420,6 +442,7 @@ impl Counts {
             .map(|(kind, ran)| Worked {
                 kind: Kind::clone(kind),
                 runs: ran.runs,
+                refused: ran.refused,
                 own_us: us(ran.own),
                 state_us: us(ran.state),
                 blobs_us: us(ran.blobs),
@@ -459,6 +482,7 @@ impl Counts {
                 scans: used.scans,
                 scanned: used.scanned,
                 written: used.written,
+                added: used.added,
                 deleted: used.deleted,
                 bytes: used.bytes,
             })
@@ -473,7 +497,7 @@ impl Wanted {
         self.names(kind.program.as_deref())
     }
 
-    fn names(&self, program: Option<&str>) -> bool {
+    pub(crate) fn names(&self, program: Option<&str>) -> bool {
         let Some(wanted) = &self.program else {
             return true;
         };
@@ -645,6 +669,7 @@ pub(crate) mod tests {
         };
         let carried_on = Ran {
             runs: 1,
+            refused: 1,
             own: us(300),
             state: us(300),
             ..Ran::default()
@@ -663,7 +688,9 @@ pub(crate) mod tests {
         let rows = BTreeMap::from([
             (b"room/1".to_vec(), Some(b"tidy".to_vec())),
             (b"room/seen/2".to_vec(), None),
+            (b"room/seen/3".to_vec(), None),
         ]);
+        let stood = BTreeSet::from([b"room/seen/2".to_vec()]);
         let scanned = Read::Scan {
             from: b"room/seen/".to_vec(),
             rows: 3,
@@ -710,6 +737,7 @@ pub(crate) mod tests {
                     programs: BTreeMap::from([("talk".to_owned(), rows)]),
                     ..Writes::default()
                 }),
+                stood: Arc::new(BTreeMap::from([("talk".to_owned(), stood)])),
                 places: Arc::new(Places::new(BTreeMap::from([(
                     "chat".to_owned(),
                     "talk".to_owned(),
@@ -795,11 +823,15 @@ pub(crate) mod tests {
         let told = counted.runs.unwrap();
         let runs: Vec<_> = told
             .iter()
-            .map(|row| (row.kind.name.as_str(), row.runs, row.own_us))
+            .map(|row| (row.kind.name.as_str(), row.runs, row.refused, row.own_us))
             .collect();
         assert_eq!(
             runs,
-            [("hook", 2, 1_600), ("carry_on", 2, 600), ("post", 2, 400)]
+            [
+                ("hook", 2, 0, 1_600),
+                ("carry_on", 2, 2, 600),
+                ("post", 2, 0, 400)
+            ]
         );
         let kind = Kind {
             program: Some("chat".to_owned()),
@@ -835,6 +867,7 @@ pub(crate) mod tests {
                 Table {
                     gets: 2,
                     written: 2,
+                    added: 2,
                     bytes: 20,
                     ..table(Some("room/"))
                 },
@@ -893,6 +926,7 @@ pub(crate) mod tests {
                     programs: BTreeMap::from([("$recent".to_owned(), rows)]),
                     ..Writes::default()
                 }),
+                stood: Arc::default(),
                 places: Arc::new(Places::default()),
             }),
             ..a_block()

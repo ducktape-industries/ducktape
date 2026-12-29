@@ -25,12 +25,13 @@ use std::time::Instant;
 
 use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
+use abi::open::Open;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
-    Event, FOLLOW, FollowAsk, HEALTH, HOLD, HTTP, HTTP_NEXT, HTTP_OPEN, Heads, INPUT, LAND, LANE,
-    LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement,
-    ProcessAsk, QUERY, QUERY_AS, QUERY_AT, QUERY_HERE, Row, Rows, SCREEN, SECRETS, SUBMIT, Seeding,
-    WORKDIR, WorkdirAsk,
+    Event, FOLLOW, FollowAsk, HALO_COUNTED, HEALTH, HEALTH_COUNTED, HOLD, HTTP, HTTP_NEXT,
+    HTTP_OPEN, Heads, INPUT, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE,
+    PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY, QUERY_AS, QUERY_AT, QUERY_HERE, Row,
+    Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -74,6 +75,7 @@ pub(crate) struct Served {
     pub(crate) newest: watch::Sender<Option<Head>>,
     pub(crate) rejoined: watch::Sender<u64>,
     pub(crate) carrying: carry::Carrying,
+    pub(crate) counting: super::counting::Counting,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
     pub(crate) desktop: super::desktop::Shown,
     pub(crate) reads: Arc<retain::Reads>,
@@ -552,7 +554,8 @@ enum Needs {
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
         PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
-        | QUERY_HERE | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH => Needs::Every,
+        | QUERY_HERE | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH | HEALTH_COUNTED
+        | HALO_COUNTED => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http, Capability::Loopback]),
         SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
@@ -685,7 +688,9 @@ impl Answered {
 fn since_answered_by(target: &str) -> Since {
     match target {
         HTTP | HTTP_OPEN | HTTP_NEXT | PROCESS_TAKES | WORKDIR | SCREEN | INPUT | SECRETS
-        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE => Since::Heard,
+        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE | HALO_COUNTED => {
+            Since::Heard
+        }
         _ => Since::Now,
     }
 }
@@ -921,6 +926,9 @@ async fn logged(
     started(&placed.placement, &handed, head.height, begun);
     let lifecycle = handed.lifecycle;
     let ended = run(served, placed, event, head, begun, acts).await;
+    served
+        .counting
+        .ran(&placed.placement.program, ended.is_err());
     match &ended {
         Ok(()) => ran(&placed.placement, begun, lifecycle),
         Err(why) => refused(&placed.placement, begun, why, is_news),
@@ -1317,6 +1325,11 @@ async fn answered(
         }
         CATALOG => catalog::asked(served, own.node, payload).await,
         HEALTH => health::asked(served, own.node, payload).await,
+        HEALTH_COUNTED => health::counted(served, own.node, payload).await,
+        HALO_COUNTED => {
+            let counted = served.counting.told(&served.peering, &served.home)?;
+            Ok(abi::encode(&Open::of(&counted)))
+        }
         QUERY => super::query::asked(reader, at, own.let_go, payload).await,
         QUERY_AT => super::query::asked_at(reader, at, own.let_go, payload).await,
         QUERY_HERE => super::query::asked_here(reader, own.node, at, payload).await,
@@ -1443,6 +1456,7 @@ pub(crate) fn serve_lanes(
                     Lived::Ran(ended) => ended,
                     Lived::Outlived => {
                         outlived(&owned.placement, begun);
+                        served.counting.ran(&owned.placement.program, false);
                         Err("the stream it was handed ended first".to_owned())
                     }
                 };
@@ -1593,7 +1607,11 @@ async fn landed(served: &Served, node: &Client, placed: &Placed, payload: &[u8])
     let landing = async {
         let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
         placed.reaches(&program)?;
+        let asked = Instant::now();
         let landing = served.landing(node, &program, op).await;
+        if landing.is_ok() {
+            served.counting.landed(asked.elapsed());
+        }
         landing.map_err(Unlanded::refusal)
     };
     Answered::of_landing(landing.await)

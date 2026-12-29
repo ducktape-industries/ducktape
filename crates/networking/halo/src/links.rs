@@ -1142,6 +1142,7 @@ pub struct Links {
     datagrams: tokio::sync::Mutex<mpsc::Receiver<(PublicKey, Bytes)>>,
     opened: Registered<Counter>,
     lost: watch::Sender<bool>,
+    links_ended: AtomicU64,
     older: Option<Older>,
     admission: Option<Arc<dyn Admission>>,
     proofs: Mutex<HashMap<PublicKey, Vec<u8>>>,
@@ -1281,6 +1282,7 @@ impl Links {
             datagrams: tokio::sync::Mutex::new(datagrams),
             opened,
             lost: watch::channel(false).0,
+            links_ended: AtomicU64::new(0),
             older,
             admission,
             proofs: Mutex::default(),
@@ -1516,6 +1518,10 @@ impl Links {
             .collect();
         connected.sort_by(|a, b| a.key.as_ref().cmp(b.key.as_ref()));
         connected
+    }
+
+    pub fn links_ended(&self) -> u64 {
+        self.links_ended.load(Ordering::Acquire)
     }
 
     pub async fn direct(&self, key: &PublicKey) {
@@ -2922,6 +2928,7 @@ impl Links {
     }
 
     fn lost(&self, key: &PublicKey, connection: &quinn::Connection) {
+        self.links_ended.fetch_add(1, Ordering::AcqRel);
         self.release(self.peers(), key, Some(connection));
         let unseen = self.outside().is_empty();
         if unseen {

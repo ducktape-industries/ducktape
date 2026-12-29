@@ -3872,6 +3872,7 @@ async fn applied<E: Context>(
             phases.took(node.host().spent(), &receipts, &carried);
             phases.wrote = Some(crate::work::Wrote {
                 writes: applied.writes.clone(),
+                stood: phases.commit.wrote.stood.clone(),
                 places: applied.places.clone(),
             });
             let records = std::mem::take(&mut applied.records);
@@ -4869,6 +4870,7 @@ mod tests {
                         ..host::Steps::default()
                     },
                 )),
+                ..host::Wrote::default()
             },
             closing: Duration::from_millis(1),
         };
@@ -5017,6 +5019,7 @@ mod tests {
                             ..host::Steps::default()
                         },
                     )),
+                    ..host::Wrote::default()
                 },
                 ..host::Committing::default()
             },

@@ -11,6 +11,7 @@ mod sync;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use abi::{ProgramId, ProgramRoot, Root};
@@ -31,7 +32,9 @@ pub use overlay::{Checkpoint, Entry, Overlay, Slot};
 pub use place::{commitments, copies, discard, unreadable};
 pub use receiving::Receiving;
 pub use state_proof::Op;
-pub use storage::{Landed, RESERVED_PREFIX, Reads, Storage, Totals, reserved, valid_program_id};
+pub use storage::{
+    Landed, RESERVED_PREFIX, Reads, Stood, Storage, Totals, reserved, valid_program_id,
+};
 pub use sync::{Proof, Source, SyncRequest, SyncResponse, SyncTarget};
 pub use view::View;
 
@@ -623,6 +626,7 @@ where
             commitments: stored.elapsed(),
             keys,
             slowest,
+            stood: Arc::new(stood),
         })
     }
 }
@@ -633,6 +637,7 @@ pub struct Wrote {
     pub commitments: Duration,
     pub keys: usize,
     pub slowest: Option<(ProgramId, Steps)>,
+    pub stood: Arc<Stood>,
 }
 
 /// Runs each program's task on a thread of its own and waits for them all.

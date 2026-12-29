@@ -9,7 +9,9 @@ use abi::ProgramId;
 use crate::home::STORE_DIRS;
 use crate::view::View;
 use crate::wire::MOST_LISTED;
+use crate::wire::health::Stored;
 use crate::wire::storage::{Ask, BlobLog, Disk, Namespace, NamespacePage, Page, WorkspaceEntry};
+use crate::work::Wanted;
 use crate::{Context, Daemon, Result};
 
 struct Measured {
@@ -122,6 +124,25 @@ fn allocated_by(metadata: &std::fs::Metadata) -> u64 {
 #[cfg(not(unix))]
 fn allocated_by(metadata: &std::fs::Metadata) -> u64 {
     metadata.len()
+}
+
+pub(crate) fn by_program<E: Context>(view: &View<E>, wanted: &Wanted) -> Result<Vec<Stored>> {
+    let source = view.source();
+    let mut stored = Vec::new();
+    for program in source.programs()?.into_keys() {
+        if !wanted.names(Some(&program)) {
+            continue;
+        }
+        let place = source.place_of(&program);
+        let held = source.totals(place.as_deref().unwrap_or(&program))?;
+        stored.push(Stored {
+            program,
+            rows: held.keys,
+            bytes: held.key_bytes + held.value_bytes,
+        });
+    }
+    stored.sort_by_key(|row| std::cmp::Reverse(row.bytes));
+    Ok(stored)
 }
 
 fn namespaces<E: Context>(view: &Arc<View<E>>, ask: &Ask) -> Result<NamespacePage> {

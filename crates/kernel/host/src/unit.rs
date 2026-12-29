@@ -874,6 +874,12 @@ where
         self.clock.map(|clock| clock.enter(owner))
     }
 
+    fn refused(&self, work: Work) {
+        if let Some(clock) = self.clock {
+            clock.refused(work);
+        }
+    }
+
     fn runtime(&self) -> &'a Runtime {
         match self.runs {
             Runs::Chain => self.loaded.runtime(self.height),
@@ -1649,8 +1655,12 @@ where
         stack: &stack,
         kept: &Pieces::default(),
     };
-    let _running = world.entered(Owner::Run(work));
-    query::answered(&reader, runtime, &module, invocation, fuel).await
+    let _running = world.entered(Owner::Run(work.clone()));
+    let answer = query::answered(&reader, runtime, &module, invocation, fuel).await?;
+    if answer.is_err() {
+        world.refused(work);
+    }
+    Ok(answer)
 }
 
 type Runner<'a> = (&'a Runtime, Code);
@@ -2372,6 +2382,7 @@ where
         .get(role::OWNERSHIP)
         .filter(|_| guarded)
         .cloned();
+    let work = Work::of(program, &invocation.call);
     let (verdict, events, mut effects, output, fault, touched) = {
         let mut unit = Execute {
             world,
@@ -2388,7 +2399,7 @@ where
             kept: Pieces::default(),
         };
         let runtime = world.loaded.runtime(height);
-        let _running = world.entered(Owner::Run(Work::of(program, &invocation.call)));
+        let _running = world.entered(Owner::Run(work.clone()));
         let verdict = match (suspended, may_park) {
             (Some(suspended), _) => {
                 runtime
@@ -2441,6 +2452,7 @@ where
             ..effects
         },
         Outcome::Rejected(_) => {
+            world.refused(work);
             overlay.restore(checkpoint);
             Effects::default()
         }

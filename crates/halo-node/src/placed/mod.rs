@@ -8,6 +8,7 @@ mod beyond;
 pub(crate) mod blobs;
 mod compute;
 mod core;
+mod counting;
 mod follow;
 mod halo_op;
 mod heads;
@@ -350,6 +351,7 @@ impl Host {
             newest: tokio::sync::watch::channel(None).0,
             rejoined: tokio::sync::watch::channel(0).0,
             carrying: Default::default(),
+            counting: Default::default(),
             roles: tokio::sync::watch::channel(None).0,
             desktop,
             reads: Default::default(),

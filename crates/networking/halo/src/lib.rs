@@ -151,6 +151,10 @@ impl Peering {
         self.links.connected()
     }
 
+    pub fn links_ended(&self) -> u64 {
+        self.links.links_ended()
+    }
+
     pub fn link_changes(&self, key: &PublicKey) -> tokio::sync::watch::Receiver<()> {
         self.links.link_changes(key)
     }

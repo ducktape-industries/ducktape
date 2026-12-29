@@ -2520,7 +2520,13 @@ from `/v1/catalog` under the same blob read policy as its own API, as `halo::Cat
 only ids, titles, summaries, dependencies and the next cursor, not a chain proof
 or an install operation), read what its node says of the chain (`health`, a borsh
 `halo::HealthAsk`, answered as the node's own HTTP answer to `/v1/health`, which a
-network that answers its own accounts and computers alone gives nobody else), and ask any program a query (`query`), asked as the
+network that answers its own accounts and computers alone gives nobody else; `health.counted`, a
+borsh `halo::HealthCounted`, asks the same with the lists of `/v1/health?counted=`), read what its halo
+did since it started (`halo.counted`, answered as an `Open<halo::HaloCounted>`: the runs of each
+program placed on it that ended and those that ended refused, a stream that went first being no refusal;
+the ops they waited to see in a block (`land`) and how long; the keys it is linked with, those it reaches through
+a relay alone and the links that ended; and what it may still write to the disk its files are on; a halo from
+before either refuses the ask `unsupported`), and ask any program a query (`query`), asked as the
 halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh
 `halo::QueryAt`: a pin below it is let go and the halo pins again at each head
@@ -5353,7 +5359,7 @@ them. A network that votes such a limit chooses it above the most it reads there
 more than the limit is refused. It is no sum, so two answers do not tell what the time between them held.
 
 `/v1/health?counted=<lists>` tells the same blocks by kind of work too, in `applied.counted`. `<lists>` is
-any of `frames`, `runs`, `questions`, `tables`, `queries` and `routes` with commas between, and the answer holds those alone, so a
+any of `frames`, `runs`, `questions`, `tables`, `queries`, `routes` and `stored` with commas between, and the answer holds those alone, so a
 reader takes no more than the question needs. `&program=<name>` keeps in them only what is one program's,
 which the answer then names: its own frames, runs and tables, the questions it asked or was asked, and the queries it answered. No
 list is cut short, since a row missing from one of two answers would spoil what the one less the other
@@ -5365,14 +5371,15 @@ never reads as a program that did nothing, whose lists are empty. A node from be
   and the time of all they ran. A booked frame stands in no receipt of its block and is told only here. No
   frame's time is in another's, so the times add up.
 - `runs`: the runs those frames were made of, at any depth, by program and what it was called for, with
-  the time that was theirs alone, split as a program's is.
+  the time that was theirs alone, split as a program's is. `refused` is how many of them answered a refusal or
+  faulted; one that was undone since the run that caused it was refused is not among them.
 - `questions`: each query a program was asked while a block ran, by the program that asked (none where the
   kernel asked between runs): how often, how many of those were answered with what the block had kept
   (`again`), how many it had asked before and ran again, since rows the answer stood on had been
   written (`anew`), and their whole time.
 - `tables`: by program and key prefix, the keys and scans the program asked for, the rows its scans gave,
-  and the rows its blocks left written and deleted, with the bytes of their keys and values. What the kernel reads for
-  itself is in no row.
+  and the rows its blocks left written, how many of those were not there before (`added`), and deleted, with the
+  bytes of their keys and values. A row that came and went inside one block is neither. What the kernel reads for itself is in no row.
 - `queries`, which is no block's work and so stands beside `queried`, not in `applied.counted`: each query the
   node ran apart from its blocks, by its name, by who asked it (`by`) and how (`way`): how many, how many ran
   out of fuel, their fuel and time, and the most that one took of each. `by` says a kind and never who, since
@@ -5383,6 +5390,8 @@ never reads as a program that did nothing, whose lists are empty. A node from be
   that answered what it had last answered, which nobody needed. The time runs from the query's start to its end, with what it
   waited for the disk. What a query asked other programs is a part of it. A scan runs no program, and what the
   writer asks the roles' programs as it goes from one block to the next is the writer's time: neither is in a row.
+- `stored`, no block's work either, so it stands beside `queries`: how many rows each program that runs keeps at the
+  tip, and the bytes of their keys and values, as the state store counts them (`state::Totals`).
 - `routes`, no block's work either and no program's, so it stands beside `queries` and `program=` leaves it whole: what
   answering each HTTP route took, by the same `by`: how many answers, their bytes as the route made them (`bytes`) and
   as they left (`sent_bytes`), and the processor time of the threads that answered it (`cpu_us`), of which
