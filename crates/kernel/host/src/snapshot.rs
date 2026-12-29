@@ -305,6 +305,11 @@ where
         self.loaded.code(program)
     }
 
+    /// The id a program runs under now, by any id it had.
+    pub fn id_now<'p>(&'p self, program: &'p str) -> &'p str {
+        self.loaded.places().runs_as(program)
+    }
+
     /// The most memory one run of each program held since this node started, whatever it ran for.
     pub fn most_held(&self) -> BTreeMap<ProgramId, u64> {
         self.loaded.most_held()

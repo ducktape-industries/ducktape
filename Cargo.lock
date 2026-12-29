@@ -4500,6 +4500,7 @@ dependencies = [
  "disk",
  "ducklink",
  "ed25519-dalek",
+ "fixture-access",
  "fixture-awaiter",
  "fixture-halo",
  "fixture-probe",

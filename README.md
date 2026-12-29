@@ -4202,6 +4202,8 @@ the setting closes nothing, and one that fails to answer it closes the network.
 The second is the access role's read lists (`access::Query::Readable`), which keep
 single programs from some of those the network answers; a network with none lets
 every one of them read as above.
+A read that names a program by an id it had before a rename is judged, by both, as one of
+the program that runs now (`readers::Read::of_what_runs`).
 
 Anyone else is told only how to come in, on a closed network too: what a node says of
 itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`,

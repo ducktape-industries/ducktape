@@ -4,12 +4,15 @@ use abi::prove::{Asked, Prove};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use fixture_probe::Step;
+use fixture_programs::Change;
 use node::{Frame, Preconfirm, Signing as _, Taken};
 
 use crate::census::Asking;
 use crate::turns::Party;
 use crate::view::Speculative;
-use crate::view::tests::{ACCOUNT, Founded, NETWORK, TIME, founded_on, genesis, person, reader};
+use crate::view::tests::{
+    ACCOUNT, Founded, NETWORK, TIME, founded_on, genesis, person, reader, seen_after,
+};
 
 use super::*;
 
@@ -99,9 +102,9 @@ fn a_reader_the_lists_keep_from_one_program_is_still_told_how_to_come_in() {
         };
         assert!(told(Read::Frame));
         assert!(told(Read::Blobs(&[DECLARES])));
-        assert!(told(Read::Rows(&rows_of("identity", &[MET]))));
-        assert!(!told(Read::Rows(&rows_of("identity", &[MET, b"kept"]))));
-        assert!(!told(Read::Rows(&rows_of("compute", &[MET]))));
+        assert!(told(Read::proven(&rows_of("identity", &[MET]))));
+        assert!(!told(Read::proven(&rows_of("identity", &[MET, b"kept"]))));
+        assert!(!told(Read::proven(&rows_of("compute", &[MET]))));
         assert!(!told(Read::Chain));
         let holds_an_account = account.is_some();
         assert_eq!(
@@ -227,6 +230,7 @@ fn listed_by_the_probe(policy: QueryPolicy) -> impl FnOnce(&PrivateKey) -> host:
 }
 
 struct Asks {
+    probe: &'static str,
     declared: Vec<u8>,
     undeclared: Vec<u8>,
     met: Prove,
@@ -242,24 +246,30 @@ struct Asks {
 
 impl Asks {
     fn of(founded: &Founded) -> Asks {
-        let source = founded.next.source();
-        let code = |program: &str| source.code(program).unwrap();
+        Asks::naming("probe", &founded.next)
+    }
+
+    /// The same asks of the probe, by one id it has or had.
+    fn naming(probe: &'static str, view: &View<Steady>) -> Asks {
+        let source = view.source();
+        let code = |program: &str| source.code(source.id_now(program)).unwrap();
         let row = |key: &[u8]| Asked {
             key: key.to_vec(),
             value: None,
             before: None,
         };
         let rows = |rows: Vec<Asked>| Prove {
-            program: "probe".to_owned(),
+            program: probe.to_owned(),
             rows,
         };
         Asks {
+            probe,
             declared: abi::encode(&ASKED),
             undeclared: abi::encode(&vec![Step::Env]),
             met: rows(vec![row(MET)]),
             unmet: rows(vec![row(MET), row(b"kept")]),
-            interface: [code("probe")],
-            codes: [code("probe"), code("valset")],
+            interface: [code(probe)],
+            codes: [code(probe), code("valset")],
             members: carrier::Read::Valset(carrier::valset::Read::Members),
             account: carrier::Read::Identity(carrier::identity::Read::Account(Vec::new())),
             validators: Scan::prefix(prove::validators_key(1)),
@@ -279,14 +289,14 @@ impl Asks {
         [
             Asks::of_the_network(&self.validators),
             Read::Query {
-                program: "probe",
+                program: self.probe,
                 request: &self.declared,
             },
             Read::Carried {
                 program: "valset",
                 read: &self.members,
             },
-            Read::Rows(&self.met),
+            Read::proven(&self.met),
             Read::Blobs(&self.interface),
             Read::Frame,
         ]
@@ -297,11 +307,11 @@ impl Asks {
             Asks::of_the_network(&self.bounds),
             Asks::of_the_network(&self.all_from_the_validators_on),
             Read::Scan {
-                program: "probe",
+                program: self.probe,
                 scan: &self.validators,
             },
             Read::Query {
-                program: "probe",
+                program: self.probe,
                 request: &self.undeclared,
             },
             Read::Query {
@@ -312,8 +322,8 @@ impl Asks {
                 program: "identity",
                 read: &self.account,
             },
-            Read::Program("probe"),
-            Read::Rows(&self.unmet),
+            Read::Program(self.probe),
+            Read::proven(&self.unmet),
             Read::Blobs(&self.codes),
             Read::Blob,
             Read::Chain,
@@ -322,7 +332,8 @@ impl Asks {
     }
 }
 
-type Judging = Newest<node::Steady<commonware_runtime::tokio::Context>>;
+type Steady = node::Steady<commonware_runtime::tokio::Context>;
+type Judging = Newest<Steady>;
 
 fn newest(founded: &Founded) -> Judging {
     Newest {
@@ -382,6 +393,65 @@ fn a_closed_network_answers_its_accounts_and_computers_and_anyone_what_lets_them
             let unread = asked_by_nobody(&newest).unwrap();
             assert!(unread.iter().any(|program| program == "valset"));
             assert!(unread.iter().all(|program| program != "probe"));
+        },
+    );
+}
+
+const RENAMED: &str = "owner/probe";
+
+/// Judges the reads of a probe that was renamed, asked for by the id it had and by the one it runs
+/// under, by a key nobody here knows: which of those anyone may ask, and which only its own.
+fn a_stranger_asks_of_the_renamed_probe(
+    genesis: impl FnOnce(&PrivateKey) -> host::Genesis,
+    then: Vec<(&str, Vec<u8>)>,
+    judged: impl Fn(Vec<bool>, Vec<bool>),
+) {
+    let rename = Change::Rename {
+        from: "probe".into(),
+        to: RENAMED.into(),
+    };
+    let blocks = vec![vec![("programs", abi::encode(&rename))], Vec::new(), then];
+    seen_after(genesis, blocks, |view| async move {
+        assert_eq!(view.source().id_now("probe"), RENAMED);
+        let newest = Newest {
+            view: view.clone(),
+            foreseen: None,
+        };
+        let stranger = public(&PrivateKey::from_seed(9));
+        for id in ["probe", RENAMED] {
+            let asks = Asks::naming(id, &view);
+            let anyone = answered(&newest, &stranger, &asks.for_anyone()).await;
+            let own = answered(&newest, &stranger, &asks.for_its_own()).await;
+            judged(anyone, own);
+        }
+    });
+}
+
+#[test]
+fn what_anyone_may_ask_of_a_program_is_answered_by_an_id_it_had_before_too() {
+    a_stranger_asks_of_the_renamed_probe(
+        declared_by_the_probe(QueryPolicy::Closed),
+        Vec::new(),
+        |anyone, own| {
+            assert_eq!(anyone, [true; 6]);
+            assert_eq!(own, [false; 12]);
+        },
+    );
+}
+
+#[test]
+fn a_read_list_keeps_a_program_from_whoever_asks_by_an_id_it_had_before() {
+    let nobody = fixture_access::Op::SetReaders {
+        program: RENAMED.into(),
+        readers: Some(Vec::new()),
+    };
+    a_stranger_asks_of_the_renamed_probe(
+        declared_by_the_probe(QueryPolicy::Signed),
+        vec![("access", abi::encode(&nobody))],
+        |anyone, own| {
+            assert_eq!(anyone, [true, false, true, false, true, true]);
+            assert_eq!(own[2..4], [false; 2]);
+            assert_eq!(own[6..8], [false; 2]);
         },
     );
 }

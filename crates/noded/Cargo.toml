@@ -91,6 +91,7 @@ fixture-halo = { path = "../kernel/fixtures/halo" }
 halo = { workspace = true, features = ["sim"] }
 delivery = { path = "../networking/delivery" }
 ed25519-dalek = { workspace = true }
+fixture-access = { path = "../kernel/fixtures/access" }
 fixture-awaiter = { path = "../kernel/fixtures/awaiter" }
 fixture-programs = { path = "../kernel/fixtures/programs" }
 fixture-valset = { path = "../kernel/fixtures/valset" }

@@ -605,17 +605,20 @@ pub(crate) mod tests {
         Arc::new(View::of(node, &facts, None).unwrap())
     }
 
-    pub(crate) async fn next_block(
-        node: &mut Node<Steady<runtime::Context>>,
-        sent: &[(&ed25519::PrivateKey, fixture_valset::Op)],
-    ) {
-        let tip = node.tip().unwrap();
-        let frames = sent.iter().map(|(key, op)| {
-            let frame = node::Frame::sign(*key, NETWORK, tip, None, "valset", abi::encode(op));
+    /// The block after `tip` that holds what was sent, each op signed by its key.
+    fn block_after<'a>(
+        tip: host::Tip,
+        sent: impl IntoIterator<Item = (&'a ed25519::PrivateKey, &'a str, Vec<u8>)>,
+    ) -> node::Block {
+        let frames = sent.into_iter().map(|(key, target, payload)| {
+            let frame = node::Frame::sign(key, NETWORK, tip, None, target, payload);
             frame.encode().into()
         });
-        let block = node::Block::packed(tip, TIME + BLOCK_TIME_MS * (tip.height + 1), frames);
-        let node::Sequenced::Applied { applied, .. } = node.apply(&block).await.unwrap() else {
+        node::Block::packed(tip, TIME + BLOCK_TIME_MS * (tip.height + 1), frames)
+    }
+
+    fn all_applied(sequenced: node::Sequenced) {
+        let node::Sequenced::Applied { applied, .. } = sequenced else {
             panic!("a next block is applied");
         };
         for receipt in &applied.submissions {
@@ -624,6 +627,17 @@ pub(crate) mod tests {
                 "{receipt:?}"
             );
         }
+    }
+
+    pub(crate) async fn next_block(
+        node: &mut Node<Steady<runtime::Context>>,
+        sent: &[(&ed25519::PrivateKey, fixture_valset::Op)],
+    ) {
+        let sent = sent
+            .iter()
+            .map(|(key, op)| (*key, "valset", abi::encode(op)));
+        let block = block_after(node.tip().unwrap(), sent);
+        all_applied(node.apply(&block).await.unwrap());
     }
 
     pub(crate) struct Hosted {
@@ -727,6 +741,31 @@ pub(crate) mod tests {
         R: Future<Output = ()>,
     {
         founded_on(genesis, test)
+    }
+
+    /// What a node sees of a network once each of `blocks` is applied, its ops signed by [`person`].
+    pub(crate) fn seen_after<F, R>(
+        genesis: impl FnOnce(&ed25519::PrivateKey) -> Genesis,
+        blocks: Vec<Vec<(&str, Vec<u8>)>>,
+        test: F,
+    ) where
+        F: FnOnce(Arc<View<Steady<runtime::Context>>>) -> R,
+        R: Future<Output = ()>,
+    {
+        let dir = fixture_wasm::home();
+        let path = dir.path().to_owned();
+        let config = runtime::Config::new().with_storage_directory(path.join("runtime"));
+        runtime::Runner::new(config).start(|context| async move {
+            let context = Steady::new(context);
+            let (mut node, _, key) = found_on(genesis, &context, &path).await;
+            let person = person();
+            for sent in blocks {
+                let signed = |(target, payload)| (&person, target, payload);
+                let block = block_after(node.tip().unwrap(), sent.into_iter().map(signed));
+                all_applied(node.apply(&block).await.unwrap());
+            }
+            test(viewed(&node, &key)).await;
+        });
     }
 
     pub(crate) fn founded_on<F, R>(genesis: impl FnOnce(&ed25519::PrivateKey) -> Genesis, test: F)

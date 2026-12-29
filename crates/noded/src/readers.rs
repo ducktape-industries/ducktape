@@ -11,6 +11,7 @@ use std::sync::Arc;
 use abi::carrier;
 use abi::carrier::access::Reader;
 use abi::kernel::validators::QueryPolicy;
+use abi::prove::Asked;
 use abi::section::anyone::{Anyone, SECTION};
 use abi::{AccountNumber, BlobId, Origin, ProgramId, Refusal, Root, Scan, prove, reason, role};
 use arc_swap::ArcSwap;
@@ -28,6 +29,7 @@ use crate::view::{Newest, View};
 use crate::wire::{READ_HEADER, read_pass};
 use crate::{Context, Daemon};
 
+#[derive(Clone, Copy)]
 pub(crate) enum Read<'a> {
     Query {
         program: &'a str,
@@ -45,7 +47,10 @@ pub(crate) enum Read<'a> {
         scan: &'a Scan,
     },
     /// The rows of a program its caller names, proven.
-    Rows(&'a light::Prove),
+    Rows {
+        program: &'a str,
+        rows: &'a [Asked],
+    },
     /// What became of one frame, named by its hash.
     Frame,
     /// Another node's lane, dialed as this node.
@@ -67,6 +72,38 @@ impl<'a> Read<'a> {
         match reached {
             Reached::Program(program) => Read::Query { program, request },
             Reached::Carried { program, read } => Read::Carried { program, read },
+        }
+    }
+
+    pub(crate) fn proven(asked: &'a light::Prove) -> Read<'a> {
+        Read::Rows {
+            program: &asked.program,
+            rows: &asked.rows,
+        }
+    }
+
+    /// The same read, of its program by the id that runs now: whoever asks by an id it had before is
+    /// answered of the same program, so the same rules say who may.
+    fn of_what_runs<E: Context>(self, source: &'a Source<'_, E>) -> Read<'a> {
+        match self {
+            Read::Query { program, request } => Read::Query {
+                program: source.id_now(program),
+                request,
+            },
+            Read::Carried { program, read } => Read::Carried {
+                program: source.id_now(program),
+                read,
+            },
+            Read::Program(program) => Read::Program(source.id_now(program)),
+            Read::Scan { program, scan } => Read::Scan {
+                program: source.id_now(program),
+                scan,
+            },
+            Read::Rows { program, rows } => Read::Rows {
+                program: source.id_now(program),
+                rows,
+            },
+            Read::Frame | Read::Lane | Read::Chain | Read::Blob | Read::Blobs(_) => self,
         }
     }
 }
@@ -149,10 +186,10 @@ impl Judged {
                     | Read::Scan { program, .. }
                     | Read::Program(program) => !keeps_out(program),
                     Read::Chain => *member || unread.is_empty(),
-                    Read::Rows(asked) => {
+                    Read::Rows { program, .. } => {
                         *member
                             || unread.is_empty()
-                            || (!keeps_out(&asked.program) && for_anyone(read, declared)?)
+                            || (!keeps_out(program) && for_anyone(read, declared)?)
                     }
                     Read::Blob | Read::Blobs(_) => *own || for_anyone(read, declared)?,
                     Read::Frame | Read::Lane => true,
@@ -178,10 +215,9 @@ fn for_anyone(
             Some(tag) => declared(Of::Program(program))?.queries.contains(tag),
             None => false,
         },
-        Read::Rows(asked) => {
-            let declared = declared(Of::Program(&asked.program))?;
-            let mut rows = asked.rows.iter();
-            rows.all(|row| declared.rows.contains(&row.key))
+        Read::Rows { program, rows } => {
+            let declared = declared(Of::Program(program))?;
+            rows.iter().all(|row| declared.rows.contains(&row.key))
         }
         Read::Blobs(ids) => {
             for id in *ids {
@@ -215,7 +251,7 @@ fn unlisted(read: &Read<'_>) -> Refusal {
         | Read::Program(program) => {
             format!("{program} is read only by the readers its read list admits")
         }
-        Read::Rows(_) | Read::Frame | Read::Lane | Read::Chain => "blocks, transactions, proofs and the node's records are read only by a member or by a reader every read list admits".to_owned(),
+        Read::Rows { .. } | Read::Frame | Read::Lane | Read::Chain => "blocks, transactions, proofs and the node's records are read only by a member or by a reader every read list admits".to_owned(),
         Read::Blob | Read::Blobs(_) => "blobs are read only by a member or by a reader whose key acts as an account, save the code of a program that answers anyone".to_owned(),
     };
     Refusal::new(reason::UNAUTHORIZED, sentence)
@@ -268,7 +304,8 @@ pub(crate) async fn admitted<E: Context>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let source = newest.source();
-    judged.admitted(read, |of| newest.recognised().declared(&source, of))
+    let read = read.of_what_runs(&source);
+    judged.admitted(&read, |of| newest.recognised().declared(&source, of))
 }
 
 pub(crate) async fn judged_on<E: Context>(

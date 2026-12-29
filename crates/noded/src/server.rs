@@ -549,7 +549,7 @@ fn whole(program: &ProgramId) -> Reading<'_> {
 }
 
 fn rows(asked: &light::Prove) -> Reading<'_> {
-    Reading::Rows(asked)
+    Reading::proven(asked)
 }
 
 pub(crate) fn route_of(request: &Request) -> String {

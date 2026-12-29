@@ -128,7 +128,7 @@ impl Places {
         program.map_or(place, |(program, _)| program.as_str())
     }
 
-    fn runs_as<'p>(&'p self, program: &'p str) -> &'p str {
+    pub(crate) fn runs_as<'p>(&'p self, program: &'p str) -> &'p str {
         self.followed
             .get(program)
             .or_else(|| self.refused.get(program))
