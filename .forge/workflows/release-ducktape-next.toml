@@ -1,0 +1,48 @@
+# A core for this network alone, which runs each one before any other is offered it: a Dispatch of "next" at a commit of core builds its node and halo for every platform and publishes nothing.
+# What each platform's job leaves is a blob of kind core, the kind a network keeps the core it runs as, held here until a later "next" passes; motion prints the vote that names them (ops/node-roll/README.md).
+# release-ducktape-stable.toml offers the same commit to others.
+name = "release-ducktape-next"
+
+[on]
+dispatch = ["next"]
+trigger = false
+supersede = "waiting"
+
+[[jobs]]
+id = "linux-x86_64"
+runs-on = ["after-landing"]
+image = "rust-1.96.1"
+outputs = "core"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh core-linux-x86_64 \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+
+[[jobs]]
+id = "linux-aarch64"
+runs-on = ["after-landing"]
+image = "rust-1.96.1"
+outputs = "core"
+steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh core-linux-aarch64 \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+
+[[jobs]]
+id = "macos-aarch64"
+runs-on = ["mac-release"]
+image = "rust-1.96.1"
+outputs = "core"
+steps = ["ops/release-ducktape.sh core-macos-aarch64 \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+
+[[jobs]]
+id = "motion"
+runs-on = ["after-landing"]
+needs = ["linux-x86_64", "linux-aarch64", "macos-aarch64"]
+steps = ["git config --global --add safe.directory '*'", "ops/next.py motion \"$NEEDS\" \"$SOURCE\" \"$(git rev-parse HEAD)\""]
+
+[jobs.env]
+SOURCE = "duck://duckpond-725bcad1/forge/core"

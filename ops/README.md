@@ -6,9 +6,33 @@ runs for itself (its alarms, its signer, its hosts) lives with that network.
 
 ## A ducktape release
 
-`.forge/workflows/release-ducktape-stable.toml` runs on a forge `Dispatch` of
-`stable` at a core `main` commit, and a cut release is stable: nothing
-promotes it and nothing builds it again. A setup-mode founding takes the pack
+A core goes first to the network that publishes it, and to others once that
+network runs it. `.forge/workflows/release-ducktape-next.toml` runs on a forge
+`Dispatch` of `next` at a core commit, builds that commit's node and halo for each
+platform as a release does (`ops/release-ducktape.sh core-<platform>`) and publishes
+nothing. What each platform's check leaves stays on the network as blobs of kind
+`core`, and its `motion` check prints the vote that names them
+([`node-roll/README.md`](node-roll/README.md)).
+
+`.forge/workflows/release-ducktape-stable.toml` runs on a `Dispatch` of
+`stable` at a core `main` commit and offers that core to every network that reads the
+channel and to each new founding; nothing promotes it and nothing takes it back.
+Its first check, `ran`, asks the valset of the network the run reaches, never the node
+alone, which may run a file no vote chose. It passes only where that very commit is
+the core the network voted for last, a validator has signed as it with none gone back or
+away, and the dispatch's payload says what other networks need it for: the hole it
+closes, what is broken for them, or that it is the core called finished. The core the
+channel offers already passes with no such word, which is how new programs or a new web
+app go out beside it. `same` then holds each node and halo built again to the files
+that vote named, or to those the channel names, since a file that came out otherwise is
+one nobody has run (`ops/next.py`).
+
+The channel has a second use: a computer that joins any network starts as the file the
+channel offers. One that does not execute the version in force there gets no state, so it
+never reaches the core that network voted for. A version therefore begins, on the network
+that publishes the cores too, only once a core that executes it is stable.
+
+A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
 § Found a network). The run takes the `main` commits of programs, app, tools and stable-codes, the list of released codes, as it goes: when the stable dispatch arrives or, where a started stable run is still going, once that one has ended, passed or not (`supersede = "waiting"`, forge-ci's README § Runs). So a program published while the run waited is in it. A going or passed run answers another dispatch only for the same inputs, so a list that moved starts a new one, and of those that wait the newest goes. The `founding` check builds the pinned programs checkout's
 founding (`make -j"$(nproc)" wasm-founding`) in the step's own target folder, taking cargo's
@@ -75,6 +99,7 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
+| `ran` | a compute machine, building nothing | none: every check below waits for it, so a core that is not to go out ends here in seconds |
 | `codes` | a compute machine, building nothing | `codes.tar.gz`, each code the pinned `codes.toml` lists, which only `founding` reads |
 | `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built at the pinned programs commit with the released codes in it, which only `programs` reads |
 | `programs` | a compute machine, building nothing | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, the commit and time of the repository that lists the released codes, `codes` and `codes_time`: `CODES`, and the app commit and time its web app was built from, `page` and `page_time`) |
@@ -82,7 +107,8 @@ changing what is built.
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) and `git-remote-duck-linux-x86_64` (git's helper for `duck://` links alone, `crates/git-remote-duck`), and `ducktape-sealed-linux-x86_64` (programs `crates/sdk/ducktape-sealed`), each with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64`, `ducktape-found-linux-aarch64`, `git-remote-duck-linux-aarch64` and `ducktape-sealed-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64`, `ducktape-found-macos-aarch64`, `git-remote-duck-macos-aarch64` and `ducktape-sealed-macos-aarch64`, each with its `.sha256` |
-| `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | `told.json`, what the node of the network the run reached told at `/v1/health` before the release was out, which only `cost` reads. It passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, letting every app do what it asks for and answering the model account with `later` (`ops/founding.py`; `ducktape-found` ends 0) |
+| `same` | a compute machine, building nothing | none: it passes when each platform's `ducktape` and `halo` is the file that the network the run reached voted for, or that the channel names |
+| `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | `told.json`, what the node of the network the run reached told at `/v1/health`, which only `cost` reads. It passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, letting every app do what it asks for and answering the model account with `later` (`ops/founding.py`; `ducktape-found` ends 0) |
 | `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached had spent on its programs by then (`founds`' `told.json`), this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
 | `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` at the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
@@ -339,15 +365,14 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   mean over its kinds: that moves with which of them came that day, though none became slower, and hides one that did.
   What a kind was given still moves it, such as a query that carries another program's, a push of many files or an op
   that moves what is left to move, so read what that kind does before calling its program slower.
-- A node counts in memory, so what it told is gone once it starts again, as it does to run the release that `mirror`
-  puts out. `founds`, which `mirror` needs, therefore asks it at its end and keeps the answer (`told.json`): `cost`
-  takes a quarter of an hour, and the node is often on the new release before it ends.
+- A node counts in memory, so what it told is gone once it starts again, as it does for each
+  core its network moves to. `founds` asks it at its end and keeps the answer (`told.json`), and `cost` reads it there.
 - The list holds a day once, as `kinds` in the day's last release: what the day's releases each found is added up in
   `spent`, and `costs` is what one run and one query of each kind cost, the numbers a chart is drawn from. A program's
   runs and time are the sum of its kinds'. The newest day alone also keeps what the next is counted from: `told`, the
   node's sums, and `least`, the cheapest each kind stayed at. A day told as `used` holds sums by program, and nothing is
   held to it. The record is made only as a release is, and what was spent between two is the day's that most of it fell
-  on. What a node spent after a release asked it and before it starts again, for that release or for anything else, is
+  on. What a node spent after a release asked it and before it starts again, for another core or for anything else, is
   in none, so a day tells what a run cost and never how much the network did.
 - It fails the check, so whoever dispatched the release hears of it, where one run or one query of a kind cost twice its
   cheapest two days in a row. A day is judged once, when it is over, by the first release of a later one: until then

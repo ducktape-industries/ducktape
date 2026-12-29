@@ -20,9 +20,10 @@ under `ops/`.
   its variant to `abi::version::Version`, whose place there is its number, and
   every gate names that variant. Two changes that append at once conflict, and
   the one merged second takes the next number.
-- A new version is made for one of three reasons alone: execution gets faster, a
-  security hole closes, or a fault somebody meets today is repaired (orthory,
-  engineering 17984 and 21813). Each one is a vote no network can take back, and a
+- A new version is made only where one of the reasons that let a change into core
+  (below) needs a block to execute otherwise: execution gets faster, a security
+  hole closes, or a fault somebody meets today is repaired (orthory, engineering
+  17984 and 21813). Each one is a vote no network can take back, and a
   program that needs it runs on no network that has not voted it. The change's body
   names the reason on a line that starts `Why the version:`, with the link of the
   measurement, the hole or the report, or of orthory's or eddy's own decision to
@@ -37,14 +38,16 @@ under `ops/`.
 - A tag a frame or a program can ask the kernel with (a signature scheme, a
   `HostOp`, a `$reads` or `$carrier` act, anything inside them) names the
   version it began at in `abi::began::LATER`. A block below that version reads
-  the tag as a build that never knew it does. A tag a published stable release
-  reads at a version began no later than it: a computer joins with the stable of
-  that day, so both builds run one network at one version, and a later
-  row would split it. The wasm imports
+  the tag as a build that never knew it does. Where a core that a network was
+  given reads a tag at some version, its row names that version or an earlier one:
+  a computer joins with the stable of that day, so two builds run one network at
+  one version, and a later row would split it. Here and in what follows, the cores
+  a network was given are every published stable and every `next` build that the
+  network publishing them voted for (§ What May Enter Core). The wasm imports
   `host_call`, `host_take` and `host_park` are the whole set, so a new host
   function is a `HostOp`; another import would load on some builds only.
 - A form (a stored record, a message, an ask, a route) is deleted only when no
-  published release leaves it on a disk as it runs, sends it or asks for it, and no
+  core a network was given leaves it on a disk as it runs, sends it or asks for it, and no
   program of a published pack does. The app moves the node on a person's computer
   to the newest stable at launch, while that network keeps the programs it was
   founded with until somebody there updates them, so nobody can be told an order
@@ -84,7 +87,7 @@ under `ops/`.
 - Which binary runs a workspace is the workspace's own network's to say: the core its vote
   adopted (`node_home::adopted`), which `run`, `start`, a service, a container and `halo` all
   become by themselves. Nothing else, no app, starter or installer, replaces, picks or pins it.
-- What an earlier published release left on a disk opens in every later one, on networks
+- What an earlier core a network was given left on a disk opens in every later one, on networks
   nobody here founded or can name. A release that needs something new of a ledger makes it
   itself at start, from what the ledger holds, and a test opens a ledger the earlier
   release wrote (`statesync/tests/older.rs`). A borsh record a node or a halo keeps
@@ -123,9 +126,29 @@ under `ops/`.
   `crates/node-home/src/config/taken.toml` holds every key and the flag beside it; a
   line is added there with its key and never taken out, and the tests of `node-home`
   and `bin/node` read it. The values are held where they are judged: the tests of
-  `consensus`'s `cadence.rs` hold every timeout a stable took.
+  `consensus`'s `cadence.rs` hold every timeout such a core took.
 - Other versioning, upgrade gating, or migration machinery still needs an
   explicit user decision, never a side effect of a task.
+
+## What May Enter Core (every network votes on each one)
+
+- A network takes a new core by a vote of its validators, and each of its computers starts
+  again for it, on networks nobody here runs. So what a node, a halo or a command of this
+  repository does changes for one of three reasons alone: a security hole closes, a fault
+  somebody meets today is repaired, or it gets really faster (orthory, engineering 17984 and
+  22734). The change's body names the reason on a line that starts `Why core:` (one that
+  appends a version says it on `Why the version:` instead), with the link of the hole, the
+  report or the measurement, or of orthory's or eddy's own decision to have that change in
+  core, and the reviewer refuses one without it, or whose purpose a program, a view or the
+  app can meet with what core has.
+- A feature that needs a new core means that a boundary is wrong: say what is missing and
+  ask before any code.
+- Tests, documents, gates and the release's own tools land as anything else does, and no core
+  is built for them.
+- A core goes to the network that publishes it first, by a `next` dispatch, and to other
+  networks by a `stable` one once it runs there: because it closes a hole or repairs a fault
+  of theirs, or because it is called finished. No version begins on any network before the
+  core that executes it is stable (`ops/README.md` § A ducktape release).
 
 ## No Embedded Wasm (the binary is not the program set)
 
@@ -320,7 +343,7 @@ under `ops/`.
   commit `main` then holds, so a push to `main` runs only `lint.toml`, for what the merge alone broke, and
   `compile.toml`, which checks that every
   target compiles and passes clippy, tests included, and publishes nothing: the one release is the stable
-  dispatch (`release-ducktape-stable.toml`). `lint.toml` and `compile.toml`, which asks for rustfmt too, also run on each
+  dispatch (`release-ducktape-stable.toml`), of a core that the network publishing it runs already. `lint.toml` and `compile.toml`, which asks for rustfmt too, also run on each
   change opened or given a new head, so a macOS-only break or a test that does not
   compile shows before the change asks to merge; `compile.toml` is no required status,
   since `gates.toml` asks for the same in the merge line. A check that takes seconds is a step of a job, never a

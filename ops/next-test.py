@@ -1,0 +1,104 @@
+"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already; `next.py same` only the very files that vote or the channel names; and `next.py motion` names every platform's files as the network keeps them and what they were built from."""
+import hashlib
+import http.server
+import json
+import os
+import pathlib
+import subprocess
+import tempfile
+import threading
+
+SCRIPT = pathlib.Path(__file__).with_name("next.py")
+VOTED, OFFERED, NEITHER = "a" * 40, "b" * 40, "c" * 40
+PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-aarch64")
+CHANNEL = {"DUCKTAPE_PUBLISHED": "https://channel"}
+WHY = "a stranger could stop a node"
+DUCKTAPE = b"""#!/bin/sh
+case "$4 $5 $6 $7" in
+"$NODE wallet new reader") ;;
+"$NODE query valset \\"turns\\"") echo "$TURNS" ;;
+"$NODE query valset {\\"core\\": {\\"version\\": 23}}") echo "$CORE" ;;
+*) exit 1 ;;
+esac
+"""
+
+
+def blob(words):
+    return hashlib.sha256(f"core {len(words)}\0{words}".encode()).hexdigest()
+
+
+def named(words):
+    return {"blob": {"sha256": blob(words)}, "len": len(words)}
+
+
+def platforms(words=""):
+    return [{"name": name, "node": named(f"{words}ducktape {name}"), "halo": named(f"{words}halo {name}")} for name in PLATFORMS]
+
+
+def turns(**now):
+    told = {"decision": 20, "version": 23, "signed": True, "failed": None, "away": [], "source": {"commit": {"sha1": VOTED}}}
+    return json.dumps({"turns": told | now})
+
+
+class Channel(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        at = f"http://{self.headers['host']}/ducktape"
+        own = {"linux-x86_64": {"url": at, "sha256": hashlib.sha256(DUCKTAPE).hexdigest()}}
+        binaries = {name: {"blob": blob(f"old ducktape {name}")} | own.get(name, {}) for name in PLATFORMS}
+        halo = {name: {"blob": blob(f"old halo {name}")} for name in PLATFORMS}
+        release = {"commit": OFFERED, "binaries": binaries, "halo": halo}
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write({"/ducktape": DUCKTAPE, "/release.json": json.dumps(release).encode()}[self.path])
+
+    def log_message(self, *said):
+        pass
+
+
+def said(*asked, why="", turns=turns()):
+    env = {"DISPATCH_PAYLOAD": why, "NODE": "http://node", "TURNS": turns, "CORE": json.dumps({"core": {"version": 23, "platforms": platforms()}})}
+    ran = subprocess.run([SCRIPT, *asked], env=os.environ | env, capture_output=True, text=True)
+    return ran.returncode, ran.stdout, ran.stderr
+
+
+def refused(words, *asked, **told):
+    ended, _, why = said(*asked, **told)
+    assert ended == 1 and all(word in why for word in words) and "Traceback" not in why, why
+
+
+def built(folder, words="", inputs={}, **other):
+    for platform in PLATFORMS:
+        out = folder / platform
+        out.mkdir(parents=True)
+        for binary in ("ducktape", "halo"):
+            name = f"{binary}-{platform}"
+            (out / name).write_text(other.get(name.replace("-", "_"), f"{words}{binary} {platform}"))
+        (out / "source.json").write_text(json.dumps({"executes": 24, "inputs": CHANNEL | inputs.get(platform, {})}))
+    return folder
+
+
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, tempfile.TemporaryDirectory() as temp:
+    threading.Thread(target=channel.serve_forever, daemon=True).start()
+    root, at = pathlib.Path(temp), ["http://node", f"http://127.0.0.1:{channel.server_port}"]
+    assert said("ran", *at, VOTED, why=WHY) == (0, "", "")
+    assert said("ran", *at, OFFERED, turns=json.dumps({"turns": None})) == (0, "", ""), "nothing newer goes out, so nobody is asked"
+    for why in ("", " \n"):
+        refused(["what other networks need this core for"], "ran", *at, VOTED, why=why)
+    refused([VOTED, "`next`"], "ran", *at, NEITHER, why=WHY)
+    refused(["None"], "ran", *at, VOTED, why=WHY, turns=json.dumps({"turns": None}))
+    refused(["went back", "it hung"], "ran", *at, VOTED, why=WHY, turns=turns(failed={"key": "aa", "why": "it hung"}))
+    for moving in ({"signed": False}, {"away": [{"key": "aa", "decision": 20}]}):
+        refused(["still moving"], "ran", *at, VOTED, why=WHY, turns=turns(**moving))
+    first = built(root / "first", inputs={"macos-aarch64": {"DUCKTAPE_APPLE_TOOLS": "clang-1"}})
+    assert said("same", *at, first) == (0, "", "")
+    assert said("same", *at, built(root / "offered", "old "), turns=json.dumps({"turns": None})) == (0, "", "")
+    refused(["halo-macos-aarch64 came out"], "same", *at, built(root / "other", halo_macos_aarch64="another halo"))
+    channel.shutdown()
+
+    ended, printed, told = said("motion", first, "duck://network/forge/core", NEITHER)
+    assert ended == 0, told
+    inputs = [{"name": "DUCKTAPE_APPLE_TOOLS", "value": "clang-1"}, {"name": "DUCKTAPE_PUBLISHED", "value": "https://channel"}]
+    source = {"repository": "duck://network/forge/core", "commit": {"sha1": NEITHER}, "inputs": inputs, "executes": 24}
+    assert json.loads(printed) == {"core_update": {"platforms": platforms(), "source": source}}
+    apart = built(root / "apart", inputs={"macos-aarch64": {"DUCKTAPE_PUBLISHED": "https://another"}})
+    refused(["DUCKTAPE_PUBLISHED"], "motion", apart, "duck://network/forge/core", NEITHER)

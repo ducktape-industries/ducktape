@@ -1,6 +1,7 @@
 # The node's stable release: a Dispatch of "stable" at core's main packs the released programs that stable-codes' main lists, and programs' main for the rest, with the web app of app's main in it and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/.
-# mirror puts the release out, and a network's node that takes it starts its sums anew, so founds, which mirror needs, keeps what that node told until then, and cost reads it there.
-# A cut release is stable: nothing promotes it and nothing builds it again; mirror is the signer's ducktape-mirror with CHANNEL stable (ops/README.md § A ducktape release).
+# ran, which every build here needs, passes for the core this network voted for and runs, where the payload says what other networks need it for, and for the one the channel offers. release-ducktape-next.toml builds a core for this network first, and same holds the node and halo built again here to the files that vote named.
+# founds keeps what the node of the network the run reached has told, and cost reads it there.
+# mirror is the signer's ducktape-mirror with CHANNEL stable (ops/README.md § A ducktape release).
 name = "release-ducktape-stable"
 
 [on]
@@ -9,9 +10,18 @@ trigger = false
 supersede = "waiting"
 
 [[jobs]]
+id = "ran"
+runs-on = ["after-landing"]
+steps = ["git config --global --add safe.directory '*'", "ops/next.py ran \"$DUCKTAPE_NODE\" \"$DUCKTAPE_PUBLISHED\" \"$(git rev-parse HEAD)\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+
+[[jobs]]
 id = "web"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}]
 runs-on = ["after-landing"]
+needs = ["ran"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh web \"$OUT\""]
 
@@ -22,6 +32,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 id = "codes"
 inputs = [{path = "tools", forge = {repo = "tools", rev = "main"}}, {path = "stable-codes", forge = {repo = "stable-codes", rev = "main"}}]
 runs-on = ["after-landing"]
+needs = ["ran"]
 steps = ["CARRIED=\"$WORK/tools/publish-stable.py\" CODES=\"$WORK/stable-codes/codes.toml\" ops/release-ducktape.sh codes \"$OUT\""]
 
 [[jobs]]
@@ -47,6 +58,7 @@ steps = ["git config --global --add safe.directory '*'", "ANCHORS=\"$WORK/tools/
 id = "linux-x86_64"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}, {path = "programs", forge = {repo = "programs", rev = "main"}}]
 runs-on = ["after-landing"]
+needs = ["ran"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh x86_64-unknown-linux-gnu \"$OUT\""]
 
@@ -57,6 +69,7 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 id = "linux-aarch64"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}, {path = "programs", forge = {repo = "programs", rev = "main"}}]
 runs-on = ["after-landing"]
+needs = ["ran"]
 image = "rust-1.96.1"
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh aarch64-unknown-linux-gnu \"$OUT\""]
 
@@ -67,8 +80,18 @@ DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
 id = "macos-aarch64"
 inputs = [{path = "app", forge = {repo = "app", rev = "main"}}, {path = "programs", forge = {repo = "programs", rev = "main"}}]
 runs-on = ["mac-release"]
+needs = ["ran"]
 image = "rust-1.96.1"
 steps = ["ops/release-ducktape.sh aarch64-apple-darwin \"$OUT\""]
+
+[jobs.env]
+DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
+
+[[jobs]]
+id = "same"
+runs-on = ["after-landing"]
+needs = ["linux-x86_64", "linux-aarch64", "macos-aarch64"]
+steps = ["ops/next.py same \"$DUCKTAPE_NODE\" \"$DUCKTAPE_PUBLISHED\" \"$NEEDS\""]
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
@@ -98,6 +121,7 @@ COSTS_DISPATCH = "stable"
 id = "docs"
 inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "app", forge = {repo = "app", rev = "main"}}, {path = "landing", forge = {repo = "landing", rev = "main"}}]
 runs-on = ["after-landing"]
+needs = ["ran"]
 image = "rust-1.96.1"
 steps = ["python3 \"$WORK/landing/docs/labels.py\" \"$WORK/programs\" \"$WORK/app\""]
 
@@ -105,13 +129,14 @@ steps = ["python3 \"$WORK/landing/docs/labels.py\" \"$WORK/programs\" \"$WORK/ap
 id = "source"
 inputs = [{path = "programs", forge = {repo = "programs", rev = "main"}}, {path = "app", forge = {repo = "app", rev = "main"}}]
 runs-on = ["after-landing"]
+needs = ["ran"]
 steps = ["git config --global --add safe.directory '*'", "ops/release-ducktape.sh source \"$OUT\""]
 
 [[jobs]]
 id = "mirror"
 runs-on = ["sign:dev.ducktape.app"]
 runners = [63]
-needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64", "founds", "source"]
+needs = ["programs", "web", "linux-x86_64", "linux-aarch64", "macos-aarch64", "same", "founds", "source"]
 steps = ["ducktape-mirror"]
 
 [jobs.env]

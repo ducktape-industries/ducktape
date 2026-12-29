@@ -1,4 +1,4 @@
-"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which both what puts the release out and what counts it wait for, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, and every job of the release wants a machine that may build what ships."""
+"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which what counts it waits for, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, and every job of the release wants a machine that may build what ships."""
 import functools
 import http.server
 import json
@@ -210,13 +210,17 @@ for ends_short in (again, stopped, {NAMED: (FAILED, 3)}, {NAMED: (STOPPED, 3)}):
     assert unfinished.returncode == 1, unfinished.stdout
     assert "nobody could found a network with this release" in unfinished.stderr
     assert list(ends_short.values())[-1][0] in unfinished.stderr, "what the founding said last is told"
-workflow = SCRIPT.parent.parent / ".forge" / "workflows" / "release-ducktape-stable.toml"
-jobs = tomllib.loads(workflow.read_text())["jobs"]
-needs = {job["id"]: job.get("needs", []) for job in jobs}
-early = "a node that takes the release starts its sums anew, so what it told is kept before the release is out"
-assert "founds" in needs["mirror"] and "founds" in needs["cost"], early
+workflows = SCRIPT.parent.parent / ".forge" / "workflows"
+stable, first = (tomllib.loads((workflows / f"release-ducktape-{name}.toml").read_text())["jobs"] for name in ("stable", "next"))
+needs = {job["id"]: job.get("needs", []) for job in stable}
+waits = lambda job: {job}.union(*(waits(needed) for needed in needs[job]))
+early = [job for job in needs if "ran" not in waits(job)]
+assert not early, f"{early} would start for a core that is not to go out"
+assert {"same", "founds"} <= set(needs["mirror"]) and "founds" in needs["cost"]
+kinds = {job["id"]: job.get("outputs") for job in first if job["id"] != "motion"}
+assert set(kinds.values()) == {"core"}, f"a network runs a node or halo from a blob of kind core alone: {kinds}"
 may_build_what_ships = {"after-landing", "mac-release"}
-for job in jobs:
+for job in stable + first:
     wants = job.get("runs-on", [])
     ships = may_build_what_ships.intersection(wants)
     signs = any(label.startswith("sign:") for label in wants)

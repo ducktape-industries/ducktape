@@ -1,4 +1,4 @@
-# Every key of node.toml a published stable has taken since a7d171dd, and the run flag that sets it. A
+# Every key of node.toml that a core a network was given (AGENTS.md) has taken since a7d171dd, and the run flag that sets it. A
 # line is added with its key and never taken out: a node starts on what it had before it moved.
 
 listen = "127.0.0.1:9000"  # --listen

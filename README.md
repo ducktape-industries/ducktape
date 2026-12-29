@@ -1123,8 +1123,9 @@ leave less than that quorum: a promotion, a demotion, a removal, a validator tha
 leaves, or a core that does not execute the version. A voted core goes on under
 the version that begins, so a node away meanwhile still finds it.
 
-The core to vote comes from the release channel the connected node was built
-from. `/v1/core` takes a borsh `CoreAsk { take }` and answers a `CoreOffer {
+A core no channel offers yet is voted from the files its build left on the network
+(`ops/node-roll/README.md`, step 4); any other comes from the release channel the
+connected node was built from. `/v1/core` takes a borsh `CoreAsk { take }` and answers a `CoreOffer {
 node, executes, commit, platforms }`: this node's key, the newest protocol
 version it executes, the commit the offered core was built from, and each
 platform's node and halo as the channel's `release.signed.json` names them, by
@@ -1871,10 +1872,11 @@ in force at its height: below it, a frame signed with that scheme is left out of
 the block and a program's ask traps, exactly as on a build that never knew the
 tag. So a network whose nodes run two builds applies one block one way, and the
 new ask works from the block its validators voted. A tag that a published stable
-release already reads at some version began no later than that version, because a
+release, or a core its publisher's own network voted before any release of it, already
+reads at some version began no later than that version, because a
 computer joins with the stable of that day and the two builds then run side by
 side with no vote. So SLH-DSA keys (`slh_dsa_sha2_192s`), which came with a stable
-that reads them at version 2, began there. No published stable reads a tag of
+that reads them at version 2, began there. No such core reads a tag of
 the table below its version.
 `abi::version::Version` lists the versions in order, one variant for each change
 that adds one, and a variant's place is its number. A binary speaks every version
