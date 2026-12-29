@@ -313,7 +313,7 @@ under `ops/`.
   forge change at once. Do not wait for a review round, do not open a
   follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (`ops`: the grep for one network's
   addresses, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
-  under `ops/`; `tests`: the workspace's tests, and the vendored crates' own where a change touches one) and `lint.toml` (the macOS clippy of what the macOS release
+  under `ops/`; `tests`: the workspace's tests, and the own ones of the vendored crates a change touches or that are built on one) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes), where what `lint.toml` says on the change's
   head, passed or failed, stands for the squash; that squash is the

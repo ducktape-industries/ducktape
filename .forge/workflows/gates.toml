@@ -11,7 +11,9 @@
 # disk to confirm a write (ops/unsynced.c) and run as each is built, eight at once, until one fails (ops/beside.py).
 # Where a landing itself touches one, and not where one tested ahead of it does, it runs the own tests of the
 # commonware crates and of quinn-proto as core patches them too: they are in vendor/, a workspace of its own whose
-# crates no test of this one's reaches. That step leaves their tests out by name and never picks them so: a renamed one
+# crates no test of this one's reaches. It runs those of the crates the landing touches and of every one built on
+# them (ops/vendored.py), and builds no other: all six from nothing take a machine of the merge line for as long as
+# four other landings. That step leaves their tests out by name and never picks them so: a renamed one
 # runs. Left out are those commonware marks slow, which take hours; the io_uring storage, which core does not build and
 # the sandbox refuses; what is played out again with BLS signatures, where core signs with ed25519, two thirds of the
 # whole time; and the three that open sockets of their own, which hang in the sandbox. One more runs by itself once the
@@ -49,12 +51,12 @@ steps = ["cc -shared -fPIC -o \"$TMPDIR/unsynced.so\" ops/unsynced.c", """
 target-used python3 ops/beside.py --preload "$TMPDIR/unsynced.so" 8 cargo test --workspace --locked --no-fail-fast
 """, """
 git config --global --add safe.directory '*'
-if git diff --quiet HEAD^ HEAD -- vendor crates/networking/stated-delivery .forge/workflows/gates.toml; then
-    echo 'no patched crate is touched'
+reached=$(python3 ops/vendored.py HEAD^ HEAD) || exit 1
+if [ -z "$reached" ]; then
+    echo 'no patched crate is reached'
 else
-    mocks=commonware-consensus/mocks,commonware-p2p/mocks,commonware-resolver/mocks
     alone=test_direct_open_retries_after_descriptor_limit
-    vendored="target-used cargo test --manifest-path vendor/Cargo.toml --locked --workspace --features $mocks --lib"
+    vendored="target-used cargo test --manifest-path vendor/Cargo.toml --locked $reached --lib"
     $vendored --no-fail-fast -- --skip _slow_ --skip iouring --skip bls12381 --skip tokio_connectivity --skip test_telemetry --skip $alone \\
         && $vendored -- $alone
 fi
