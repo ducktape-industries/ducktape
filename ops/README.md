@@ -23,7 +23,12 @@ the core the network voted for last, a validator has signed as it with none gone
 away, and the dispatch's payload says what other networks need it for: the hole it
 closes, what is broken for them, or that it is the core called finished. The core the
 channel offers already passes with no such word, which is how new programs or a new web
-app go out beside it. `same` then holds each node and halo built again to the files
+app go out beside it. A new core goes out beside the programs the channel already founds
+networks with: `ran` leaves their commit, `programs` in its `release.json`, and the run
+makes there whatever it makes of programs (`programs_of_this_release` in
+`ops/release-ducktape.sh`). So a hole closes without waiting until all that programs'
+`main` founds with is released to other networks, and what a new network founds with moves
+by a dispatch of its own. `same` then holds each node and halo built again to the files
 that vote named, or to those the channel names, since a file that came out otherwise is
 one nobody has run (`ops/next.py`).
 
@@ -34,7 +39,7 @@ that publishes the cores too, only once a core that executes it is stable.
 
 A setup-mode founding takes the pack
 its release channel's `release.json` names at that time, by its sha256 (README
-§ Found a network). The run takes the `main` commits of programs, app, tools and stable-codes, the list of released codes, as it goes: when the stable dispatch arrives or, where a started stable run is still going, once that one has ended, passed or not (`supersede = "waiting"`, forge-ci's README § Runs). So a program published while the run waited is in it. A going or passed run answers another dispatch only for the same inputs, so a list that moved starts a new one, and of those that wait the newest goes. The `founding` check builds the pinned programs checkout's
+§ Found a network). The run takes the `main` commits of programs (for a new core, of the commit the channel names), app, tools and stable-codes, the list of released codes, as it goes: when the stable dispatch arrives or, where a started stable run is still going, once that one has ended, passed or not (`supersede = "waiting"`, forge-ci's README § Runs). So a program published while the run waited is in it. A going or passed run answers another dispatch only for the same inputs, so a list that moved starts a new one, and of those that wait the newest goes. The `founding` check builds that programs commit's
 founding (`make -j"$(nproc)" wasm-founding`) in the step's own target folder, taking cargo's
 sources from `CARGO_HOME`. The founding holds the released codes that the pinned list names (`CODES`, stable-codes `codes.toml`, which
 tools `publish-stable.py` writes as it releases); a program the list lacks is the one just built. The
@@ -42,8 +47,8 @@ tools `publish-stable.py` writes as it releases); a program the list lacks is th
 from the node the run reaches, before anything is built, since that node drops a code once a newer one took its place. A code
 dropped by then fails the check, and the next dispatch takes the list as it stands. A network
 founded from released codes takes each later release over them by itself (programs `docs/development.md`,
-`RELEASED`). An op the founding sends therefore has to be released there before this release is
-dispatched: `founds` fails otherwise. The `programs` check
+`RELEASED`). An op the founding sends therefore has to be released there before the release that
+takes programs' `main` is dispatched: `founds` fails otherwise. The `programs` check
 builds nothing: it unpacks that founding, puts in it the file `COORDINATORS` names (tools
 `release/coordinators.toml`) as `coordinators.toml`, the coordinators a network founded
 from the pack starts with, and the checkout's `tools/release-pack.sh` packs that
@@ -83,10 +88,10 @@ The node they found on comes from
 core's commit and the programs it founds from programs' commit, so `founds`
 founds a network with the three the release built, to the founding's end: when
 it does not finish, nothing is published. It never takes the pack the channel
-holds, which is the release before's and may be older than this node starts
-from. A change to what the node takes at setup (`node-wire`'s `setup`,
-`node-seal`'s `channel`) or to the founding levels it starts from therefore
-reaches a release only once app's and programs' `main` speak it. Each platform
+holds, which was made with the node before. A change to what the node takes at setup
+(`node-wire`'s `setup`, `node-seal`'s `channel`) reaches a release only once app's `main`
+speaks it, and a node goes on starting from the founding level the channel's programs are
+at, since a new core goes out beside those. Each platform
 step sources `ops/neutral-paths.sh` and maps the app and programs checkouts too, so
 the compilers write the cargo home, the core, app and programs checkouts, the
 target dir and `$HOME` as `/cargo`, `/core`, `/app`, `/programs`, `/target` and
@@ -99,9 +104,9 @@ changing what is built.
 
 | check | runs on | output |
 |---|---|---|
-| `ran` | a compute machine, building nothing | none: every check below waits for it, so a core that is not to go out ends here in seconds |
+| `ran` | a compute machine, building nothing | for a new core `programs.commit`, the programs commit the channel names; every check below waits for it, so a core that is not to go out ends here in seconds |
 | `codes` | a compute machine, building nothing | `codes.tar.gz`, each code the pinned `codes.toml` lists, which only `founding` reads |
-| `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built at the pinned programs commit with the released codes in it, which only `programs` reads |
+| `founding` | a compute machine (forge's CI, toolchain `rust-1.96.1`) | `founding.tar.gz`, what `make wasm-founding` built at this release's programs commit with the released codes in it, which only `programs` reads |
 | `programs` | a compute machine, building nothing | `programs-<sha256>.tar.zst`, `programs.sha256`, `release.json` (this core commit and its time, the programs commit and pack name of the pack it made, the commit and time of the repository whose files name the networks the pack recommends and its coordinators, `anchors` and `anchors_time`: the workflow's `ANCHORS` and `COORDINATORS`, tools `release/anchors.toml` and `release/coordinators.toml`, the commit and time of the repository that lists the released codes, `codes` and `codes_time`: `CODES`, and the app commit and time its web app was built from, `page` and `page_time`) |
 | `web` | a compute machine, with the host's `brotli` | `web-<sha256>.tar.zst` (app `ops/web/build.sh` and app `ops/web/pack.sh` at the pinned app commit), `web.sha256`, `app.time` (its commit time), `app.commit` (the app commit it packed) |
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`) and `git-remote-duck-linux-x86_64` (git's helper for `duck://` links alone, `crates/git-remote-duck`), and `ducktape-sealed-linux-x86_64` (programs `crates/sdk/ducktape-sealed`), each with its `.sha256` |
@@ -110,7 +115,7 @@ changing what is built.
 | `same` | a compute machine, building nothing | none: it passes when each platform's `ducktape` and `halo` is the file that the network the run reached voted for, or that the channel names |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | `told.json`, what the node of the network the run reached told at `/v1/health`, which only `cost` reads. It passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, letting every app do what it asks for and answering the model account with `later` (`ops/founding.py`; `ducktape-found` ends 0) |
 | `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached had spent on its programs by then (`founds`' `told.json`), this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
-| `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` at the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
+| `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` as far as the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
 Every Linux check wants `after-landing`, the label of machines that the merge line does not use and that may build what ships ([`../README.md`](../README.md) § Develop). So no landing waits behind a release, and no machine kept for checks alone, which a slot labelled `check` may be, writes a part of one (`ops/release-ducktape-test.py` holds the workflow to it). A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
@@ -144,7 +149,7 @@ which is all a node reads a pack from, and from which the site's list of builds
 (`https://ducktape.industries/download/builds`, landing's `worker.js`) shows it beside the app's channels.
 
 The `docs` check looks up each screen word that `ducktape.industries/docs` names (landing `docs/labels.py`) in
-the programs and app this release publishes, since a release is when the screens people have change. Nothing
+programs' and app's `main`, since a release is when the screens people have change. Nothing
 waits for it. A red one lists the lines of the docs to rewrite, by a change in landing.
 
 Two folders of earlier channels stay up for the nodes built for them, since a node reads the folder its build

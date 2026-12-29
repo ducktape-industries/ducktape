@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """A core goes first to the network that publishes it, and to others once that network runs it.
 `motion NEEDS REPOSITORY COMMIT` prints the vote that gives the network the node and halo each platform's job built, short
-of `previous`. `ran NODE CHANNEL COMMIT` passes where that very core is the one the network of NODE voted for last, it has
-signed as it with no validator gone back or away, and the dispatch says (DISPATCH_PAYLOAD) what others need it for;
+of `previous`. `ran NODE CHANNEL COMMIT OUT` passes where that very core is the one the network of NODE voted for last, it has
+signed as it with no validator gone back or away, and the dispatch says (DISPATCH_PAYLOAD) what others need it for, and
+leaves in OUT the programs commit CHANNEL founds networks with, beside which that core goes out, so it waits for no program;
 `same NODE CHANNEL NEEDS` where what each platform's job built again is, byte for byte, what that vote named. Which core a
-network runs is its valset's to say, never one node's. A core CHANNEL offers already passes both, so new programs or a new
-web app go out beside it. ops/README.md § A ducktape release."""
+network runs is its valset's to say, never one node's. A core CHANNEL offers already passes both and leaves no commit, so
+the newest programs or web app go out beside it. ops/README.md § A ducktape release."""
 import contextlib
 import hashlib
 import json
@@ -74,7 +75,7 @@ def motion(needs, repository, commit):
     print(json.dumps({"core_update": {"platforms": platforms, "source": source}}))
 
 
-def ran(node, channel, commit):
+def ran(node, channel, commit, out):
     release = json.loads(got(f"{channel}/release.json"))
     if release["commit"] == commit:
         return
@@ -89,6 +90,7 @@ def ran(node, channel, commit):
         sys.exit(f"this network is still moving to core {commit}: a validator has yet to sign as it or to come back")
     if not os.environ.get("DISPATCH_PAYLOAD", "").strip():
         sys.exit("say in the dispatch's payload what other networks need this core for: the hole it closes, what is broken for them, or that it is the finished one")
+    Path(out, "programs.commit").write_text(release["programs"] + "\n")
 
 
 def same(node, channel, needs):

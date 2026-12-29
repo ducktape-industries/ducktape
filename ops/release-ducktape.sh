@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A ducktape release's builds: `ops/release-ducktape.sh core-<platform> <out>` builds the node and halo for one platform and nothing else, for the network that takes them before any other, `web <out>` packs the web app from the app checkout Forge pinned for this run, `codes <out>` fetches the released codes the file CODES lists with the script CARRIED, from the network this run reaches, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names and founding those codes, `programs <out>` builds nothing and packs what `founding` and `web` made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS, the one that holds CODES and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them), git-remote-duck alone, ducktape-found, the founding CLI, from the same app checkout, and ducktape-sealed, a person's encrypted conversations and folders from a terminal, from the programs checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, fails when the founding does not finish, and keeps what the node of the network this run reaches tells of its programs (ops/used.py). `cost <out>` measures what that same release spends while nobody uses it (ops/cost.py) and adds it, with what that network spent on its programs by what `founds` kept, to the releases measured before, and fails where a kind of run or query that matters cost twice its cheapest on both of the last two days that are over. `source <out>` makes a copy of core's, programs' and app's `main` as this release has them, in the files git reads from any static server.
+# A ducktape release's builds: `ops/release-ducktape.sh core-<platform> <out>` builds the node and halo for one platform and nothing else, for the network that takes them before any other, `web <out>` packs the web app from the app checkout Forge pinned for this run, `codes <out>` fetches the released codes the file CODES lists with the script CARRIED, from the network this run reaches, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names and founding those codes, `programs <out>` builds nothing and packs what `founding` and `web` made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS, the one that holds CODES and the app commit of the web app, and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them), git-remote-duck alone, ducktape-found, the founding CLI, from the same app checkout, and ducktape-sealed, a person's encrypted conversations and folders from a terminal, from the programs checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built, fails when the founding does not finish, and keeps what the node of the network this run reaches tells of its programs (ops/used.py). `cost <out>` measures what that same release spends while nobody uses it (ops/cost.py) and adds it, with what that network spent on its programs by what `founds` kept, to the releases measured before, and fails where a kind of run or query that matters cost twice its cheapest on both of the last two days that are over. `source <out>` makes a copy of core's, programs' and app's `main` as this release has them, in the files git reads from any static server. Whatever is made of programs is made at the commit `ran` left, where it left one (ops/next.py), and else at the checkout's.
 # The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
 set -euo pipefail
 what=${1:?core-<platform>, web, codes, founding, programs, founds, cost, source, or the target triple to build for}
@@ -26,7 +26,22 @@ if [[ "$what" == codes ]]; then
   exit 0
 fi
 
+programs_of_this_release() {
+  local programs="${WORK:?the workflow inputs}/programs" beside="${NEEDS:?the outputs of the ran job}/ran/programs.commit" commit
+  if [[ ! -f "$beside" ]]; then return; fi
+  commit=$(cat "$beside")
+  if [[ "$(git -C "$programs" rev-parse --is-shallow-repository)" == true ]]; then
+    git -C "$programs" fetch -q --no-tags --unshallow origin "$(git -C "$programs" rev-parse HEAD)"
+  fi
+  if ! git -C "$programs" merge-base --is-ancestor "$commit" HEAD; then
+    echo "the channel names programs $commit, which this checkout's main does not hold" >&2
+    exit 1
+  fi
+  git -C "$programs" checkout -q --detach "$commit"
+}
+
 if [[ "$what" == founding ]]; then
+  programs_of_this_release
   : "${ANCHORS:?the file naming the networks this pack recommends}"
   tar -xzf "${NEEDS:?the output of the codes job}/codes/codes.tar.gz" -C "$scratch"
   make -C "${WORK:?the workflow inputs}/programs" -j"$(nproc)" RELEASED="$scratch/codes" wasm-founding
@@ -35,6 +50,7 @@ if [[ "$what" == founding ]]; then
 fi
 
 if [[ "$what" == programs ]]; then
+  programs_of_this_release
   programs="${WORK:?the workflow inputs}/programs"
   needs=${NEEDS:?the outputs of the founding and web jobs}
   recommends=$(dirname "${ANCHORS:?the file naming the networks this pack recommends}")
@@ -64,6 +80,7 @@ PY
 fi
 
 if [[ "$what" == source ]]; then
+  programs_of_this_release
   for name in core programs app; do
     checkout=$repo
     if [[ "$name" != core ]]; then checkout="${WORK:?the workflow inputs}/$name"; fi
@@ -147,6 +164,7 @@ published=${DUCKTAPE_PUBLISHED:?the release channel the node founds from}
 commit=$(git -C "$repo" rev-parse HEAD)
 DUCKTAPE_COMMIT_TIME=$(git -C "$repo" show -s --format=%ct HEAD)
 export DUCKTAPE_COMMIT="$commit" DUCKTAPE_COMMIT_TIME
+programs_of_this_release
 programs=$WORK/programs
 export NEUTRAL_PATHS_ALSO="$app=/app $programs=/programs"
 "$repo/ops/build-core.sh" "$out" "$platform"

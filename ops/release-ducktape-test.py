@@ -1,4 +1,4 @@
-"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which what counts it waits for, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, and every job of the release wants a machine that may build what ships."""
+"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which what counts it waits for, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, each of them takes programs at the commit `ran` left, and at the checkout's where it left none, and every job of the release wants a machine that may build what ships."""
 import functools
 import http.server
 import json
@@ -59,7 +59,16 @@ echo '{"programs": "ab", "pack": "programs-0.tar.zst"}' > "$1/release.json"
 """
 
 
-def packs():
+PLAIN = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git(folder, *asked, **dated):
+    who = ["-c", "user.name=a", "-c", "user.email=a@b"]
+    ran = subprocess.run(["git", "-C", folder, *who, *asked], env={**os.environ, **PLAIN, **dated}, check=True, capture_output=True, text=True)
+    return ran.stdout.strip()
+
+
+def packs(channel_names=lambda released: None):
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         needs, work = root / "needs", root / "work"
@@ -76,15 +85,19 @@ def packs():
         (listed / "coordinators.toml").write_text("the coordinators, ")
         for name, text in (("web.sha256", "0\n"), ("web-0.tar.zst", "the web app"), ("app.commit", "cd\n"), ("app.time", "7\n")):
             (web / name).write_text(text)
-        dated = {**os.environ, "GIT_COMMITTER_DATE": "1792500000 +0000"}
-        for repository in (work / "tools", released):
-            git = ["git", "-C", str(repository), "-c", "user.name=a", "-c", "user.email=a@b"]
+        forge = work / "programs"
+        for repository in (work / "tools", released, forge):
             for asked in (["init", "-q"], ["add", "."], ["commit", "-qm", "listed"]):
-                subprocess.run([*git, *asked], env=dated, check=True)
-        commits = {
-            made: subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-            for made, repository in (("anchors", work / "tools"), ("codes", released))
-        }
+                git(repository, *asked, GIT_COMMITTER_DATE="1792500000 +0000")
+        commits = {made: git(repository, "rev-parse", "HEAD") for made, repository in (("anchors", work / "tools"), ("codes", released))}
+        named = channel_names(git(forge, "rev-parse", "HEAD"))
+        (forge / "Makefile").write_text(MAKEFILE.replace("cat ", "echo -n 'newer programs, ' | cat - "))
+        git(forge, "commit", "-qam", "newer")
+        forge = forge.rename(root / "forge")
+        git(work, "clone", "-q", "--depth", "1", f"file://{forge}", "programs")
+        if named:
+            (needs / "ran").mkdir()
+            (needs / "ran" / "programs.commit").write_text(named + "\n")
         env = {
             **os.environ, "NEEDS": str(needs), "WORK": str(work), "TMPDIR": temp,
             "ANCHORS": str(listed / "anchors.toml"), "COORDINATORS": str(listed / "coordinators.toml"),
@@ -150,17 +163,11 @@ class Served(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def source():
+def source(beside_a_new_core=False):
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
-        env = {**os.environ, "WORK": temp, "TMPDIR": temp, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        env = {**os.environ, "NEEDS": str(root / "needs"), "WORK": temp, "TMPDIR": temp, **PLAIN}
         tips = {}
-
-        def git(folder, *asked):
-            who = ["-c", "user.name=a", "-c", "user.email=a@b"]
-            ran = subprocess.run(["git", "-C", folder, *who, *asked], env=env, check=True, capture_output=True, text=True)
-            return ran.stdout.strip()
-
         for name in ("core", "programs", "app"):
             forge = root / "forge" / name
             forge.mkdir(parents=True)
@@ -171,6 +178,11 @@ def source():
                 git(forge, "commit", "-qm", landed)
             git(root, "clone", "-q", "--depth", "1", f"file://{forge}", name)
             tips[name] = git(forge, "rev-parse", "HEAD~1"), git(forge, "rev-parse", "HEAD")
+        history = {name: [newest, first] for name, (first, newest) in tips.items()}
+        if beside_a_new_core:
+            history["programs"] = [tips["programs"][0]]
+            (root / "needs" / "ran").mkdir(parents=True)
+            (root / "needs" / "ran" / "programs.commit").write_text(tips["programs"][0] + "\n")
         (root / "core" / "ops").mkdir()
         script = root / "core" / "ops" / SCRIPT.name
         shutil.copy(SCRIPT, script)
@@ -179,9 +191,9 @@ def source():
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), serves) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             at = f"http://127.0.0.1:{server.server_port}/"
-            for name, (first, second) in tips.items():
+            for name, (first, _) in tips.items():
                 git(root, "clone", "-q", at + name, f"cloned-{name}")
-                assert git(root / f"cloned-{name}", "log", "--format=%H").split() == [second, first]
+                assert git(root / f"cloned-{name}", "log", "--format=%H").split() == history[name]
                 git(root, "init", "-q", f"pinned-{name}")
                 pinned = root / f"pinned-{name}"
                 git(pinned, "config", f"url.{at}.insteadOf", "duck://net/forge/")
@@ -192,7 +204,16 @@ def source():
 
 packed, record, commits = packs()
 source()
-assert packed == f"the programs, carried from {REACHED}: the released codes, the coordinators, the web app", packed
+source(beside_a_new_core=True)
+released = f"the programs, carried from {REACHED}: the released codes, the coordinators, the web app"
+assert packed == f"newer programs, {released}", packed
+packed, *_ = packs(channel_names=lambda released: released)
+assert packed == released, f"a new core goes out beside the programs the channel names: {packed}"
+try:
+    packs(channel_names=lambda released: "0" * 40)
+    raise AssertionError("a commit that programs' main does not hold founds nobody")
+except subprocess.CalledProcessError as refused:
+    assert "founding" in refused.cmd
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
 assert {made: record[made] for made in commits} == commits and record["codes_time"] == 1792500000, record
 asked = {NAMED: (APPS.format(at="7.3"), 3), "--at 7.3 --choose all": (AI, 3)}
@@ -216,6 +237,9 @@ needs = {job["id"]: job.get("needs", []) for job in stable}
 waits = lambda job: {job}.union(*(waits(needed) for needed in needs[job]))
 early = [job for job in needs if "ran" not in waits(job)]
 assert not early, f"{early} would start for a core that is not to go out"
+makes_of_programs = lambda job: any(given["path"] == "programs" for given in job.get("inputs", [])) and "release-ducktape.sh" in job["steps"][-1]
+unread = [job["id"] for job in stable if makes_of_programs(job) and "ran" not in needs[job["id"]]]
+assert not unread, f"{unread} make something of programs and are not handed the commit `ran` left"
 assert {"same", "founds"} <= set(needs["mirror"]) and "founds" in needs["cost"]
 kinds = {job["id"]: job.get("outputs") for job in first if job["id"] != "motion"}
 assert set(kinds.values()) == {"core"}, f"a network runs a node or halo from a blob of kind core alone: {kinds}"
