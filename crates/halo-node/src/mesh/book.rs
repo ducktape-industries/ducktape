@@ -26,6 +26,9 @@ struct Peer {
     validator: bool,
     served_ms: u64,
     on_this_host: Option<String>,
+    /// Where it was last known to be, on a network that lists no coordinator to say so.
+    #[serde(default)]
+    at: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -192,6 +195,39 @@ impl Book {
                     validator: false,
                 })
             })
+            .collect()
+    }
+
+    /// Keeps that `key` is at the addresses `at`, in place of those kept of it before.
+    pub(crate) fn keep_at(&mut self, key: &PublicKey, at: Vec<String>) {
+        let is_known = self.peer_mut(key).is_some();
+        if !is_known {
+            self.kept.peers.push(Peer {
+                key: hex::encode(key.as_ref()),
+                ..Peer::default()
+            });
+        }
+        let peer = self.peer_mut(key);
+        if let Some(peer) = peer.filter(|peer| peer.at != at) {
+            peer.at = at;
+            self.save();
+        }
+    }
+
+    /// Forgets where each member was, and answers which ones.
+    pub(crate) fn forget_at(&mut self) -> Vec<PublicKey> {
+        let kept: Vec<PublicKey> = self.kept_at().into_iter().map(|(key, _)| key).collect();
+        for key in &kept {
+            self.keep_at(key, Vec::new());
+        }
+        kept
+    }
+
+    /// Each member that is kept at addresses, and those.
+    pub(crate) fn kept_at(&self) -> Vec<(PublicKey, Vec<String>)> {
+        let peers = self.kept.peers.iter().filter(|peer| !peer.at.is_empty());
+        peers
+            .filter_map(|peer| Some((key_of(&peer.key)?, peer.at.clone())))
             .collect()
     }
 

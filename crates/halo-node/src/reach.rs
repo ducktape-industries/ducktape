@@ -1,6 +1,7 @@
 //! A node reached by its key: its network's coordinators introduce this computer's key to it over
 //! halo, or a line names the web address it registered, or the network's own link leads to it
-//! (`by_link`), and a client's every connection crosses that link.
+//! (`by_link`), from a network both are on where nobody introduces them, and a client's every
+//! connection crosses that link.
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,8 +10,10 @@ use abi::role::halo::{Coordinator, Coordinators};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use ducklink::NetworkLink;
+use ducklink::{Computer, NetworkLink};
+use futures::StreamExt as _;
 use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
 use halo::{Class, Door, Halo, Lane, Seat, Udp, Unmet};
 use light::Trust;
 use node_client::Client;
@@ -80,6 +83,12 @@ pub(crate) struct Meeting {
     pub(crate) proof: Option<Vec<u8>>,
 }
 
+/// A computer of a network and the `host:port` of its halo at each address on its own networks.
+pub(crate) struct Beside {
+    pub(crate) node: PublicKey,
+    pub(crate) at: Vec<String>,
+}
+
 /// A client of a source, open while this is held.
 pub struct Reached {
     pub client: Client,
@@ -137,7 +146,7 @@ impl Source {
     pub fn read(text: &str) -> std::result::Result<Source, Unread> {
         if let Some(link) = NetworkLink::meant(text) {
             let link = link.map_err(Unread::Link)?;
-            let way = ByLink::over_an_introducer(link);
+            let way = ByLink::alone(link);
             return Ok(Source::Network(Box::new(way)));
         }
         match Pass::read(text) {
@@ -188,6 +197,15 @@ impl Source {
         }
         sources.extend(others);
         Ok(sources)
+    }
+
+    /// Whether a node that joins here finds the network again as it starts: a link that leads to a
+    /// computer beside this one alone is no way back once either has moved.
+    pub fn leads_back(&self) -> bool {
+        match self {
+            Source::Network(way) => way.leads_back(),
+            Source::Address(_) | Source::Access { .. } => true,
+        }
     }
 
     /// Whether it is the link of a network so named.
@@ -310,13 +328,21 @@ impl Reached {
         Ok(())
     }
 
-    /// The same node, met by a link of `halo` that one of `introducers` carries.
-    pub(crate) fn carried(mut self, halo: Arc<Halo>, introducers: Vec<Seat>) -> Reached {
+    /// The same node, met by a link of `halo`, which nobody else holds.
+    pub(crate) fn owning(mut self, halo: Arc<Halo>) -> Reached {
         if let Some(passage) = &mut self.passage {
             passage.own = Some(halo);
-            passage.carried_by = Some(introducers);
         }
         self
+    }
+
+    /// The same node, met by a link of `halo` that one of `introducers` carries.
+    pub(crate) fn carried(self, halo: Arc<Halo>, introducers: Vec<Seat>) -> Reached {
+        let mut carried = self.owning(halo);
+        if let Some(passage) = &mut carried.passage {
+            passage.carried_by = Some(introducers);
+        }
+        carried
     }
 
     pub(crate) fn listing(self, listed: Coordinators) -> Reached {
@@ -444,11 +470,51 @@ async fn introduced<E: commonware_runtime::Metrics>(
     let lanes = lanes_told(&halo, node, &ways, shown.as_ref()).await?;
     halo.plane().lanes(lanes);
     let halo = Arc::new(halo);
-    let mut reached = over(halo.clone(), node.clone(), dir)?;
-    if let Some(passage) = &mut reached.passage {
-        passage.own = Some(halo);
+    Ok(over(halo.clone(), node.clone(), dir)?.owning(halo))
+}
+
+impl Beside {
+    /// `computer` as a link names it, or none where that is no key.
+    pub(crate) fn read(computer: &Computer) -> Option<Beside> {
+        Some(Beside {
+            node: PublicKey::decode(Copying(computer.key.as_slice())).ok()?,
+            at: computer.at.clone(),
+        })
     }
-    Ok(reached)
+}
+
+/// The first of `computers` that `halo` links with, all of them tried at once.
+pub(crate) async fn first_beside(halo: &Halo, computers: &[Beside]) -> Result<PublicKey> {
+    for Beside { node, at } in computers {
+        halo.peer_at(node, at.clone());
+    }
+    let seeking = |beside: &Beside| {
+        let node = beside.node.clone();
+        async move { halo.sought(&node).await.is_ok().then_some(node) }
+    };
+    let mut sought: FuturesUnordered<_> = computers.iter().map(seeking).collect();
+    let first = async {
+        while let Some(linked) = sought.next().await {
+            if linked.is_some() {
+                return linked;
+            }
+        }
+        None
+    };
+    let linked = tokio::select! {
+        biased;
+        linked = first => linked,
+        () = halo.endpoint_lost() => return Err(no_socket()),
+    };
+    linked.ok_or_else(|| {
+        let at = computers.iter().flat_map(|beside| &beside.at);
+        let at: Vec<&str> = at.map(String::as_str).collect();
+        Error::Unreached(format!(
+            "this link leads to a computer on its own network alone, and it did not answer at {}: \
+             be on the same Wi-Fi or private network, with that computer on",
+            at.join(" or ")
+        ))
+    })
 }
 
 /// The lane table `node`, `shown` that proof, tells once it is linked, without which a halo opens no

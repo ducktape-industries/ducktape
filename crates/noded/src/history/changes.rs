@@ -268,6 +268,20 @@ impl History {
         offload(move || history.page(&program, after, limit)).await?
     }
 
+    /// Each change as the network's own record proves it, the newest first, read off the disk as it is asked for.
+    pub(crate) fn newest_first(&self) -> Result<impl Iterator<Item = Result<Change>> + use<>> {
+        let end = abi::prefix_end(CHANGE);
+        let kept = self.db.iter(Some(CHANGE), end.as_deref(), true)?;
+        Ok(kept.map(|entry| {
+            let (_, record) = entry?;
+            let kept = stored::decode::<Kept>(&record)?;
+            let epoch = kept.closed.epoch;
+            let header = kept.header(host::NETWORK);
+            let header = header.map_err(|unbuilt| Error::Corrupt(unbuilt.to_string()))?;
+            Ok(Change { epoch, header })
+        }))
+    }
+
     pub(crate) async fn kept_changes(&self, after: Option<u64>, limit: u32) -> Result<KeptChanges> {
         let history = self.clone();
         offload(move || history.told(after, limit)).await?

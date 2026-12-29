@@ -7,7 +7,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey, Signature};
 use commonware_cryptography::{Signer as _, Verifier as _};
-use ducklink::{Brings, ChainId, Lets, NetworkLink};
+use ducklink::{Brings, ChainId, Computer, Lets, NetworkLink};
 use light::{CertificateKind, Local, Refused, Stood, Trust};
 
 const CARD: &[u8] = b"ducktape network card";
@@ -89,13 +89,20 @@ impl Card {
         Signed { card, signature }
     }
 
-    /// The link that brings a device nobody knows yet to this network. None where a link cannot name it.
-    pub fn link(&self, lets: Lets) -> Option<NetworkLink> {
+    /// The link that brings a device nobody knows yet to this network, by the introducers that find it,
+    /// else straight to the `computers` that are to be reached where none does. None where a link cannot
+    /// name it.
+    pub fn link(&self, lets: Lets, computers: Vec<Computer>) -> Option<NetworkLink> {
+        let introducers = match computers.is_empty() {
+            true => self.coordinators.list.clone(),
+            false => Vec::new(),
+        };
         let brings = Brings {
             lets,
             genesis: self.founding.genesis(),
             set: self.seated.set(),
-            introducers: self.coordinators.list.clone(),
+            introducers,
+            computers,
         };
         Some(NetworkLink {
             network: self.founding.id()?,

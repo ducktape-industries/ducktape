@@ -92,6 +92,9 @@ pub trait Routes: Send + Sync {
 
     fn holds(&self, ip: IpAddr) -> bool;
 
+    /// Every IPv4 address this computer holds, where its system says.
+    fn held(&self) -> Vec<IpAddr>;
+
     fn moves(&self) -> routes::Moves;
 }
 
@@ -104,6 +107,26 @@ impl Routes for System {
 
     fn holds(&self, ip: IpAddr) -> bool {
         routes::holds(ip)
+    }
+
+    #[cfg(unix)]
+    fn held(&self) -> Vec<IpAddr> {
+        let held = routes::held().unwrap_or_else(|error| {
+            tracing::info!(
+                target: "ducktape::halo",
+                event = "addresses_untold",
+                %error,
+                "this computer does not say which addresses it holds, so whoever is beside it is told \
+                 only the one its packets leave from"
+            );
+            Vec::new()
+        });
+        held.into_iter().map(IpAddr::V4).collect()
+    }
+
+    #[cfg(not(unix))]
+    fn held(&self) -> Vec<IpAddr> {
+        Vec::new()
     }
 
     fn moves(&self) -> routes::Moves {
@@ -782,6 +805,25 @@ impl Quic {
         Some(SocketAddr::new(from.to_canonical(), port))
     }
 
+    /// Where a device on a network of this computer's own finds its main socket: first at the address its
+    /// packets leave from for elsewhere.
+    pub(crate) fn on_its_networks(&self) -> Vec<SocketAddr> {
+        let Ok(bound) = self.local() else {
+            return Vec::new();
+        };
+        let [elsewhere, _] = routes::ELSEWHERE;
+        let first = self.leaves(elsewhere).map(|ip| ip.to_canonical());
+        let held = match bound.ip().is_unspecified() {
+            true => self.routes.held(),
+            false => Vec::new(),
+        };
+        let others = held.into_iter().filter(|ip| first != Some(*ip));
+        let own = first.into_iter().chain(others);
+        own.filter(|ip| routes::private(*ip))
+            .map(|ip| SocketAddr::new(ip, bound.port()))
+            .collect()
+    }
+
     pub fn reaches(&self, at: &SocketAddr) -> bool {
         match at {
             SocketAddr::V4(_) => self.through(at).is_some(),
@@ -954,6 +996,61 @@ mod tests {
             let toward = SocketAddr::from(([127, 0, 0, 1], 9));
             let leaves = SocketAddr::from(([127, 0, 0, 1], port));
             assert_eq!(quic.inside(toward), Some(leaves));
+        });
+    }
+
+    /// A computer that holds these addresses, the first of which its packets leave from.
+    struct Holding(Vec<IpAddr>);
+
+    impl Routes for Holding {
+        fn leaves(&self, _: IpAddr, toward: SocketAddr) -> Option<IpAddr> {
+            self.0.first().copied().filter(|_| toward.is_ipv4())
+        }
+
+        fn holds(&self, ip: IpAddr) -> bool {
+            self.0.contains(&ip)
+        }
+
+        fn held(&self) -> Vec<IpAddr> {
+            self.0.clone()
+        }
+
+        fn moves(&self) -> routes::Moves {
+            Box::pin(futures::stream::pending())
+        }
+    }
+
+    #[test]
+    fn a_device_beside_this_computer_finds_it_at_each_private_address_it_holds_and_at_no_other() {
+        runtime::Runner::default().start(|_| async move {
+            let on = |bound: &str, held: &[&str]| {
+                let udp = std::net::UdpSocket::bind(bound).unwrap();
+                let socket = quinn::default_runtime().unwrap().wrap_udp_socket(udp);
+                let held = held.iter().map(|ip| ip.parse().unwrap()).collect();
+                let udp = Udp::Abstract(socket.unwrap(), Arc::new(Holding(held)));
+                let identity = PrivateKey::from_seed(1);
+                let quic = Quic::bind(udp, &identity, Arc::new(Members::default())).unwrap();
+                let port = quic.local().unwrap().port();
+                let networks = quic.on_its_networks().into_iter();
+                networks
+                    .map(|at| {
+                        assert_eq!(at.port(), port);
+                        at.ip().to_string()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let at_home = [
+                "192.168.75.90",
+                "127.0.0.1",
+                "169.254.3.4",
+                "192.168.75.90",
+                "100.92.85.92",
+            ];
+            assert_eq!(on("0.0.0.0:0", &at_home), ["192.168.75.90", "100.92.85.92"]);
+            assert_eq!(on("127.0.0.1:0", &at_home), ["192.168.75.90"]);
+            let rented = ["203.0.113.7", "10.0.0.5"];
+            assert_eq!(on("0.0.0.0:0", &rented), ["10.0.0.5"]);
+            assert!(on("0.0.0.0:0", &[]).is_empty());
         });
     }
 

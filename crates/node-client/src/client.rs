@@ -23,7 +23,7 @@ use crate::wire::{
     Finalized, Follow, HaloDoor, HaloSelf, HaloStands, Head, Located, MissingAsk, MissingPage,
     Network, Page, PartPut, PinClose, Pinned, PinnedScan, Play, Pushed, Query, READ_HEADER,
     SessionRoute, Status, Submit, Submitted, TxAsk, TxFind, TxFound, TxPage, TxRange, TxRef,
-    activity, route,
+    Whereabouts, activity, route,
 };
 use crate::{Error, Result};
 
@@ -936,6 +936,23 @@ impl Client {
     /// The network's card, signed by the node that answers.
     pub async fn card(&self) -> Result<finding::Signed> {
         self.fetch(route::CARD).await
+    }
+
+    /// The network's card and how its computers changed since the set of that digest, by which a device
+    /// that knows the set knows the network.
+    pub async fn card_since(&self, set: light::SetDigest) -> Result<finding::Found> {
+        let asked = format!("{}?since={}", route::CARD, abi::hex(&set));
+        self.fetch(&asked).await
+    }
+
+    /// Where the computer that answers is, which it tells only its network's own. None from a node of
+    /// before nodes told it.
+    pub async fn whereabouts(&self) -> Result<Option<Whereabouts>> {
+        let told: Result<Open<Whereabouts>> = self.fetch(route::WHEREABOUTS).await;
+        match told {
+            Err(Error::Failed { status: 404, .. }) => Ok(None),
+            told => Ok(told?.read()),
+        }
     }
 
     /// The node's access text, with no invite.

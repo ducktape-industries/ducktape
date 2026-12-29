@@ -6,12 +6,13 @@ mod tests;
 pub(crate) mod whom;
 
 use abi::protocol::{Beginning, START, Start};
+use abi::prove::Change;
 use abi::role::halo::{Coordinator, Coordinators, OPENS_BY_LINK};
 use abi::{Refusal, reason, role};
-use commonware_cryptography::ed25519::PublicKey;
-use finding::{Card, Founding, Genesis, Signed};
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+use finding::{Card, Found, Founding, Genesis, Signed};
 use host::Layer;
-use light::{CertificateKind, Header, SetDigest};
+use light::{CertificateKind, Header, SetDigest, Trust};
 use node::Node;
 
 use crate::{Context, Daemon, Descriptor, Error, Result};
@@ -73,6 +74,70 @@ pub(crate) fn finds<E: Context>(node: &Node<E>, listed: &Coordinators) -> Result
     })
 }
 
+/// A set of the network's computers and the header of each change since, the earliest first.
+#[derive(Default)]
+struct Since {
+    /// None where the network's first block names no computers and no set that came later is known.
+    seated: Option<Trust>,
+    steps: Vec<Header>,
+}
+
+impl Since {
+    /// The changes since the set `asked` about, of those told the newest first: nothing before the one that
+    /// led there is read, and every one since `first` where none did.
+    fn read(
+        newest_first: impl Iterator<Item = Result<Change>>,
+        reached: impl Fn(&Change) -> Trust,
+        first: Option<Trust>,
+        asked: SetDigest,
+    ) -> Result<Since> {
+        let mut seated = first;
+        let mut steps = Vec::new();
+        for change in newest_first {
+            let change = change?;
+            let led_to = reached(&change);
+            if led_to.set() == asked {
+                seated = Some(led_to);
+                break;
+            }
+            steps.push(change.header);
+        }
+        steps.reverse();
+        Ok(Since { seated, steps })
+    }
+
+    /// `card` and these changes as an introducer answers them, or the card's own set where none earlier
+    /// is known.
+    fn found(self, card: Card, computer: &PrivateKey) -> Found {
+        let (since, steps) = match self.seated {
+            Some(seated) => (seated, self.steps),
+            None => (card.seated.clone(), Vec::new()),
+        };
+        Found {
+            card: card.sign(computer),
+            since,
+            steps,
+        }
+    }
+}
+
+/// The set a request for the card names, or a refusal where what it names is none.
+pub(crate) fn since(query: Option<&str>) -> std::result::Result<Option<SetDigest>, Refusal> {
+    let mut pairs = query.unwrap_or_default().split('&');
+    let named = pairs.find_map(|pair| pair.strip_prefix("since="));
+    let read = |set: &str| {
+        let mut digest = SetDigest::default();
+        hex::decode_to_slice(set, &mut digest).map_err(|_| {
+            Refusal::new(
+                reason::INVALID_INPUT,
+                "?since= names a set of a network's computers by its digest, in hex",
+            )
+        })?;
+        Ok(digest)
+    };
+    named.map(read).transpose()
+}
+
 fn uncarded(sentence: &str) -> Refusal {
     Refusal::new(reason::NOT_FOUND, sentence)
 }
@@ -105,34 +170,43 @@ impl<E: Context> Daemon<E> {
         })
     }
 
-    fn trust(&self, epoch: u64, validators: &[Vec<u8>]) -> light::Trust {
+    /// The network as an introducer answers it to a device that knows the set of that digest.
+    pub(crate) async fn found_since(
+        &self,
+        set: SetDigest,
+    ) -> Result<std::result::Result<Found, Refusal>> {
+        let card = match self.card() {
+            Ok(card) => card,
+            Err(uncarded) => return Ok(Err(uncarded)),
+        };
+        let since = self.changes_since(set).await?;
+        Ok(Ok(since.found(card, &self.key)))
+    }
+
+    fn trust(&self, epoch: u64, validators: &[Vec<u8>]) -> Trust {
         crate::run::trust_of(&self.descriptor, &self.network, epoch, validators)
     }
 
-    /// The header of each change since the set of computers of that digest, the earliest first and as
-    /// many as go in one ask: all that are kept where no change led to that set.
-    async fn changes_since(&self, set: SetDigest) -> Result<Vec<Header>> {
-        let mut steps = Vec::new();
-        let mut after = None;
-        loop {
-            let asked = self
-                .history
-                .changes(host::NETWORK.into(), after, crate::wire::MOST_LISTED);
-            let page = asked
-                .await?
-                .map_err(|unbuilt| Error::Corrupt(unbuilt.to_string()))?;
-            for change in page.changes {
-                let reached = self.trust(change.epoch, &change.header.validators).set();
-                steps.push(change.header);
-                if reached == set {
-                    steps.clear();
-                }
-            }
-            match page.next {
-                Some(last) => after = Some(last),
-                None => return Ok(in_one_ask(steps)),
-            }
-        }
+    /// The changes since the set of computers of that digest, as many as go in one ask: all that are kept
+    /// since the first set where no change led to that one.
+    async fn changes_since(&self, set: SetDigest) -> Result<Since> {
+        let first = self.founded.as_ref().and_then(Founding::first_seated);
+        let (history, descriptor) = (self.history.clone(), self.descriptor.clone());
+        let network = self.network.clone();
+        let reached = move |change: &Change| {
+            crate::run::trust_of(
+                &descriptor,
+                &network,
+                change.epoch,
+                &change.header.validators,
+            )
+        };
+        let read = move || Since::read(history.newest_first()?, reached, first, set);
+        let since = crate::offload(read).await??;
+        Ok(Since {
+            steps: in_one_ask(since.steps),
+            ..since
+        })
     }
 }
 
@@ -182,14 +256,15 @@ impl<E: Context> registering::Tells for Daemon<E> {
     }
 
     async fn steps_since(&self, set: SetDigest) -> Vec<Header> {
-        self.changes_since(set).await.unwrap_or_else(|error| {
+        let since = self.changes_since(set).await.unwrap_or_else(|error| {
             tracing::warn!(
                 target: "ducktape::card",
                 event = "steps_unread",
                 %error,
                 "how this network's computers changed does not read, so no introducer follows them"
             );
-            Vec::new()
-        })
+            Since::default()
+        });
+        since.steps
     }
 }

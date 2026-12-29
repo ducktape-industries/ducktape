@@ -42,7 +42,7 @@ use crate::quic::{self, Home, Quic, Udp, canonical, far, global};
 use crate::reach::Reach;
 use crate::relay::{self, Pipe, Session};
 use crate::transport::{Ends, Error, Transport};
-use crate::{Admission, LaneId, UNNUMBERED, Verdict};
+use crate::{Admission, Here, LaneId, UNNUMBERED, Verdict};
 
 const REPLACED: &[u8] = b"direct";
 const HALO_STOPPED: &[u8] = b"halo stopped";
@@ -600,12 +600,17 @@ struct Whereabouts {
 }
 
 impl Whereabouts {
-    fn kept_at_halo(&self) -> Option<&str> {
-        self.kept_at.as_ref()?.halo.as_deref()
+    fn kept_at_halo(&self) -> &[String] {
+        self.kept_at.as_ref().map_or(&[], |kept_at| &kept_at.halo)
     }
 
     fn kept_at_web(&self) -> Option<&str> {
         self.kept_at.as_ref()?.https.as_deref()
+    }
+
+    /// Whether whoever keeps the key says where it is, so that this node asks there itself.
+    fn is_kept_somewhere(&self) -> bool {
+        !self.kept_at_halo().is_empty() || self.kept_at_web().is_some()
     }
 
     fn web_if_kept(&self) -> Option<&str> {
@@ -1597,7 +1602,7 @@ impl Links {
             let told = &whereabouts.told;
             let mut unmet = Vec::new();
             let mut asking = false;
-            if whereabouts.kept_at_web().is_some() {
+            if whereabouts.is_kept_somewhere() {
                 match peer.undialed(&whereabouts) {
                     true => unmet.push((key.clone(), Unmet::Unreached)),
                     false => asking = true,
@@ -1996,8 +2001,10 @@ impl Links {
 
     async fn targets(&self, peer: &Peer, whereabouts: &Whereabouts) -> Vec<SocketAddr> {
         let mut targets = Vec::new();
-        if let Some(halo) = whereabouts.kept_at_halo() {
-            targets.extend(resolved(&self.quic, halo).await);
+        for halo in whereabouts.kept_at_halo() {
+            let at = resolved(&self.quic, halo).await;
+            let another = at.filter(|at| !targets.contains(at));
+            targets.extend(another);
         }
         let told = whereabouts.told.clone();
         let kept = whereabouts.kept_at.is_some();
@@ -2686,6 +2693,13 @@ impl Links {
         self.outside.borrow().clone()
     }
 
+    pub fn here(&self) -> Here {
+        Here {
+            inside: self.quic.on_its_networks(),
+            outside: self.mine.borrow().clone(),
+        }
+    }
+
     pub fn seen_outside(&self) -> watch::Receiver<Vec<IpAddr>> {
         self.outside.subscribe()
     }
@@ -2988,15 +3002,15 @@ impl Links {
         self.introduce(key, &peer);
         let began = Instant::now();
         let whereabouts = self.whereabouts(key, &peer);
-        let halo = whereabouts.kept_at_halo().map(str::to_owned);
+        let halo = whereabouts.kept_at_halo().to_vec();
         let targets = self.targets(&peer, &whereabouts).await;
         let unaddressed = targets.is_empty() && whereabouts.web_if_kept().is_none();
         if unaddressed {
             self.unmet_where_asked(key, &peer, &whereabouts.told);
             peer.ended.send_replace(Some(whereabouts));
-            return match halo {
-                Some(_) => Attempt::Unlinked { began }.next(),
-                None => Next::Wait,
+            return match halo.is_empty() {
+                true => Next::Wait,
+                false => Attempt::Unlinked { began }.next(),
             };
         }
         let attempt = {
@@ -4715,6 +4729,10 @@ mod tests {
         fn holds(&self, ip: IpAddr) -> bool {
             let (now, keeps) = *self.0.lock().unwrap();
             keeps || ip == now
+        }
+
+        fn held(&self) -> Vec<IpAddr> {
+            vec![self.0.lock().unwrap().0]
         }
 
         fn moves(&self) -> routes::Moves {
@@ -6479,6 +6497,48 @@ mod tests {
             let ended = Some(whereabouts(&asker, &asked));
             asker.peer(&asked).ended.send_replace(ended);
             assert_eq!(sought.await, Err(vec![(asked.clone(), Unmet::Unreached)]));
+        });
+    }
+
+    #[test]
+    fn a_key_given_addresses_is_linked_with_at_the_one_it_is_at_and_unreached_where_it_is_at_none()
+    {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let here = started(&context.child("here"), 1, Vec::new());
+            let there = started(&context.child("there"), 2, vec![unaddressed(&near)]);
+            let holder = here.members.holder();
+            let given = |at: &[&str]| {
+                let at = at.iter().map(|at| (*at).to_owned()).collect();
+                let changed = here.members.peer_at(holder, &far, at);
+                here.peered(changed.into_iter().collect());
+            };
+            given(&["a name with no port"]);
+            assert_eq!(
+                here.sought(&far).await,
+                Err(vec![(far.clone(), Unmet::Unreached)])
+            );
+            let at = format!("127.0.0.1:{}", there.udp().unwrap().port());
+            given(&["a name with no port", &at]);
+            assert_eq!(here.sought(&far).await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn a_computer_tells_where_it_is_on_its_own_networks_apart_from_where_it_is_seen() {
+        runtime::Runner::default().start(|context| async move {
+            let at_home = IpAddr::from([192, 168, 0, 7]);
+            let computer = Arc::new(Computer(Mutex::new((at_home, true))));
+            let node = computer.started(&context, 1, Vec::new());
+            let port = node.udp().unwrap().port();
+            let seen: SocketAddr = "203.0.113.7:4000".parse().unwrap();
+            node.publish(|seeing| seeing.saw(0, seen));
+            let here = node.here();
+            assert_eq!(here.inside, [SocketAddr::new(at_home, port)]);
+            assert_eq!(here.outside, [seen]);
+            computer.sends_from([127, 0, 0, 1].into(), true);
+            assert!(node.here().inside.is_empty());
         });
     }
 

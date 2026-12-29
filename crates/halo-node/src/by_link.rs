@@ -1,6 +1,7 @@
 //! A network reached by its own link. An introducer the link names tells which computer runs the
 //! network now and carries a first link to it, which never says where that computer is. The invite in
-//! the link then has the network know this computer's key, and the two link directly.
+//! the link then has the network know this computer's key, and the two link directly. A link nobody
+//! finds its network by names a computer of it, and leads straight there from a network both are on.
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use borsh_json::Interface;
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
-use ducklink::{Lets, NetworkLink};
+use ducklink::{Brings, Computer, Lets, NetworkLink};
 use finding::Sought;
 use futures::StreamExt as _;
 use halo::{Door, Located, Seat, Udp, Unfound};
@@ -24,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::join::By;
 use crate::placed::register_invited;
-use crate::reach::{self, Meeting, Reached};
+use crate::reach::{self, Beside, Meeting, Reached};
 use crate::{Error, Result};
 
 /// One way a network's link leads to it.
@@ -32,7 +33,7 @@ use crate::{Error, Result};
 pub struct ByLink {
     link: NetworkLink,
     /// A computer of the network and its web address, where the line the link stands on names one;
-    /// else whichever computer an introducer names.
+    /// else whichever computer an introducer or the link itself names.
     member: Option<(PublicKey, String)>,
 }
 
@@ -52,7 +53,7 @@ pub(crate) struct Joined {
 }
 
 impl ByLink {
-    pub(crate) fn over_an_introducer(link: NetworkLink) -> ByLink {
+    pub(crate) fn alone(link: NetworkLink) -> ByLink {
         ByLink { link, member: None }
     }
 
@@ -69,6 +70,17 @@ impl ByLink {
 
     pub(crate) fn leads_to(&self, network: &str) -> bool {
         self.link.network.label == network
+    }
+
+    /// Whether whoever came by it finds the network again by what the network says of itself.
+    pub(crate) fn leads_back(&self) -> bool {
+        self.member.is_some() || self.computers().is_empty()
+    }
+
+    /// The computers it leads straight to.
+    pub(crate) fn computers(&self) -> &[Computer] {
+        let brings = self.link.brings.as_ref();
+        brings.map_or(&[], |brings| &brings.computers)
     }
 
     pub(crate) async fn reached<E: commonware_runtime::Metrics>(
@@ -90,9 +102,45 @@ impl ByLink {
             }
             None => {
                 let (udp, door) = reach::sockets()?;
-                self.introduced(context, key, dir, udp, door).await
+                let names_computers = |brings: &&Brings| !brings.computers.is_empty();
+                match self.link.brings.as_ref().filter(names_computers) {
+                    Some(brings) => self.beside(context, key, dir, (udp, door), brings).await,
+                    None => self.introduced(context, key, dir, udp, door).await,
+                }
             }
         }
+    }
+
+    /// Straight to a computer `brings` names, which says of the network what an introducer would.
+    async fn beside<E: commonware_runtime::Metrics>(
+        &self,
+        context: &E,
+        key: &PrivateKey,
+        dir: &Path,
+        (udp, door): (Udp, Option<Door>),
+        brings: &Brings,
+    ) -> Result<Reached> {
+        let halo = Arc::new(reach::started(context, key, udp, door)?);
+        let beside: Vec<Beside> = brings.computers.iter().filter_map(Beside::read).collect();
+        let computer = reach::first_beside(&halo, &beside).await?;
+        let lanes = reach::told_over_its_link(&halo, &computer).await;
+        let lanes = lanes.ok_or_else(|| {
+            Error::Unreached(format!(
+                "the link to the network's computer {computer} ended at once"
+            ))
+        })?;
+        halo.plane().lanes(lanes);
+        let reached = reach::over(halo.clone(), computer, dir)?.owning(halo);
+        let found = reached.client.card_since(brings.set).await?;
+        let known = Sought::from(&self.link).opened(&found).map_err(|strange| {
+            let network = self.link.network.authority();
+            Error::Setup(format!(
+                "the computer the link names is not {network}'s: {strange}"
+            ))
+        })?;
+        let mut reached = reached.listing(known.card.coordinators);
+        reached.seated = Some(known.seated);
+        Ok(reached)
     }
 
     async fn introduced<E: commonware_runtime::Metrics>(

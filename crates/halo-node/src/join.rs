@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::by_link::{Joined, Taken};
 use crate::mesh::book::{Book, Entry};
-use crate::reach::{self, Holds, Kept, Meeting, Source, Tried, Vouch};
+use crate::reach::{self, Beside, Holds, Kept, Meeting, Source, Tried, Vouch};
 use crate::{Error, Result, Service};
 
 /// Who lets a halo in, and who hears of it.
@@ -97,7 +97,11 @@ pub async fn joined<E: commonware_runtime::Metrics>(
                     key: node.clone(),
                     proof: None,
                 };
-                Book::open(dir).entered(&entry, &seating::coordinator_seats(reached.listed()));
+                let mut book = Book::open(dir);
+                book.entered(&entry, &seating::coordinator_seats(reached.listed()));
+                for Beside { node, at } in way.computers().iter().filter_map(Beside::read) {
+                    book.keep_at(&node, at);
+                }
             }
             let owner = Owner::named(owner);
             let introduced = Unaddressed::Introduced(None);

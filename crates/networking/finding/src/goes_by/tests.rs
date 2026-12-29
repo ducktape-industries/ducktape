@@ -94,6 +94,7 @@ fn a_link_finds_its_network_by_what_it_brings_and_a_bare_one_by_the_id() {
         genesis,
         set,
         introducers: Vec::new(),
+        computers: Vec::new(),
     };
     let shown = NetworkLink {
         network: network.clone(),

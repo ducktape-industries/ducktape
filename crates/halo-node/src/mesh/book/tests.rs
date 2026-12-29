@@ -77,6 +77,29 @@ fn the_same_rows_again_leave_the_seats_unchanged() {
 }
 
 #[test]
+fn where_a_member_is_survives_a_restart_until_it_moved_or_is_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    let at = |at: &str| vec![at.to_owned()];
+    book.add([seat(75, None)]);
+    book.keep_at(&key(75), at("192.168.0.7:9100"));
+    book.keep_at(&key(4), at("192.168.0.8:9100"));
+    let mut reopened = Book::open(dir.path());
+    let both = [
+        (key(75), at("192.168.0.7:9100")),
+        (key(4), at("192.168.0.8:9100")),
+    ];
+    assert_eq!(reopened.kept_at(), both);
+    assert_eq!(reopened.seats().len(), 2);
+    reopened.keep_at(&key(4), at("192.168.0.9:9100"));
+    assert_eq!(reopened.kept_at()[1].1, at("192.168.0.9:9100"));
+    assert_eq!(reopened.forget_at(), [key(75), key(4)]);
+    let forgotten = Book::open(dir.path());
+    assert!(forgotten.kept_at().is_empty());
+    assert_eq!(forgotten.seats().len(), 2);
+}
+
+#[test]
 fn the_relay_that_served_last_is_dialed_first() {
     let dir = tempfile::tempdir().unwrap();
     let mut book = Book::open(dir.path());

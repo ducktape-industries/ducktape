@@ -10,6 +10,7 @@ fn link(lets: Lets, introducers: Vec<Coordinator>) -> NetworkLink {
             genesis: GENESIS,
             set: [7; 16],
             introducers,
+            computers: Vec::new(),
         }),
     }
 }
@@ -37,10 +38,17 @@ fn an_invitation_and_the_code_to_add_a_device_by_read_back_whatever_their_case()
         key: vec![9; 32],
         at: "introducer.example:9100".into(),
     };
+    let mut to_its_computer = link(Lets::Invited([3; 32]), Vec::new());
+    let brings = to_its_computer.brings.as_mut().unwrap();
+    brings.computers = vec![Computer {
+        key: vec![8; 32],
+        at: vec!["192.168.0.7:9100".into(), "100.64.0.7:9100".into()],
+    }];
     for link in [
         link(Lets::Invited([3; 32]), Vec::new()),
         link(Lets::Invited([3; 32]), vec![ours]),
         link(Lets::OwnDevice, Vec::new()),
+        to_its_computer,
     ] {
         let text = link.to_string();
         assert_eq!(NetworkLink::read(&text), Ok(link.clone()));
@@ -52,7 +60,17 @@ fn an_invitation_and_the_code_to_add_a_device_by_read_back_whatever_their_case()
     }
     let invitation = link(Lets::Invited([3; 32]), Vec::new()).to_string();
     let (named, letters) = invitation.split_once('#').unwrap();
-    assert_eq!((named, letters.len()), ("duck://tls-65656565", 136));
+    assert_eq!((named, letters.len()), ("duck://tls-65656565", 143));
+}
+
+#[test]
+fn a_link_from_before_links_named_computers_reads_with_none() {
+    let known = link(Lets::OwnDevice, Vec::new());
+    let letters = known.brings.as_ref().unwrap().letters();
+    let mut written = letters::read(&letters).unwrap();
+    written.truncate(written.len() - size_of::<u32>());
+    let before = format!("duck://tls-65656565#{}", letters::write(&written));
+    assert_eq!(NetworkLink::read(&before), Ok(known));
 }
 
 #[test]
@@ -68,6 +86,7 @@ fn a_link_of_a_later_build_reads_without_the_field_it_gained_and_asks_for_an_upd
         genesis_past_the_salt: [0; DIGEST - SALT],
         set: [0; 16],
         introducers: Vec::new(),
+        computers: Later::default(),
     };
     let later = letters::write(&abi::encode(&later));
     let refused = NetworkLink::read(&format!("duck://tls-65656565#{later}")).unwrap_err();

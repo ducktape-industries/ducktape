@@ -558,6 +558,26 @@ impl<E: Context> Ctx<E> {
         Ok(card.sign(&self.daemon.key))
     }
 
+    pub(crate) async fn found_since(
+        &self,
+        set: light::SetDigest,
+    ) -> Result<std::result::Result<finding::Found, Refusal>> {
+        self.reading(move |daemon| async move { daemon.found_since(set).await })
+            .await
+    }
+
+    pub(crate) fn whereabouts(&self) -> crate::wire::Whereabouts {
+        let written = |at: Vec<std::net::SocketAddr>| -> Vec<String> {
+            at.iter().map(ToString::to_string).collect()
+        };
+        let halo::Here { inside, outside } = self.daemon.halo.here();
+        crate::wire::Whereabouts {
+            computer: self.daemon.identity.clone(),
+            inside: written(inside),
+            outside: written(outside),
+        }
+    }
+
     pub(crate) fn halo_self(&self) -> crate::wire::HaloSelf {
         self.daemon.halo_self.borrow().clone()
     }

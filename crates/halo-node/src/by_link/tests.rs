@@ -1,5 +1,5 @@
 //! A computer that joins by a network's link: its home behind one router, itself behind another and an
-//! introducer between the two.
+//! introducer between the two, or both on one network and nobody between.
 use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture as _};
 use std::pin::Pin;
@@ -22,9 +22,8 @@ use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::Verifier as _;
 use commonware_cryptography::ed25519::Signature;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
-use ducklink::Brings;
 use finding::testkit::{FIRST, founded_by, seated, signed};
-use finding::{Answer, Ask};
+use finding::{Answer, Ask, Found};
 use futures::FutureExt as _;
 use halo::introducer::BYTES_A_LINK;
 use halo::nat::{Internet, Kind};
@@ -261,7 +260,15 @@ fn routes(network: &Arc<Network>, schema: &BorshSchemaContainer) -> Router {
     let finds =
         move |body: Bytes| async move { abi::encode(&found.found(&abi::decode(&body).unwrap())) };
     let heads = move |upgrade: WebSocketUpgrade| async move { tells_heads(upgrade, &seen) };
+    let card = async || {
+        abi::encode(&Found {
+            card: signed(&founded_by(FIRST), 1, FIRST, 1),
+            since: seated(0, FIRST),
+            steps: Vec::new(),
+        })
+    };
     Router::new()
+        .route(route::CARD, get(card))
         .route(route::STATUS, get(status))
         .route(route::PROGRAMS, get(programs))
         .route(route::BLOBS_SECTIONS, post(schemas))
@@ -357,6 +364,76 @@ fn invite(asks: bool) -> Held {
     }
 }
 
+/// The api of `network` over every link `halo` holds.
+fn served(network: &Arc<Network>, halo: &Halo) {
+    let lane = halo.plane().streams_taking_introduced(halo_lane::LANE);
+    let Ok(lane) = lane else {
+        panic!("the lane is bound once");
+    };
+    let routes = routes(network, &borsh::schema_container_of::<Speaks>());
+    tokio::spawn(axum::serve(OnTheLane(lane), routes).into_future());
+}
+
+/// The home's link as it reads on another computer.
+fn link(lets: Lets, introducers: Vec<Coordinator>, computers: Vec<Computer>) -> NetworkLink {
+    let founding = founded_by(FIRST);
+    let link = NetworkLink {
+        network: founding.id().unwrap(),
+        brings: Some(Brings {
+            lets,
+            genesis: founding.genesis(),
+            set: seated(0, FIRST).set(),
+            introducers,
+            computers,
+        }),
+    };
+    NetworkLink::read(&link.to_string()).unwrap()
+}
+
+/// A home whose network lists no coordinator, on this computer's own network.
+struct Alone {
+    network: Arc<Network>,
+    halo: Halo,
+    dir: tempfile::TempDir,
+}
+
+impl Alone {
+    fn of(context: &runtime::Context, held: Held) -> Alone {
+        let network = Network::holding(held);
+        let halo = started(
+            &context.child("home"),
+            &PrivateKey::from_seed(1),
+            at_home(),
+            Some(network.clone() as Arc<dyn halo::Admission>),
+        );
+        served(&network, &halo);
+        Alone {
+            network,
+            halo,
+            dir: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn named_at(&self, at: &[&str]) -> Computer {
+        Computer {
+            key: self.halo.me().as_ref().to_vec(),
+            at: at.iter().map(|at| (*at).to_owned()).collect(),
+        }
+    }
+
+    async fn reached(&self, context: &runtime::Context, way: &ByLink) -> Result<Reached> {
+        let brings = way.link.brings.as_ref().unwrap();
+        let (context, dir) = (context.child("joining"), self.dir.path());
+        way.beside(&context, &joining(), dir, (at_home(), None), brings)
+            .await
+    }
+}
+
+fn at_home() -> Udp {
+    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0));
+    udp.unwrap().into()
+}
+
 impl Home {
     async fn of(context: &runtime::Context, held: Held) -> Home {
         let [meeting, node] = [99, 1].map(PrivateKey::from_seed);
@@ -375,12 +452,7 @@ impl Home {
             udp,
             Some(network.clone() as Arc<dyn halo::Admission>),
         );
-        let lane = halo.plane().streams_taking_introduced(halo_lane::LANE);
-        let Ok(lane) = lane else {
-            panic!("the lane is bound once");
-        };
-        let routes = routes(&network, &borsh::schema_container_of::<Speaks>());
-        tokio::spawn(axum::serve(OnTheLane(lane), routes).into_future());
+        served(&network, &halo);
         let meeting = Coordinator {
             key: meeting.public_key().as_ref().to_vec(),
             at: format!("{MEETING}:{HALO}"),
@@ -411,17 +483,7 @@ impl Home {
 
     /// The way the home's link leads, as it reads on another computer.
     fn way(&self, lets: Lets) -> ByLink {
-        let founding = founded_by(FIRST);
-        let link = NetworkLink {
-            network: founding.id().unwrap(),
-            brings: Some(Brings {
-                lets,
-                genesis: founding.genesis(),
-                set: seated(0, FIRST).set(),
-                introducers: vec![self.meeting.clone()],
-            }),
-        };
-        ByLink::over_an_introducer(NetworkLink::read(&link.to_string()).unwrap())
+        ByLink::alone(link(lets, vec![self.meeting.clone()], Vec::new()))
     }
 
     async fn joined(
@@ -594,6 +656,53 @@ fn a_spent_invite_and_a_link_with_none_let_no_computer_in() {
 }
 
 #[test]
+fn a_computer_on_the_homes_own_network_joins_by_a_link_that_names_the_home() {
+    run(|context| async move {
+        let home = Alone::of(&context, invite(false));
+        let at = format!("127.0.0.1:{}", home.halo.udp().unwrap().port());
+        let named = home.named_at(&["a name with no port", &at]);
+        let way = ByLink::alone(link(invited_in(), Vec::new(), vec![named]));
+        assert!(!way.leads_back());
+        let reached = home.reached(&context, &way).await.unwrap();
+        let goes_by = reached.seated.as_ref().map(|seated| seated.set());
+        assert_eq!(goes_by, Some(seated(0, FIRST).set()));
+        let by = By {
+            owner: None,
+            vouch: None,
+            holds: None,
+            told: &|_| {},
+        };
+        let (key, dir) = (joining(), home.dir.path());
+        let joined = way.brought_in(reached, &key, &by, dir).await.unwrap();
+        assert_eq!(joined.owner, OWNER);
+        assert_eq!(home.network.registered(), [me()]);
+        let node = home.halo.me().clone();
+        assert_eq!(joined.reached.kept(), &Kept::Member(node));
+    });
+}
+
+#[test]
+fn a_link_that_names_a_home_leads_nowhere_from_elsewhere_or_to_another_network() {
+    run(|context| async move {
+        let home = Alone::of(&context, Held::default());
+        let nowhere = home.named_at(&["a name with no port"]);
+        let way = ByLink::alone(link(Lets::OwnDevice, Vec::new(), vec![nowhere]));
+        let Err(Error::Unreached(why)) = home.reached(&context, &way).await else {
+            panic!("reached a home at no address");
+        };
+        assert!(why.contains("a name with no port"), "{why}");
+        let at = format!("127.0.0.1:{}", home.halo.udp().unwrap().port());
+        let mut of_another = link(Lets::OwnDevice, Vec::new(), vec![home.named_at(&[&at])]);
+        of_another.brings.as_mut().unwrap().genesis = [3; 32];
+        let way = ByLink::alone(of_another);
+        let Err(Error::Setup(why)) = home.reached(&context, &way).await else {
+            panic!("took one network for another");
+        };
+        assert!(why.contains("another network"), "{why}");
+    });
+}
+
+#[test]
 fn a_network_on_older_programs_is_not_joined_by_its_link() {
     #[derive(BorshSchema)]
     #[allow(dead_code)]
@@ -634,6 +743,7 @@ fn a_line_with_a_link_leads_through_the_members_it_names_and_then_an_introducer(
     let Ok(alone) = Source::read(link) else {
         panic!("a link reads as one");
     };
+    assert!(alone.leads_back());
     assert!(alone.leads_to("pond"));
     assert!(!alone.leads_to("home"));
 }

@@ -1,6 +1,6 @@
 //! The link a network opens by: `duck://<label>-<salt>` for whoever is on it, and after a `#` the
 //! letters of what brings in a device that never was. README.md, "A network's own link".
-use abi::open::{self, Open};
+use abi::open::{self, Later, Open};
 use abi::reason::{INVALID_INPUT, UNSUPPORTED};
 use abi::role::halo::Coordinator;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -24,8 +24,19 @@ pub struct Brings {
     pub genesis: [u8; DIGEST],
     /// What the validators its maker knew go by (`light::SetDigest`).
     pub set: [u8; 16],
-    /// Where the network is looked up. None are named where they are the ones the reader asks anyway.
+    /// Who finds the network by this link. Where a link names none and no computer either, it was made
+    /// for the ones its reader asks anyway.
     pub introducers: Vec<Coordinator>,
+    /// Computers of the network and where each is on its own networks, for a device on one of them,
+    /// where nobody finds the network by this link.
+    pub computers: Vec<Computer>,
+}
+
+/// A computer of a network, and the `host:port` of its halo at each address it is reached at.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Computer {
+    pub key: Vec<u8>,
+    pub at: Vec<String>,
 }
 
 /// Whom a link lets in.
@@ -44,6 +55,7 @@ struct Written {
     genesis_past_the_salt: [u8; DIGEST - SALT],
     set: [u8; 16],
     introducers: Vec<Open<Coordinator>>,
+    computers: Later<Vec<Open<Computer>>>,
 }
 
 impl NetworkLink {
@@ -96,6 +108,7 @@ impl Brings {
             genesis_past_the_salt: past_the_salt.try_into().expect("a digest less its salt"),
             set: self.set,
             introducers: self.introducers.iter().map(Open::of).collect(),
+            computers: Later(self.computers.iter().map(Open::of).collect()),
         }))
     }
 
@@ -123,6 +136,7 @@ impl Brings {
             genesis,
             set: written.set,
             introducers: written.introducers.iter().filter_map(Open::read).collect(),
+            computers: written.computers.0.iter().filter_map(Open::read).collect(),
         })
     }
 }

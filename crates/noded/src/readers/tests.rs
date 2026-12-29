@@ -523,7 +523,11 @@ fn over_an_introducers_link_a_stranger_is_told_how_to_come_in_and_no_address_on_
             }
             assert_eq!(told(&before, whom, &asks.for_its_own()).await, [false; 13]);
             assert!(stands_outside(&before, whom, TIME).await.unwrap());
+            let unknown = members_unless_known(&before, &stranger, TIME).await;
+            assert_eq!(unknown.unwrap(), Ok(Some(vec![public(&founded.key)])));
             for own in [person(), reader(), founded.key.clone()].map(|key| public(&key)) {
+                let known = members_unless_known(&before, &own, TIME).await;
+                assert_eq!(known.unwrap(), Ok(None));
                 let own = told(&before, introduced_by_its_link(&own), &asks.for_its_own()).await;
                 assert_eq!(own, [true; 13]);
             }

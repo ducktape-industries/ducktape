@@ -23,7 +23,9 @@ minutes, so an id finds a network and proves nothing. Three things prove one:
   alone takes the set the introducer names, and nothing it signs there counts on
   the real network, since it signs over a block those computers finalized. `Sought`
   is which of the two a device has: a link says it (`ducklink::NetworkLink`), and a
-  device that has been there says `Known::goes_by`.
+  device that has been there says `Known::goes_by`. A computer of the network that a
+  device reached by itself answers it as an introducer does (`Found`), and the device
+  takes that answer by the same rule.
 
 `Registry` is what an introducer knows. A network registers itself by the
 computers its first block names and keeps its place by following each change on

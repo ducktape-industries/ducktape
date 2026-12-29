@@ -481,7 +481,8 @@ enum Verb {
     #[command(
         about = "print the link this network opens by from anywhere, a router between or not: a \
                  device a member uses goes straight in by it, and a new one asks another device of \
-                 theirs"
+                 theirs. Where the network lists no coordinator to be found by, only the link with \
+                 an invite leads a new device here, and only from the same Wi-Fi or private network"
     )]
     Link {
         #[arg(
@@ -1691,7 +1692,7 @@ fn run(
         let ink = Ink::of_stdout();
         println!("\n  {}\n", ink.bold("ducktape · joining a network"));
         let told = |stage| print!("{}", joining_here(&ink, &stage, workspace.dir()));
-        let sources = vec![Source::read(&source).sentence()?];
+        let sources = leading_back(vec![Source::read(&source).sentence()?])?;
         let stopped = joined_first(workspace, sources, join, &flags, told)?;
         if stopped {
             return Ok(());
@@ -2152,16 +2153,17 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         Verb::Link { invite } => {
             let invite = invite.then(Invited::mint);
             let card = link::card(client).await?;
-            let link = link::written(&card, invite)?;
             let status = client.status().await.sentence()?;
+            let (reader, invites) = (reader(workspace)?, invite.is_some());
+            let leads = link::leads(client, &reader, &status, &card, invites).await?;
+            let link = link::written(&card, invite, &leads)?;
             if let Some(invite) = invite {
                 let op = serde_json::json!({ "invite": { "key": hex::encode(invite.key()) } });
                 identity_landed(workspace, client, &status, &op).await?;
             }
             println!("{link}");
-            let reader = reader(workspace)?;
-            if !link::leads_here(client, &*reader, &status, &card).await? {
-                eprintln!("{}", link::leads_nowhere(&card));
+            if let Some(said) = link::said_of(&leads, &card, invites) {
+                eprintln!("{said}");
             }
             Ok(())
         }
@@ -2176,27 +2178,21 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             if pass.signed.access.coordinators.is_empty() {
                 eprintln!(
                     "This network names no coordinator, so this invite leads nobody here: it works \
-                     only on a device that already opened this node by its address. The validators' \
-                     vote names one, and an invite made after that leads a device here."
+                     only on a device that already opened this node by its address. `ducktape link \
+                     --invite` prints a link that leads a new device here from the same Wi-Fi or \
+                     private network."
                 );
             }
             Ok(())
         }
         Verb::InviteComputer { owner } => {
             let pass = Pass::read(&client.access().await.sentence()?).sentence()?;
-            if pass.signed.access.coordinators.is_empty() {
-                return Err(
-                    "this network names no coordinator, so no line leads a computer here: the \
-                     validators' vote names one"
-                        .to_owned(),
-                );
-            }
             let invite = Invited::mint();
             let status = client.status().await.sentence()?;
             let reader = reader(workspace)?;
             let access = pass.signed;
             let text =
-                link::for_a_computer(workspace, client, &*reader, &status, access, invite).await?;
+                link::for_a_computer(workspace, client, &reader, &status, access, invite).await?;
             let named = serde_json::json!({ "key": hex::encode(invite.key()), "owner": owner });
             let op = serde_json::json!({ "invite_node": named });
             let made = identity_landed(workspace, client, &status, &op).await?;
@@ -2778,6 +2774,20 @@ fn registered_halo(text: &str) -> Result<String, String> {
 fn permits(text: &str) -> Result<NonZeroUsize, String> {
     let count: NonZeroUsize = text.parse().sentence()?;
     noded::permits(count).sentence()
+}
+
+/// `sources`, where a node that joins by them finds the network again each time it starts.
+fn leading_back(sources: Vec<Source>) -> Result<Vec<Source>, String> {
+    match sources.iter().any(Source::leads_back) {
+        true => Ok(sources),
+        false => Err(
+            "this link leads to a computer on its own network alone, and a node that joins by it \
+             would not find the network again once either has another address: join by that \
+             computer's address, as `ducktape run --join http://<its address>:<its port>`, or have \
+             the network list a coordinator first"
+                .to_owned(),
+        ),
+    }
 }
 
 fn joined_first(

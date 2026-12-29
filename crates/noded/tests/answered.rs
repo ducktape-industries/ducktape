@@ -1,8 +1,8 @@
 // Source lint: every route the node's own router serves is in one of the lists that say who it
 // answers, but a founding's channel, which only its setup code opens. What answers anyone, and what
 // answers whoever is linked with the node by itself, is named here too, so it is widened on purpose. A
-// handler judged by what its request names, or by who signed the put it opens with, asks the judge,
-// itself or in a function of the server it hands the whole ask to. Every tell has a route, which reads
+// handler judged by what its request names, by who asks, or by who signed the put it opens with, asks
+// the judge, itself or in a function of the server it hands the whole ask to. Every tell has a route, which reads
 // its ask alone, so a client that carries one unread has the node do nothing but answer.
 
 const ANYONE: [(&str, &[&str]); 4] = [
@@ -42,8 +42,8 @@ const JUDGED: [(&str, &str); 3] = [
     ("copies", "judged_as_the_chain(daemon, copies())"),
 ];
 
-/// Those judged by what they name, and those judged by who signed the put they open with.
-const ASKING: [&str; 2] = ["judged_by_what_they_name", "uploads"];
+/// Those judged by what they name, by who asks, and by who signed the put they open with.
+const ASKING: [&str; 3] = ["judged_by_what_they_name", "judged_by_who_asks", "uploads"];
 
 const JUDGES: [&str; 6] = [
     "admitted(&ctx, ",

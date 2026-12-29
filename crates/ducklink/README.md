@@ -50,8 +50,11 @@ case.
 **What stands after the `#` is one thing, `Brings`**, for a device that was never there. It says whom
 the link lets in (`Lets`: whoever holds an invitation's secret, or another device of whoever shows it),
 and by what the device tells the network from a look-alike: the rest of the first block's digest, and
-what the validators its maker knew go by (`light::SetDigest`). It names introducers only where the
-reader would not ask them by itself. It is borsh in the letters `letters` writes, and grows as
+what the validators its maker knew go by (`light::SetDigest`). And it says who leads there: the
+introducers that find the network, or, where none does, computers of the network with the addresses each
+has on its own networks (`Computer`), which lead there only from a device on one of them. It names no
+address a computer has on the internet, since a link is passed on. One that names neither was made for the
+introducers its reader asks anyway, as a bare link is. It is borsh in the letters `letters` writes, and grows as
 `docs/growing-shapes.md` says: a field at the end is passed over by an earlier reader, and a kind of
 `Lets` it has no name for asks for an update.
 

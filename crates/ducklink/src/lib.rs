@@ -6,7 +6,7 @@ mod network;
 
 use abi::reason::INVALID_INPUT;
 
-pub use network::{Brings, Lets, NetworkLink};
+pub use network::{Brings, Computer, Lets, NetworkLink};
 
 const SCHEME: &str = "duck://";
 

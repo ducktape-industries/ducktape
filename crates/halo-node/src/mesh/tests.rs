@@ -831,3 +831,50 @@ fn a_halo_no_validator_answered_is_not_held_by_a_member_that_is_behind() {
         assert_eq!(mesh.unwrap().dialing.borrow().first(), Some(&key(1)));
     });
 }
+
+#[test]
+fn a_halo_nobody_introduces_goes_on_through_a_member_at_the_address_it_kept_of_it() {
+    let runner = runtime::Runner::default();
+    runner.start(|context| async move {
+        let at = bound();
+        let address = at.local_addr().unwrap().to_string();
+        let validator = node(&context.child("validator"), 1, at);
+        tells_its_lanes_and_head(&validator, TRUSTED_EPOCH * EPOCH_LENGTH);
+        let dir = tempfile::tempdir().unwrap();
+        let tunnels = tunnels(dir.path()).unwrap();
+        let client = tunnels[0].client().unwrap();
+        let mut book = Book::open(dir.path());
+        book.keep_at(&key(1), vec![address]);
+        let halo = context.child("halo");
+        let reach: Reaching = Arc::new(|_| {});
+        let joined = Mesh::join(
+            &halo,
+            PrivateKey::from_seed(3),
+            client.clone(),
+            book,
+            bound(),
+            Vec::new(),
+            None,
+            Some(Arc::new(light(dir.path(), &client, [1, 2]))),
+            tunnels,
+            watch::channel(0).0,
+            &reach,
+            Arc::default(),
+        );
+        let mesh = joined.await.unwrap();
+        assert_eq!(mesh.dialing.borrow().first(), Some(&key(1)));
+    });
+}
+
+#[test]
+fn a_member_says_where_it_is_on_its_own_networks_before_where_it_is_from_outside() {
+    let told = |computer: Vec<u8>| Whereabouts {
+        computer,
+        inside: vec!["192.168.0.7:9100".to_owned()],
+        outside: vec!["203.0.113.7:4000".to_owned()],
+    };
+    let at = ["192.168.0.7:9100", "203.0.113.7:4000"].map(str::to_owned);
+    let named = whereabouts(told(key(1).as_ref().to_vec()));
+    assert_eq!(named, Some((key(1), at.to_vec())));
+    assert_eq!(whereabouts(told(vec![1])), None);
+}

@@ -18,20 +18,11 @@ pub struct Seat {
     pub validator: bool,
 }
 
-/// The addresses a seat says its key is reached at.
+/// The addresses a kept key is reached at: the ones its seat says, and those it was given beside.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Addresses {
-    pub(crate) halo: Option<String>,
+    pub(crate) halo: Vec<String>,
     pub(crate) https: Option<String>,
-}
-
-impl Seat {
-    fn addresses(&self) -> Addresses {
-        Addresses {
-            halo: self.halo.clone(),
-            https: self.https.clone(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +44,8 @@ pub struct Members {
 
 struct Peered {
     seat: Seat,
+    /// Where its key is besides what the seat says, which a change of the seat leaves as it is.
+    given: Vec<String>,
     holders: BTreeSet<u64>,
 }
 
@@ -79,6 +72,7 @@ fn add_held(held: &mut HashMap<PublicKey, Peered>, holder: u64, seat: Seat) -> O
     let key = seat.key.clone();
     let peered = held.entry(key.clone()).or_insert_with(|| Peered {
         seat: seat.clone(),
+        given: Vec::new(),
         holders: BTreeSet::new(),
     });
     let moved = peered.holders.is_empty() || peered.seat != seat;
@@ -181,6 +175,28 @@ impl Members {
             .into_iter()
             .filter_map(|seat| add_held(&mut held, holder, seat))
             .collect()
+    }
+
+    /// Peers `key` at each of the addresses `at` too, in place of those it was given before.
+    pub fn peer_at(&self, holder: u64, key: &PublicKey, at: Vec<String>) -> Option<PublicKey> {
+        let mut held = self
+            .peers
+            .write()
+            .expect("the seats lock is never poisoned");
+        let peered = held.entry(key.clone()).or_insert_with(|| Peered {
+            seat: Seat {
+                key: key.clone(),
+                halo: None,
+                https: None,
+                validator: false,
+            },
+            given: Vec::new(),
+            holders: BTreeSet::new(),
+        });
+        let moved = peered.holders.is_empty() || peered.given != at;
+        peered.given = at;
+        peered.holders.insert(holder);
+        moved.then(|| key.clone())
     }
 
     pub fn hold(
@@ -286,11 +302,25 @@ impl Members {
     }
 
     pub(crate) fn addresses_if_kept(&self, key: &PublicKey) -> Option<Addresses> {
+        let seat = self.seat_if_kept(key)?;
+        let mut halo: Vec<String> = seat.halo.into_iter().collect();
+        if let Some(peered) = self.peers().get(key) {
+            let beside = peered.given.iter().filter(|at| !halo.contains(at));
+            let beside: Vec<String> = beside.cloned().collect();
+            halo.extend(beside);
+        }
+        Some(Addresses {
+            halo,
+            https: seat.https,
+        })
+    }
+
+    fn seat_if_kept(&self, key: &PublicKey) -> Option<Seat> {
         if let Some(seat) = self.read().get(key) {
-            return Some(seat.addresses());
+            return Some(seat.clone());
         }
         if let Some(peered) = self.peers().get(key) {
-            return Some(peered.seat.addresses());
+            return Some(peered.seat.clone());
         }
         if let Some(listed) = self
             .coordinators
@@ -298,21 +328,21 @@ impl Members {
             .expect("the seats lock is never poisoned")
             .get(key)
         {
-            return Some(listed.addresses());
+            return Some(listed.clone());
         }
         self.held_coordinators
             .read()
             .expect("the seats lock is never poisoned")
             .get(key)
-            .map(|held| held.seat.addresses())
+            .map(|held| held.seat.clone())
     }
 
     pub fn halo(&self, key: &PublicKey) -> Option<String> {
-        self.addresses_if_kept(key)?.halo
+        self.seat_if_kept(key)?.halo
     }
 
     pub fn https(&self, key: &PublicKey) -> Option<String> {
-        self.addresses_if_kept(key)?.https
+        self.seat_if_kept(key)?.https
     }
 
     pub fn https_asked(&self, me: &PublicKey) -> Vec<String> {
@@ -509,6 +539,40 @@ mod tests {
         assert!(members.peered(&key(8)) && !members.coordinating(&key(9)));
         assert_eq!(members.let_go(two), vec![key(8)]);
         assert!(members.let_go(one).is_empty());
+    }
+
+    #[test]
+    fn the_addresses_a_key_is_given_stand_beside_its_seat_until_others_are_or_its_holder_goes() {
+        let members = Members::default();
+        let holder = members.holder();
+        let given = |at: &[&str]| at.iter().map(|at| (*at).to_owned()).collect::<Vec<_>>();
+        let halo = |seed| members.addresses_if_kept(&key(seed)).unwrap().halo;
+        let first = given(&["192.168.0.7:9100", "100.64.0.7:9100"]);
+        assert_eq!(
+            members.peer_at(holder, &key(7), first.clone()),
+            Some(key(7))
+        );
+        assert!(members.peered(&key(7)));
+        assert_eq!(members.halo(&key(7)), None);
+        assert_eq!(halo(7), first);
+        assert_eq!(members.peer_at(holder, &key(7), first.clone()), None);
+        let unaddressed = Seat {
+            halo: None,
+            ..seat(7, false)
+        };
+        assert!(members.peer(holder, [unaddressed]).is_empty());
+        assert_eq!(halo(7), first);
+        members.seat([seat(7, false)]);
+        assert_eq!(
+            halo(7),
+            ["localhost:7", "192.168.0.7:9100", "100.64.0.7:9100"]
+        );
+        let moved = given(&["192.168.0.9:9100", "localhost:7"]);
+        assert_eq!(members.peer_at(holder, &key(7), moved), Some(key(7)));
+        assert_eq!(halo(7), ["localhost:7", "192.168.0.9:9100"]);
+        members.seat(Vec::new());
+        assert_eq!(members.let_go(holder), vec![key(7)]);
+        assert_eq!(members.addresses_if_kept(&key(7)), None);
     }
 
     #[test]

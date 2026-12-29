@@ -120,8 +120,12 @@ pub mod route {
     pub const SETUP_ASK: &str = "/v1/setup/ask";
     pub const ACCESS: &str = "/v1/access";
     /// The network's card (`finding::Signed`), by which an introducer finds it for whoever holds its
-    /// link.
+    /// link. With `?since=<a set's digest, in hex>` it is what an introducer answers of the network
+    /// (`finding::Found`), for a device that knows that set and reached the computer by itself.
     pub const CARD: &str = "/v1/card";
+    /// Where this computer is ([`super::Whereabouts`]), told only to a computer of the network or a key
+    /// that reads as an account of it.
+    pub const WHEREABOUTS: &str = "/v1/whereabouts";
     pub const SYNC: &str = "/v1/sync";
     pub const SYNC_ZSTD: &str = "/v1/sync?zstd";
     pub const SYNC_HOLD: &str = "/v1/sync/hold";
@@ -944,6 +948,16 @@ pub struct HaloStands {
     pub key: Vec<u8>,
     pub owned: bool,
     pub lacks: Vec<(String, String)>,
+}
+
+/// The `host:port` of the halo of the computer that answers at each address it has now.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Whereabouts {
+    pub computer: Vec<u8>,
+    /// Reached by the devices on a network of its own: its Wi-Fi, or a private one such as Tailscale.
+    pub inside: Vec<String>,
+    /// Reached from anywhere, where its router lets the device through.
+    pub outside: Vec<String>,
 }
 
 /// The UDP port of this computer that only keys the node knows come in by, over IPv6 or through a port

@@ -254,6 +254,7 @@ fn api<E: Context>(daemon: &Arc<Daemon<E>>) -> Router<Arc<Daemon<E>>> {
     let routes = answered_to_anyone::<E>()
         .merge(but_over_an_introduced_link(to_whoever_is_linked_with()))
         .merge(judged_by_what_they_name())
+        .merge(judged_by_who_asks())
         .merge(judged_as_blobs(daemon, blob_reads()))
         .merge(judged_as_the_chain(daemon, chain_reads()));
     let routes = match &daemon.founding {
@@ -345,6 +346,10 @@ fn judged_by_what_they_name<E: Context>() -> Router<Arc<Daemon<E>>> {
             &format!("{}/{{*program}}", route::WATCH),
             get(watching::<E>),
         )
+}
+
+fn judged_by_who_asks<E: Context>() -> Router<Arc<Daemon<E>>> {
+    Router::new().route(route::WHEREABOUTS, get(whereabouts::<E>))
 }
 
 fn blob_reads<E: Context>() -> Router<Arc<Daemon<E>>> {
@@ -839,10 +844,36 @@ async fn access<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> String {
     ctx.access(crate::access::after(query.as_deref())).await
 }
 
-async fn card<E: Context>(ctx: Ctx<E>) -> Reply<finding::Signed> {
-    match ctx.card() {
-        Ok(card) => Reply::Answered(card),
-        Err(refusal) => Reply::Refused(refusal),
+async fn card<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> Response {
+    let since = match crate::card::since(query.as_deref()) {
+        Ok(since) => since,
+        Err(refusal) => return Reply::<()>::Refused(refusal).into_response(),
+    };
+    let Some(set) = since else {
+        let card = ctx.card().map_or_else(Reply::Refused, Reply::Answered);
+        return card.into_response();
+    };
+    match ctx.found_since(set).await {
+        Ok(found) => found
+            .map_or_else(Reply::Refused, Reply::Answered)
+            .into_response(),
+        Err(error) => failed::<()>(error).into_response(),
+    }
+}
+
+async fn whereabouts<E: Context>(
+    ctx: Ctx<E>,
+    Pass { reader, asker }: Pass,
+) -> Reply<abi::open::Open<crate::wire::Whereabouts>> {
+    let ctx = ctx.asked_by(asker);
+    let newest = match ctx.newest() {
+        Ok(newest) => newest,
+        Err(error) => return failed(error),
+    };
+    match crate::readers::known(ctx.asker(), newest, reader, ctx.now()).await {
+        Ok(Ok(())) => Reply::Answered(ctx.whereabouts().into()),
+        Ok(Err(refusal)) => Reply::Refused(refusal),
+        Err(error) => failed(error),
     }
 }
 

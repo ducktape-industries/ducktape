@@ -347,6 +347,14 @@ fn outside() -> Refusal {
     )
 }
 
+fn unknown() -> Refusal {
+    Refusal::new(
+        reason::UNAUTHORIZED,
+        "a computer tells where it is only to its network's own accounts and computers, and this key \
+         is none of theirs",
+    )
+}
+
 fn unlisted(read: &Read<'_>) -> Refusal {
     let sentence = match read {
         Read::Query { program, .. }
@@ -361,6 +369,22 @@ fn unlisted(read: &Read<'_>) -> Refusal {
     Refusal::new(reason::UNAUTHORIZED, sentence)
 }
 
+/// The members, where `key` is neither one of them nor reads as an account.
+async fn members_unless_known<E: Context>(
+    newest: &Newest<E>,
+    key: &[u8],
+    time: u64,
+) -> host::Result<Result<Option<Vec<Vec<u8>>>, Refusal>> {
+    if account(newest, key, time).await?.is_some() {
+        return Ok(Ok(None));
+    }
+    let members = members(&newest.source(), time).await?;
+    Ok(members.map(|members| {
+        let is_one = members.iter().any(|member| member == key);
+        (!is_one).then_some(members)
+    }))
+}
+
 /// How a key that came over an introducer's link is judged where it is neither an account's nor a
 /// member's, or none where it is one.
 async fn introduced_to<E: Context>(
@@ -368,17 +392,12 @@ async fn introduced_to<E: Context>(
     key: &[u8],
     time: u64,
 ) -> host::Result<Result<Option<Judged>, Refusal>> {
-    if account(newest, key, time).await?.is_some() {
-        return Ok(Ok(None));
-    }
-    let source = newest.source();
-    let members = match members(&source, time).await? {
-        Ok(members) => members,
+    let members = match members_unless_known(newest, key, time).await? {
+        Ok(Some(members)) => members,
+        Ok(None) => return Ok(Ok(None)),
         Err(refusal) => return Ok(Err(refusal)),
     };
-    if members.iter().any(|member| member == key) {
-        return Ok(Ok(None));
-    }
+    let source = newest.source();
     let keep = [role::VALIDATORS, role::HALO, role::CROSSPOND];
     let keep = keep.into_iter().filter_map(|role| source.role(role).ok());
     let keep_computers = keep.cloned().collect();
@@ -494,6 +513,24 @@ pub(crate) async fn admit<E: Context, T: Send + 'static>(
         let judging = async { admitted(&newest, whom, time, &read(&asked)).await };
         let judged = tokio::runtime::Handle::current().block_on(judging)?;
         Ok::<_, host::Error>(judged.map(|_| asked))
+    };
+    asker.offload(judging).await?.map_err(crate::Error::from)
+}
+
+/// Lets a key that is a member's or reads as an account, whoever the network answers, or refuses it.
+pub(crate) async fn known<E: Context>(
+    asker: &Asker,
+    newest: Newest<E>,
+    key: Vec<u8>,
+    time: u64,
+) -> crate::Result<Result<(), Refusal>> {
+    let judging = move || {
+        let judging = members_unless_known(&newest, &key, time);
+        let judged = tokio::runtime::Handle::current().block_on(judging)?;
+        Ok::<_, host::Error>(judged.and_then(|members| match members {
+            None => Ok(()),
+            Some(_) => Err(unknown()),
+        }))
     };
     asker.offload(judging).await?.map_err(crate::Error::from)
 }

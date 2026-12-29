@@ -108,12 +108,25 @@ pub fn kept_from_beside() -> bool {
         && sends().is_err_and(|error: io::Error| error.kind() == io::ErrorKind::BrokenPipe)
 }
 
+/// Addresses that a provider or a private network shares out among its own, as Tailscale does.
+fn shared(ip: Ipv4Addr) -> bool {
+    ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64
+}
+
+/// Whether `ip` is an address on somebody's own network, which leads to this computer from every device
+/// there and from nowhere else.
+pub fn private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || shared(ip),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    }
+}
+
 pub fn public(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => {
-            let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
             let inside = ip.is_private() || ip.is_loopback() || ip.is_link_local();
-            !(inside || shared || ip.is_unspecified())
+            !(inside || shared(ip) || ip.is_unspecified())
         }
         IpAddr::V6(ip) => {
             let inside = ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local();
@@ -146,6 +159,28 @@ mod tests {
         }
         let six = SocketAddr::from((Ipv6Addr::LOCALHOST, 9));
         assert_eq!(leaves(Ipv4Addr::UNSPECIFIED.into(), six), None);
+    }
+
+    #[test]
+    fn an_address_is_private_where_only_the_devices_of_one_network_reach_it() {
+        for (ip, is_private) in [
+            ("192.168.75.90", true),
+            ("10.8.0.2", true),
+            ("172.17.0.1", true),
+            ("100.92.85.92", true),
+            ("::ffff:192.168.75.90", true),
+            ("fd7a:115c:a1e0::1", true),
+            ("127.0.0.1", false),
+            ("169.254.7.7", false),
+            ("0.0.0.0", false),
+            ("203.0.113.7", false),
+            ("100.128.0.1", false),
+            ("::1", false),
+            ("fe80::1", false),
+            ("2001:db8::7", false),
+        ] {
+            assert_eq!(private(ip.parse().unwrap()), is_private, "{ip}");
+        }
     }
 
     #[test]

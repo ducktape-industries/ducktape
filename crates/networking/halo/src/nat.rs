@@ -357,6 +357,10 @@ impl Routes for Host {
             .any(|own| own == ip)
     }
 
+    fn held(&self) -> Vec<IpAddr> {
+        vec![self.place().router.inside()]
+    }
+
     fn moves(&self) -> routes::Moves {
         let moves = futures::stream::unfold(self.moved.subscribe(), |mut moved| async move {
             moved.changed().await.ok()?;

@@ -111,6 +111,11 @@ impl Peers {
         self.links.peered(changed);
     }
 
+    pub fn peer_at(&self, key: &PublicKey, at: Vec<String>) {
+        let changed = self.members.peer_at(self.holder, key, at);
+        self.links.peered(changed.into_iter().collect());
+    }
+
     pub fn hold(
         &self,
         peers: impl IntoIterator<Item = Seat>,
@@ -168,6 +173,13 @@ impl Peering {
     pub fn sighted(&self) -> tokio::sync::watch::Receiver<()> {
         self.links.sighted()
     }
+}
+
+/// Where this computer is reached: `inside` by the devices on a network of its own, `outside` by any.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Here {
+    pub inside: Vec<SocketAddr>,
+    pub outside: Vec<SocketAddr>,
 }
 
 pub struct Halo {
@@ -263,6 +275,17 @@ impl Halo {
 
     pub fn peer(&self, peers: impl IntoIterator<Item = Seat>) {
         self.peers.peer(peers);
+    }
+
+    /// Peers `key` at each of the addresses `at`, tried all at once beside whatever is told of it, until
+    /// others are given.
+    pub fn peer_at(&self, key: &PublicKey, at: Vec<String>) {
+        self.peers.peer_at(key, at);
+    }
+
+    /// Where this computer is now, which only a key that is let in may learn.
+    pub fn here(&self) -> Here {
+        self.links.here()
     }
 
     pub fn coordinate(&self, coordinators: impl IntoIterator<Item = Seat>) {

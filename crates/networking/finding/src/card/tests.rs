@@ -1,3 +1,4 @@
+use abi::role::halo::Coordinator;
 use header_fixture::key;
 
 use super::*;
@@ -58,7 +59,7 @@ fn a_cards_link_is_known_by_what_the_card_opens() {
     use crate::goes_by::{GoesBy, Sought};
     let founding = founded_by(FIRST);
     let mut card = card(&founding, 3, SECOND, 2);
-    let link = card.link(Lets::OwnDevice).unwrap();
+    let link = card.link(Lets::OwnDevice, Vec::new()).unwrap();
     assert_eq!(Some(link.network.clone()), founding.id());
     let goes_by = GoesBy {
         genesis: founding.genesis(),
@@ -66,5 +67,26 @@ fn a_cards_link_is_known_by_what_the_card_opens() {
     };
     assert_eq!(Sought::from(&link), Sought::Known(goes_by));
     card.founding.network = "Dachshund".into();
-    assert_eq!(card.link(Lets::OwnDevice), None);
+    assert_eq!(card.link(Lets::OwnDevice, Vec::new()), None);
+}
+
+#[test]
+fn a_cards_link_names_the_introducers_that_find_it_or_the_computers_it_is_given_and_never_both() {
+    let mut card = card(&founded_by(FIRST), 1, FIRST, 1);
+    let introducer = Coordinator {
+        key: vec![9; 32],
+        at: "introducer.example:9100".into(),
+    };
+    card.coordinators.list = vec![introducer.clone()];
+    let named = |computers: Vec<Computer>| {
+        let link = card.link(Lets::OwnDevice, computers).unwrap();
+        let brings = link.brings.unwrap();
+        (brings.introducers, brings.computers)
+    };
+    assert_eq!(named(Vec::new()), (vec![introducer], Vec::new()));
+    let home = Computer {
+        key: key(1).public_key().as_ref().to_vec(),
+        at: vec!["192.168.0.7:9100".into()],
+    };
+    assert_eq!(named(vec![home.clone()]), (Vec::new(), vec![home]));
 }

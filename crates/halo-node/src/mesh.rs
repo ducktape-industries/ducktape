@@ -15,6 +15,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use abi::{ProgramId, Roles};
+use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use connections::Connections;
 use futures::future::{BoxFuture, select_ok};
@@ -22,7 +23,7 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, Stream, StreamExt};
 use halo::{Class, Halo, Path, Seat};
 use node_client::Client;
-use node_client::wire::{Head, Pushed, Status};
+use node_client::wire::{Head, Pushed, Status, Whereabouts};
 use seating::{Seated, laned, roles_the_seating_reads, seated};
 use tokio::sync::{mpsc, watch};
 
@@ -138,6 +139,9 @@ impl Mesh {
         mesh.halo.coordinate(mesh.book.coordinators());
         if let Some(entry) = mesh.book.entry() {
             mesh.halo.prove(&entry.key, entry.proof);
+        }
+        for (member, at) in mesh.book.kept_at() {
+            mesh.halo.peer_at(&member, at);
         }
         let relay = match mesh.first_peer().await {
             Ok(relay) => relay,
@@ -308,12 +312,56 @@ impl Mesh {
 
     async fn read_lanes(&mut self, client: &Client, status: &Status) -> node_client::Result<()> {
         let laned = laned(client, &self.key, status).await?;
-        if let Some(coordinators) = laned.coordinators {
-            self.book.keep_coordinators(&coordinators);
-            self.halo.coordinate(coordinators);
-        }
         self.chain = Some(laned.lanes);
+        let Some(coordinators) = laned.coordinators else {
+            return Ok(());
+        };
+        self.book.keep_coordinators(&coordinators);
+        let lists_none = coordinators.is_empty();
+        self.halo.coordinate(coordinators);
+        match lists_none {
+            true => self.read_whereabouts(client).await,
+            false => self.forget_whereabouts(),
+        }
         Ok(())
+    }
+
+    /// Keeps where the member that answers is, for the starts at which no coordinator says so.
+    async fn read_whereabouts(&mut self, client: &Client) {
+        let told = match client.whereabouts().await {
+            Ok(told) => told,
+            Err(error) => {
+                tracing::debug!(
+                    target: TARGET,
+                    event = "halo_whereabouts_unread",
+                    %error,
+                    "a member did not say where it is; the halo keeps what it knew"
+                );
+                None
+            }
+        };
+        let Some((member, at)) = told.and_then(whereabouts) else {
+            return;
+        };
+        if self.is_on_this_host(&member) {
+            return;
+        }
+        self.halo.peer_at(&member, at.clone());
+        self.book.keep_at(&member, at);
+    }
+
+    fn forget_whereabouts(&mut self) {
+        for member in self.book.forget_at() {
+            self.halo.peer_at(&member, Vec::new());
+        }
+    }
+
+    fn is_on_this_host(&self, member: &PublicKey) -> bool {
+        let is_its_own = self
+            .local
+            .as_ref()
+            .is_some_and(|route| route.key == *member);
+        is_its_own || self.book.on_this_host().contains_key(member)
     }
 
     fn serve(&mut self) {
@@ -482,6 +530,11 @@ fn reach_of(way_in: &WayIn) -> Option<Reach> {
         WayIn::Asking => None,
         WayIn::Away(why) => Some(Reach::Away(why.to_string())),
     }
+}
+
+fn whereabouts(told: Whereabouts) -> Option<(PublicKey, Vec<String>)> {
+    let member = PublicKey::decode(Copying(told.computer.as_slice())).ok()?;
+    Some((member, [told.inside, told.outside].concat()))
 }
 
 fn record_peer(book: &mut Book, local: Option<&LocalRoute>, key: &PublicKey, peer: &str) {

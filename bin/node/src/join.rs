@@ -47,7 +47,7 @@ fn copied(
                 .to_owned(),
         );
     }
-    let sources = Source::handed(invite, &through).sentence()?;
+    let sources = crate::leading_back(Source::handed(invite, &through).sentence()?)?;
     crate::decode_invite(node_invite)?;
     gives_way(workspace)?;
     let was_here = workspace.dir().exists();

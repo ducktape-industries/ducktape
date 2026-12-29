@@ -1154,7 +1154,10 @@ why. `<invite>` is the network's link with an invite made for a computer in it
 (`duck://tls-65e87242#…`, "A network's own link" in `crates/ducklink/README.md`). An introducer the link names
 leads there: it tells which computers run the network now, and carries a first link to one of them, over which
 that computer says nothing of where it is. The join has the invite bring in the halo's key
-over that link (`halo-node`'s `by_link.rs`), then links with the computer directly. Where the invite says that somebody is to say
+over that link (`halo-node`'s `by_link.rs`), then links with the computer directly. A network that lists no coordinator
+has nobody to find it by its link, so such a link names a computer of the network itself and where it is on its own networks:
+the line then works from the same Wi-Fi or private network alone, where the halo links with that computer straight away.
+Where the invite says that somebody is to say
 yes first, the join says at the terminal whom it waits for and goes on once they do, since until then the
 network knows no such key and tells it no address. From the moment the network took the key the
 workspace stays, whatever ends the join, so the same line said again goes on by that key; the invite brings
@@ -1173,8 +1176,9 @@ the invite takes the computer in at any of them. The command the op answers may 
 line made with that command does. A name in it that does not read is passed over. A text no node signed does
 nothing else: an app that reads one to reach a network by refuses it. `ducktape invite-computer`, like an
 app, makes the secret on this side instead and prints the line with the network's link, or with the text its
-node signs where the network's programs bring in no computer by the link yet, no introducer finds the network
-by it yet, or that node does not run the network. The line begins with the command that op answers (`--owner <account>` for somebody else's computer). A join by an access text asks the
+node signs where the network's programs bring in no computer by the link yet, none of the coordinators it lists finds it
+by the link yet, or that node does not run the network. It refuses where neither leads here: the network lists no coordinator,
+and its programs bring in no computer by the link or the node asked is on no Wi-Fi or private network. The line begins with the command that op answers (`--owner <account>` for somebody else's computer). A join by an access text asks the
 network whose computer the invite makes this, in the name of the halo's key, since a network may answer
 only who signs; an identity program that knows no invite for a computer says whose invite it is. It
 signs with that secret, once, that the invite is for this halo's key, and keeps the signature and the
@@ -1524,9 +1528,11 @@ enrollment with the node's key and
 sends it to the program in the validators role. The source is the network's link, which
 `ducktape link --invite` prints and the app shows as a QR code too, a member's HTTP
 address, or a member's access text (`duck://#…`, `ducktape access`): the member's key, its network's
-coordinators and an invite. Where the network names no coordinator neither the link nor the text leads
-anybody here, which both commands say on stderr, and `ducktape link` says so too while no coordinator finds the
-network by its link yet. By the link the node enrolls over the link an introducer
+coordinators and an invite. Where the network lists no coordinator the text leads nobody here, and the link with an
+invite leads here only a device or a halo on one network with the computer that printed it; `ducktape access` and
+`ducktape link` say so on stderr, and `ducktape link` also says it where the link leads nobody here at all. A node joins by no
+link that names a computer in place of a coordinator: it goes back to its network at each start, and nobody would tell it
+where that computer had moved. It is refused, and joins by that computer's HTTP address instead. By the link the node enrolls over the link an introducer
 carries and goes on over a direct one once the network lists it. With a text the joining node opens a halo of its own, proves the invite
 to the member, and the coordinators introduce the two, so neither needs an
 address; everything the join then asks of the member's HTTP crosses that link.
@@ -2185,7 +2191,10 @@ the node API on `--http`. A peer is a halo `host:port`,
 reached over UDP, or a node's `wss://` (or `ws://`) address, reached as QUIC in
 a WebSocket, which is how a validator whose host name resolves only to a proxy
 that carries no UDP is reached. It keeps every relay it has known in
-`halo-peers.json` in its workspace. At its start it asks all of them and its
+`halo-peers.json` in its workspace. Where the network lists no coordinator it keeps there too where the
+member it goes through says it is (`GET /v1/whereabouts`), read each time it reads the lane table, and dials that member
+at every one of those addresses, since nobody else would say where it is; once the network lists one it forgets them.
+At its start it asks all of them and its
 peers for their nodes' keys at once. The first answer it trusts lets it go on, and
 each later one is dialed as it comes;
 once it reads the chain, it seats and dials only the members the chain names,
@@ -2307,7 +2316,8 @@ plain HTTP client.
 **A network opened by its link.** `duck://tls-65e87242` opens a network for a device that knows nothing else of it. The
 crate `finding` says what proves a network and `crates/ducklink/README.md` how the link reads; this is how the
 two ends meet. Each node that runs the network signs a card of it (`GET /v1/card`: how the network began, which
-computers run it now, whether anyone may join, its coordinators, and no address) and hands it to each coordinator the
+computers run it now, whether anyone may join, its coordinators, and no address; with `?since=<a set's digest in hex>`
+it adds how those computers changed since that set, as an introducer answers) and hands it to each coordinator the
 network chose to be found by, over a stream of its link there that it keeps open; it hands in another when those
 computers or who may join change (`noded`'s `card/registering.rs`).
 
@@ -2357,6 +2367,15 @@ once it keeps that computer (`Halo::peer`), since a computer that knows no key o
 account holds its key, the device says again who it is (`Halo::names_itself`, which also asks anew whoever turned it
 down) and keeps the computer; the two tell each other where they are as any two do and link directly
 (`Halo::sought_directly`), and the introduced link gives way.
+
+No network needs a coordinator, and nothing here assumes one. A network that lists none is found nowhere by its bare
+link, which opens on a device that knows the network already. Its invitation names the computer it was made on and where that is
+on its own networks, such as a home's Wi-Fi or Tailscale (`ducklink::Computer`), never where it is on the internet, since a link
+is passed on and only members and invited people may learn that. Whoever opens it from one of those networks dials the computer
+there (`Halo::peer_at`), reads the card from it with `?since=` the set the link names, and takes that card by the rule it takes
+an introducer's by (`halo-node`'s `by_link.rs`). From then on the device finds the computer by what that computer told it
+at the last connection (`GET /v1/whereabouts`: each address on its own networks, and each it is seen at from outside),
+so it finds it again until all of those have changed, and by a new invitation after that.
 
 When a Set changes a slot's code, the halo loads the new code before it lets
 the old go, and retires the old placement rather than stopping it: the old code
@@ -3137,7 +3156,8 @@ introduces for a key it keeps or let in, so
 two nodes behind NATs or a tunnel each send to the other and both NATs open. Where a program on it welcomes
 strangers and it knows nothing of this one, it dials only the address the coordinator saw and private
 ones, so no stranger has it send packets to somebody else's, and it calls the web address of a key only
-where it keeps that key (the seat's own first, else what the key tells);
+where it keeps that key (the seat's own first, else what the key tells). A key may also be given addresses besides
+its seat's (`Halo::peer_at`), all dialed at once and standing until others are given or their holder lets go;
 an introduced private address written beside a public one it dials only when
 that public address shares an IP a direct link has seen it leave from (any
 port), for then both sit behind one NAT, which need not carry a packet back to
@@ -4333,6 +4353,9 @@ single programs from some of those the network answers; a network with none lets
 every one of them read as above.
 A read that names a program by an id it had before a rename is judged, by both, as one of
 the program that runs now (`readers::Read::of_what_runs`).
+
+Where the computer that answers is (`/v1/whereabouts`) is told to its network's own alone, by that same meaning of its own,
+whatever the policy: it stands on no chain, and on an open network anyone could otherwise ask where somebody's home is.
 
 Anyone else is told only how to come in, on a closed network too: what a node says of
 itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`,
