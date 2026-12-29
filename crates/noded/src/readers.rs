@@ -1,8 +1,8 @@
 // Who reads what this node answers, judged here for every read by the network's query policy, the read
 // lists of the access role and the account the reader's key reads as. A network that answers its own
 // alone tells anyone else what its programs let anyone ask, and those programs' code, which says how.
-// Any network tells no more to whoever came by its link alone, and neither that code nor where its
-// computers are.
+// Any network tells no more to whoever came by its link alone, and not that code. Neither of them is
+// told where the network's computers are: they are answered here with the keys of those alone.
 // Under read lists anyone is still told what became of an op, the code of every program that declares
 // something, since a list guards what its program answers and never its code, and the rows a program
 // declares, unless its list keeps the reader from it.
@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use abi::carrier;
 use abi::carrier::access::Reader;
-use abi::kernel::validators::QueryPolicy;
+use abi::carrier::valset;
+use abi::kernel::validators::{Member, QueryPolicy};
 use abi::prove::Asked;
 use abi::section::anyone::{Anyone, SECTION};
 use abi::{AccountNumber, BlobId, Origin, ProgramId, Refusal, Root, Scan, prove, reason, role};
@@ -180,12 +181,21 @@ pub(crate) enum Judged {
         member: bool,
     },
     /// Neither an account's key nor a member's, on a network that answers its own alone.
-    Outside,
+    Outside {
+        members: Vec<Vec<u8>>,
+    },
     /// Neither, over a link an introducer carried, on any network. The programs that keep where its
     /// computers are answer it nothing they are asked by name.
     Introduced {
+        members: Vec<Vec<u8>>,
         keep_computers: Vec<ProgramId>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Admitted {
+    Whole,
+    KeysAlone(Vec<u8>),
 }
 
 impl Judged {
@@ -193,9 +203,9 @@ impl Judged {
         &self,
         read: &Read<'_>,
         declared: impl Fn(Of<'_>) -> host::Result<Arc<Anyone>>,
-    ) -> host::Result<Result<(), Refusal>> {
+    ) -> host::Result<Result<Admitted, Refusal>> {
         let (admitted, refused) = match self {
-            Judged::Open => return Ok(Ok(())),
+            Judged::Open => return Ok(Ok(Admitted::Whole)),
             Judged::Listed {
                 unread,
                 own,
@@ -220,17 +230,55 @@ impl Judged {
                 };
                 (admitted, unlisted(read))
             }
-            Judged::Outside => (for_anyone(read, declared)?, outside()),
-            Judged::Introduced { keep_computers } => {
+            Judged::Outside { .. } => (for_anyone(read, declared)?, outside()),
+            Judged::Introduced { keep_computers, .. } => {
                 let told =
                     !names_its_computers(read, keep_computers) && for_anyone(read, declared)?;
                 (told, introduced())
             }
         };
         match admitted {
-            true => Ok(Ok(())),
+            true => Ok(Ok(self.told(read))),
             false => Ok(Err(refused)),
         }
+    }
+
+    fn told(&self, read: &Read<'_>) -> Admitted {
+        let answer = match self {
+            Judged::Open | Judged::Listed { .. } => None,
+            Judged::Outside { members } | Judged::Introduced { members, .. } => {
+                keys_alone(read, members)
+            }
+        };
+        match answer {
+            Some(answer) => Admitted::KeysAlone(abi::encode(&carrier::Answer::Valset(answer))),
+            None => Admitted::Whole,
+        }
+    }
+}
+
+/// The network's computers, each by its key and with no address. `HaloCleared` names the members that
+/// are reached at no address of their own, so to whoever is told none it names them all.
+fn keys_alone(read: &Read<'_>, members: &[Vec<u8>]) -> Option<valset::Answer> {
+    let Read::Carried {
+        read: carrier::Read::Valset(read),
+        ..
+    } = read
+    else {
+        return None;
+    };
+    match read {
+        valset::Read::Members => {
+            let unaddressed = |key: &Vec<u8>| Member {
+                key: key.clone(),
+                address: None,
+                halo: String::new(),
+            };
+            let members = members.iter().map(unaddressed);
+            Some(valset::Answer::Members(members.collect()))
+        }
+        valset::Read::HaloCleared => Some(valset::Answer::HaloCleared(members.to_vec())),
+        _ => None,
     }
 }
 
@@ -265,15 +313,13 @@ fn for_anyone(
     })
 }
 
-/// Whether an answer may say where the network's computers are, or is a program's code, which is long.
-/// Neither is for whoever holds the network's link alone.
+/// Whether an answer may say which computers are the network's and whose, or is a program's code, which
+/// is long. Neither is for whoever holds the network's link alone.
 fn names_its_computers(read: &Read<'_>, keep_computers: &[ProgramId]) -> bool {
     match read {
-        Read::Carried { read, .. } => matches!(
-            read,
-            carrier::Read::Valset(carrier::valset::Read::Members)
-                | carrier::Read::Halo(carrier::halo::Read::Node { .. })
-        ),
+        Read::Carried { read, .. } => {
+            matches!(read, carrier::Read::Halo(carrier::halo::Read::Node { .. }))
+        }
         Read::Rows { program, .. } => *program != prove::NETWORK,
         Read::Query { program, .. } => keep_computers.iter().any(|keeps| keeps == program),
         Read::Blobs(_) => true,
@@ -315,13 +361,31 @@ fn unlisted(read: &Read<'_>) -> Refusal {
     Refusal::new(reason::UNAUTHORIZED, sentence)
 }
 
-/// Whether a key that came over an introducer's link is an account's or a member's.
-async fn is_its_own<E: Context>(newest: &Newest<E>, key: &[u8], time: u64) -> host::Result<bool> {
+/// How a key that came over an introducer's link is judged where it is neither an account's nor a
+/// member's, or none where it is one.
+async fn introduced_to<E: Context>(
+    newest: &Newest<E>,
+    key: &[u8],
+    time: u64,
+) -> host::Result<Result<Option<Judged>, Refusal>> {
     if account(newest, key, time).await?.is_some() {
-        return Ok(true);
+        return Ok(Ok(None));
     }
-    let members = members(&newest.source(), time).await?;
-    Ok(members.is_ok_and(|members| members.iter().any(|member| member == key)))
+    let source = newest.source();
+    let members = match members(&source, time).await? {
+        Ok(members) => members,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if members.iter().any(|member| member == key) {
+        return Ok(Ok(None));
+    }
+    let keep = [role::VALIDATORS, role::HALO, role::CROSSPOND];
+    let keep = keep.into_iter().filter_map(|role| source.role(role).ok());
+    let keep_computers = keep.cloned().collect();
+    Ok(Ok(Some(Judged::Introduced {
+        members,
+        keep_computers,
+    })))
 }
 
 async fn judged<E: Context>(
@@ -330,13 +394,12 @@ async fn judged<E: Context>(
     time: u64,
 ) -> host::Result<Result<Judged, Refusal>> {
     let Whom { key, introduced } = whom;
-    let unknown = introduced && !is_its_own(newest, key, time).await?;
-    if unknown {
-        let source = newest.source();
-        let keep = [role::VALIDATORS, role::HALO, role::CROSSPOND];
-        let keep = keep.into_iter().filter_map(|role| source.role(role).ok());
-        let keep_computers = keep.cloned().collect();
-        return Ok(Ok(Judged::Introduced { keep_computers }));
+    if introduced {
+        match introduced_to(newest, key, time).await? {
+            Ok(Some(judged)) => return Ok(Ok(judged)),
+            Ok(None) => {}
+            Err(refusal) => return Ok(Err(refusal)),
+        }
     }
     let readers = match newest.readers(time).await? {
         Ok(readers) => readers,
@@ -349,7 +412,8 @@ async fn judged<E: Context>(
     let own = member || account(newest, key, time).await?.is_some();
     let outside = readers.closed() && !own;
     if outside {
-        return Ok(Ok(Judged::Outside));
+        let members = readers.members.clone();
+        return Ok(Ok(Judged::Outside { members }));
     }
     if readers.listed.is_empty() {
         return Ok(Ok(Judged::Open));
@@ -374,7 +438,7 @@ pub(crate) async fn admitted<E: Context>(
     whom: Whom<'_>,
     time: u64,
     read: &Read<'_>,
-) -> host::Result<Result<(), Refusal>> {
+) -> host::Result<Result<Admitted, Refusal>> {
     let judged = match judged(newest, whom, time).await? {
         Ok(judged) => judged,
         Err(refusal) => return Ok(Err(refusal)),
@@ -391,8 +455,8 @@ pub(crate) async fn judged_on<E: Context>(
 ) -> host::Result<ReadSet> {
     let reader = Reader::Key(key.to_vec());
     let asked = [
-        carrier::Read::Valset(carrier::valset::Read::QueryPolicy),
-        carrier::Read::Valset(carrier::valset::Read::Members),
+        carrier::Read::Valset(valset::Read::QueryPolicy),
+        carrier::Read::Valset(valset::Read::Members),
         carrier::Read::Access(carrier::access::Read::Readable { reader }),
     ];
     let whom = whom_it_reads_as(key).map(carrier::Read::Identity);
@@ -408,6 +472,7 @@ pub(crate) async fn judged_on<E: Context>(
     Ok(stands_on.as_of_the_last_block_too())
 }
 
+/// Lets a read that is no query, which nobody is told less of, or refuses it.
 pub(crate) async fn admit<E: Context, T: Send + 'static>(
     asker: &Asker,
     newest: Newest<E>,
@@ -428,7 +493,7 @@ pub(crate) async fn admit<E: Context, T: Send + 'static>(
         };
         let judging = async { admitted(&newest, whom, time, &read(&asked)).await };
         let judged = tokio::runtime::Handle::current().block_on(judging)?;
-        Ok::<_, host::Error>(judged.map(|()| asked))
+        Ok::<_, host::Error>(judged.map(|_| asked))
     };
     asker.offload(judging).await?.map_err(crate::Error::from)
 }
@@ -461,7 +526,7 @@ fn unread_by<E: Context>(view: &View<E>, judged: Judged) -> host::Result<Vec<Pro
     match judged {
         Judged::Open => Ok(Vec::new()),
         Judged::Listed { unread, .. } => Ok(unread),
-        Judged::Outside | Judged::Introduced { .. } => asked_by_nobody(view),
+        Judged::Outside { .. } | Judged::Introduced { .. } => asked_by_nobody(view),
     }
 }
 
@@ -498,7 +563,7 @@ async fn stands_outside<E: Context>(
     let judged = judged(newest, whom, time).await?;
     Ok(matches!(
         judged,
-        Ok(Judged::Outside | Judged::Introduced { .. })
+        Ok(Judged::Outside { .. } | Judged::Introduced { .. })
     ))
 }
 
@@ -580,10 +645,10 @@ async fn policy<E: Context>(
     source: &Source<'_, E>,
     time: u64,
 ) -> host::Result<Result<QueryPolicy, Refusal>> {
-    let asked = carrier::Read::Valset(carrier::valset::Read::QueryPolicy);
+    let asked = carrier::Read::Valset(valset::Read::QueryPolicy);
     let answer = carried_answer(source, Layer::Confirmed, time, asked).await?;
     Ok(answer.and_then(|answer| match answer {
-        carrier::Answer::Valset(carrier::valset::Answer::QueryPolicy(policy)) => Ok(policy),
+        carrier::Answer::Valset(valset::Answer::QueryPolicy(policy)) => Ok(policy),
         _ => Err(another("validators", "QueryPolicy")),
     }))
 }
@@ -592,10 +657,10 @@ async fn members<E: Context>(
     source: &Source<'_, E>,
     time: u64,
 ) -> host::Result<Result<Vec<Vec<u8>>, Refusal>> {
-    let asked = carrier::Read::Valset(carrier::valset::Read::Members);
+    let asked = carrier::Read::Valset(valset::Read::Members);
     let answer = carried_answer(source, Layer::Confirmed, time, asked).await?;
     Ok(answer.and_then(|answer| match answer {
-        carrier::Answer::Valset(carrier::valset::Answer::Members(members)) => {
+        carrier::Answer::Valset(valset::Answer::Members(members)) => {
             Ok(members.into_iter().map(|member| member.key).collect())
         }
         _ => Err(another("validators", "Members")),

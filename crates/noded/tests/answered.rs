@@ -23,7 +23,6 @@ const ANYONE: [(&str, &[&str]); 4] = [
         &[
             "route::NETWORK",
             "tells::Network::ROUTE",
-            "route::HALO_SELF",
             "route::HALO_DOOR",
             "route::LISTED",
             "route::BLOBS_HOLD",

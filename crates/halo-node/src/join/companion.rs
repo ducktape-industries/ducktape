@@ -224,19 +224,33 @@ async fn a_network_naming_no_address_is_joined_only_by_a_way_it_is_found_again()
         network: NETWORK,
         bound: (Ipv4Addr::LOCALHOST, 9100).into(),
     };
-    for way in [Unaddressed::Introduced, Unaddressed::Beside(&member)] {
-        let found = way.finds(dir.path(), &joining, &client, NETWORK).await;
-        found.unwrap();
-    }
-    for (way, network) in [
-        (Unaddressed::No, NETWORK),
-        (Unaddressed::Beside(&member), "another"),
+    let at = "wss://node.example:443";
+    for (way, peers) in [
+        (Unaddressed::Introduced(None), Vec::new()),
+        (Unaddressed::Introduced(Some(at)), vec![at.to_owned()]),
+        (Unaddressed::Beside(&member), Vec::new()),
     ] {
-        let Err(why) = way.finds(dir.path(), &joining, &client, network).await else {
-            panic!("a halo joined a network it finds no way back to");
-        };
-        assert!(why.to_string().contains("access text"), "{why}");
+        let found = way.peers(dir.path(), &joining, &client, NETWORK).await;
+        assert_eq!(found.unwrap(), peers);
     }
+    let elsewhere = Unaddressed::Beside(&member);
+    let found = elsewhere.peers(dir.path(), &joining, &client, "another");
+    let Err(why) = found.await else {
+        panic!("a halo joined a network it finds no way back to");
+    };
+    assert!(why.to_string().contains("access text"), "{why}");
+}
+
+async fn joined_at(
+    base: &str,
+    vouch: Option<&Vouch>,
+    coordinators: Vec<Coordinator>,
+) -> (Vec<String>, Book) {
+    let client = telling(access(coordinators)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let way = Unaddressed::At { base, vouch };
+    let peers = way.peers(dir.path(), &key(2), &client, NETWORK).await;
+    (peers.unwrap(), Book::open(dir.path()))
 }
 
 #[tokio::test]
@@ -245,14 +259,9 @@ async fn a_join_by_an_address_keeps_the_member_there_and_its_accounts_word_where
         key: bytes(&key(3).public_key()),
         at: "meet.example:9100".to_owned(),
     };
-    let client = telling(access(vec![coordinator])).await;
-    let dir = tempfile::tempdir().unwrap();
     let word = word();
-    let way = Unaddressed::Vouched(&word);
-    way.finds(dir.path(), &key(2), &client, NETWORK)
-        .await
-        .unwrap();
-    let book = Book::open(dir.path());
+    let (peers, book) = joined_at("https://node.example/", Some(&word), vec![coordinator]).await;
+    assert_eq!(peers, ["wss://node.example:443"]);
     let entry = book.entry().unwrap();
     assert_eq!(entry.key, key(1).public_key());
     let vouched = Proof::Account {
@@ -269,14 +278,10 @@ async fn a_join_by_an_address_keeps_the_member_there_and_its_accounts_word_where
 }
 
 #[tokio::test]
-async fn a_join_by_an_address_says_so_where_no_coordinator_is_listed_either() {
-    let client = telling(access(Vec::new())).await;
-    let dir = tempfile::tempdir().unwrap();
-    let word = word();
-    let way = Unaddressed::Vouched(&word);
-    let Err(why) = way.finds(dir.path(), &key(2), &client, NETWORK).await else {
-        panic!("a halo joined a network it finds no way back to");
-    };
-    assert!(why.to_string().contains("list no coordinator"), "{why}");
-    assert!(Book::open(dir.path()).entry().is_none());
+async fn a_join_by_an_address_nobody_vouches_for_goes_back_there_and_takes_the_member_it_met() {
+    let (peers, book) = joined_at("http://192.168.0.7:8844", None, Vec::new()).await;
+    assert_eq!(peers, ["ws://192.168.0.7:8844"]);
+    let entry = book.entry().unwrap();
+    assert_eq!(entry.key, key(1).public_key());
+    assert_eq!(entry.proof, None);
 }

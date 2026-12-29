@@ -69,14 +69,16 @@ pub(crate) struct Network {
 impl Network {
     pub(crate) async fn asked(client: &Client, key: &PrivateKey) -> Result<Network, String> {
         let status = client.status().await.map_err(|error| error.to_string())?;
-        let seats = seating::seated(client, key, &status)
+        let seated = seating::seated(client, key, &status)
             .await
             .map_err(|error| error.to_string())?;
         let closed = carrier::closed(client, key, &status)
             .await
             .map_err(|error| error.to_string())?;
         Ok(Network {
-            members: (seats.into_iter()).filter_map(|seat| seat.https).collect(),
+            members: (seated.seats.into_iter())
+                .filter_map(|seat| seat.https)
+                .collect(),
             link: link_of(&status),
             closed,
         })

@@ -506,10 +506,19 @@ fn over_an_introducers_link_a_stranger_is_told_how_to_come_in_and_no_address_on_
                 shapes,
                 frame,
             ] = asks.for_anyone().map(|read| [read]);
-            for told_it in [validators, declared, shapes, frame] {
+            for told_it in [validators, declared, members, shapes, frame] {
                 assert_eq!(told(&before, whom, &told_it).await, [true]);
             }
-            for kept in [members, rows, interface] {
+            for unknown in [whom, linked(&stranger)] {
+                let judged = judged(&before, unknown, TIME).await.unwrap().unwrap();
+                let says = judged.told(&Read::Carried {
+                    program: "valset",
+                    read: &asks.members,
+                });
+                let is_a_stranger = unknown.introduced || policy == QueryPolicy::Closed;
+                assert_eq!(matches!(says, Admitted::KeysAlone(_)), is_a_stranger);
+            }
+            for kept in [rows, interface] {
                 assert_eq!(told(&before, whom, &kept).await, [false]);
             }
             assert_eq!(told(&before, whom, &asks.for_its_own()).await, [false; 13]);
@@ -529,10 +538,12 @@ fn a_stranger_is_told_of_each_program_that_answers_anyone_over_an_introducers_li
     let closed = declared_by_the_probe(QueryPolicy::Closed);
     founded_on(closed, |founded| async move {
         let newest = newest(&founded);
+        let members = Vec::new();
         let introduced = Judged::Introduced {
+            members: members.clone(),
             keep_computers: vec!["probe".to_owned()],
         };
-        for judged in [Judged::Outside, introduced] {
+        for judged in [Judged::Outside { members }, introduced] {
             let unread = unread_by(&newest, judged).unwrap();
             assert!(unread.iter().any(|program| program == "valset"));
             assert!(unread.iter().all(|program| program != "probe"));

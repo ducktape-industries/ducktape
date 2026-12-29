@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::pending;
 
+use abi::kernel::validators::Member;
 use abi::role::halo::Class;
 use commonware_cryptography::Signer as _;
 use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
@@ -92,6 +93,21 @@ fn seat(seed: u64, halo: Option<&str>, https: Option<&str>) -> Seat {
     }
 }
 
+fn named(seats: &[Seat]) -> Seated {
+    Seated {
+        seats: seats.to_vec(),
+        keys_alone: false,
+    }
+}
+
+fn registered(seed: u64, halo: &str) -> Member {
+    Member {
+        key: key(seed).as_ref().to_vec(),
+        address: None,
+        halo: halo.to_owned(),
+    }
+}
+
 #[test]
 fn a_member_on_this_host_is_dialed_at_the_loopback_peer_that_answered_for_it() {
     let on_this_host = HashMap::from([(key(1), "127.0.0.1:50206".to_owned())]);
@@ -119,10 +135,48 @@ fn once_the_chain_is_read_only_its_members_are_dialed_at_the_addresses_it_names(
     ]);
     let read = vec![seat(1, None, Some("wss://relay.example.org"))];
     book.add(read.clone());
-    assert_eq!(seats_dialed(Some(read.as_slice()), &book, None), read);
+    assert_eq!(seats_dialed(Some(&named(&read)), &book, None), read);
     let unread = seats_dialed(None, &book, None);
     assert_eq!(unread.len(), 2);
     assert_eq!(unread[0].halo.as_deref(), Some("relay.example.org:9100"));
+}
+
+#[test]
+fn a_halo_told_the_keys_alone_dials_the_members_where_it_knows_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([
+        seat_answered_at(key(1), "wss://joined.example.org"),
+        seat(2, Some("198.51.100.7:9100"), None),
+    ]);
+    let seated = Seated::of(&[registered(1, ""), registered(3, "")], &[], &[]);
+    book.add(seated.seats.clone());
+    let dialed = seats_dialed(Some(&seated), &book, None);
+    let joined = Seat {
+        validator: false,
+        ..seat(1, None, Some("wss://joined.example.org"))
+    };
+    let new = Seat {
+        validator: false,
+        ..seat(3, None, None)
+    };
+    assert_eq!(dialed, [joined, new]);
+}
+
+#[test]
+fn a_lone_member_that_took_its_address_back_is_not_dialed_there() {
+    const AT: &str = "203.0.113.7:9100";
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = Book::open(dir.path());
+    book.add([seat(1, Some(AT), None)]);
+    let lone = registered(1, AT);
+    let cleared = [lone.key.clone()];
+    let seated = Seated::of(&[lone], &[], &cleared);
+    book.add(seated.seats.clone());
+    assert_eq!(book.seats()[0].halo.as_deref(), Some(AT));
+    let dialed = seats_dialed(Some(&seated), &book, None);
+    assert_eq!(dialed.len(), 1);
+    assert_eq!((&dialed[0].halo, &dialed[0].https), (&None, &None));
 }
 
 #[test]
@@ -132,7 +186,7 @@ fn a_member_the_chain_names_is_still_dialed_at_the_loopback_peer_that_answered_f
     let read = vec![seat(1, Some("192.168.0.7:50206"), None)];
     book.add(read.clone());
     book.answered_on_this_host(&key(1), "127.0.0.1:50206");
-    let dialed = seats_dialed(Some(read.as_slice()), &book, None);
+    let dialed = seats_dialed(Some(&named(&read)), &book, None);
     assert_eq!(dialed[0].halo.as_deref(), Some("127.0.0.1:50206"));
 }
 

@@ -23,7 +23,7 @@ use futures::{FutureExt as _, Stream, StreamExt};
 use halo::{Class, Halo, Path, Seat};
 use node_client::Client;
 use node_client::wire::{Head, Pushed, Status};
-use seating::{laned, roles_the_seating_reads, seated};
+use seating::{Seated, laned, roles_the_seating_reads, seated};
 use tokio::sync::{mpsc, watch};
 
 use crate::admission::Known;
@@ -56,7 +56,7 @@ pub(crate) struct Mesh {
     way_in: watch::Receiver<WayIn>,
     linked: watch::Receiver<Vec<Way>>,
     chain: Option<Vec<halo::Lane>>,
-    seated: Option<Vec<Seat>>,
+    seated: Option<Seated>,
     vouched: Vec<Vec<u8>>,
     moving: Arc<watch::Sender<u64>>,
     introducing: FuturesUnordered<BoxFuture<'static, Introduction>>,
@@ -297,11 +297,12 @@ impl Mesh {
     }
 
     async fn read_members(&mut self, client: &Client, status: &Status) -> node_client::Result<()> {
-        let seats = seated(client, &self.key, status).await?;
+        let seated = seated(client, &self.key, status).await?;
+        let seats = &seated.seats;
         self.vouched
             .retain(|key| seats.iter().any(|seat| seat.key.as_ref() == key.as_slice()));
         self.book.add(seats.clone());
-        self.seated = Some(seats);
+        self.seated = Some(seated);
         Ok(())
     }
 
@@ -336,7 +337,7 @@ impl Mesh {
     }
 
     fn seats(&self) -> Vec<Seat> {
-        seats_dialed(self.seated.as_deref(), &self.book, self.local.as_ref())
+        seats_dialed(self.seated.as_ref(), &self.book, self.local.as_ref())
     }
 
     async fn proven_members(&mut self, seated: &[PublicKey]) -> Result<Option<Vec<Vec<u8>>>> {
@@ -496,8 +497,12 @@ fn record_peer(book: &mut Book, local: Option<&LocalRoute>, key: &PublicKey, pee
     }
 }
 
-fn seats_dialed(seated: Option<&[Seat]>, book: &Book, local: Option<&LocalRoute>) -> Vec<Seat> {
-    let named = seated.map_or_else(|| book.seats(), <[Seat]>::to_vec);
+fn seats_dialed(seated: Option<&Seated>, book: &Book, local: Option<&LocalRoute>) -> Vec<Seat> {
+    let named = match seated {
+        None => book.seats(),
+        Some(told) if told.keys_alone => book.known_of(&told.seats),
+        Some(told) => told.seats.clone(),
+    };
     let mut routes = book.on_this_host();
     if let Some(route) = local {
         routes.insert(route.key.clone(), route.address.clone());

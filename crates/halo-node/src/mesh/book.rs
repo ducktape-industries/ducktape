@@ -210,6 +210,12 @@ impl Book {
             .collect()
     }
 
+    pub(crate) fn known_of(&self, seats: &[Seat]) -> Vec<Seat> {
+        let mut known = self.seats();
+        known.retain(|peer| seats.iter().any(|seat| seat.key == peer.key));
+        known
+    }
+
     pub(crate) fn answered_on_this_host(&mut self, key: &PublicKey, at: &str) {
         let key = hex::encode(key.as_ref());
         let Some(peer) = self.kept.peers.iter_mut().find(|peer| peer.key == key) else {

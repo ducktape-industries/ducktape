@@ -19,7 +19,7 @@ use host::{Hears as _, Layer, ReadSet, Submission, Written};
 
 use crate::changes::{Merged, Pull, Told, Watched, Writing};
 use crate::query::{Chain, judged_at};
-use crate::readers::{Read, Whom};
+use crate::readers::{self, Admitted, Read, Whom};
 use crate::turns::Asker;
 use crate::view::{Newest, Reading};
 use crate::wire::health::Way;
@@ -348,7 +348,7 @@ pub(crate) async fn reads_still<E: Context, T: Send + 'static>(
     let Ok(newest) = daemon.newest() else {
         return Err(Over::Stopped);
     };
-    let judging = crate::readers::admit(asker, newest, reader, daemon.now(), asked, read);
+    let judging = readers::admit(asker, newest, reader, daemon.now(), asked, read);
     match judging.await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(refusal)) => Err(Over::Refused(refusal)),
@@ -855,18 +855,20 @@ fn run<E: Context>(
         key: &asked.signer,
         introduced: asked.asker.introduced(),
     };
-    let judging = crate::readers::admitted(newest, whom, time, &read);
-    match tokio::runtime::Handle::current().block_on(judging) {
-        Ok(Ok(())) => {}
-        Ok(Err(refusal)) => {
-            let judging = newest.source();
-            let judged = crate::readers::judged_on(&judging, &asked.signer, time);
-            return match tokio::runtime::Handle::current().block_on(judged) {
-                Ok(reads) => Ran::refused(refusal, reads),
-                Err(error) => unrun(&error),
-            };
-        }
+    let judging = readers::admitted(newest, whom, time, &read);
+    let by_the_judge = match tokio::runtime::Handle::current().block_on(judging) {
+        Ok(Ok(Admitted::Whole)) => None,
+        Ok(Ok(Admitted::KeysAlone(answer))) => Some(Ok(answer)),
+        Ok(Err(refusal)) => Some(Err(refusal)),
         Err(error) => return unrun(&error),
+    };
+    if let Some(answer) = by_the_judge {
+        let judging = newest.source();
+        let judged = readers::judged_on(&judging, &asked.signer, time);
+        return match tokio::runtime::Handle::current().block_on(judged) {
+            Ok(reads) => Ran::of(answer, reads),
+            Err(error) => unrun(&error),
+        };
     }
     let origin = Origin::External(asked.signer.clone());
     let answer = source.watch(layer, time, origin, &asked.target, asked.payload.clone());
@@ -961,7 +963,11 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
+    use abi::carrier::{self, valset};
+    use abi::kernel::validators::QueryPolicy;
     use abi::{Refusal, reason};
+    use commonware_cryptography::Signer as _;
+    use commonware_cryptography::ed25519::PrivateKey;
     use fixture_probe::Step;
     use host::query::Rows;
     use host::{Layer, ReadSet, Written};
@@ -980,7 +986,7 @@ mod tests {
     use crate::changes::Told;
     use crate::query::Chain;
     use crate::turns::tests::stranger;
-    use crate::view::tests::{NETWORK, TIME, founded};
+    use crate::view::tests::{NETWORK, TIME, founded, founded_on, genesis};
     use crate::view::{Current, Reading, Speculative};
     use crate::wire::{self, Outcome, Pushed, Watch, Writes};
 
@@ -1079,6 +1085,45 @@ mod tests {
             let Ok(Ok((_, Ran::Said(Sent::Answered(_), ..)))) = first else {
                 panic!("the node refused a query anchored at its own head");
             };
+        });
+    }
+
+    #[test]
+    fn members_told_without_addresses_are_told_again_once_an_account_holds_the_key() {
+        let closed = |key: &PrivateKey| host::Genesis {
+            queries: QueryPolicy::Closed,
+            ..genesis(key)
+        };
+        founded_on(closed, |founded| async move {
+            let anchor = founded.next.tip();
+            let stranger_key = PrivateKey::from_seed(9);
+            let asked = abi::encode(&carrier::Read::Valset(valset::Read::Members));
+            let program = carrier::PROGRAM;
+            let frame = Frame::sign_query(&stranger_key, NETWORK, anchor, program, asked);
+            let submission = node::verify_query(&frame.encode(), NETWORK).unwrap();
+            let current = Current::new();
+            current.views.store(Some(founded.next.clone()));
+            let (_tips, tips) = watch::channel(anchor.height);
+            let (_finalized, finalized) = watch::channel(anchor.height);
+            let chain = Chain {
+                current: &current,
+                tips,
+                finalized: &finalized,
+            };
+            let reading = Reading::Confirmed(founded.next.clone());
+            let (layer, now) = (Layer::Confirmed, || TIME);
+            let first = ran_first(chain, submission, stranger(), reading, layer, now).await;
+            let Ok(Ok((_, Ran::Said(_, Outcome::Answered(told), reads)))) = first else {
+                panic!("the node did not say who its network's computers are");
+            };
+            let told: carrier::Answer = abi::decode(&told).unwrap();
+            let carrier::Answer::Valset(valset::Answer::Members(members)) = told else {
+                panic!("the members are answered with {told:?}");
+            };
+            assert_eq!(members.len(), 1);
+            assert!(members[0].halo.is_empty());
+            let held = wrote("identity", stranger_key.public_key().as_ref());
+            assert!(reads.touched(&held));
         });
     }
 

@@ -38,7 +38,11 @@ fn the_current_listener_wins_over_book_hints_and_survives_chain_refresh() {
     let now = "192.0.2.1:50104";
     record_peer(&mut book, local, &key, now);
     let dial = |seats: Option<&[Seat]>, route: Option<&LocalRoute>| {
-        seats_dialed(seats, &book, route)
+        let seated = seats.map(|seats| Seated {
+            seats: seats.to_vec(),
+            keys_alone: false,
+        });
+        seats_dialed(seated.as_ref(), &book, route)
             .into_iter()
             .map(|seat| (seat.key, seat.halo))
             .collect::<HashMap<_, _>>()

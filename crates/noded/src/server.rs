@@ -308,12 +308,11 @@ fn answered_to_anyone<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::CARD, get(card::<E>))
 }
 
-/// What says where this node is or keeps a connection for long: for whoever reaches it by itself.
+/// What says how this node stands or keeps a connection for long: for whoever reaches it by itself.
 fn to_whoever_is_linked_with<E: Context>() -> Router<Arc<Daemon<E>>> {
     Router::new()
         .route(route::NETWORK, get(network::<E>))
         .route(tells::Network::ROUTE, post(network::<E>))
-        .route(route::HALO_SELF, get(halo_self::<E>))
         .route(route::HALO_DOOR, get(halo_door::<E>))
         .route(route::LISTED, get(listed::<E>))
         .route(route::BLOBS_HOLD, post(blobs_hold::<E>))
@@ -374,6 +373,7 @@ fn chain_reads<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::BLOCK_FACTS, post(block_facts::<E>))
         .route(route::TXS, post(txs::<E>))
         .route(route::ACTIVITY, post(activity::<E>))
+        .route(route::HALO_SELF, get(halo_self::<E>))
         .route(route::LOGS, get(logs::<E>))
         .route(route::HEALTH, get(health::<E>))
         .route(route::TRAFFIC, post(traffic::<E>))

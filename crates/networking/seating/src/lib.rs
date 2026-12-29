@@ -22,6 +22,23 @@ pub struct Seating {
     pub coordinators: Option<Vec<Seat>>,
 }
 
+/// The members as a node answered them. A closed network's node tells a key it does not know their keys
+/// alone. A member that took its address back is told with it, beside its mark in `HaloCleared`.
+pub struct Seated {
+    pub seats: Vec<Seat>,
+    pub keys_alone: bool,
+}
+
+impl Seated {
+    pub fn of(members: &[Member], validators: &[Vec<u8>], cleared: &[Vec<u8>]) -> Seated {
+        let addressed = |member: &Member| member.address.is_some() || !member.halo.is_empty();
+        Seated {
+            seats: seats(members, validators, cleared),
+            keys_alone: !members.iter().any(addressed),
+        }
+    }
+}
+
 pub fn roles_the_seating_reads() -> [&'static str; 2] {
     let members = carrier::Read::Valset(valset::Read::Members);
     let lanes = carrier::Read::Halo(carrier::halo::Read::Lanes);
@@ -35,7 +52,7 @@ pub struct Laned {
 }
 
 pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Result<Seating> {
-    let seats = seated(client, key, status).await?;
+    let Seated { seats, .. } = seated(client, key, status).await?;
     let Laned {
         lanes,
         coordinators,
@@ -47,7 +64,7 @@ pub async fn seating(client: &Client, key: &PrivateKey, status: &Status) -> Resu
     })
 }
 
-pub async fn seated(client: &Client, key: &PrivateKey, status: &Status) -> Result<Vec<Seat>> {
+pub async fn seated(client: &Client, key: &PrivateKey, status: &Status) -> Result<Seated> {
     let read = |read: valset::Read| node_client::carrier::valset(client, key, status, read);
     let valset::Answer::Members(members) = read(valset::Read::Members).await? else {
         return Err(Error::corrupt(
@@ -60,7 +77,7 @@ pub async fn seated(client: &Client, key: &PrivateKey, status: &Status) -> Resul
             "the validators program answered HaloCleared with another answer",
         ));
     };
-    Ok(seats(&members, &validators, &cleared))
+    Ok(Seated::of(&members, &validators, &cleared))
 }
 
 pub async fn laned(client: &Client, key: &PrivateKey, status: &Status) -> Result<Laned> {
@@ -114,7 +131,7 @@ pub fn seats<'a>(
         .filter_map(|member| {
             let key = PublicKey::decode(Copying(member.key.as_slice())).ok()?;
             let validator = validators.contains(&member.key);
-            let dialed_directly = !cleared.contains(&member.key);
+            let dialed_directly = !cleared.contains(&member.key) && !member.halo.is_empty();
             Some(Seat {
                 key,
                 halo: dialed_directly.then(|| member.halo.clone()),
@@ -138,7 +155,7 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
 
-    use super::{coordinator_seats, relay_address, seats};
+    use super::{Seated, coordinator_seats, relay_address, seats};
 
     #[test]
     fn a_member_that_cleared_its_halo_address_is_seated_with_none() {
@@ -157,6 +174,25 @@ mod tests {
                 .iter()
                 .all(|seat| seat.halo.is_some())
         );
+    }
+
+    #[test]
+    fn a_member_that_took_its_address_back_is_not_one_whose_address_is_untold() {
+        let registered = Member {
+            key: PrivateKey::from_seed(1).public_key().as_ref().to_vec(),
+            address: None,
+            halo: "member.example:9100".to_owned(),
+        };
+        let untold = Member {
+            halo: String::new(),
+            ..registered.clone()
+        };
+        let cleared = [registered.key.clone()];
+        for (member, keys_alone) in [(registered, false), (untold, true)] {
+            let seated = Seated::of(&[member], &[], &cleared);
+            assert_eq!(seated.keys_alone, keys_alone);
+            assert_eq!(seated.seats[0].halo, None);
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use host::{Layer, Source, Submission, Tip};
 use tokio::sync::watch;
 
 use crate::Context;
-use crate::readers::{Read, Whom};
+use crate::readers::{Admitted, Read, Whom};
 use crate::turns::Asker;
 use crate::view::{Current, Newest, Reading, View};
 use crate::wire::MOST_LISTED;
@@ -228,8 +228,17 @@ async fn asked<E: Context>(
         key: &reader,
         introduced,
     };
-    if let Err(refusal) = crate::readers::admitted(judging, whom, time, &read).await? {
-        return Ok(Err(refusal));
+    match crate::readers::admitted(judging, whom, time, &read).await? {
+        Ok(Admitted::Whole) => {}
+        Ok(Admitted::KeysAlone(answer)) => {
+            let queried = host::Queried {
+                answer: Ok(answer),
+                fuel: 0,
+                ran_out: false,
+            };
+            return Ok(Ok((target, queried)));
+        }
+        Err(refusal) => return Ok(Err(refusal)),
     }
     let origin = Origin::External(reader);
     let queried = source

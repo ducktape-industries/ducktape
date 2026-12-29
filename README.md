@@ -1210,7 +1210,11 @@ does, and keeps the validators' halo and wss addresses as peers (a validator's h
 is one of this computer's own also as a loopback address on its port, so a halo beside
 its node keeps reaching it when the computer's address moves), the chain id,
 the owner and the validators its light node trusts (`[light]`) in one file,
-`halo-node.toml`; a workspace that has joined keeps what it holds. `service install`
+`halo-node.toml`; a workspace that has joined keeps what it holds. Where it is told no
+validator's address, since none registered one or since a closed network tells only its own
+where its computers are and no account holds this halo's key yet, the halo keeps the member it
+came by: its key, its coordinators, and as a peer the web address it was called at, which is the
+one `--join` or `--through` gave. `service install`
 then gives the workspace a service of its own under the same names, running
 `halo --workspace <workspace>` with any `--peers`, `--chain-id`, `--owner`,
 `--halo`, `--log` and `--web` given, holding its `http` socket, and prints one
@@ -1264,14 +1268,13 @@ A wildcard bind means loopback on the bound port, in the same address family.
 This works even when the validator has no public address. While that member is
 seated, its current socket takes precedence over the peer book's hints on each
 link and seating refresh. It neither publishes that route nor changes which
-validators the light node trusts. A separate
-`halo --join` needs a validator's halo address or an access text. A program that runs a halo in
+validators the light node trusts. A program that runs a halo in
 its own process (`halo_node::process::RunBy::Host`, as the desktop app does) gives that join two things
 more, so that it needs no invite. By `holds` the owner's account holds the halo's key, where the halo
 joins by the link that adds a device of the owner's: every computer of the network then knows that key.
 By `vouch` it signs for the halo's key to the one member an access text or an address names, which
 lets that key in before any account holds it. Joining so by an HTTP address where
-no validator names one, the halo keeps that member, its coordinators and the account's word as it
+it is told no validator's, the halo keeps the account's word with that member, as it
 does from an access text, and finds the network by them at every start.
 
 The node's own `GET /v1/listed` waits until that halo is
@@ -2182,7 +2185,10 @@ peers for their nodes' keys at once. The first answer it trusts lets it go on, a
 each later one is dialed as it comes;
 once it reads the chain, it seats and dials only the members the chain names,
 at the halo addresses they registered, so a member the validators removed or one
-that cleared its address (`clear_halo`) is no longer dialed there. A link to a
+that cleared its address (`clear_halo`) is no longer dialed there. Where it
+is told the members' keys alone (`seating::Seated::keys_alone`), as by a closed network until an
+account holds its key, it dials each where it last knew it. A network none of whose members ever
+registered an address reads the same, and there the halo goes back where it reached them itself. A link to a
 member says who its node is and nothing of how far it has come: a new member
 holds links for as long as it still fetches the chain. So the halo asks each
 member it holds a link to for its heads, and goes through the first, in the order
@@ -2972,7 +2978,7 @@ that address as a member would. If it does not reach itself, it logs a
 `undialed` once QUIC's idle timeout passes): members then reach it relayed or
 punched through rather than directly at that address, and a network that does
 not route a host back to its own public address fails that dial while members
-still reach the node directly. `GET /v1/halo/self` answers `Unregistered`,
+still reach the node directly. `GET /v1/halo/self` answers whoever may read the node's records `Unregistered`,
 `Unaddressed` (it cleared its address), `Dialing { at }`, `Reached { at }`
 or `Unreachable { at, reason }`.
 
@@ -4277,7 +4283,7 @@ the program that runs now (`readers::Read::of_what_runs`).
 Anyone else is told only how to come in, on a closed network too: what a node says of
 itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`,
 `/v1/tells/network`, `/v1/access`, `/v1/card`, `/v1/listed`, `/v1/heads`), what the kernel itself needs of a computer that joins
-(`carrier::Read::for_anyone`: the members, the lanes, the coordinators, how its own
+(`carrier::Read::for_anyone`: the members' keys, the lanes, the coordinators, how its own
 key stands), the validators the state records for each epoch, where that computer's
 trust begins (`prove::scans_validators_alone`), what became of an op it holds the hash of (`/v1/tx/find`), and what a
 program declares for anyone in its code's `ducktape.anyone` section
@@ -4286,10 +4292,20 @@ whole key, which is how another network meets this one. The code of a program th
 declares something is itself served (`/v1/blobs` and the routes under it that read one) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
 lets its bearer join and read nothing before. Over a link an introducer carried, any network tells a key it does not
-know this much and less: neither where its computers are (the members, a computer's row, what the programs that
+know this much and less: neither whose its computers are (a computer's row, what the programs that
 fill the validators, halo and crosspond roles are asked by name) nor a program's whole code, whose custom
-sections still say how it is asked. The routes that say where the node is, hold a connection for long, step
-a fork or take an upload are for whoever is linked with it directly (`server::but_over_an_introduced_link`). `/v1/submit` takes a frame of any key, since the
+sections still say how it is asked. The routes that say how the node stands, hold a connection for long, step
+a fork or take an upload are for whoever is linked with it directly (`server::but_over_an_introduced_link`).
+
+Neither of the two is told where a computer of the network is, which may be somebody's home. The judge
+itself answers them `Members` with each key and no address, and `HaloCleared` with every key, so a halo of
+any version reads there members with no address of their own, until an account holds its key and it is told
+them whole (`readers::Admitted::KeysAlone`). Only two sorts of address are told to anyone, both on purpose: a
+coordinator's, by which a computer joins, and one the holder of the network's links gave crosspond for the
+linked networks to dial (`Halos`). A test asks what anyone may ask and fails on an answer that holds a member's
+address (`query/tests.rs`).
+
+`/v1/submit` takes a frame of any key, since the
 programs judge it, and holds one from outside only once it would apply (Client commands). An
 upload is taken from whoever may read a blob,
 judged by the key that signed its put before a byte of it is on the disk. A lane this node would

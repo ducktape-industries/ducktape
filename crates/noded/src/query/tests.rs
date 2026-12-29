@@ -3,13 +3,14 @@ use super::*;
 use std::sync::Arc;
 
 use abi::carrier::{self, valset};
-use abi::kernel::validators::QueryPolicy;
+use abi::kernel::validators::{Member, QueryPolicy};
 use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use fixture_probe::{Reply, Step};
 use node::{Frame, Signing as _};
 
 use crate::turns::tests::{Flood, stranger};
-use crate::view::tests::{Founded, NETWORK, TIME, founded};
+use crate::view::tests::{Founded, NETWORK, TIME, founded, founded_on, genesis, person};
 use crate::view::{Speculative, View};
 
 struct Nothing;
@@ -84,6 +85,73 @@ fn a_query_anchored_at_the_newest_tip_is_answered_over_a_layer_a_block_behind() 
         assert_eq!(
             abi::decode::<carrier::Answer>(&queried.answer.unwrap()).unwrap(),
             carrier::Answer::Valset(valset::Answer::QueryPolicy(QueryPolicy::Signed))
+        );
+    });
+}
+
+async fn told(founded: &Founded, key: &PrivateKey, read: &carrier::Read) -> Option<Vec<u8>> {
+    let anchor = founded.next.tip();
+    let asked = abi::encode(read);
+    let frame = Frame::sign_query(key, NETWORK, anchor, carrier::PROGRAM, asked);
+    let current = Current::new();
+    current.views.store(Some(founded.next.clone()));
+    let (_tips, tipped) = watch::channel(anchor.height);
+    let (_finalized, known) = watch::channel(anchor.height);
+    let (chain, asker) = (chain(&current, tipped, &known), stranger());
+    let layer = Layer::Confirmed;
+    let answered = answer(&Nothing, chain, layer, verified(frame), &asker, || TIME).await;
+    let (_, queried) = answered.unwrap().ok()?;
+    queried.answer.ok()
+}
+
+#[test]
+fn a_closed_network_tells_a_key_it_does_not_know_its_computers_and_where_none_of_them_is() {
+    const AT: &str = "v1:1";
+    let closed = |key: &PrivateKey| {
+        let genesis = genesis(key);
+        let computers = &genesis.validators;
+        assert!(computers.iter().all(|computer| computer.halo == AT));
+        host::Genesis {
+            queries: QueryPolicy::Closed,
+            ..genesis
+        }
+    };
+    founded_on(closed, |founded| async move {
+        let says_where = |told: &[u8]| told.windows(AT.len()).any(|bytes| bytes == AT.as_bytes());
+        let members = carrier::Read::Valset(valset::Read::Members);
+        let cleared = carrier::Read::Valset(valset::Read::HaloCleared);
+        let stranger = PrivateKey::from_seed(9);
+        let node = founded.key.public_key().as_ref().to_vec();
+        let for_anyone = [
+            members.clone(),
+            cleared.clone(),
+            carrier::Read::Valset(valset::Read::Validators),
+            carrier::Read::Valset(valset::Read::QueryPolicy),
+            carrier::Read::Halo(carrier::halo::Read::Lanes),
+            carrier::Read::Halo(carrier::halo::Read::Coordinators),
+            carrier::Read::Halo(carrier::halo::Read::Node { key: node.clone() }),
+        ];
+        for read in for_anyone {
+            assert!(read.for_anyone(), "{read:?}");
+            let told = told(&founded, &stranger, &read).await.unwrap_or_default();
+            assert!(!says_where(&told), "{read:?}");
+        }
+        let whole = told(&founded, &person(), &members).await.unwrap();
+        assert!(says_where(&whole));
+        let answered =
+            |told: Option<Vec<u8>>| abi::decode::<carrier::Answer>(&told.unwrap()).unwrap();
+        let unaddressed = Member {
+            key: node.clone(),
+            address: None,
+            halo: String::new(),
+        };
+        assert_eq!(
+            answered(told(&founded, &stranger, &members).await),
+            carrier::Answer::Valset(valset::Answer::Members(vec![unaddressed]))
+        );
+        assert_eq!(
+            answered(told(&founded, &stranger, &cleared).await),
+            carrier::Answer::Valset(valset::Answer::HaloCleared(vec![node]))
         );
     });
 }
