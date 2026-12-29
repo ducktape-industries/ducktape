@@ -2106,7 +2106,7 @@ consensus and no state, which reaches the network through a member whose node is
 at the chain's present, checks what it is told against the chain, serves its
 computer's programs the node API (below), and runs the program code placed on it
 within the grants its owner allows (halo's `Allow`, the node's own `w/<node>`
-row, read through its light node; with none, all it accepts but `loopback`). It exits 75
+row, read through its light node; with none, all it accepts but `loopback` and `command`). It exits 75
 (EX_TEMPFAIL) when it loses every endpoint to its network, which starting it
 again mends, and 1 on any other failure. The service `halo service install` writes starts it again after either,
 and `halo join` where it keeps the halo itself after the first alone, or where the next start runs another core.
@@ -2121,7 +2121,7 @@ member to go through), is told how it ended (`process::Ended`), that the network
 among them, and its own log takes the halo's lines. Either
 way the run records how it ended in its workspace's hold. Whatever program hosts
 a halo answers first, through `halo_node::child_verb`, the verbs the halo starts
-its own program with (`keep`, `confine`, `enter`, `lead`, `anchor`, the confined file call, git's
+its own program with (`keep`, `confine`, `beyond`, `enter`, `lead`, `anchor`, the confined file call, git's
 duck remote, the `answer-for` of a Mac's app (`node_home::mac_app`), and a placed run's `ducktape` asks, told apart from the host's own
 `ducktape` by the asks folder the run's environment names), and `unsplit`, which its
 systemd service runs as a halo ends (below): the `halo` and
@@ -2331,6 +2331,10 @@ halo, and nothing tells apart another computer beside this one at a public IPv4 
 address, `http://127.0.0.1:8080/` say: no name leads there, and it opens neither the rest of this computer's network
 nor, without `http`, the internet. A computer can do it unless its operator's settings leave it out, and takes it from
 its owner alone, `is_its_owners_alone`: where the owner's row names it, never by default),
+`command` (one command the computer's owner approved for this program, started, written to, read and answered while it runs,
+as an approved command below; the owner's alone as `loopback` is, and lacked where no `Full` env runs, or on Linux
+where none that leads past the computer alone comes up, tried as the halo starts from a copy of its own program in
+`<home>/command-check`),
 `secrets` (files of the placement's own, values
 sealed to this node for the program or a name a rename moved it from, each an age file to the
 node's key of borsh (the program's id, the value), where a program that takes a value for one
@@ -3864,13 +3868,16 @@ in it, never replace it or anything above it), named to it in `DUCKTAPE_WORKSPAC
 program, which a confined command reads and runs but never writes: on Linux a link
 kept in the command's own folder, so a command that outlives its halo's update goes
 on with the one it was lent. That `ducktape` is not the command line of
-this repository but seven verbs, none of them a word the halo starts its own program with;
+this repository but eight verbs, none of them a word the halo starts its own program with;
 it is the one in the folder that env names, called by its bare name or by that path. Any
 other file is the command line and the node, whatever its name, so an agent starts a
 node from such a command and the node stays one when it becomes a core.
 `call <program> <op>`, `query <program> <query>`
 and `blob put <kind> <path>` (which first copies its file in, read as the command itself reads it)
-are answered by the placed program. `seal <program> <node> [<for>]` nobody answers: it seals
+are answered by the placed program, and so is each line of the input of `relay`, as an ask `{"line": ...}` of
+its own: none waits for the answer to one before it, and each answer but `null` is printed as a line once it
+comes, so a program speaks a protocol of lines, such as an agent's to its tools, with what the command starts.
+`seal <program> <node> [<for>]` nobody answers: it seals
 its stdin to that node right there, as the command line's does, so a value a command made
 stands in no ask. `logs`, `left` and `end <pid>` the halo answers itself:
 `logs [<how many lines>]` prints the newest lines of its own log, 200 unless told, each with
@@ -3902,6 +3909,46 @@ as a blob the node puts and answers its bundle, blob, framed length and size; th
 copy stays until its ask is answered, so an ask heard again can be put again.
 An ask unanswered when the halo restarts is heard again, and the folder goes
 with its command.
+
+An approved command (`StartApproved`, `WriteApproved`, `ReadApproved`, `HearApproved`, `AnswerApproved`; grant `command`) is one a computer's
+owner approved for one program under a name: a row of the halo program's, `approved/` with the node, the program and the
+name, an `abi::role::halo::Approved`. It names the file and the words after it, the folder of its parts
+where the command is more than one file, their checksum, the folder it works in and the TCP ports it reaches. The
+program that asks names the approval and nothing else, so it starts nothing its owner did not read.
+At each start the halo reads the row proven at its newest head, follows the links of each path, takes the
+checksum again and compares: a row that is not there answers `Unapproved`, and another checksum, or a row that holds none
+yet, `Another` with the one found, which is how a first approval and one for an updated file learn what
+to name (`crates/halo-node/src/placed/approved.rs`). A file is summed by its bytes; with parts, the sum covers the
+file's, each part's path and sum and where each link leads, and a link out of that folder is refused. The
+file and its parts may not lie in the folder the command writes, nor may that folder hold or lie in the
+halo's home or the placement's own. The command runs as in a `Full` env with that folder as its home and its one writable place,
+reading the system folders, its file and its parts, except that it is given no way to its node:
+no port of it, and neither `DUCKTAPE_NODE` nor `DUCKTAPE_NETWORK`. It opens terminals of its own, as an agent does to
+run a shell (`sandbox::TERMINALS`), and on macOS listens on the computer's loopback, as an agent does to talk with its
+own parts: what else runs on the computer reaches what it serves there, and it reaches there the ports named alone.
+It reaches the internet that `http` reaches, over IPv4 on the ports named, and nothing of this computer or its network. On
+Linux pasta makes the command's network, and before bubblewrap starts there `halo beyond` sets its rules
+(`crates/networking/routes/src/closing.rs`), which the command can't take back. The first lets TCP port 53 of the
+computer's name servers through, the next closes every range no public address lies in and the public addresses the
+computer holds or is seen at (`crates/halo-node/src/placed/beyond.rs`), and the last lead out on the ports named alone.
+`halo beyond` stays while the command runs, and closes each further address the computer comes to hold or be seen at,
+which the halo writes to `further`, a FIFO in the command's folder: to each command in the folders of the slots listed
+here, whichever halo started it. A command that can't be told is stopped, and one whose
+keeper is gone ends, as nothing holds that FIFO open for it then. The name servers let through stay those of its start. A
+name is resolved over TCP port 53, so an approval whose command names hosts needs that port too. On macOS those ports of
+the computer's own servers and of its network stay reachable, as Seatbelt gives no command a network of its own and tells
+no address from another.
+Its keeper holds a dialogue with it (`crates/halo-node/src/placed/dialogue.rs`): `WriteApproved` writes its input whole, one write
+after another, and `ReadApproved` answers what it wrote past a byte its asker names, waited for, then its end with its stderr. It
+is given an asks folder too, as `AskingIn` gives one, for what it asks the program: `HearApproved` answers the first ask
+its asker doesn't hold yet and `AnswerApproved` answers one, so whatever it does beyond its folder and those ports, the
+program does or refuses. The halo answers none of its asks itself: `logs`, `left` and `end` are refused. Its
+output is kept in its folder until that end is told, so after a change of code or a halo's restart a run
+finds it with `Held` and reads on from any byte. `Stop` ends it, and so does its approval: the halo follows
+those rows, and stops a running command, whichever halo started it, once its row is gone or says anything else than when
+it started, or its program no longer holds `command` there. All it started ends with it: on Linux with its process
+namespace, and on macOS by the service only its own profile opens, which its keeper finds each process of it by, whatever
+session that moved to (`crates/sandbox/src/marked.rs`).
 
 Every `ducktape` command asks the node once: a refused, reset or cut
 connection, a cut answer and every error status, a 502 or 503 included, reach

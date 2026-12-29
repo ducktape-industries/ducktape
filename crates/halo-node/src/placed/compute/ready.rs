@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
+use node_home::names::COMMAND_CHECK;
+
 use super::{System, backend, wrap};
 
 pub struct Found {
@@ -11,6 +13,7 @@ pub struct Found {
     pub confiner: Result<Option<PathBuf>, String>,
     pub xcode: Option<Xcode>,
     pub opened: Vec<PathBuf>,
+    pub led_beyond: Result<(), String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,8 @@ pub struct Ready {
     pub xcode: Option<Xcode>,
     pub keepers: Option<PathBuf>,
     pub opened: Vec<PathBuf>,
+    /// Why no network here leads past this computer alone, as an approved command's does on Linux.
+    pub unled: Option<String>,
 }
 
 impl Readiness {
@@ -50,6 +55,13 @@ impl Readiness {
     pub fn confines_no_shell(&self) -> Option<&str> {
         self.shells.as_ref().err().map(String::as_str)
     }
+
+    /// An approved command is confined as a run is and as a shell is, in a network that leads past its
+    /// computer alone.
+    pub fn starts_none_approved(&self) -> Option<&str> {
+        let unled = (self.runs.as_ref().ok()).and_then(|ready| ready.unled.as_deref());
+        (self.runs_none()).or(self.confines_no_shell()).or(unled)
+    }
 }
 
 const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's folder is private and \
@@ -58,11 +70,12 @@ const UNCONFINED: &str = "confined runs need Linux or macOS, where each run's fo
 const NO_BUBBLEWRAP: &str = "bubblewrap is not installed: install the package bubblewrap";
 
 const NO_PASTA: &str = "pasta is not installed: install the package passt, which gives each run a \
-                        network of its own, as a kernel older than Linux 6.12 needs";
+                        network of its own, as a command its owner approved needs, and every run \
+                        on a kernel older than Linux 6.12";
 
 const NAMESPACES_BY_PROFILE: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
-pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
+pub async fn checked(opened: Vec<PathBuf>, home: &Path) -> Readiness {
     let kernel = match System::THIS {
         System::Linux | System::Mac => sandbox::backend().map_err(|refused| refused.to_string()),
         System::Other => Err(UNCONFINED.to_owned()),
@@ -71,29 +84,72 @@ pub async fn checked(opened: Vec<PathBuf>) -> Readiness {
         Ok(kernel) => kernel,
         Err(why) => return Readiness::of_none(why),
     };
-    let (confiner, xcode) = match System::THIS {
-        System::Linux => (bubblewrap(kernel).await, None),
-        System::Mac | System::Other => (Ok(None), xcode().await),
+    let (confiner, led_beyond, xcode) = match System::THIS {
+        System::Linux => {
+            let bwrap = bubblewrap().await;
+            let networked = networked(&bwrap).await;
+            let led = match &networked {
+                Ok(()) => led_beyond(&bwrap, home).await,
+                Err(why) => Err(why.clone()),
+            };
+            let confiner = entered(kernel, bwrap, &networked).await;
+            (confiner, led, None)
+        }
+        System::Mac | System::Other => (Ok(None), Ok(()), xcode().await),
     };
     let found = Found {
         kernel,
         confiner,
         xcode,
         opened,
+        led_beyond,
     };
     verdict(found)
 }
 
-async fn bubblewrap(kernel: sandbox::Backend) -> Result<Option<PathBuf>, String> {
+async fn bubblewrap() -> Result<PathBuf, String> {
     let bwrap = backend::on_path("bwrap").ok_or(NO_BUBBLEWRAP)?;
     started(&bwrap, wrap::proc_probe(&bwrap))
         .await
         .map_err(|why| format!("bwrap gives a run no /proc of its own: {why}"))?;
+    Ok(bwrap)
+}
+
+async fn networked(bwrap: &Result<PathBuf, String>) -> Result<(), String> {
+    let bwrap = bwrap.as_ref().map_err(String::clone)?;
+    let pasta = backend::on_path("pasta").ok_or(NO_PASTA)?;
+    started(&pasta, wrap::net_probe(&pasta, None, bwrap))
+        .await
+        .map_err(|why| format!("pasta gives a run no network of its own: {why}"))
+}
+
+/// Tries it with the halo's own program in its home, from where an approved command starts it too: a
+/// profile that lets pasta start what the system installed may not let it start that.
+async fn led_beyond(bwrap: &Result<PathBuf, String>, home: &Path) -> Result<(), String> {
+    let bwrap = bwrap.as_ref().map_err(String::clone)?;
+    let pasta = backend::on_path("pasta").ok_or(NO_PASTA)?;
+    let at = home.join(COMMAND_CHECK);
+    let folder = at.clone();
+    let image = backend::blocking(move || super::keep::image_shown(&folder)).await?;
+    let led = ran(wrap::net_probe(&pasta, Some(&image.program), bwrap)).await;
+    if let Err(error) = std::fs::remove_dir_all(&at) {
+        tracing::info!(target: super::TARGET, event = "command_check_left", %error, "the program tried for approved commands was not removed");
+    }
+    led.map_err(|why| {
+        format!(
+            "no network here leads past this computer alone, as an approved command needs: {why}"
+        )
+    })
+}
+
+async fn entered(
+    kernel: sandbox::Backend,
+    bwrap: Result<PathBuf, String>,
+    networked: &Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
+    bwrap?;
     if kernel.scoped().is_err() {
-        let pasta = backend::on_path("pasta").ok_or(NO_PASTA)?;
-        started(&pasta, wrap::net_probe(&pasta, &bwrap))
-            .await
-            .map_err(|why| format!("pasta gives a run no network of its own: {why}"))?;
+        networked.clone()?;
     }
     super::cgroup::keepers_here().await.map(Some)
 }
@@ -153,9 +209,16 @@ fn absolute(said: String) -> Result<PathBuf, String> {
     }
 }
 
+async fn started(program: &Path, probe: std::process::Command) -> Result<(), String> {
+    ran(probe).await.map_err(|why| {
+        let by_profile = std::fs::read_to_string(NAMESPACES_BY_PROFILE).unwrap_or_default();
+        unprofiled(program, why, &by_profile)
+    })
+}
+
 /// Ends the probe's process group before it reads what the probe said: a pasta that fails leaves a child
 /// that holds its stderr for good.
-async fn started(program: &Path, mut probe: std::process::Command) -> Result<(), String> {
+async fn ran(mut probe: std::process::Command) -> Result<(), String> {
     super::group::own_group(&mut probe);
     let mut probe = tokio::process::Command::from(probe);
     probe.stdin(Stdio::null()).stdout(Stdio::null());
@@ -168,11 +231,10 @@ async fn started(program: &Path, mut probe: std::process::Command) -> Result<(),
     }
     let ran = probed.wait_with_output().await;
     let ran = ran.map_err(|error| error.to_string())?;
-    if ran.status.success() {
-        return Ok(());
+    match ran.status.success() {
+        true => Ok(()),
+        false => Err(last_said(&ran)),
     }
-    let by_profile = std::fs::read_to_string(NAMESPACES_BY_PROFILE).unwrap_or_default();
-    Err(unprofiled(program, last_said(&ran), &by_profile))
 }
 
 /// Names the program as the file it is, which a profile attaches to whatever link led there.
@@ -200,12 +262,14 @@ pub fn verdict(found: Found) -> Readiness {
         confiner,
         xcode,
         opened,
+        led_beyond,
     } = found;
     Readiness {
         runs: confiner.map(|keepers| Ready {
             xcode,
             keepers,
             opened,
+            unled: led_beyond.err(),
         }),
         shells: kernel.scoped().map_err(|refused| refused.to_string()),
     }
@@ -223,6 +287,7 @@ mod tests {
             confiner: Ok(None),
             xcode: None,
             opened: Vec::new(),
+            led_beyond: Ok(()),
         }
     }
 
@@ -269,6 +334,34 @@ mod tests {
         let lacking = on(Err(NO_PASTA.to_owned()));
         assert_eq!(lacking.runs_none(), Some(NO_PASTA));
         assert_eq!(lacking.confines_no_shell(), Some(why));
+    }
+
+    #[test]
+    fn an_approved_command_needs_what_a_run_needs_and_a_shell_and_a_network_led_beyond() {
+        assert_eq!(verdict(ready()).starts_none_approved(), None);
+        let unstarted = "pasta may not start the halo's own program";
+        let unled = verdict(Found {
+            led_beyond: Err(unstarted.to_owned()),
+            ..ready()
+        });
+        assert_eq!(unled.runs_none(), None);
+        assert_eq!(unled.starts_none_approved(), Some(unstarted));
+        let unscoped = verdict(Found {
+            kernel: sandbox::Backend::Landlock {
+                abi: sandbox::FLOOR,
+            },
+            ..ready()
+        });
+        assert_eq!(
+            unscoped.starts_none_approved(),
+            unscoped.confines_no_shell()
+        );
+        assert!(unscoped.starts_none_approved().is_some());
+        let unconfined = verdict(Found {
+            confiner: Err(NO_BUBBLEWRAP.to_owned()),
+            ..ready()
+        });
+        assert_eq!(unconfined.starts_none_approved(), Some(NO_BUBBLEWRAP));
     }
 
     #[cfg(unix)]

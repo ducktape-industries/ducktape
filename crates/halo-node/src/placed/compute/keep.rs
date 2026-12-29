@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::cgroup::{OOM_SCORE_ADJ, Runs};
 use super::decide::{self, End, Ending};
-use crate::placed::asks;
+use crate::placed::{asks, beyond, dialogue};
 
 pub const VERB: &str = "keep";
 pub const IMAGE: &str = "image";
@@ -38,6 +38,7 @@ const ERR: &str = "stderr";
 const RUN: &str = "run";
 const LOGGED: &str = "log";
 const ANSWERED: &str = "answer";
+const DIALOGUE: &str = "dialogue";
 const WITHIN: &str = "--within";
 const READ: &str = "--read";
 const WRITE: &str = "--write";
@@ -65,6 +66,8 @@ pub enum Keeping {
     Run,
     Logged(PathBuf),
     Answered,
+    /// Its input written and its output read while it runs, by whoever keeps it.
+    Dialogue,
 }
 
 impl Keeping {
@@ -73,6 +76,7 @@ impl Keeping {
             Keeping::Run => vec![RUN.into()],
             Keeping::Logged(log) => vec![LOGGED.into(), log.into()],
             Keeping::Answered => vec![ANSWERED.into()],
+            Keeping::Dialogue => vec![DIALOGUE.into()],
         }
     }
 
@@ -81,6 +85,7 @@ impl Keeping {
         match how.to_str() {
             Some(RUN) => Ok(Keeping::Run),
             Some(ANSWERED) => Ok(Keeping::Answered),
+            Some(DIALOGUE) => Ok(Keeping::Dialogue),
             Some(LOGGED) => (args.next().map(|log| Keeping::Logged(PathBuf::from(log))))
                 .ok_or_else(|| "the keeper is told to log nowhere".to_owned()),
             _ => Err(format!("{} is no keeping", how.to_string_lossy())),
@@ -240,8 +245,12 @@ pub fn kept_launched(
     argv: &[OsString],
 ) -> Result<u32, String> {
     let unstarted = |error: io::Error| format!("the command's keeper does not start: {error}");
-    let handed = handed(folder)
-        .map_err(|error| format!("the command's folder hands its keeper nothing: {error}"))?;
+    let unhanded =
+        |error: io::Error| format!("the command's folder hands its keeper nothing: {error}");
+    let handed = handed(folder).map_err(unhanded)?;
+    if *keeping == Keeping::Dialogue {
+        dialogue::made(folder).map_err(unhanded)?;
+    }
     told(&mut keeper, folder, keeping, within, argv);
     let (mut heard, report) = io::pipe().map_err(unstarted)?;
     started(keeper, &handed, keeping, Some(report)).map_err(unstarted)?;
@@ -340,7 +349,9 @@ pub fn keep() -> ExitCode {
     };
     let made = match &keeping {
         Keeping::Run => steps_read(&folder),
-        Keeping::Logged(_) | Keeping::Answered => commanded(within, &command).map(|run| vec![run]),
+        Keeping::Logged(_) | Keeping::Answered | Keeping::Dialogue => {
+            commanded(within, &command).map(|run| vec![run])
+        }
     };
     let runs = match made {
         Ok(runs) => runs,
@@ -439,9 +450,11 @@ pub fn kept(
     let Handed { lock, stop } = handed;
     rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::CLOEXEC)?;
     rustix::io::fcntl_setfd(&stop, rustix::io::FdFlags::CLOEXEC)?;
-    let kept = asks::heard_while_running(folder)
-        .map_err(|error| format!("the command's asks folder is not kept open: {error}"))
-        .and_then(|_running| ran(folder, keeping, runs, stop, report))
+    let held = asks::heard_while_running(folder)
+        .and_then(|asked| Ok((asked, beyond::heard_while_running(folder)?)));
+    let kept = held
+        .map_err(|error| format!("the command's folder is not kept open: {error}"))
+        .and_then(|_held| ran(folder, keeping, runs, stop, report))
         .unwrap_or_else(Kept::Unstarted);
     let written = written(folder, &kept);
     drop(lock);
@@ -613,7 +626,8 @@ fn ran(
     let stopped = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicU32::new(0));
     let (heard, at) = (stopped.clone(), running.clone());
-    std::thread::spawn(move || stop_heard(stop, &at, &heard));
+    let kept = folder.to_owned();
+    std::thread::spawn(move || stop_heard(&kept, stop, &at, &heard));
     let mut report = report;
     let mut last = None;
     for run in runs {
@@ -642,10 +656,12 @@ fn stepped(
 ) -> Result<ExitStatus, String> {
     let program = run.get_program().to_string_lossy().into_owned();
     run.stdin(Stdio::null());
-    let stamped = output(folder, keeping, &mut run)?;
+    let captured = output(folder, keeping, &mut run)?;
     match keeping {
         Keeping::Run => super::group::own_group(&mut run),
-        Keeping::Logged(_) | Keeping::Answered => super::group::command_group(&mut run),
+        Keeping::Logged(_) | Keeping::Answered | Keeping::Dialogue => {
+            super::group::command_group(&mut run);
+        }
     }
     let spawned = run.spawn();
     drop(run);
@@ -654,14 +670,14 @@ fn stepped(
     running.store(pid, Ordering::SeqCst);
     let stopped_before_it_was_seen = stopped.load(Ordering::SeqCst);
     if stopped_before_it_was_seen {
-        let _ = super::group::kill_group(pid);
+        end_whole(folder, pid);
     }
     shown(folder, pid, report);
-    let finish = stamped.map(capture::Capture::start);
+    let finish = captured.map(capture::Capture::start);
     let status = child.wait();
-    let clears_group = *keeping == Keeping::Run;
+    let clears_group = matches!(keeping, Keeping::Run | Keeping::Dialogue);
     if clears_group {
-        let _ = super::group::kill_group(pid);
+        end_whole(folder, pid);
     }
     if let Some(finish) = finish {
         finish();
@@ -695,10 +711,39 @@ fn output(
             run.stdout(out).stderr(err);
             Ok(None)
         }
+        Keeping::Dialogue => {
+            let (input, copying) = dialogue::Copying::opened(folder).map_err(unopened)?;
+            let err = File::create(folder.join(ERR)).map_err(unopened)?;
+            run.stdin(input).stderr(err);
+            capture::Capture::attach_dialogue(run, copying)
+                .map(Some)
+                .map_err(unopened)
+        }
     }
 }
 
-fn stop_heard(stop: OwnedFd, running: &AtomicU32, stopped: &AtomicBool) {
+/// What marks the command kept in `folder` on a Mac, where a command that is fully confined ends with
+/// all it started by its mark, as on Linux by its process namespace.
+pub fn mark(folder: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    let named = Sha256::digest(folder.as_os_str().as_bytes());
+    format!("ducktape.kept.{}", hex::encode(named))
+}
+
+fn end_whole(folder: &Path, pid: u32) {
+    let _ = super::group::kill_group(pid);
+    end_marked(folder);
+}
+
+#[cfg(target_os = "macos")]
+fn end_marked(folder: &Path) {
+    let _ = sandbox::end_marked(&mark(folder));
+}
+
+#[cfg(not(target_os = "macos"))]
+fn end_marked(_: &Path) {}
+
+fn stop_heard(folder: &Path, stop: OwnedFd, running: &AtomicU32, stopped: &AtomicBool) {
     let mut asked = [0u8; 1];
     let heard = File::from(stop).read(&mut asked).is_ok_and(|read| read > 0);
     if !heard {
@@ -708,7 +753,7 @@ fn stop_heard(stop: OwnedFd, running: &AtomicU32, stopped: &AtomicBool) {
     let pid = running.load(Ordering::SeqCst);
     let a_step_started = pid != 0;
     if a_step_started {
-        let _ = super::group::kill_group(pid);
+        end_whole(folder, pid);
     }
 }
 
@@ -738,6 +783,7 @@ pub fn ended(folder: &Path) -> Result<Kept, String> {
         Ok(text) => serde_json::from_slice(&text)
             .map_err(|error| format!("the command's end does not read: {error}")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            end_marked(folder);
             Err("the command's keeper ended leaving no end, so the command was lost".to_owned())
         }
         Err(error) => Err(format!("the command's end was not read: {error}")),
@@ -1076,6 +1122,7 @@ mod tests {
             Keeping::Run,
             Keeping::Answered,
             Keeping::Logged(PathBuf::from("/l/7.log")),
+            Keeping::Dialogue,
         ];
         for keeping in keepings {
             let mut keeper = Command::new("/proc/7/exe");

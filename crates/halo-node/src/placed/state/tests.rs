@@ -68,9 +68,9 @@ fn told_roles_are_held_unverified_or_once_a_close_proves_them_as_told() {
 #[test]
 fn placements_move_at_their_seed_and_at_each_block_that_writes_under_them_only() {
     let seeded = placements_moved(&Pushed::Seeded { height: 7 });
-    assert_eq!(seeded, Some(Moved::Placements));
+    assert_eq!(seeded, Some(Moved::Placements(7)));
     let written = placements_moved(&block(8, vec![(b"p/k".to_vec(), None)]));
-    assert_eq!(written, Some(Moved::Placements));
+    assert_eq!(written, Some(Moved::Placements(8)));
     assert_eq!(placements_moved(&block(9, Vec::new())), None);
 }
 
@@ -270,6 +270,7 @@ fn the_halo_follows_every_row_its_placements_are_read_from() {
         super::keyed(abi::role::halo::NODES.as_bytes(), &me),
         super::keyed(abi::role::halo::OWNER_GRANTS.as_bytes(), &me),
         super::super::slot_key(&me, 3),
+        super::super::approved::rows_of(&me),
         super::super::grants_key("workspace"),
         super::super::optional_key("workspace"),
     ];

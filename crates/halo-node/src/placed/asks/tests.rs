@@ -40,7 +40,9 @@ fn no_verb_lent_to_a_command_is_a_word_a_halo_starts_its_own_program_with() {
         .collect();
     assert_eq!(
         lent,
-        BTreeSet::from(["blob", "call", "end", "left", "logs", "query", "seal"])
+        BTreeSet::from([
+            "blob", "call", "end", "left", "logs", "query", "relay", "seal"
+        ])
     );
     assert!(lent.is_disjoint(&BTreeSet::from(crate::CHILD_VERBS)));
 }
@@ -202,10 +204,41 @@ async fn heard(asks: &Asks) -> (String, Vec<u8>) {
 
 async fn heard_beside(asks: &Asks, held: &[String]) -> (String, Vec<u8>) {
     let heard = asks.next(held).await.unwrap();
-    let Heard::OfProgram(Waited::Asked { ask, body }) = heard else {
+    let Heard::OfProgram(ApprovedAsk { ask, body }) = heard else {
         panic!("no ask of a program was heard");
     };
     (ask, body)
+}
+
+#[tokio::test]
+async fn lines_are_asked_as_they_come_and_each_answer_is_told_as_it_comes() {
+    let (_dir, at) = mailbox();
+    let asks = Asks::opened(&at).unwrap();
+    let (told, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let asking = at.clone();
+    let relaying = tokio::task::spawn_blocking(move || {
+        let lines = "{\"id\":1}\n\n{\"id\":2}\nnobody answers this\n";
+        relayed(&asking, lines.as_bytes(), |answer| {
+            told.send(answer).unwrap()
+        })
+    });
+    let mut held = Vec::new();
+    for line in ["{\"id\":1}", "{\"id\":2}", "nobody answers this"] {
+        let (ask, body) = heard_beside(&asks, &held).await;
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, json!({ "line": line }));
+        held.push(ask);
+    }
+    let answer = async |place: usize, answer: Value| {
+        answered_here(&at, &held[place], Ok(answer)).await.unwrap();
+    };
+    answer(1, json!({ "second": true })).await;
+    assert_eq!(answers.recv().await, Some(json!({ "second": true })));
+    answer(2, Value::Null).await;
+    answer(0, json!({ "first": true })).await;
+    assert_eq!(answers.recv().await, Some(json!({ "first": true })));
+    assert_eq!(relaying.await.unwrap(), Ok(()));
+    assert_eq!(answers.recv().await, None);
 }
 
 #[tokio::test]

@@ -26,6 +26,14 @@ impl Rules {
 }
 
 impl Confined {
+    /// Marks the command and all it starts for `end_marked`: `mark` is a service only this command's
+    /// profile opens, and none that is there.
+    pub fn marked(mut self, mark: &str) -> Confined {
+        self.profile.push('\n');
+        self.profile.push_str(&seatbelt::service(mark));
+        self
+    }
+
     pub fn command(self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(SANDBOX_EXEC);
         command.arg("-p").arg(self.profile).arg("--").arg(program);
@@ -36,6 +44,20 @@ impl Confined {
 #[cfg(test)]
 mod tests {
     use crate::Rules;
+
+    #[test]
+    fn a_marked_command_opens_the_service_that_marks_it_and_else_what_its_rules_do() {
+        let profile = crate::seatbelt::profile(&Rules::default()).unwrap();
+        let confined = super::Confined {
+            profile: profile.clone(),
+        };
+        let marked = confined.marked("ducktape.kept.7").profile;
+        let added = marked.strip_prefix(&profile).unwrap();
+        assert_eq!(
+            added,
+            "\n(allow mach-lookup (global-name \"ducktape.kept.7\"))"
+        );
+    }
 
     #[test]
     fn a_confined_command_runs_through_sandbox_exec_under_its_rules_profile() {

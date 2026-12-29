@@ -7,14 +7,14 @@ mod tests;
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, BufRead, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
 
-use abi::role::halo::{AskedPut, Waited};
+use abi::role::halo::{ApprovedAsk, AskedPut};
 use abi::{Refusal, reason};
 use node_client::Upload;
 use rustix::fs::FlockOperation;
@@ -39,10 +39,11 @@ const PUT: &str = "put";
 const WRITING: &str = "new";
 const FOLDER: &str = "asks";
 const SEAL: &str = "seal";
+const RELAY: &str = "relay";
 const RUNNING: &str = "running";
 const BLOBS: &str = "blobs";
 const PLACE_DIGITS: usize = 16;
-const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path> | ducktape seal <program> <node> [<for>] < <the value> | ducktape left | ducktape end <pid> [--now] | ducktape logs [<how many lines>]";
+const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path> | ducktape seal <program> <node> [<for>] < <the value> | ducktape relay < <lines> | ducktape left | ducktape end <pid> [--now] | ducktape logs [<how many lines>]";
 const LOG_LINES: usize = 200;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -65,7 +66,7 @@ pub(crate) struct Asking {
 
 /// One ask, by who answers it.
 pub(crate) enum Heard {
-    OfProgram(Waited),
+    OfProgram(ApprovedAsk),
     OfHalo { ask: String, asked: OfHalo },
 }
 
@@ -84,7 +85,15 @@ enum Asked {
     Call { program: String, op: Value },
     Query { program: String, query: Value },
     Put { kind: String, path: PathBuf },
+    Line(String),
     OfHalo(OfHalo),
+}
+
+/// An ask its command has made and waits on.
+struct Sent {
+    at: PathBuf,
+    token: String,
+    waiting: Waiting,
 }
 
 struct Waiting(File);
@@ -111,7 +120,7 @@ fn failed(why: String) -> Refusal {
     Refusal::new(reason::WRONG_STATE, why)
 }
 
-fn fifo(path: &Path) -> io::Result<()> {
+pub(super) fn fifo(path: &Path) -> io::Result<()> {
     let named = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     // SAFETY: named is a NUL-terminated path that outlives the call.
     let made = unsafe { libc::mkfifo(named.as_ptr(), 0o600) };
@@ -232,13 +241,13 @@ impl Asks {
             };
             return Ok(match serde_json::from_slice(&body) {
                 Ok(asked) => Heard::OfHalo { ask, asked },
-                Err(_) => Heard::OfProgram(Waited::Asked { ask, body }),
+                Err(_) => Heard::OfProgram(ApprovedAsk { ask, body }),
             });
         }
     }
 }
 
-fn drained(woken: &pipe::Receiver) -> io::Result<()> {
+pub(super) fn drained(woken: &pipe::Receiver) -> io::Result<()> {
     let mut wakes = [0; 512];
     loop {
         match woken.try_read(&mut wakes) {
@@ -411,15 +420,14 @@ pub(crate) fn ducktape(_: NoVerb) -> Option<ExitCode> {
         return None;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let answered = match args.split_first() {
-        Some((verb, of)) if verb == SEAL => sealed(of, io::stdin().lock()),
-        _ => told(&at, &args),
+    let printed = |answer: String| println!("{answer}");
+    let done = match args.split_first() {
+        Some((verb, of)) if verb == SEAL => sealed(of, io::stdin().lock()).map(printed),
+        Some((verb, [])) if verb == RELAY => relay(&at),
+        _ => told(&at, &args).map(printed),
     };
-    match answered {
-        Ok(answer) => {
-            println!("{answer}");
-            Some(ExitCode::SUCCESS)
-        }
+    match done {
+        Ok(()) => Some(ExitCode::SUCCESS),
         Err(why) => {
             eprintln!("{NAME}: {why}");
             Some(ExitCode::FAILURE)
@@ -442,9 +450,50 @@ pub(super) fn told(at: &Path, words: &[String]) -> Result<String, String> {
     asked_at(at, &asked).map(|answer| asked.printed(answer))
 }
 
+/// Its input's lines, each an ask of its own, for as long as the command runs, and their answers.
+fn relay(at: &Path) -> Result<(), String> {
+    let running = running(at)?;
+    std::thread::spawn(move || {
+        let _ = keep::gone(&running);
+        std::process::exit(1)
+    });
+    relayed(at, io::stdin().lock(), |answer| {
+        let _ = writeln!(io::stdout(), "{answer}");
+    })
+}
+
+/// Each line is asked as it comes and none waits for the answer to one before it. An answer is told as
+/// it comes, one that is null not at all.
+fn relayed(at: &Path, lines: impl BufRead, told: impl Fn(Value) + Sync) -> Result<(), String> {
+    std::thread::scope(|waiting| {
+        for line in lines.lines() {
+            let line = line.map_err(|error| format!("a line was not read: {error}"))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let sent = sent(at, &Asked::Line(line))?;
+            let told = &told;
+            waiting.spawn(move || match sent.answer() {
+                Ok(Value::Null) => {}
+                Ok(answer) => told(answer),
+                Err(why) => eprintln!("{NAME}: {why}"),
+            });
+        }
+        Ok(())
+    })
+}
+
+fn running(at: &Path) -> Result<File, String> {
+    File::open(at.join(RUNNING))
+        .map_err(|error| format!("the command's end cannot be waited on: {error}"))
+}
+
 fn asked_at(at: &Path, asked: &Asked) -> Result<Value, String> {
-    let running = File::open(at.join(RUNNING))
-        .map_err(|error| format!("the command's end cannot be waited on: {error}"))?;
+    let running = running(at)?;
+    sent(at, asked)?.answer_while(running)
+}
+
+fn sent(at: &Path, asked: &Asked) -> Result<Sent, String> {
     let token = after_every_ask(at).map_err(|error| format!("the ask has no place: {error}"))?;
     let waiting = Waiting::opened(&at.join(named(&token, ANSWER)))
         .map_err(|error| format!("the answer cannot be waited on: {error}"))?;
@@ -452,12 +501,11 @@ fn asked_at(at: &Path, asked: &Asked) -> Result<Value, String> {
     (written(at, &token, &asked.body()))
         .map_err(|error| format!("the ask was not written: {error}"))?;
     woke(at, &token).map_err(|error| format!("the halo was not woken: {error}"))?;
-    let answer = waiting.answer_while(running);
-    let _ = std::fs::remove_file(at.join(named(&token, ANSWER)));
-    if answer.is_err() {
-        forgotten(at, &token);
-    }
-    said(&answer?)
+    Ok(Sent {
+        at: at.to_owned(),
+        token,
+        waiting,
+    })
 }
 
 fn after_every_ask(at: &Path) -> io::Result<String> {
@@ -519,6 +567,7 @@ impl Asked {
             Asked::Query { program, query } => {
                 json!({ "query": { "program": program, "query": query } })
             }
+            Asked::Line(line) => json!({ "line": line }),
             Asked::Put { kind, .. } => json!({ "blob_put": { "kind": kind } }),
             Asked::OfHalo(asked) => json!(asked),
         }
@@ -527,7 +576,7 @@ impl Asked {
     fn staged(&self, at: &Path, token: &str) -> io::Result<()> {
         match self {
             Asked::Put { path, .. } => std::fs::copy(path, at.join(named(token, PUT))).map(drop),
-            Asked::Call { .. } | Asked::Query { .. } | Asked::OfHalo(_) => Ok(()),
+            Asked::Call { .. } | Asked::Query { .. } | Asked::Line(_) | Asked::OfHalo(_) => Ok(()),
         }
     }
 }
@@ -557,6 +606,30 @@ fn woke(at: &Path, token: &str) -> io::Result<()> {
     wake.write_all(format!("{token}\n").as_bytes())
 }
 
+impl Sent {
+    fn answer(self) -> Result<Value, String> {
+        let answer = self.waiting.answer().map_err(unread);
+        over(&self.at, &self.token, answer)
+    }
+
+    fn answer_while(self, running: File) -> Result<Value, String> {
+        let answer = self.waiting.answer_while(running);
+        over(&self.at, &self.token, answer)
+    }
+}
+
+fn over(at: &Path, token: &str, answer: Result<Vec<u8>, String>) -> Result<Value, String> {
+    let _ = std::fs::remove_file(at.join(named(token, ANSWER)));
+    if answer.is_err() {
+        forgotten(at, token);
+    }
+    said(&answer?)
+}
+
+fn unread(error: io::Error) -> String {
+    format!("the answer was not read: {error}")
+}
+
 impl Waiting {
     fn opened(path: &Path) -> io::Result<Waiting> {
         fifo(path)?;
@@ -570,9 +643,7 @@ impl Waiting {
         std::thread::spawn(move || over.send(Over::Answered(self.answer())));
         std::thread::spawn(move || ended.send(Over::CommandEnded(keep::gone(&running))));
         match heard.recv() {
-            Ok(Over::Answered(answer)) => {
-                answer.map_err(|error| format!("the answer was not read: {error}"))
-            }
+            Ok(Over::Answered(answer)) => answer.map_err(unread),
             Ok(Over::CommandEnded(Ok(()))) => {
                 Err("the command this was asked in has ended, so nobody answers it".to_owned())
             }

@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use super::run::Served;
-use super::{Registration, TARGET};
+use super::{Registration, TARGET, approved};
 use crate::mesh::vouched::{keyed, proven_roles};
 use crate::mesh::way_in::WayIn;
 use crate::tunnel::ToMember;
@@ -52,8 +52,8 @@ enum Failed {
 /// What moved of what the halo reads its placements from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Moved {
-    /// Its own row, its slots or the grants they run with.
-    Placements,
+    /// Its own row, its slots, the grants they run with or what its owner approved, by this height.
+    Placements(u64),
     /// The live code of these programs was written.
     Codes(Vec<String>),
     /// The follow of the live codes began anew: any of them may have been written unheard.
@@ -466,6 +466,7 @@ fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
         keyed(NODES.as_bytes(), me),
         keyed(OWNER_GRANTS.as_bytes(), me),
         keyed(SLOTS.as_bytes(), me),
+        approved::rows_of(me),
         GRANTS.as_bytes().to_vec(),
         OPTIONAL.as_bytes().to_vec(),
     ]
@@ -521,7 +522,7 @@ pub(crate) fn moved_at(pushed: &Pushed) -> Option<u64> {
 }
 
 fn placements_moved(pushed: &Pushed) -> Option<Moved> {
-    moved_at(pushed).map(|_| Moved::Placements)
+    moved_at(pushed).map(Moved::Placements)
 }
 
 fn version_moved(pushed: &Pushed) -> Option<Moved> {

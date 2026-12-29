@@ -12,16 +12,19 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use abi::role::halo::{Env, Isolation, Opened, Scope};
+use abi::role::halo::{Approved, Env, Isolation, Opened, Scope};
 use abi::{Refusal, reason};
 use sandbox::{Net, Pids, Rules};
 
 use crate::attached::OwnApi;
 use crate::attached::way::{Network, Told, Way};
 
+use super::approved::Found;
 use super::asks::Asking;
+use super::beyond::{self, Beyond};
 use super::compute::keep::{self, Image, Within};
 use super::compute::ready::{Readiness, Ready};
+use super::compute::wrap::Leads;
 use super::compute::{Sentence, System, Talk, backend, wrap};
 use super::secrets::SECRETS;
 
@@ -55,7 +58,7 @@ enum How {
 struct Full {
     rules: Rules,
     env: Vec<(String, OsString)>,
-    loopback: Option<u16>,
+    leads: Leads,
     wrapper: Wrapper,
 }
 
@@ -76,7 +79,7 @@ pub(crate) struct Keeper {
 
 struct Inside<'a> {
     rules: &'a Rules,
-    loopback: Option<u16>,
+    leads: &'a Leads,
     folder: &'a Path,
     kept: &'a Path,
     env_file: &'a Path,
@@ -217,6 +220,68 @@ async fn told_here(talk: &Talk) -> Told {
     (talk.own_api.told_through_this_door(&talk.client, &talk.key)).await
 }
 
+/// The env a command its computer's owner approved runs in, taken whole from the approval: as fully
+/// confined as an env is, in `folder`, with no way to its node, in a network that leads `beyond` its
+/// computer where the system has such.
+pub(crate) fn approved(
+    dir: &Path,
+    approved: &Approved,
+    found: &Found,
+    folder: PathBuf,
+    beyond: &Beyond,
+    ready: &Readiness,
+) -> Result<Made, Refusal> {
+    if let Some(why) = ready.starts_none_approved() {
+        return Err(unconfinable(why));
+    }
+    let wrapper = wrapper(ready, backend::on_path("bwrap"), backend::on_path("pasta"))?;
+    let shares_the_network = matches!(&wrapper, Wrapper::Bubblewrap { pasta: None, .. });
+    if shares_the_network {
+        return Err(unconfinable("pasta is not on this computer's PATH"));
+    }
+    let here = (beyond.here())
+        .map_err(|error| failed(format!("this computer's addresses are not read: {error}")))?;
+    Ok(of_an_approval(
+        canonical(dir)?,
+        approved,
+        found,
+        folder,
+        Leads::beyond(here),
+        wrapper,
+    ))
+}
+
+fn of_an_approval(
+    placement: PathBuf,
+    approved: &Approved,
+    found: &Found,
+    folder: PathBuf,
+    leads: Leads,
+    wrapper: Wrapper,
+) -> Made {
+    let mut system = sandbox::system();
+    system.read.push(found.file.clone());
+    system.read.extend(found.parts.clone());
+    system.write.push(folder.clone());
+    system.write.push(sandbox::TERMINALS.into());
+    let serves_itself = true;
+    let full = Full {
+        rules: full_rules(&system, approved.connect.clone(), serves_itself),
+        env: kept_env(&folder),
+        leads,
+        wrapper,
+    };
+    let located = Located {
+        placement,
+        logs: folder.clone(),
+        folder,
+        kept_as: None,
+        rules: system,
+    };
+    let how = How::Full(full);
+    Made { located, how }
+}
+
 fn names(way: &Way, network: Option<&str>) -> impl Iterator<Item = (String, OsString)> {
     let node = way.url().map(|url| (backend::NODE, url));
     let network = network.map(|link| (backend::NETWORK, link.to_owned()));
@@ -242,9 +307,11 @@ async fn full(
     let mut env = kept_env(&located.folder);
     env.extend(names(&way, network.link()));
     Ok(Full {
-        rules: full_rules(&located.rules, connect),
+        rules: full_rules(&located.rules, connect, false),
         env,
-        loopback: way.loopback_port(),
+        leads: Leads::AsItsComputer {
+            loopback: way.loopback_port(),
+        },
         wrapper,
     })
 }
@@ -286,7 +353,9 @@ fn kept_env(folder: &Path) -> Vec<(String, OsString)> {
     kept.chain(home).chain([git]).collect()
 }
 
-fn full_rules(folder_rules: &Rules, connect: Vec<u16>) -> Rules {
+/// Whether it may `listen` on its computer's loopback counts on macOS alone: on Linux it listens on one
+/// of its own.
+fn full_rules(folder_rules: &Rules, connect: Vec<u16>, listen: bool) -> Rules {
     let devices = (READ_DEVICES.iter())
         .map(PathBuf::from)
         .filter(|device| device.exists());
@@ -298,7 +367,7 @@ fn full_rules(folder_rules: &Rules, connect: Vec<u16>) -> Rules {
         net: Net::Ports {
             connect,
             peers: Vec::new(),
-            listen: false,
+            listen,
         },
     }
 }
@@ -387,10 +456,13 @@ fn bubblewrapped(
                 wrap::unresolved(&format!("this env resolves no name: {why}"))
             });
             fs::write(&resolv, text).sentence()?;
+            if let Leads::Beyond { .. } = inside.leads {
+                beyond::made(inside.kept).sentence()?;
+            }
             let owner = fs::metadata(inside.kept).sentence()?;
             Some(wrap::Net {
                 pasta,
-                loopback: inside.loopback,
+                leads: inside.leads,
                 resolv: &resolv,
                 uid: owner.uid(),
                 gid: owner.gid(),
@@ -424,9 +496,11 @@ fn seatbelted(
     program: &str,
     args: &[String],
 ) -> std::process::Command {
-    let connect: &[u16] = match &inside.rules.net {
-        Net::Ports { connect, .. } => connect,
-        Net::Own | Net::Host => &[],
+    let (connect, listen): (&[u16], bool) = match &inside.rules.net {
+        Net::Ports {
+            connect, listen, ..
+        } => (connect, *listen),
+        Net::Own | Net::Host => (&[], false),
     };
     let mut command = std::process::Command::new(image);
     command.arg(CONFINE);
@@ -439,6 +513,10 @@ fn seatbelted(
     for port in connect {
         command.arg("--connect").arg(port.to_string());
     }
+    if listen {
+        command.arg("--listen");
+    }
+    command.arg("--mark").arg(keep::mark(inside.kept));
     command.arg("--env").arg(inside.env_file).arg("--");
     command.arg(program).args(args);
     command
@@ -486,7 +564,7 @@ impl Full {
         wrap::env_file(&env_file, &env)?;
         let inside = Inside {
             rules: &rules,
-            loopback: self.loopback,
+            leads: &self.leads,
             folder: &located.folder,
             kept,
             env_file: &env_file,

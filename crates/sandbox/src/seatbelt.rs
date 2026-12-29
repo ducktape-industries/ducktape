@@ -1,7 +1,7 @@
 //! The Seatbelt profile for `Rules`: deny everything, then what any macOS process and its build
 //! tools read and ask of the system to start, read and execute beneath `read`, all of it beneath
-//! `write`, outbound TCP to each port in `connect` off this computer or any IP socket on the host's
-//! network, and signals inside the sandbox.
+//! `write`, outbound TCP to each port in `connect` or any IP socket on the host's network, TCP served
+//! on the loopback where it may listen, and signals inside the sandbox.
 use std::path::Path;
 
 use crate::{Net, Refused, Rules};
@@ -47,6 +47,16 @@ const HOST: [&str; 3] = [
     "(allow network-bind (local ip \"*:*\"))",
     "(allow network-inbound (local ip \"*:*\"))",
 ];
+const SERVED: [&str; 2] = [
+    "(allow network-bind (local tcp \"localhost:*\"))",
+    "(allow network-inbound (local tcp \"localhost:*\"))",
+];
+pub(crate) const TERMINAL_MAKER: &str = "/dev/ptmx";
+const TERMINALS: [&str; 3] = [
+    "(allow pseudo-tty)",
+    "(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))",
+    "(allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+\") (extension \"com.apple.sandbox.pty\")))",
+];
 const SYSTEM_FILES: [&str; 2] = [
     "/private/var/db/xcode_select_link",
     "/Library/Preferences/com.apple.dt.Xcode.plist",
@@ -76,6 +86,10 @@ pub fn profile(rules: &Rules) -> Result<String, Refused> {
         ));
     }
     for path in &rules.write {
+        if path == Path::new(TERMINAL_MAKER) {
+            lines.extend(TERMINALS.map(str::to_owned));
+            continue;
+        }
         let at = beneath(path)?;
         lines.push(format!(
             "(allow file* file-map-executable process-exec {at})"
@@ -95,14 +109,15 @@ fn system() -> Vec<String> {
     let read = folders
         .chain(files)
         .map(|at| format!("(allow file-read* file-map-executable process-exec {at})"));
-    let services = SERVICES
-        .iter()
-        .map(|service| format!("(allow mach-lookup (global-name \"{service}\"))"));
-    read.chain(services).collect()
+    read.chain(SERVICES.into_iter().map(service)).collect()
+}
+
+pub(crate) fn service(named: &str) -> String {
+    format!("(allow mach-lookup (global-name \"{named}\"))")
 }
 
 fn network(net: &Net) -> Result<Vec<String>, Refused> {
-    let connect = match net {
+    let (connect, listen) = match net {
         Net::Own => return Err(Refused::NoOwnNetwork),
         Net::Host => {
             let mut lines: Vec<String> = HOST.iter().map(|line| (*line).to_owned()).collect();
@@ -111,7 +126,9 @@ fn network(net: &Net) -> Result<Vec<String>, Refused> {
             ));
             return Ok(lines);
         }
-        Net::Ports { connect, .. } => connect,
+        Net::Ports {
+            connect, listen, ..
+        } => (connect, *listen),
     };
     let mut lines: Vec<String> = (connect.iter())
         .map(|port| format!("(allow network-outbound (remote tcp \"*:{port}\"))"))
@@ -121,6 +138,9 @@ fn network(net: &Net) -> Result<Vec<String>, Refused> {
         lines.push(format!(
             "(allow network-outbound (literal \"{NAME_SERVER_SOCKET}\"))"
         ));
+    }
+    if listen {
+        lines.extend(SERVED.map(str::to_owned));
     }
     Ok(lines)
 }
@@ -258,6 +278,50 @@ mod tests {
         let made = profile(&rules).unwrap();
         let socket = "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))";
         assert!(made.lines().any(|line| line == socket), "{made}");
+    }
+
+    #[test]
+    fn a_profile_serves_on_the_loopback_only_where_it_may_listen_and_reaches_nothing_more() {
+        let networked = |listen| {
+            let rules = Rules {
+                read: Vec::new(),
+                write: Vec::new(),
+                net: Net::Ports {
+                    connect: vec![443],
+                    peers: Vec::new(),
+                    listen,
+                },
+            };
+            let made = profile(&rules).unwrap();
+            let lines = made.lines().filter(|line| line.contains("network"));
+            lines.map(str::to_owned).collect::<Vec<String>>()
+        };
+        let reached = "(allow network-outbound (remote tcp \"*:443\"))";
+        assert_eq!(networked(false), [reached]);
+        let [bound, answered] = super::SERVED;
+        assert_eq!(networked(true), [reached, bound, answered]);
+    }
+
+    #[test]
+    fn a_profile_opens_the_terminals_made_inside_it_and_no_other_and_only_where_write_names_their_maker()
+     {
+        let opened = |write: Vec<std::path::PathBuf>| {
+            let rules = Rules {
+                read: Vec::new(),
+                write,
+                net: Net::default(),
+            };
+            let made = profile(&rules).unwrap();
+            let of_terminals = |line: &&str| line.contains("tty") | line.contains("ptmx");
+            let lines = made.lines().filter(of_terminals).map(str::to_owned);
+            lines.collect::<Vec<String>>()
+        };
+        assert!(opened(Vec::new()).is_empty());
+        let lines = opened(vec![super::TERMINAL_MAKER.into()]);
+        assert_eq!(lines, super::TERMINALS);
+        for line in lines.iter().filter(|line| line.contains("/dev/ttys")) {
+            assert!(line.contains("com.apple.sandbox.pty"), "{line}");
+        }
     }
 
     #[test]

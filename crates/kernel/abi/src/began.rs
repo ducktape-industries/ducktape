@@ -45,6 +45,12 @@ pub const LATER: &[Later] = &[
         version: Version::OpenWords,
     },
     Later {
+        kind: CAPABILITY,
+        tag: 11,
+        name: "Command",
+        version: Version::OpenWords,
+    },
+    Later {
         kind: HALO,
         tag: 3,
         name: "Unrunnable",

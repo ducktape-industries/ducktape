@@ -88,7 +88,11 @@ const TAGS: [(Version, &[&str]); 12] = [
     (Version::Bulk, &[]),
     (
         Version::OpenWords,
-        &["Capability 10 Loopback", "Capability 255 Other"],
+        &[
+            "Capability 10 Loopback",
+            "Capability 11 Command",
+            "Capability 255 Other",
+        ],
     ),
     (Version::Unrunnable, &["halo::Act 3 Unrunnable"]),
     (Version::Trial, &[]),
@@ -351,7 +355,7 @@ fn a_word_with_no_name_here_reads_from_the_version_words_opened() {
         words.unread_from(&listed, reads)
     };
     assert_eq!(unread_from(9, opened - 1), None);
-    for byte in [10, 200] {
+    for byte in [10, 11, 200] {
         assert_eq!(unread_from(byte, opened - 1), Some(5));
         assert_eq!(unread_from(byte, opened), None);
         assert_eq!(Capability::of_byte(byte).began(), opened);

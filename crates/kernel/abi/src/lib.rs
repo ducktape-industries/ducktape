@@ -956,11 +956,16 @@ pub mod role {
                 /// Sends HTTP requests to servers that listen on this computer's loopback, named by
                 /// its IP address.
                 Loopback = 10,
+                /// Starts a command the computer's owner approved for this program (`APPROVED`) and no
+                /// other, writes to its input, reads its output and answers what it asks
+                /// (`ProcessAsk::StartApproved`, `WriteApproved`, `ReadApproved`, `HearApproved`,
+                /// `AnswerApproved`).
+                Command = 11,
             }
         }
 
         impl Capability {
-            pub const ALL: [Capability; 10] = [
+            pub const ALL: [Capability; 11] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -971,10 +976,11 @@ pub mod role {
                 Capability::Screen,
                 Capability::Input,
                 Capability::Loopback,
+                Capability::Command,
             ];
 
             /// What a computer can do where its operator's settings name nothing.
-            pub const BY_DEFAULT: [Capability; 8] = [
+            pub const BY_DEFAULT: [Capability; 9] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -983,12 +989,13 @@ pub mod role {
                 Capability::Lane,
                 Capability::Shell,
                 Capability::Loopback,
+                Capability::Command,
             ];
 
             /// Whether nobody but the computer's owner gives it: a computer whose owner said nothing
             /// takes it from no one, and no vote places a program with it there.
             pub fn is_its_owners_alone(self) -> bool {
-                self == Capability::Loopback
+                matches!(self, Capability::Loopback | Capability::Command)
             }
 
             pub fn as_str(self) -> &'static str {
@@ -1003,6 +1010,7 @@ pub mod role {
                     Capability::Screen => "screen",
                     Capability::Input => "input",
                     Capability::Loopback => "loopback",
+                    Capability::Command => "command",
                     Capability::Other(_) => "a grant this build has no name for",
                 }
             }
@@ -1392,6 +1400,31 @@ pub mod role {
         /// The state prefix of the height each listed node was last asked to start again at, followed by the
         /// halo it lists.
         pub const STARTS_AGAIN: &str = "again/";
+        /// The state prefix of what each computer's owner approved a program to start there, an `Approved`
+        /// keyed by the node, the program and the command's name.
+        pub const APPROVED: &str = "approved/";
+
+        /// A command a computer's owner approved for one program: the computer reads this row at each start and
+        /// takes nothing of it from the program. Its file runs with these words after it, fully confined: its
+        /// home is `folder`, the one place it writes, it reads the system's folders, its file and its parts
+        /// beside, and it reaches these TCP ports of the internet, its node neither: what it asks of the network
+        /// the program answers (`ProcessAsk::HearApproved`). On Linux it reaches
+        /// nothing of the computer or its network but their name servers; on macOS these ports there stay
+        /// reachable, and what it serves on the computer's loopback is reached by what else runs there.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct Approved {
+            pub file: String,
+            pub words: Vec<String>,
+            /// The folder of the rest of a command that is more than one file.
+            pub parts: Option<String>,
+            /// Of the file or, with parts, of its checksum and every part's path and checksum together. While it
+            /// is none nothing starts, and a start is told the one the computer finds (`ApprovedStart::Another`).
+            pub sha256: Option<[u8; 32]>,
+            pub folder: String,
+            pub connect: Vec<u16>,
+            /// The person who signed it.
+            pub by: AccountNumber,
+        }
 
         /// What one run of a placed program is handed.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
@@ -1787,6 +1820,67 @@ pub mod role {
                 every_ms: Option<u64>,
                 held: Vec<String>,
             } = 28,
+            /// The command approved here for this program as `command`, started and kept under `name`,
+            /// answered with an `ApprovedStart`. `Held`, `Stop` and the end of its approval take it as they
+            /// take any kept command.
+            StartApproved {
+                name: String,
+                command: String,
+            } = 29,
+            /// These bytes, whole, on the input of an approved command, after all written before them.
+            WriteApproved {
+                id: u64,
+                bytes: Vec<u8>,
+            } = 30,
+            /// What an approved command wrote past the first `from` bytes of its output, waited for, or its
+            /// end once all it wrote was read: an `ApprovedSaid`.
+            ReadApproved {
+                id: u64,
+                from: u64,
+            } = 31,
+            /// The first ask of an approved command, made with the `ducktape` it is lent, that is not among
+            /// `held`, waited for: an `Option<ApprovedAsk>`, none once the command ended.
+            HearApproved {
+                id: u64,
+                held: Vec<String>,
+            } = 32,
+            /// An answer to an ask of an approved command, as `AnswerIn` gives one.
+            AnswerApproved {
+                id: u64,
+                ask: String,
+                answer: Vec<u8>,
+            } = 33,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum ApprovedStart {
+            Started(Started) = 0,
+            /// The computer's owner approved no command under this name for this program.
+            Unapproved = 1,
+            /// The approved file, its parts included, has this checksum here, not the one approved.
+            Another {
+                sha256: [u8; 32],
+            } = 2,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum ApprovedSaid {
+            Output(Vec<u8>) = 0,
+            Ended {
+                exit_code: Option<i32>,
+                signal: Option<i32>,
+                stderr: Vec<u8>,
+            } = 1,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct ApprovedAsk {
+            pub ask: String,
+            pub body: Vec<u8>,
         }
 
         /// A confined run in the placement's folder: its files placed in its tree, its steps run
@@ -2463,7 +2557,7 @@ mod tests {
             .iter()
             .map(|grant| borsh::to_vec(grant).unwrap()[0])
             .collect();
-        assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9, 10]);
+        assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11]);
         let retired = borsh::from_slice::<Capability>(&[7]).unwrap();
         assert_eq!(retired, Capability::Other(7));
     }

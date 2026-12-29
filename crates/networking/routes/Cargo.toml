@@ -12,7 +12,7 @@ rustix = { workspace = true, features = ["net"] }
 tokio = { workspace = true, features = ["net"] }
 tracing = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

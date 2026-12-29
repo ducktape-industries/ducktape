@@ -233,7 +233,7 @@ fn a_full_env_on_linux_needs_bwrap_and_the_runs_cgroup_and_on_a_mac_seatbelt_alo
 fn a_full_env_writes_its_folder_and_reaches_the_ports_it_was_given_alone() {
     let (dir, logs) = (folder(), folder());
     let located = located_folder(dir.path(), logs.path(), Vec::new());
-    let rules = full_rules(&located.rules, vec![443]);
+    let rules = full_rules(&located.rules, vec![443], false);
     assert!(rules.write.contains(&located.folder));
     let reached = Net::Ports {
         connect: vec![443],
@@ -294,9 +294,9 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
     let (dir, logs, kept) = (folder(), folder(), folder());
     let located = located_folder(dir.path(), logs.path(), Vec::new());
     let full = Full {
-        rules: full_rules(&located.rules, vec![443]),
+        rules: full_rules(&located.rules, vec![443], false),
         env: kept_env(&located.folder),
-        loopback: None,
+        leads: Leads::AsItsComputer { loopback: None },
         wrapper: Wrapper::Seatbelt,
     };
     let made = Made {
@@ -320,6 +320,115 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
     let command = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new("true")];
     assert_eq!(&said[ends + 1..], command);
     assert!(kept.path().join(ENV_FILE).exists());
+}
+
+#[test]
+fn an_approved_command_is_confined_to_what_its_approval_names_and_asks_its_program_alone() {
+    let (dir, kept) = (folder(), folder());
+    let approved = Approved {
+        file: "/apps/bin/agy".into(),
+        words: argv(&["acp", "--disable-telemetry"]),
+        parts: Some("/apps/agy".into()),
+        sha256: None,
+        folder: "/home/eddy/neon".into(),
+        connect: vec![53, 443],
+        by: 18,
+    };
+    let found = Found {
+        file: "/apps/1.6.4/agy".into(),
+        parts: Some("/apps/agy".into()),
+        sha256: [0; 32],
+    };
+    let home = PathBuf::from("/home/eddy/neon");
+    let placement = real(dir.path());
+    let made = of_an_approval(
+        placement,
+        &approved,
+        &found,
+        home.clone(),
+        Leads::beyond(Vec::new()),
+        Wrapper::Seatbelt,
+    );
+    assert_eq!(made.kept_as(), None);
+    let image = Path::new("/opt/halo/bin/halo");
+    let asked = found.argv(&approved).unwrap();
+    let asking = Asking::made(dir.path(), kept.path()).unwrap();
+    let keeper = (made.keeper(image, kept.path(), Some(&asking), &asked)).unwrap();
+    let said: Vec<&str> = (keeper.argv.iter())
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let of = |flag: &str| {
+        let pairs = said.windows(2).filter(|pair| pair[0] == flag);
+        pairs.map(|pair| pair[1]).collect::<Vec<_>>()
+    };
+    let system = sandbox::system();
+    let added = |all: Vec<&str>, system: &[PathBuf]| {
+        let all = all.into_iter().map(PathBuf::from);
+        let devices = READ_DEVICES.map(PathBuf::from);
+        all.filter(|path| !system.contains(path) && !devices.contains(path))
+            .collect::<Vec<_>>()
+    };
+    let lent = asking.opened(Within::default());
+    assert_eq!(
+        added(of("--read"), &system.read),
+        [&[found.file.clone(), "/apps/agy".into()][..], &lent.read].concat()
+    );
+    assert_eq!(
+        added(of("--write"), &system.write),
+        [&[home, sandbox::TERMINALS.into()][..], &lent.write].concat()
+    );
+    assert_eq!(of("--connect"), ["53", "443"]);
+    assert_eq!(of("--mark"), [keep::mark(kept.path())]);
+    assert!(said.contains(&"--listen"), "{said:?}");
+    let command = ["--", "/apps/1.6.4/agy", "acp", "--disable-telemetry"];
+    assert!(said.ends_with(&command), "{said:?}");
+    let env = fs::read(kept.path().join(ENV_FILE)).unwrap();
+    let env = String::from_utf8_lossy(&env);
+    assert!(env.contains("/home/eddy/neon"), "{env}");
+    assert!(env.contains("DUCKTAPE_WORKSPACE"), "{env}");
+    for unsaid in [backend::NODE, backend::NETWORK] {
+        assert!(!env.contains(unsaid), "{env}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_led_beyond_its_computer_is_told_where_it_hears_of_a_further_address() {
+    use std::os::unix::fs::FileTypeExt as _;
+    let (dir, kept) = (folder(), folder());
+    let approved = Approved {
+        file: "/apps/agy".into(),
+        words: Vec::new(),
+        parts: None,
+        sha256: None,
+        folder: "/home/eddy/neon".into(),
+        connect: vec![443],
+        by: 18,
+    };
+    let found = Found {
+        file: "/apps/agy".into(),
+        parts: None,
+        sha256: [0; 32],
+    };
+    let made = of_an_approval(
+        real(dir.path()),
+        &approved,
+        &found,
+        "/home/eddy/neon".into(),
+        Leads::beyond(Vec::new()),
+        Wrapper::Bubblewrap {
+            bwrap: "/usr/bin/bwrap".into(),
+            pasta: Some("/usr/bin/pasta".into()),
+        },
+    );
+    let image = Path::new("/opt/halo/bin/halo");
+    let asked = found.argv(&approved).unwrap();
+    let keeper = made.keeper(image, kept.path(), None, &asked).unwrap();
+    let further = kept.path().join(beyond::FURTHER);
+    let mut pairs = keeper.argv.windows(2);
+    let told = pairs.find(|pair| pair[0] == "--further").unwrap();
+    assert_eq!(told[1], further);
+    assert!(fs::metadata(further).unwrap().file_type().is_fifo());
 }
 
 #[tokio::test]

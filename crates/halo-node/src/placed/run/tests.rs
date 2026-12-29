@@ -42,7 +42,7 @@ fn a_sandboxed_run_needs_process_and_a_command_needs_shell() {
     };
     assert_eq!(
         process(&next),
-        Needs::AnyOf(&[Capability::Process, Capability::Shell])
+        Needs::AnyOf(&[Capability::Process, Capability::Shell, Capability::Command])
     );
 }
 
@@ -846,6 +846,7 @@ fn a_call_on_the_computer_a_server_a_peer_or_another_run_waits_on_other_than_the
     assert!(waits(&ProcessAsk::Run {
         argv: vec!["sh".into()],
     }));
+    assert!(waits(&ProcessAsk::ReadApproved { id: 1, from: 0 }));
     assert!(!waits(&ProcessAsk::Held { name: "7-1".into() }));
     assert!(!waits(&ProcessAsk::Start {
         argv: vec!["sh".into()],
@@ -874,8 +875,35 @@ fn starting_a_kept_command_needs_shell_and_finding_one_by_its_name_either_grant(
     };
     assert_eq!(process(&start), Needs::AnyOf(&[Capability::Shell]));
     let held = ProcessAsk::Held { name: "7-1".into() };
-    let either = Needs::AnyOf(&[Capability::Process, Capability::Shell]);
+    let either = Needs::AnyOf(&[Capability::Process, Capability::Shell, Capability::Command]);
     assert_eq!(process(&held), either);
+}
+
+#[test]
+fn an_approved_command_needs_the_grant_of_its_own_and_no_shell() {
+    let asks = [
+        ProcessAsk::StartApproved {
+            name: "9-1".into(),
+            command: "agy".into(),
+        },
+        ProcessAsk::WriteApproved {
+            id: 1,
+            bytes: Vec::new(),
+        },
+        ProcessAsk::ReadApproved { id: 1, from: 0 },
+        ProcessAsk::HearApproved {
+            id: 1,
+            held: Vec::new(),
+        },
+        ProcessAsk::AnswerApproved {
+            id: 1,
+            ask: "ab".into(),
+            answer: Vec::new(),
+        },
+    ];
+    for ask in &asks {
+        assert_eq!(process(ask), Needs::AnyOf(&[Capability::Command]));
+    }
 }
 
 #[test]

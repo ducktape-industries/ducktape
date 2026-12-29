@@ -16,6 +16,7 @@ names! {
     BLOBS = "blobs",
     BLOBS_READ = "blobs-read",
     CHECKS = "checks",
+    COMMAND_CHECK = "command-check",
     COORDINATORS = "coordinators.toml",
     COORDINATORS_LISTED = "coordinators",
     CORE = "core",

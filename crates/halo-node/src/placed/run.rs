@@ -54,7 +54,7 @@ use super::lane::{Arrival, Doors, Held, Lanes, Lived};
 use super::query::Reader;
 use super::tenancy::{Begun, Left, Tenancy, Work};
 use super::workdir::Reach;
-use super::{Slotted, TARGET, http, locks, process, retain, secrets, state, workdir};
+use super::{Slotted, TARGET, approved, http, locks, process, retain, secrets, state, workdir};
 use crate::attached::OwnApi;
 use crate::{LightNode, Seek, Sought};
 
@@ -65,6 +65,7 @@ pub(crate) struct Served {
     pub(crate) key: PrivateKey,
     pub(crate) network: String,
     pub(crate) processes: process::Processes,
+    pub(crate) beyond: super::beyond::Beyond,
     pub(crate) logs: PathBuf,
     pub(crate) home: PathBuf,
     pub(crate) plane: Plane<Arc<Links>>,
@@ -606,7 +607,14 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
         ProcessAsk::Next { .. }
         | ProcessAsk::NextFiles { .. }
         | ProcessAsk::Stop { .. }
-        | ProcessAsk::Held { .. } => Needs::AnyOf(&[Capability::Process, Capability::Shell]),
+        | ProcessAsk::Held { .. } => {
+            Needs::AnyOf(&[Capability::Process, Capability::Shell, Capability::Command])
+        }
+        ProcessAsk::StartApproved { .. }
+        | ProcessAsk::WriteApproved { .. }
+        | ProcessAsk::ReadApproved { .. }
+        | ProcessAsk::HearApproved { .. }
+        | ProcessAsk::AnswerApproved { .. } => Needs::AnyOf(&[Capability::Command]),
     }
 }
 
@@ -627,7 +635,10 @@ fn waits_on_a_process(ask: &ProcessAsk) -> bool {
         | ProcessAsk::NextFiles { .. }
         | ProcessAsk::NextWithin { .. }
         | ProcessAsk::NextIn { .. }
-        | ProcessAsk::NextBeside { .. } => true,
+        | ProcessAsk::NextBeside { .. }
+        | ProcessAsk::WriteApproved { .. }
+        | ProcessAsk::ReadApproved { .. }
+        | ProcessAsk::HearApproved { .. } => true,
         ProcessAsk::Steps(_)
         | ProcessAsk::Start { .. }
         | ProcessAsk::StartWithin { .. }
@@ -642,7 +653,9 @@ fn waits_on_a_process(ask: &ProcessAsk) -> bool {
         | ProcessAsk::PutAskedIn { .. }
         | ProcessAsk::Stop { .. }
         | ProcessAsk::StopWithin { .. }
-        | ProcessAsk::StopIn { .. } => false,
+        | ProcessAsk::StopIn { .. }
+        | ProcessAsk::StartApproved { .. }
+        | ProcessAsk::AnswerApproved { .. } => false,
     }
 }
 
@@ -1353,7 +1366,12 @@ async fn process_asked(
         | ProcessAsk::PutAskedIn { .. }
         | ProcessAsk::NextIn { .. }
         | ProcessAsk::NextBeside { .. }
-        | ProcessAsk::StopIn { .. } => {
+        | ProcessAsk::StopIn { .. }
+        | ProcessAsk::StartApproved { .. }
+        | ProcessAsk::WriteApproved { .. }
+        | ProcessAsk::ReadApproved { .. }
+        | ProcessAsk::HearApproved { .. }
+        | ProcessAsk::AnswerApproved { .. } => {
             drop(placing);
             None
         }
@@ -1368,11 +1386,15 @@ async fn process_asked(
         placing,
         heads: served.newest.subscribe(),
     };
+    let approvals = approved::Proven(served);
     let slot = process::Slot {
         service: &placement.program,
         placement: placement.id,
         dir: &placed.folder,
         logs: &logs,
+        home: &served.home,
+        approvals: &approvals,
+        beyond: &served.beyond,
     };
     served.processes.asked(slot, talk, ask, told).await
 }

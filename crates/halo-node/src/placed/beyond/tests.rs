@@ -1,0 +1,142 @@
+use super::*;
+
+const OWN: Ipv4Addr = Ipv4Addr::new(5, 9, 0, 1);
+
+pub(crate) fn seen_at(seen: &[&str]) -> Beyond {
+    let seen: Vec<IpAddr> = seen.iter().map(|ip| ip.parse().unwrap()).collect();
+    let held = || Ok(vec![Ipv4Addr::LOCALHOST, OWN]);
+    Beyond::new(held, Arc::new(move || seen.clone()))
+}
+
+#[test]
+fn only_routed_public_addresses_are_beyond_this_computer() {
+    let beyond = seen_at(&[]);
+    let closed = [
+        "127.0.0.1",
+        "10.1.2.3",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "240.0.0.1",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::",
+        "fec0::1",
+        "64:ff9b:1::808:808",
+    ];
+    for ip in closed {
+        assert!(!beyond.holds(ip.parse().unwrap()), "{ip} is not public");
+    }
+    for ip in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "2001:4860:4860::8888",
+        "::ffff:8.8.8.8",
+    ] {
+        assert!(beyond.holds(ip.parse().unwrap()), "{ip} is public");
+    }
+}
+
+#[test]
+fn an_address_that_carries_an_ipv4_one_is_judged_by_where_it_ends() {
+    let beyond = seen_at(&["8.8.4.4"]);
+    let carrying = |ip: &str| {
+        let ip: Ipv4Addr = ip.parse().unwrap();
+        let [a, b] = [ip.to_bits() >> 16, ip.to_bits() & 0xffff];
+        let [not_a, not_b] = [a ^ 0xffff, b ^ 0xffff];
+        [
+            format!("::ffff:{a:x}:{b:x}"),
+            format!("2002:{a:x}:{b:x}::1"),
+            format!("64:ff9b::{a:x}:{b:x}"),
+            format!("2001:0:808:808:0:0:{not_a:x}:{not_b:x}"),
+        ]
+    };
+    for closed in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "8.8.4.4"] {
+        for ip in carrying(closed) {
+            assert!(!beyond.holds(ip.parse().unwrap()), "{ip} ends at {closed}");
+        }
+    }
+    for ip in carrying("1.1.1.1") {
+        assert!(beyond.holds(ip.parse().unwrap()), "{ip} ends at 1.1.1.1");
+    }
+    for unrouted in ["::127.0.0.1", "::ffff:0:127.0.0.1", "::ffff:0:1.1.1.1"] {
+        assert!(!beyond.holds(unrouted.parse().unwrap()), "{unrouted}");
+    }
+}
+
+#[test]
+fn an_address_this_computer_holds_or_is_seen_at_is_here_and_one_it_only_reaches_is_not() {
+    let router = "8.8.4.4";
+    let beyond = seen_at(&[router]);
+    for here in ["127.0.0.1", router] {
+        assert!(beyond.is_here(here.parse().unwrap()), "{here} is here");
+    }
+    assert!(!beyond.is_here("8.8.8.8".parse().unwrap()));
+    assert!(!beyond.holds(router.parse().unwrap()));
+}
+
+#[test]
+fn what_is_here_beside_the_unrouted_is_the_router_and_what_public_address_this_computer_holds() {
+    let router = Ipv4Addr::new(8, 8, 4, 4);
+    let seen = [
+        "8.8.4.4",
+        "::ffff:8.8.4.4",
+        "192.168.1.1",
+        "2001:4860:4860::8888",
+    ];
+    assert_eq!(seen_at(&seen).here().unwrap(), [OWN, router]);
+}
+
+#[test]
+fn what_runs_led_beyond_is_not_left_untold_and_what_does_not_hears_of_no_failure() {
+    let unknown = Err(io::Error::other("the addresses are not read"));
+    let known = Ok(vec![Ipv4Addr::new(8, 8, 4, 4)]);
+    let folder = tempfile::tempdir().unwrap();
+    assert_eq!(closed(folder.path(), &unknown), Ok(()));
+    made(folder.path()).unwrap();
+    assert_eq!(closed(folder.path(), &unknown), Ok(()));
+    let _running = heard_while_running(folder.path()).unwrap().unwrap();
+    assert_eq!(closed(folder.path(), &known), Ok(()));
+    assert!(closed(folder.path(), &unknown).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_led_beyond_hears_no_more_once_its_keeper_is_gone() {
+    let folder = tempfile::tempdir().unwrap();
+    made(folder.path()).unwrap();
+    let keeper = heard_while_running(folder.path()).unwrap().unwrap();
+    let further = File::open(folder.path().join(FURTHER)).unwrap();
+    drop(keeper);
+    let error = closed_as_told(further);
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn an_ipv6_neighbour_shares_the_network_and_an_ipv4_one_is_told_by_nothing() {
+    let one = |own: &str, ip: &str| one_network(own.parse().unwrap(), ip.parse().unwrap());
+    assert!(one("2a01:4f8:1:2::10", "2a01:4f8:1:2:aaaa::1"));
+    assert!(!one("2a01:4f8:1:2::10", "2a01:4f8:1:3::1"));
+    assert!(one("5.9.0.1", "5.9.0.1"));
+    assert!(!one("5.9.0.1", "5.9.0.2"));
+}
+
+#[test]
+fn a_name_with_no_public_address_does_not_resolve() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let resolved = runtime.block_on(seen_at(&[]).resolve("localhost".parse().unwrap()));
+    let error = resolved
+        .err()
+        .expect("localhost has only loopback addresses");
+    assert_eq!(
+        error.to_string(),
+        "localhost has no public address outside this computer's own network"
+    );
+}

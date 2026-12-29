@@ -16,6 +16,8 @@ mod elsewhere;
 mod landlock;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod marked;
 #[cfg(any(target_os = "macos", test))]
 mod seatbelt;
 
@@ -37,6 +39,8 @@ pub use elsewhere::{Confined, backend};
 pub use landlock::{Confined, backend};
 #[cfg(target_os = "macos")]
 pub use macos::{Confined, backend};
+#[cfg(target_os = "macos")]
+pub use marked::end_marked;
 
 pub const FLOOR: u32 = 4;
 pub const DEVICES_FROM: u32 = 5;
@@ -65,6 +69,16 @@ const SYSTEM_READ: &[&str] = &seatbelt::SYSTEM_FOLDERS;
 const SYSTEM_READ: &[&str] = &[];
 const SYSTEM_WRITE: &[&str] = &["/dev/null", "/dev/zero", "/dev/full"];
 
+/// What a command that opens terminals of its own writes. On Linux it is the folder of every terminal its
+/// `/dev` holds, so it is given where that `/dev` is its own. On macOS it is the device that makes them,
+/// by which a profile opens the ones made inside it and no other.
+#[cfg(target_os = "linux")]
+pub const TERMINALS: &str = "/dev/pts";
+#[cfg(target_os = "macos")]
+pub const TERMINALS: &str = seatbelt::TERMINAL_MAKER;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const TERMINALS: &str = "/dev/ptmx";
+
 pub fn system() -> Rules {
     Rules {
         read: existing(SYSTEM_READ),
@@ -90,7 +104,8 @@ pub struct Rules {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Net {
-    /// TCP to `connect`, TCP and UDP to `peers`; `listen`: its own network, which keeps its UDP.
+    /// TCP to `connect`, TCP and UDP to `peers`; `listen`: on Linux its own network, which keeps its
+    /// UDP, and on macOS the computer's loopback, where it is reached and reaches `connect` alone.
     Ports {
         connect: Vec<u16>,
         peers: Vec<u16>,

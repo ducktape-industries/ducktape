@@ -150,6 +150,11 @@ impl Peering {
     pub fn seen_by_coordinators(&self) -> Vec<IpAddr> {
         self.links.seen_by_coordinators()
     }
+
+    /// Fires whenever `seen_by_coordinators` may answer another address.
+    pub fn sighted(&self) -> tokio::sync::watch::Receiver<()> {
+        self.links.sighted()
+    }
 }
 
 pub struct Halo {
@@ -249,7 +254,7 @@ impl Halo {
 
     pub fn coordinate(&self, coordinators: impl IntoIterator<Item = Seat>) {
         let changed = self.members.coordinate(coordinators);
-        self.links.seated(changed);
+        self.links.coordinated(changed);
     }
 
     pub fn prove(&self, key: &PublicKey, proof: Option<Vec<u8>>) {

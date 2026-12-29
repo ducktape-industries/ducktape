@@ -108,7 +108,7 @@ impl Telling {
                     .any(|program| Some(program.as_str()) == halo);
                 of_halo.then_some(0)
             }
-            Moved::Placements => matches!(untaken, Untaken::Refused(_)).then_some(0),
+            Moved::Placements(_) => matches!(untaken, Untaken::Refused(_)).then_some(0),
             Moved::Version { begins } => Some(*begins).filter(|begins| *begins > self.answered_at),
             Moved::Untold => None,
         };

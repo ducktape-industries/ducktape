@@ -1,8 +1,10 @@
 //! What this halo runs: each slot the network placed on it with its program's approved code, read
 //! when either moves and again on each head until every row is proven and loaded, one run per event.
 pub(crate) mod again;
+mod approved;
 mod aside;
 mod asks;
+mod beyond;
 pub(crate) mod blobs;
 mod compute;
 mod core;
@@ -13,6 +15,9 @@ mod state;
 
 pub use self::core::adopted_last;
 pub(crate) use asks::ducktape;
+pub(crate) use beyond::VERB as BEYOND;
+#[cfg(target_os = "linux")]
+pub use beyond::{Leading, led_beyond};
 pub use compute::cgroup::{anchor, delegated, enter, lead, unsplit_here};
 pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
@@ -24,6 +29,7 @@ pub use sealing::{sealed_for, value_given};
 pub(crate) use state::untold;
 pub use workdir::{FILE_CHILD, answer_confined};
 mod desktop;
+mod dialogue;
 mod door;
 mod env;
 mod feeds;
@@ -103,8 +109,12 @@ pub(crate) struct Host {
     own_row: Reconciled,
     /// Whether a follow tells the halo as its own row moves.
     own_row_followed: bool,
+    /// The height the rows its follows tell of last moved at.
+    placements_moved: u64,
     listed_by: Option<u64>,
     home: PathBuf,
+    /// The folder of each slot listed on this halo, whose commands hear of what moves on this computer.
+    slots: watch::Sender<BTreeSet<PathBuf>>,
     running: Running,
     unrunnable: BTreeMap<String, Unrunnable>,
     reconciled: Reconciled,
@@ -306,6 +316,7 @@ impl Host {
             key,
             network,
             processes: process::Processes::new(ready, run_cpus),
+            beyond: beyond::Beyond::of(halo.peering()),
             logs: home.join(LOGS),
             home: home.to_path_buf(),
             plane: halo.plane().clone(),
@@ -330,8 +341,10 @@ impl Host {
             registration,
             own_row: Reconciled::Owed,
             own_row_followed: false,
+            placements_moved: 0,
             listed_by: None,
             home,
+            slots: watch::channel(BTreeSet::new()).0,
             running: Running::default(),
             unrunnable: BTreeMap::new(),
             reconciled: Reconciled::Owed,
@@ -361,6 +374,7 @@ impl Host {
         let running = self.running.clone();
         let mut newest = served.newest.subscribe();
         let mut heads = served.newest.subscribe();
+        let slots = self.slots.subscribe();
         let (moved, mut placements) = mpsc::unbounded_channel();
         let claim = Claim {
             registration: self.registration.subscribe(),
@@ -385,6 +399,7 @@ impl Host {
                 &mut way_moves,
             ) => ended,
             () = run::carry_taken(&served) => Err(Error::Client(node_client::Error::Closed)),
+            () = closed_as_it_moves(&served, slots) => Err(Error::Client(node_client::Error::Closed)),
             () = retain::held(&served) => Err(Error::Client(node_client::Error::Closed)),
             () = served.blobs.tended(served.newest.subscribe()) => {
                 Err(Error::Client(node_client::Error::Closed))
@@ -428,7 +443,10 @@ impl Host {
                 self.own_row_followed = false;
                 return;
             }
-            Moved::Placements => self.own_row_followed = true,
+            Moved::Placements(height) => {
+                self.own_row_followed = true;
+                self.placements_moved = self.placements_moved.max(*height);
+            }
             Moved::Codes(_) | Moved::EveryCode | Moved::Version { .. } => {}
         }
         self.reconciled = Reconciled::Owed;
@@ -770,7 +788,7 @@ impl Host {
 
     async fn reconcile(&mut self, head: &Head) -> std::result::Result<Reconciled, String> {
         let (listed, proven) = self.listed(head.height).await?;
-        let mut unloaded = false;
+        let mut undone = false;
         let unlisted: Vec<String> = (self.running.programs().into_iter())
             .filter(|program| proven == Reconciled::Current && !listed.contains_key(program))
             .collect();
@@ -778,6 +796,20 @@ impl Host {
             if let Some(placed) = self.running.left(&program) {
                 placed.end().await;
             }
+        }
+        let slots = judged(&self.home, &listed)?;
+        (self.slots).send_if_modified(|known| listed_since(known, &slots, proven));
+        if proven == Reconciled::Current
+            && let Err(why) = self.unapproved_stopped(&slots).await
+        {
+            tracing::warn!(
+                target: TARGET,
+                event = "approvals_unjudged",
+                height = head.height,
+                %why,
+                "not every command an approval started was judged by it; the halo judges them again on the next head"
+            );
+            undone = true;
         }
         let kept = runs_kept(&self.accepts, &listed, proven == Reconciled::Current);
         let placed = placed_folders(&self.home, &self.accepts, &listed);
@@ -840,7 +872,7 @@ impl Host {
                         %why,
                         "the halo could not load a placement; it tries again on the next head, and the code it replaces runs until then"
                     );
-                    unloaded = true;
+                    undone = true;
                     continue;
                 }
                 Err(Unloaded::Unrunnable(why)) => {
@@ -894,7 +926,7 @@ impl Host {
             }
             let _ = processes.let_go(&kept);
         }
-        let settled = settled(proven, unloaded);
+        let settled = settled(proven, undone);
         if settled == Reconciled::Current {
             let running = self.running.placements();
             let running = running.iter();
@@ -904,6 +936,15 @@ impl Host {
             );
         }
         Ok(settled)
+    }
+
+    async fn unapproved_stopped(
+        &self,
+        slots: &[process::Judged],
+    ) -> std::result::Result<(), String> {
+        let approvals = approved::Proven(&self.served);
+        let processes = &self.served.processes;
+        (processes.unapproved_stopped(self.placements_moved, slots, &approvals)).await
     }
 
     async fn kept_running(
@@ -1174,12 +1215,36 @@ impl Host {
             }
             false => (None, None),
         };
-        let peering = self.served.peering.clone();
-        let http = http::Pool::new(Arc::new(move || peering.seen_by_coordinators()));
+        let http = http::Pool::new(self.served.beyond.clone());
         Ok((
             Placed::new(tenancy, slotted, code, heads, folder, handing, lanes, http),
             arrivals,
         ))
+    }
+}
+
+/// Closes each address this computer comes to have to the approved commands that run by then in the
+/// slots listed here, those an earlier halo started too.
+async fn closed_as_it_moves(served: &Served, mut slots: watch::Receiver<BTreeSet<PathBuf>>) {
+    let mut moves = routes::moves().fuse();
+    let mut sighted = served.peering.sighted();
+    loop {
+        let listed = slots.borrow_and_update().clone();
+        let closed = (served.processes).closed_to_the_running(listed, &served.beyond);
+        if let Err(why) = closed.await {
+            tracing::warn!(
+                target: TARGET,
+                event = "commands_unclosed",
+                %why,
+                "an approved command was stopped, or not found to be told, as this computer's addresses moved"
+            );
+        }
+        tokio::select! {
+            Some(()) = moves.next() => {}
+            Ok(()) = sighted.changed() => {}
+            Ok(()) = slots.changed() => {}
+            else => return std::future::pending().await,
+        }
     }
 }
 
@@ -1191,6 +1256,7 @@ fn grants_served(
     let displayed = desktop.is_some();
     let none_of = |grant: &Capability| match grant {
         Capability::Process => ready.runs_none(),
+        Capability::Command => ready.starts_none_approved(),
         Capability::Screen | Capability::Input if !displayed => Some(UNDISPLAYED),
         _ => None,
     };
@@ -1252,6 +1318,37 @@ fn runs_kept(
     current.then(|| accepted.collect())
 }
 
+fn judged(
+    home: &Path,
+    listed: &BTreeMap<String, Slotted>,
+) -> std::result::Result<Vec<process::Judged>, String> {
+    let judged = listed.values().map(|Slotted { placement, .. }| {
+        let dir = folder(home, &placement.program, placement.folder.as_deref())?;
+        Ok(process::Judged {
+            program: placement.program.clone(),
+            dir,
+            commands: placement.grants.contains(&Capability::Command),
+        })
+    });
+    (judged.collect::<std::io::Result<_>>()).map_err(|error| error.to_string())
+}
+
+/// Whether the folders of the slots listed here are others than `known`, which holds them from then on. A
+/// slot not proven yet may run still, so while one is owed none known goes.
+fn listed_since(
+    known: &mut BTreeSet<PathBuf>,
+    slots: &[process::Judged],
+    proven: Reconciled,
+) -> bool {
+    let mut listed: BTreeSet<PathBuf> = slots.iter().map(|slot| slot.dir.clone()).collect();
+    if proven == Reconciled::Owed {
+        listed.extend(known.iter().cloned());
+    }
+    let moved = listed != *known;
+    *known = listed;
+    moved
+}
+
 fn placed_folders(
     home: &Path,
     accepts: &[Capability],
@@ -1268,8 +1365,8 @@ fn placed_folders(
     Ok((root, placed))
 }
 
-fn settled(proven: Reconciled, unloaded: bool) -> Reconciled {
-    match (proven, unloaded) {
+fn settled(proven: Reconciled, undone: bool) -> Reconciled {
+    match (proven, undone) {
         (Reconciled::Current, false) => Reconciled::Current,
         _ => Reconciled::Owed,
     }
@@ -1289,7 +1386,7 @@ fn taking_over(
 
 fn forget_rewritten(unrunnable: &mut BTreeMap<String, Unrunnable>, moved: &Moved) {
     match moved {
-        Moved::Placements | Moved::Version { .. } | Moved::Untold => {}
+        Moved::Placements(_) | Moved::Version { .. } | Moved::Untold => {}
         Moved::Codes(programs) => unrunnable.retain(|program, _| !programs.contains(program)),
         Moved::EveryCode => unrunnable.clear(),
     }
@@ -1579,7 +1676,7 @@ mod current_tests {
         let left_out: Vec<Capability> = (Capability::BY_DEFAULT.into_iter())
             .filter(|grant| !told.contains(grant))
             .collect();
-        assert_eq!(left_out, [Capability::Loopback]);
+        assert_eq!(left_out, [Capability::Loopback, Capability::Command]);
         assert_eq!(named_at_first(&told), told);
     }
 
@@ -1832,6 +1929,15 @@ mod current_tests {
         assert_eq!(
             grants_served(all.clone(), &ready(), &None),
             (all, Vec::new())
+        );
+        let command = vec![Capability::Command];
+        assert_eq!(
+            grants_served(command.clone(), &runs_alone, &None),
+            (Vec::new(), vec![why(Capability::Command)])
+        );
+        assert_eq!(
+            grants_served(command.clone(), &ready(), &None),
+            (command, Vec::new())
         );
     }
 

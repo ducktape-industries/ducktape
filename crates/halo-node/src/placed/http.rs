@@ -2,7 +2,7 @@
 //! them this computer's or its network's, and, by a grant of its own, to servers on this computer's
 //! loopback. Response streams belong to the run that opened them. One not sent is told from one cut.
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -10,14 +10,12 @@ use std::time::Duration;
 use abi::role::halo::{Capability, http};
 use abi::{Refusal, reason};
 use node_client::Keepalive;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect;
 use url::Url;
 
-type Held = Arc<tokio::sync::Mutex<reqwest::Response>>;
+use super::beyond::Beyond;
 
-/// The addresses this computer is seen at from outside: its router's, where one stands before it.
-pub(crate) type SeenAt = Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
+type Held = Arc<tokio::sync::Mutex<reqwest::Response>>;
 
 pub(crate) struct Pool {
     beyond: Beyond,
@@ -25,9 +23,9 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    pub(crate) fn new(seen_at: SeenAt) -> Pool {
+    pub(crate) fn new(beyond: Beyond) -> Pool {
         Pool {
-            beyond: Beyond { seen_at },
+            beyond,
             client: tokio::sync::OnceCell::new(),
         }
     }
@@ -91,104 +89,6 @@ fn with_causes(error: &dyn std::error::Error) -> String {
         cause = next.source();
     }
     told
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{0} has no public address outside this computer's own network")]
-struct NotBeyond(String);
-
-/// The internet past this computer and the network it stands in.
-#[derive(Clone)]
-struct Beyond {
-    seen_at: SeenAt,
-}
-
-impl Beyond {
-    fn holds(&self, ip: IpAddr) -> bool {
-        let ip = ip.to_canonical();
-        let carried = carried_v4(ip).map(IpAddr::V4);
-        let mut ends = std::iter::once(ip).chain(carried);
-        ends.all(|ip| public(ip) && !self.is_here(ip))
-    }
-
-    fn is_here(&self, ip: IpAddr) -> bool {
-        let any: IpAddr = match ip {
-            IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-        };
-        let left_from = routes::leaves(any, SocketAddr::new(ip, DISCARD));
-        let on_this_network = left_from.is_some_and(|own| one_network(own, ip));
-        on_this_network || (self.seen_at)().contains(&ip)
-    }
-}
-
-impl Resolve for Beyond {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        let beyond = self.clone();
-        Box::pin(async move {
-            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            let there: Vec<SocketAddr> = found.filter(|at| beyond.holds(at.ip())).collect();
-            if there.is_empty() {
-                return Err(Box::new(NotBeyond(host)) as Box<dyn std::error::Error + Send + Sync>);
-            }
-            let addresses: Addrs = Box::new(there.into_iter());
-            Ok(addresses)
-        })
-    }
-}
-
-const DISCARD: u16 = 9;
-const SIX_TO_FOUR: u16 = 0x2002;
-const TEREDO: [u16; 2] = [0x2001, 0];
-const NAT64: [u16; 6] = [0x64, 0xff9b, 0, 0, 0, 0];
-
-fn carried_v4(ip: IpAddr) -> Option<Ipv4Addr> {
-    let IpAddr::V6(ip) = ip else {
-        return None;
-    };
-    let parts = ip.segments();
-    let [first, second, third, .., seventh, eighth] = parts;
-    let (high, low) = match first {
-        SIX_TO_FOUR => (second, third),
-        _ if parts.starts_with(&TEREDO) => (!seventh, !eighth),
-        _ if parts.starts_with(&NAT64) => (seventh, eighth),
-        _ => return None,
-    };
-    Some(Ipv4Addr::from_bits(u32::from(high) << 16 | u32::from(low)))
-}
-
-fn one_network(own: IpAddr, ip: IpAddr) -> bool {
-    match (own, ip) {
-        (IpAddr::V6(own), IpAddr::V6(ip)) => own.segments()[..4] == ip.segments()[..4],
-        _ => own == ip,
-    }
-}
-
-fn public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => public_v4(ip),
-        IpAddr::V6(ip) => public_v6(ip),
-    }
-}
-
-fn public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    let this_network = a == 0;
-    let shared = a == 100 && (64..128).contains(&b);
-    let protocol = a == 192 && b == 0 && c == 0;
-    let benchmarking = a == 198 && (18..20).contains(&b);
-    let reserved = a >= 240;
-    let special = this_network || shared || protocol || benchmarking || reserved;
-    let local = ip.is_loopback() || ip.is_private() || ip.is_link_local();
-    let unrouted = ip.is_multicast() || ip.is_documentation();
-    !(special || local || unrouted)
-}
-
-fn public_v6(ip: Ipv6Addr) -> bool {
-    let parts = ip.segments();
-    let given_out = parts[0] & 0xe000 == 0x2000;
-    given_out || parts.starts_with(&NAT64)
 }
 
 fn url_within(reach: Reach, beyond: &Beyond, target: &str) -> Result<Url, Refusal> {

@@ -1,7 +1,8 @@
 //! The verbs a halo runs its own program image with, answered before the program that hosts the
 //! halo reads its own command line: git's duck remote for a placed run, a run's keeper, the app a
-//! Mac's node runs under, a confined command, a cgroup's entry, a delegated scope's lead, the anchor of
-//! a scope lent to runs, the undoing of a service's cgroup split, a confined file call and a run's asks.
+//! Mac's node runs under, a confined command, a network led beyond its computer, a cgroup's entry, a delegated
+//! scope's lead, the anchor of a scope lent to runs, the undoing of a service's cgroup split, a confined
+//! file call and a run's asks.
 //! The word a halo starts its program with says what a process is before its name and env do: a keeper's file may be named
 //! `ducktape`, as it is on a Mac, and it carries the env of the command it keeps, just as the
 //! `ducktape` lent to that command does.
@@ -28,6 +29,9 @@ struct Confine {
     namespaces: crate::Namespaces,
     #[arg(long)]
     env: PathBuf,
+    /// What a Mac finds the command and all it starts by.
+    #[arg(long)]
+    mark: Option<String>,
     #[arg(last = true, required = true)]
     command: Vec<OsString>,
 }
@@ -54,15 +58,33 @@ struct Enter {
     command: Vec<OsString>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Parser)]
+#[command(name = "halo beyond")]
+struct Beyond {
+    #[arg(long)]
+    here: Vec<std::net::Ipv4Addr>,
+    #[arg(long)]
+    names: Vec<std::net::Ipv4Addr>,
+    #[arg(long)]
+    connect: Vec<u16>,
+    /// The FIFO the halo writes each further address of its computer to.
+    #[arg(long)]
+    further: Option<PathBuf>,
+    #[arg(last = true, required = true)]
+    command: Vec<OsString>,
+}
+
 const CONFINE: &str = "confine";
 const ENTER: &str = "enter";
 pub(crate) const LEAD: &str = "lead";
 pub(crate) const ANCHOR: &str = "anchor";
 
-pub const CHILD_VERBS: [&str; 8] = [
+pub const CHILD_VERBS: [&str; 9] = [
     crate::KEEP,
     ANSWERS,
     CONFINE,
+    crate::placed::BEYOND,
     ENTER,
     LEAD,
     ANCHOR,
@@ -93,6 +115,10 @@ pub fn child_verb() -> Option<ExitCode> {
         ANSWERS => return Some(node_home::mac_app::answers()),
         CONFINE => confined(Confine::parse_from(std::env::args_os().skip(1))),
         #[cfg(target_os = "linux")]
+        crate::placed::BEYOND => {
+            return Some(led(Beyond::parse_from(std::env::args_os().skip(1))));
+        }
+        #[cfg(target_os = "linux")]
         ENTER => entered(Enter::parse_from(std::env::args_os().skip(1))),
         #[cfg(target_os = "linux")]
         LEAD => crate::lead(Lead::parse_from(std::env::args_os().skip(1)).command),
@@ -109,11 +135,13 @@ pub fn child_verb() -> Option<ExitCode> {
 fn exit_of(done: Result<(), String>) -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
-        Err(why) => {
-            eprintln!("halo: {why}");
-            ExitCode::FAILURE
-        }
+        Err(why) => failed(&why),
     }
+}
+
+fn failed(why: &str) -> ExitCode {
+    eprintln!("halo: {why}");
+    ExitCode::FAILURE
 }
 
 fn confined(asked: Confine) -> Result<(), String> {
@@ -123,9 +151,28 @@ fn confined(asked: Confine) -> Result<(), String> {
         connect,
         namespaces,
         env,
+        mark,
         command,
     } = asked;
-    crate::confine(read, write, connect, namespaces, env, command)
+    crate::confine(read, write, connect, namespaces, env, mark, command)
+}
+
+#[cfg(target_os = "linux")]
+fn led(asked: Beyond) -> ExitCode {
+    let Beyond {
+        here,
+        names,
+        connect,
+        further,
+        command,
+    } = asked;
+    let leading = crate::placed::Leading {
+        here,
+        names,
+        ports: connect,
+        further,
+    };
+    crate::placed::led_beyond(leading, &command).unwrap_or_else(|why| failed(&why))
 }
 
 #[cfg(target_os = "linux")]
@@ -199,6 +246,33 @@ mod tests {
         assert_eq!(words, line[2..]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_network_is_led_beyond_for_every_word_after_the_split() {
+        let line = [
+            "beyond",
+            "--here",
+            "5.9.0.1",
+            "--names",
+            "192.168.1.1",
+            "--connect",
+            "53",
+            "--connect",
+            "443",
+            "--further",
+            "/k/7/further",
+            "--",
+            "/opt/bwrap",
+            "--dev",
+        ];
+        let asked = Beyond::parse_from(line);
+        assert_eq!(asked.here, [std::net::Ipv4Addr::new(5, 9, 0, 1)]);
+        assert_eq!(asked.names, [std::net::Ipv4Addr::new(192, 168, 1, 1)]);
+        assert_eq!(asked.connect, [53, 443]);
+        assert_eq!(asked.further, Some(PathBuf::from("/k/7/further")));
+        assert_eq!(asked.command, line[12..]);
+    }
+
     #[test]
     fn a_confined_command_is_every_word_after_the_split() {
         let line = [
@@ -212,6 +286,8 @@ mod tests {
             "--own-pids",
             "--env",
             "/w/env",
+            "--mark",
+            "ducktape.kept.7",
             "--",
             "/bin/sh",
             "-c",
@@ -220,6 +296,7 @@ mod tests {
         let asked = Confine::parse_from(line);
         assert_eq!(asked.read, [PathBuf::from("/w/in")]);
         assert_eq!(asked.connect, [443]);
+        assert_eq!(asked.mark.as_deref(), Some("ducktape.kept.7"));
         let own_pids_alone = crate::Namespaces {
             own_pids: true,
             listen: false,

@@ -104,7 +104,7 @@ fn an_unknown_question_is_asked_again_as_the_halo_programs_code_or_the_node_may_
     let mut telling = Telling::new();
     let older = |_| an_older_node();
     assert_eq!(heads(&mut telling, 1..2, older), heard(&[1], 1));
-    for unrelated in [Moved::Codes(vec!["chat".to_owned()]), Moved::Placements] {
+    for unrelated in [Moved::Codes(vec!["chat".to_owned()]), Moved::Placements(7)] {
         telling.moved(&unrelated, HALO);
         assert_eq!(heads(&mut telling, 2..3, older), heard(&[], 0));
     }
@@ -135,7 +135,7 @@ fn a_question_asked_early_for_a_reconnect_is_still_asked_as_the_voted_version_be
 fn a_refused_record_is_told_again_once_the_halos_row_moves() {
     let mut telling = Telling::new();
     assert_eq!(heads(&mut telling, 1..500, |_| refused()), heard(&[1], 1));
-    telling.moved(&Moved::Placements, HALO);
+    telling.moved(&Moved::Placements(7), HALO);
     assert_eq!(heads(&mut telling, 500..900, |_| Ok(())), heard(&[500], 0));
     telling.unlisted();
     assert_eq!(heads(&mut telling, 900..999, |_| Ok(())), heard(&[900], 0));

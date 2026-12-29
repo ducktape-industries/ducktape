@@ -120,6 +120,41 @@ fn placed(id: PlacementId, program: &str, code: &[u8]) -> Placement {
     }
 }
 
+#[test]
+fn a_slots_commands_are_told_of_what_moves_in_its_own_folder_until_it_is_listed_no_more() {
+    let home = Path::new("/home/ada/halo");
+    let told = |known: &mut BTreeSet<PathBuf>, programs: &[&str], proven| {
+        let slotted = |program: &&str| Slotted {
+            placement: placed(1, program, b"code"),
+            targets: Vec::new(),
+            earlier: Vec::new(),
+        };
+        let listed = programs
+            .iter()
+            .map(|program| ((*program).to_owned(), slotted(program)));
+        let slots = judged(home, &listed.collect()).unwrap();
+        listed_since(known, &slots, proven)
+    };
+    let acp = folder(home, "ducktape-industries/acp", None).unwrap();
+    let workspace = folder(home, "workspace", None).unwrap();
+    let mut known = BTreeSet::new();
+    assert!(told(
+        &mut known,
+        &["ducktape-industries/acp"],
+        Reconciled::Current
+    ));
+    assert_eq!(known, BTreeSet::from([acp.clone()]));
+    assert!(!told(
+        &mut known,
+        &["ducktape-industries/acp"],
+        Reconciled::Current
+    ));
+    assert!(told(&mut known, &["workspace"], Reconciled::Owed));
+    assert_eq!(known, BTreeSet::from([acp, workspace.clone()]));
+    assert!(told(&mut known, &["workspace"], Reconciled::Current));
+    assert_eq!(known, BTreeSet::from([workspace]));
+}
+
 fn heads(height: u64, since: u64) -> Vec<Event> {
     vec![Event::Head { height, since }]
 }
@@ -350,7 +385,7 @@ fn what_was_told_of_a_programs_code_is_forgotten_once_that_programs_code_is_writ
         forget_rewritten(&mut unrunnable, &moved);
         unrunnable.keys().cloned().collect()
     };
-    assert_eq!(after(Moved::Placements), ["compute", "model", "rank"]);
+    assert_eq!(after(Moved::Placements(7)), ["compute", "model", "rank"]);
     let written = Moved::Codes(vec!["compute".to_owned()]);
     assert_eq!(after(written), ["model", "rank"]);
     assert!(after(Moved::EveryCode).is_empty());

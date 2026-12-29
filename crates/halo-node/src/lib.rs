@@ -277,7 +277,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     };
     let peering = mesh.halo.peering();
     let ready = tokio::select! {
-        ready = placed::checked(opens) => ready,
+        ready = placed::checked(opens, workspace.dir()) => ready,
         () = &mut stopped => {
             peering.hang_up().await;
             return Ok(());

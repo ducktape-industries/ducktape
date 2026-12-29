@@ -1,4 +1,4 @@
-//! The keeper ends log capture after the group stop. Drain the bytes then queued, even when
+//! The keeper ends a capture after the group stop. Drain the bytes then queued, even when
 //! a writer outside the group still holds the output pipe. The end is told with a byte, not by
 //! closing its pipe: a process another thread is starting holds a copy until it runs its program.
 use std::fs::File;
@@ -9,11 +9,17 @@ use std::time::SystemTime;
 use rustix::event::{PollFd, PollFlags, poll};
 
 use super::super::log;
+use crate::placed::dialogue::Copying;
 
 pub(super) struct Capture {
     input: Input,
     end: End,
-    log: File,
+    into: Into,
+}
+
+enum Into {
+    Log(File),
+    Dialogue(Copying),
 }
 
 struct End(PipeWriter);
@@ -29,15 +35,27 @@ impl Capture {
         let (data, writer) = io::pipe()?;
         let (input, end) = Input::new(data)?;
         run.stdout(writer.try_clone()?).stderr(writer);
-        Ok(Self { input, end, log })
+        let into = Into::Log(log);
+        Ok(Self { input, end, into })
+    }
+
+    pub(super) fn attach_dialogue(run: &mut Command, copying: Copying) -> io::Result<Self> {
+        let (data, writer) = io::pipe()?;
+        let (input, end) = Input::new(data)?;
+        run.stdout(writer);
+        let into = Into::Dialogue(copying);
+        Ok(Self { input, end, into })
     }
 
     pub(super) fn start(self) -> impl FnOnce() {
-        let Self { input, end, log } = self;
-        let stamping = std::thread::spawn(move || log::stamping(input, log, SystemTime::now));
+        let Self { input, end, into } = self;
+        let copying = std::thread::spawn(move || match into {
+            Into::Log(log) => log::stamping(input, log, SystemTime::now),
+            Into::Dialogue(copying) => copying.copied(input),
+        });
         move || {
             let _ = end.tell();
-            let _ = stamping.join();
+            let _ = copying.join();
         }
     }
 }

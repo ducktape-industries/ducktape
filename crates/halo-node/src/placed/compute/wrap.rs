@@ -3,8 +3,11 @@
 //! its keeper's program, with the libraries it starts with, at one path whatever the run; `halo confine`
 //! inside sets Landlock and seccomp, told which of those namespaces are its own.
 use std::ffi::{OsStr, OsString};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::placed::beyond;
 
 pub struct Mounts<'a> {
     pub dir: &'a Path,
@@ -24,10 +27,24 @@ pub struct Seen {
 
 pub struct Net<'a> {
     pub pasta: &'a Path,
-    pub loopback: Option<u16>,
+    pub leads: &'a Leads,
     pub resolv: &'a Path,
     pub uid: u32,
     pub gid: u32,
+}
+
+/// Where a run's own network leads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leads {
+    /// Wherever its computer's own does, and to this port of its loopback.
+    AsItsComputer { loopback: Option<u16> },
+    /// To the ports a run may reach, on the internet past its computer and the network that stands in
+    /// and to nothing of either, whose public addresses `here` are, but the computer's name servers. It
+    /// hears of each further one in its folder (`beyond::made`).
+    Beyond {
+        here: Vec<Ipv4Addr>,
+        names: Vec<Ipv4Addr>,
+    },
 }
 
 const HALO_SEEN: &str = "/halo";
@@ -94,32 +111,79 @@ pub fn proc_probe(bwrap: &Path) -> Command {
     command
 }
 
-pub fn net_probe(pasta: &Path, bwrap: &Path) -> Command {
+/// Starts bwrap in pasta's network and, given the halo's own `image`, by the `halo beyond` that leads one
+/// past its computer, as an approved command starts.
+pub fn net_probe(pasta: &Path, image: Option<&Path>, bwrap: &Path) -> Command {
     let mut command = Command::new(pasta);
     command
         .args(PASTA)
         .args(["-T", "none"])
         .args(AN_OUTSIDE_ON_LOOPBACK)
         .arg("--");
+    if let Some(image) = image {
+        command
+            .arg(image)
+            .args([beyond::VERB, "--connect", "443", "--"]);
+    }
     let inside = proc_probe(bwrap);
     command.arg(inside.get_program()).args(inside.get_args());
     command
 }
 
-fn bwrapped(bwrap: &Path, net: Option<&Net<'_>>) -> Command {
-    let Some(net) = net else {
+/// A network that leads beyond its computer is of IPv4 alone, as the names a run resolves are, and the
+/// halo's own image says where it leads before bubblewrap starts there, while it still may.
+fn bwrapped(bwrap: &Path, mounts: &Mounts<'_>, reached: &sandbox::Net) -> Command {
+    let Some(net) = &mounts.net else {
         return Command::new(bwrap);
     };
-    let out = net.loopback.map(|port| port.to_string());
     let mut command = Command::new(net.pasta);
-    command.args(PASTA);
-    command.arg("-T").arg(out.as_deref().unwrap_or("none"));
-    command.arg("--").arg(bwrap);
+    command.args(PASTA).arg("-T");
+    match net.leads {
+        Leads::AsItsComputer { loopback } => {
+            let out = loopback.map(|port| port.to_string());
+            command.arg(out.as_deref().unwrap_or("none")).arg("--");
+        }
+        Leads::Beyond { here, names } => {
+            command.args(["none", "-4", "--"]);
+            command.arg(image_kept_in(mounts.dir)).arg(beyond::VERB);
+            for ip in here {
+                command.arg("--here").arg(ip.to_string());
+            }
+            for ip in names {
+                command.arg("--names").arg(ip.to_string());
+            }
+            if let sandbox::Net::Ports { connect, .. } = reached {
+                for port in connect {
+                    command.arg("--connect").arg(port.to_string());
+                }
+            }
+            command
+                .arg("--further")
+                .arg(mounts.dir.join(beyond::FURTHER));
+            command.arg("--");
+        }
+    }
+    command.arg(bwrap);
     command
 }
 
+fn image_kept_in(dir: &Path) -> PathBuf {
+    dir.join(super::keep::IMAGE).join(super::keep::OWN)
+}
+
 pub fn resolv() -> Result<String, String> {
-    upstreams(&read(RESOLV)?, || read(UPSTREAMS)).map(|servers| resolv_text(&servers))
+    name_servers().map(|servers| resolv_text(&servers))
+}
+
+fn name_servers() -> Result<Vec<Ipv4Addr>, String> {
+    upstreams(&read(RESOLV)?, || read(UPSTREAMS))
+}
+
+impl Leads {
+    pub fn beyond(here: Vec<Ipv4Addr>) -> Leads {
+        let names = name_servers().unwrap_or_default();
+        Leads::Beyond { here, names }
+    }
 }
 
 fn read(at: &str) -> Result<String, String> {
@@ -133,7 +197,7 @@ pub fn unresolved(said: &str) -> String {
 fn upstreams(
     named: &str,
     stub: impl FnOnce() -> Result<String, String>,
-) -> Result<Vec<std::net::IpAddr>, String> {
+) -> Result<Vec<Ipv4Addr>, String> {
     let (servers, stubbed) = nameservers(named);
     if !servers.is_empty() {
         return Ok(servers);
@@ -152,27 +216,40 @@ fn upstreams(
     Ok(servers)
 }
 
-fn nameservers(named: &str) -> (Vec<std::net::IpAddr>, bool) {
-    let named: Vec<std::net::IpAddr> = named
+fn nameservers(named: &str) -> (Vec<Ipv4Addr>, bool) {
+    let named: Vec<IpAddr> = named
         .lines()
         .filter_map(|line| line.trim().strip_prefix("nameserver"))
-        .filter_map(|server| server.trim().parse::<std::net::IpAddr>().ok())
+        .filter_map(|server| server.trim().parse().ok())
         .collect();
     let stubbed = named.iter().any(|server| server.is_loopback());
     let servers = named
         .into_iter()
-        .filter(|server| server.is_ipv4() && !server.is_loopback())
+        .filter_map(|server| match server {
+            IpAddr::V4(server) => Some(server),
+            IpAddr::V6(_) => None,
+        })
+        .filter(|server| !server.is_loopback())
         .collect();
     (servers, stubbed)
 }
 
-fn resolv_text(servers: &[std::net::IpAddr]) -> String {
+fn resolv_text(servers: &[Ipv4Addr]) -> String {
     let mut text: String = servers
         .iter()
         .map(|server| format!("nameserver {server}\n"))
         .collect();
     text.push_str("options use-vc no-aaaa\n");
     text
+}
+
+/// The ports a run that listens reaches itself at: Landlock opens those a rule names, and Seatbelt, which
+/// would open them on the whole computer, none.
+fn peers() -> Result<Vec<u16>, String> {
+    match super::System::THIS {
+        super::System::Linux => Ok(ephemeral()?.collect()),
+        super::System::Mac | super::System::Other => Ok(Vec::new()),
+    }
 }
 
 fn ephemeral() -> Result<std::ops::RangeInclusive<u16>, String> {
@@ -256,7 +333,7 @@ pub fn wrapped(
 ) -> Result<Command, String> {
     let shown = mounts.dir.join(super::keep::IMAGE);
     let halo = image_seen().join(super::keep::OWN);
-    let mut command = bwrapped(bwrap, mounts.net.as_ref());
+    let mut command = bwrapped(bwrap, mounts, &rules.net);
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
     if let Some(net) = &mounts.net {
@@ -345,21 +422,37 @@ fn resolv_at(read: &[PathBuf], linked: Option<PathBuf>) -> PathBuf {
 }
 
 pub fn inner(rules: &sandbox::Rules, program: &Path, args: &[String]) -> Result<Command, String> {
-    ruled(rules, sandbox::Pids::Shared, program, args)
+    ruled(rules, sandbox::Pids::Shared, None, program, args)
 }
 
 fn ruled<A: AsRef<OsStr>>(
     rules: &sandbox::Rules,
     pids: sandbox::Pids,
+    mark: Option<&str>,
     program: &Path,
     args: &[A],
 ) -> Result<Command, String> {
     let confined = rules
         .confined(pids)
         .map_err(|refused| format!("the run is not started unconfined: {refused}"))?;
+    let confined = marked(confined, mark);
     let mut command = confined.command(program);
     command.args(args);
     Ok(command)
+}
+
+#[cfg(target_os = "macos")]
+fn marked(confined: sandbox::Confined, mark: Option<&str>) -> sandbox::Confined {
+    match mark {
+        Some(mark) => confined.marked(mark),
+        None => confined,
+    }
+}
+
+/// What a command started ends with it by its process namespace, so no mark is left on it.
+#[cfg(not(target_os = "macos"))]
+fn marked(confined: sandbox::Confined, _: Option<&str>) -> sandbox::Confined {
+    confined
 }
 
 /// Which namespaces are a confined command's own, as the wrapper that made them tells `halo confine`.
@@ -379,6 +472,7 @@ pub fn confine(
     connect: Vec<u16>,
     namespaces: Namespaces,
     env: PathBuf,
+    mark: Option<String>,
     command: Vec<OsString>,
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt as _;
@@ -400,7 +494,7 @@ pub fn confine(
         (true, _) => sandbox::Net::Own,
         (false, true) => sandbox::Net::Ports {
             connect,
-            peers: ephemeral()?.collect(),
+            peers: peers()?,
             listen,
         },
         (false, false) => sandbox::Net::Ports {
@@ -410,7 +504,7 @@ pub fn confine(
         },
     };
     let rules = sandbox::Rules { read, write, net };
-    let mut confined = ruled(&rules, pids, Path::new(program), args)?;
+    let mut confined = ruled(&rules, pids, mark.as_deref(), Path::new(program), args)?;
     let error = confined.env_clear().envs(env).exec();
     Err(format!(
         "{} does not start: {error}",
@@ -628,25 +722,33 @@ mod tests {
     #[test]
     fn a_run_with_its_own_network_starts_under_pasta_that_forwards_out_its_nodes_port_alone_and_carries_no_udp()
      {
-        let mounts = |loopback| Mounts {
-            dir: Path::new("/w/r-1"),
-            tree: Path::new("/w/r-1/tree"),
-            at: Path::new("/w/run"),
-            lines: &[],
-            lent: &[],
-            net: Some(Net {
-                pasta: Path::new("/usr/bin/pasta"),
-                loopback,
-                resolv: Path::new("/w/r-1/resolv.conf"),
-                uid: 994,
-                gid: 985,
-            }),
-        };
-        let started = |loopback| {
+        let started = |leads: Leads| {
+            let rules = sandbox::Rules {
+                net: sandbox::Net::Ports {
+                    connect: vec![443],
+                    peers: Vec::new(),
+                    listen: false,
+                },
+                ..sandbox::Rules::default()
+            };
+            let mounts = Mounts {
+                dir: Path::new("/w/r-1"),
+                tree: Path::new("/w/r-1/tree"),
+                at: Path::new("/w/run"),
+                lines: &[],
+                lent: &[],
+                net: Some(Net {
+                    pasta: Path::new("/usr/bin/pasta"),
+                    leads: &leads,
+                    resolv: Path::new("/w/r-1/resolv.conf"),
+                    uid: 994,
+                    gid: 985,
+                }),
+            };
             wrapped(
                 Path::new("/opt/bwrap"),
-                &sandbox::Rules::default(),
-                &mounts(loopback),
+                &rules,
+                &mounts,
                 Path::new("/w/run/work"),
                 Path::new("/w/r-1/env"),
                 Path::new("/usr/bin/true"),
@@ -654,7 +756,8 @@ mod tests {
             )
             .unwrap()
         };
-        let command = started(None);
+        let to = |loopback| started(Leads::AsItsComputer { loopback });
+        let command = to(None);
         assert_eq!(command.get_program(), "/usr/bin/pasta");
         assert_eq!(command.get_envs().count(), 0);
         let args = texts(&command);
@@ -666,7 +769,7 @@ mod tests {
         for closed in ["-t", "-T", "-u", "-U"] {
             assert_eq!(after(&args[..bwrap], closed), ["none"]);
         }
-        let mut out = texts(&started(Some(9180)));
+        let mut out = texts(&to(Some(9180)));
         assert_eq!(after(&out, "-T"), ["9180"]);
         let named = out.iter().position(|arg| arg == "9180").unwrap();
         out[named] = "none".to_owned();
@@ -681,12 +784,34 @@ mod tests {
         assert_eq!(resolv[1], "/w/r-1/resolv.conf");
         assert!(after(&args, "--read").contains(&"/etc/resolv.conf"));
         assert!(args.iter().any(|arg| arg == "--listen"));
+        let here = vec![Ipv4Addr::new(5, 9, 0, 1)];
+        let names = vec![Ipv4Addr::new(192, 168, 1, 1)];
+        let beyond = texts(&started(Leads::Beyond { here, names }));
+        let first = beyond.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(after(&beyond[..first], "-T"), ["none"]);
+        assert!(beyond[..first].iter().any(|arg| arg == "-4"), "{beyond:?}");
+        let leading = [
+            "/w/r-1/image/halo",
+            "beyond",
+            "--here",
+            "5.9.0.1",
+            "--names",
+            "192.168.1.1",
+            "--connect",
+            "443",
+            "--further",
+            "/w/r-1/further",
+            "--",
+        ];
+        let inside = first + 1 + leading.len();
+        assert_eq!(beyond[first + 1..inside], leading);
+        assert_eq!(beyond[inside..], args[bwrap..], "inside, nothing moves");
     }
 
     #[test]
     fn the_network_probe_starts_bwrap_as_a_run_does_and_asks_nothing_of_the_computers_network() {
         let (pasta, bwrap) = (Path::new("/usr/bin/pasta"), Path::new("/opt/bwrap"));
-        let command = net_probe(pasta, bwrap);
+        let command = net_probe(pasta, None, bwrap);
         assert_eq!(command.get_program(), pasta);
         let args = texts(&command);
         assert_eq!(args[..PASTA.len()], PASTA);
@@ -694,6 +819,19 @@ mod tests {
         let split = args.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(args[split + 1], "/opt/bwrap");
         assert_eq!(args[split + 2..], texts(&proc_probe(bwrap)));
+        let image = Path::new("/w/command-check/images/halo");
+        let beyond = texts(&net_probe(pasta, Some(image), bwrap));
+        assert_eq!(beyond[..=split], args[..=split]);
+        let leading = [
+            "/w/command-check/images/halo",
+            "beyond",
+            "--connect",
+            "443",
+            "--",
+        ];
+        let inside = split + 1 + leading.len();
+        assert_eq!(beyond[split + 1..inside], leading);
+        assert_eq!(beyond[inside..], args[split + 1..]);
     }
 
     #[test]

@@ -1004,6 +1004,8 @@ pub struct Links {
     askers: Mutex<Askers>,
     mine: watch::Sender<Vec<SocketAddr>>,
     outside: watch::Sender<Vec<IpAddr>>,
+    /// Moves as a peer says where it sees this node, and as the network lists its coordinators anew.
+    sighted: watch::Sender<()>,
     seen: Mutex<Seeing>,
     lanes: watch::Sender<Vec<(String, LaneId)>>,
     relearn: Arc<Notify>,
@@ -1128,6 +1130,7 @@ impl Links {
             askers: Mutex::default(),
             mine: watch::channel(seeing.mine()).0,
             outside: watch::channel(Vec::new()).0,
+            sighted: watch::channel(()).0,
             seen: Mutex::new(seeing),
             lanes: watch::channel(Vec::new()).0,
             relearn: Arc::new(Notify::new()),
@@ -1253,6 +1256,14 @@ impl Links {
         self.keeps(changed);
         if moved {
             self.relearn.notify_one();
+        }
+    }
+
+    pub fn coordinated(self: &Arc<Self>, changed: Vec<PublicKey>) {
+        let moved = !changed.is_empty();
+        self.seated(changed);
+        if moved {
+            self.sighted.send_replace(());
         }
     }
 
@@ -2202,6 +2213,7 @@ impl Links {
         let moved = self.publish(|seeing| {
             seeing.saw(link, at);
         });
+        self.sighted.send_replace(());
         drop(held);
         if moved {
             self.stir();
@@ -2215,6 +2227,10 @@ impl Links {
 
     pub fn seen_outside(&self) -> watch::Receiver<Vec<IpAddr>> {
         self.outside.subscribe()
+    }
+
+    pub fn sighted(&self) -> watch::Receiver<()> {
+        self.sighted.subscribe()
     }
 
     pub fn seen_by_coordinators(&self) -> Vec<IpAddr> {
@@ -6699,10 +6715,21 @@ mod tests {
             node.direct(&key).await;
             let link = node.known(&key).unwrap().live().unwrap().stable_id();
             let router: SocketAddr = "203.0.113.7:40000".parse().unwrap();
+            let (mut outside, mut sighted) = (node.seen_outside(), node.sighted());
             node.saw(&key, link, router.to_string());
             assert_eq!(node.seen_by_coordinators(), [router.ip()]);
-            node.members.coordinate([]);
-            assert_eq!(*node.seen_outside().borrow(), [router.ip()]);
+            outside.borrow_and_update();
+            sighted.borrow_and_update();
+            node.saw(&key, link, router.to_string());
+            assert!(!outside.has_changed().unwrap());
+            assert!(
+                sighted.has_changed().unwrap(),
+                "who says it anew counts, though the address stays"
+            );
+            sighted.borrow_and_update();
+            node.coordinated(node.members.coordinate([]));
+            assert!(sighted.has_changed().unwrap());
+            assert_eq!(*outside.borrow(), [router.ip()]);
             assert!(
                 node.seen_by_coordinators().is_empty(),
                 "a key the network does not list as a coordinator is not believed"

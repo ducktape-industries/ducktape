@@ -466,13 +466,16 @@ fn launch(
             let env_file = run.dir.join(format!("env.{number}"));
             wrap::env_file(&env_file, &env)?;
             let resolv = run.dir.join("resolv.conf");
+            let leads = wrap::Leads::AsItsComputer {
+                loopback: run.way.loopback_port(),
+            };
             let net = match net {
                 Some((pasta, text)) => {
                     std::fs::write(&resolv, text).sentence()?;
                     let owner = std::fs::metadata(run.dir).sentence()?;
                     Some(wrap::Net {
                         pasta,
-                        loopback: run.way.loopback_port(),
+                        leads: &leads,
                         resolv: &resolv,
                         uid: std::os::unix::fs::MetadataExt::uid(&owner),
                         gid: std::os::unix::fs::MetadataExt::gid(&owner),
