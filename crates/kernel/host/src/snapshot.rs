@@ -251,7 +251,9 @@ where
     }
 
     pub fn scan(&self, layer: Layer, program: &str, scan: &abi::Scan) -> Result<Vec<abi::Entry>> {
-        let place = self.loaded.place(program);
+        let Some(place) = self.loaded.places().of(program) else {
+            return Ok(Vec::new());
+        };
         self.view(layer).scan(place, scan).map_err(Error::from)
     }
 

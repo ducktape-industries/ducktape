@@ -612,9 +612,9 @@ A rename moves the id and leaves the rows: they stay under the program's
 place, the name its state was first kept under, which the row
 `place/<new id>` in `$network` holds. So a reader that has a program's id finds
 its rows, and what a block wrote to them, at that place:
-`host::Source::get` and `host::Applied::wrote` take the id and go there, and
-whoever reads a view or a block's writes directly asks `Source::place_of`
-first. While a rename is refused and tried again, the program still runs under
+`host::Source::get`, `host::Source::scan` and `host::Applied::wrote` take the id
+and go there, and find nothing by a place's own name, which is no id; whoever
+reads a view or a block's writes directly asks `Source::place_of` first. While a rename is refused and tried again, the program still runs under
 the old id and the roster already names the new one, as the roles do below
 `Version::Trial`, so both ids resolve to its place too. A lookup by the id
 alone finds nothing, and an empty answer

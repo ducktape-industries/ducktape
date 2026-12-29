@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use abi::kernel::{identity, validators};
 use abi::role;
-use abi::{HashKind, HostOp, HostReply, Origin, Outcome, Receipt};
+use abi::{HashKind, HostOp, HostReply, Origin, Outcome, Receipt, Scan};
 use blob::contract as blobs;
 use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use fixture_halo as halo;
@@ -541,6 +541,15 @@ fn an_admission_under_a_live_place_gets_a_place_of_its_own() {
             value(&ask(&host, RENAMED, vec![get(b"k")]).await.unwrap()),
             Some(b"v".to_vec())
         );
+        let source = host.source();
+        let scanned = |named: &str| {
+            let rows = source.scan(Layer::Confirmed, named, &Scan::prefix(b"k"));
+            let rows = rows.unwrap().into_iter();
+            rows.map(|entry| entry.value).collect::<Vec<_>>()
+        };
+        assert_eq!(scanned("probe"), [b"fresh".to_vec()]);
+        assert_eq!(scanned(RENAMED), [b"v".to_vec()]);
+        assert!(scanned("probe@4").is_empty());
     });
 }
 
