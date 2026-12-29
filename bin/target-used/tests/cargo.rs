@@ -1,7 +1,8 @@
 //! target-used against cargo itself: a swept target dir keeps every unit its build used, so the same
 //! build again is all fresh, and loses the units only an earlier run's build used. Each unit of the
 //! workspace keeps one incremental session, which its next build takes up, and rustdoc is asked for the
-//! documentation tests of a library whose docs hold code, and of no other.
+//! documentation tests of a library whose docs hold code, and of no other. Of a git dependency's checkouts
+//! a sweep leaves the one its build used. Each test has a cargo home of its own.
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
@@ -75,11 +76,16 @@ fn target(root: &Path) -> PathBuf {
     root.join("target")
 }
 
+fn cargo_home(root: &Path) -> PathBuf {
+    root.join("home")
+}
+
 fn target_used(root: &Path, args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_target-used"))
         .args(args)
         .current_dir(root.join("ws"))
         .env("CARGO_TARGET_DIR", target(root))
+        .env("CARGO_HOME", cargo_home(root))
         .env("TARGET_USED", record(root))
         .env_remove("RUSTFLAGS")
         .output()
@@ -293,6 +299,78 @@ fn a_bin_built_in_two_configurations_in_one_run_keeps_both_after_a_sweep() {
     );
     let unfresh = built_again(root.path());
     assert!(unfresh.is_empty(), "built again after a sweep: {unfresh:?}");
+}
+
+fn git(at: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(at)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn dependency(root: &Path) -> PathBuf {
+    let at = root.join("dep");
+    put(
+        &at,
+        "Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    git(&at, &["init", "-q"]);
+    at
+}
+
+fn committed(dependency: &Path, lib: &str) -> String {
+    put(dependency, "src/lib.rs", lib);
+    git(dependency, &["add", "-A"]);
+    git(dependency, &["commit", "-q", "-m", "one more"]);
+    git(dependency, &["rev-parse", "HEAD"])
+}
+
+fn pinned(root: &Path, dependency: &Path, commit: &str) {
+    let manifest = format!(
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = {{ path = \"../a\" }}\ndep = {{ git = \"file://{}\", rev = \"{commit}\" }}\n",
+        dependency.display()
+    );
+    put(root, "ws/b/Cargo.toml", &manifest);
+}
+
+fn commits_checked_out(root: &Path) -> Vec<String> {
+    let repositories = folders_in(&cargo_home(root).join("git/checkouts"));
+    (repositories.iter())
+        .flat_map(|repository| folders_in(repository))
+        .map(|checkout| checkout.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn a_sweep_leaves_the_checkout_its_build_used_and_none_of_an_earlier_pin() {
+    let root = workspace();
+    let dep = dependency(root.path());
+    let earlier = committed(&dep, "pub fn dep() {}\n");
+    pinned(root.path(), &dep, &earlier);
+    ran(root.path(), &["cargo", "build"]);
+    ran(root.path(), &["sweep"]);
+    assert_eq!(commits_checked_out(root.path()).len(), 1);
+    let now = committed(&dep, "pub fn dep() -> u8 {\n    1\n}\n");
+    pinned(root.path(), &dep, &now);
+    ran(root.path(), &["cargo", "build"]);
+    assert_eq!(commits_checked_out(root.path()).len(), 2);
+    ran(root.path(), &["sweep"]);
+    let left = commits_checked_out(root.path());
+    assert!(
+        left.len() == 1 && now.starts_with(&left[0]),
+        "{now} built, {left:?} left"
+    );
+    ran(root.path(), &["cargo", "build"]);
+    let unfresh = built_again(root.path());
+    assert!(unfresh.is_empty(), "built again after a sweep: {unfresh:?}");
+    pinned(root.path(), &dep, &earlier);
+    ran(root.path(), &["cargo", "build", "--offline"]);
 }
 
 #[test]

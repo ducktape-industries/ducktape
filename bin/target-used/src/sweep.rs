@@ -1,6 +1,8 @@
 //! A cargo target dir swept to exactly the units a run's kept calls used, each named by the inodes its
 //! files had when cargo reported them: an entry no kept message names leaves, with its hard links. Of a
 //! unit's incremental sessions the last stays, the only one rustc reads again.
+mod checkouts;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
@@ -23,12 +25,13 @@ const KINDS_WITHOUT_FLAVOR: [&str; 2] = ["lib", "bin"];
 #[derive(Debug, Deserialize)]
 #[serde(tag = "reason", rename_all = "kebab-case")]
 pub enum Kept {
-    /// A unit's outputs: the files it made and the target it built.
+    /// A unit's outputs: the files it made, the target it built and its package's manifest.
     CompilerArtifact {
         filenames: Vec<PathBuf>,
         executable: Option<PathBuf>,
         target: Target,
         inodes: Vec<(u64, u64)>,
+        manifest_path: PathBuf,
     },
     /// A build script's run, by the folder it wrote.
     BuildScriptExecuted { out_dir: PathBuf },
@@ -204,6 +207,7 @@ fn used_in(dir: &ProfileDir, index: &Index<'_>, kept: &[Kept]) -> Used {
                 executable,
                 target,
                 inodes,
+                ..
             } => {
                 let files = filenames.iter().chain(executable);
                 let named = artifact_named(dir, index, files, inodes);
@@ -448,12 +452,15 @@ fn gone(path: &Path) -> Result<()> {
     removed.map_err(at(path))
 }
 
-pub fn swept(target: &Path, record: &Path) -> Result<()> {
+pub fn swept(target: &Path, cargo_home: &Path, record: &Path) -> Result<()> {
     let kept = kept_in(record)?;
     for dir in profile_dirs(target)? {
         for path in removed(&dir, &kept) {
             gone(&path)?;
         }
+    }
+    for checkout in checkouts::unused(cargo_home, &kept)? {
+        gone(&checkout)?;
     }
     fs::remove_dir_all(record).map_err(at(record))
 }

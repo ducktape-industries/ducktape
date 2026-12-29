@@ -47,6 +47,7 @@ fn artifact(target: &str, files: &[(&str, u64)]) -> Kept {
             name: target.to_owned(),
         },
         inodes: files.iter().map(|(_, inode)| (1, *inode)).collect(),
+        manifest_path: PathBuf::from("/ws/Cargo.toml"),
     }
 }
 
@@ -307,6 +308,7 @@ fn a_message_about_another_target_dir_names_nothing_here() {
             name: "a".to_owned(),
         },
         inodes: vec![(2, 40)],
+        manifest_path: PathBuf::from("/ws/Cargo.toml"),
     }];
     let expected = paths(&[
         format!("deps/liba-{LIB_USED}.rmeta"),

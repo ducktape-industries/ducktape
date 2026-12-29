@@ -3760,8 +3760,8 @@ lines emptied before it began, and ends with what the cache kept of it; how
 many emptied after its end the halo's log says. A toolchain's `env` points a tool's cache into it, as
 `CARGO_HOME=${CACHE}/cargo` (a run whose toolchain folder holds no `env` says
 so in its log, since its tools then keep nothing), and the rust toolchain's `target-used` keeps a run's
-cargo target dir to exactly the units its build used (`ops/README.md`, Build
-hosts' tools).
+cargo target dir to exactly the units its build used, and its git checkouts to those it built from
+(`ops/README.md`, Build hosts' tools).
 
 A run's log is written through one pipe: each step's stdout
 and stderr in turn, and the host's own lines (why it did not start, what the cache

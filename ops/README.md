@@ -263,7 +263,10 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   glibc names that compiler itself, as `release-ducktape.sh` does for its Linux targets.
   A run's build calls each cargo build as `target-used cargo …`, which keeps the units cargo reports the call
   used, and ends with `target-used sweep`, which removes from the target dir every unit no kept call used, so
-  a passed run leaves its cache line exactly the units its build used. A call through it keeps the incremental
+  a passed run leaves its cache line exactly the units its build used. It removes from `CARGO_HOME` every
+  checkout of a git dependency none of them built from, too: cargo leaves one a month for each commit a lock
+  ever named, and app's line had gathered 86 of them, 331,000 of the 411,000 files each of its runs copied
+  before its first command and read through after its last. A call through it keeps the incremental
   sessions its cargo profile asks for (dev and test, never release), so a crate whose dependency changed
   compiles again only where that reaches it: rustc runs through `unit-session`, which `bin/target-used` builds
   beside it and which puts a unit's sessions in a folder named as the unit's other files are, and the sweep
