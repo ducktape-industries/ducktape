@@ -365,15 +365,18 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 ## The tests' disk
 
 - `unsynced.c`, built and preloaded by `.forge/workflows/gates.toml`'s `tests` into the test programs
-  alone, answers their `fsync` and `fdatasync` at once. No test can tell: one that kills a process and
-  opens its store again reads the kernel's page cache, which outlives the process.
+  alone, and by the toolchain folder's `beside` into those of every repository that calls it, answers their
+  `fsync` and `fdatasync` at once. A test that kills a process and opens its store again finds what it would
+  with them, since it reads the kernel's page cache, which outlives the process. One that reads a file while
+  its write is still on the way may have passed by how slow a disk is, and fails here: it waits for the write.
 
 ## The tests' runner
 
 - `beside.py [--preload LIBRARY] AT_ONCE cargo test OPTIONS [-- ARGS]`, called by
-  `.forge/workflows/gates.toml`'s `tests` and, as the toolchain folder's `beside`, by any repository's job,
-  runs each test program as soon as cargo says it is built, `AT_ONCE` at a time beside the build, each with
-  `LIBRARY` loaded. cargo builds them all first and then runs them one after another, so a red among the first
+  `.forge/workflows/gates.toml`'s `tests` and, as the toolchain folder's `beside` with `unsynced.c` for its
+  `LIBRARY`, by any repository's job, runs each test program as soon as cargo says it is built, `AT_ONCE` at
+  a time beside the build, each with `LIBRARY` loaded.
+  cargo builds them all first and then runs them one after another, so a red among the first
   crates built is known only once all are, and holds the changes tested behind it as long. It asks cargo for
   the build and then, where the options choose no targets, for the documentation tests, as `cargo test` does:
   the same call, whose programs run no test but one whose name tells its line, as only a documentation test's
