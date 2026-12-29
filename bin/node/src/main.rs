@@ -2641,7 +2641,7 @@ fn stands(height: u64, counted: &serde_json::Value) -> String {
     let is_passed = votes.as_u64() >= needed.as_u64();
     match is_passed {
         true => format!(
-            "passed at block {height} with {votes} of {needed}; it takes effect once the computer it names says that it caught up"
+            "passed at block {height} with {votes} of {needed}; it is carried out by itself: one that seats a computer once that says it caught up, any other as the next epoch opens"
         ),
         false => format!("counted {votes} of {needed} at block {height}"),
     }

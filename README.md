@@ -1813,8 +1813,10 @@ it back with `ducktape withdraw-invite <hex>`, giving the invite as it was
 printed; valset refuses that once someone enrolled with it. Validators vote with
 `ducktape vote promote|demote|remove <key>` (a promotion that has its votes seats the
 computer once its node says that it caught up, and until then the network runs on without
-it), `ducktape vote open|close` (the
-door), `ducktape vote queries signed|open|closed` (whom the network answers: any key
+it; a change of validators that comes too soon after another for phones and linked networks
+to follow waits for the next epoch, and a computer voted out signs blocks until the epoch it
+left in ends, so leave it on until valset's `EpochValidators` lists it no more),
+`ducktape vote open|close` (the door), `ducktape vote queries signed|open|closed` (whom the network answers: any key
 that signs, unsigned queries too, or its own accounts and computers alone),
 `ducktape vote role <role> <op>`, which runs `op` on the program bound
 to the role once it passes (`programs` takes a program change, `halo` a program
