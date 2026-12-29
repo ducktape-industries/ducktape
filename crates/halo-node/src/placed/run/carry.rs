@@ -14,6 +14,7 @@ use node_client::wire::Head;
 use tokio::sync::{oneshot, watch};
 
 use super::{Placing, Sent, Served, TARGET, sent};
+use crate::placed::counting::Asking;
 
 /// What became of an op a run submitted: a block holds it, or why none is known to.
 pub(super) type Fate = Result<(), String>;
@@ -26,10 +27,24 @@ pub(super) struct Carried {
     pub(super) op: Vec<u8>,
 }
 
-/// A carried frame and every run that submitted it, each still to be told its fate.
+/// A run that submitted a frame, still to be told its fate, and its op's wait for a block, which goes on
+/// without the run.
+pub(super) struct Submitter {
+    pub(super) run: oneshot::Sender<Fate>,
+    pub(super) landing: Asking,
+}
+
+impl Submitter {
+    fn told(self, fate: &Fate) {
+        self.landing.answered(fate.is_err());
+        let _run_already_open_again = self.run.send(fate.clone());
+    }
+}
+
+/// A carried frame and every run that submitted it.
 struct Awaited {
     carried: Carried,
-    runs: Vec<oneshot::Sender<Fate>>,
+    runs: Vec<Submitter>,
 }
 
 impl Carried {
@@ -49,14 +64,14 @@ pub(crate) struct Carrying {
 }
 
 impl Carrying {
-    pub(super) fn take(&self, carried: Carried, run: oneshot::Sender<Fate>) {
+    pub(super) fn take(&self, carried: Carried, run: Submitter) {
         joined(&mut self.held(), carried, vec![run]);
     }
 
     fn let_go(&self, id: &SubmissionId, fate: &Fate) {
         let awaited = self.held().remove(id);
         for run in awaited.into_iter().flat_map(|awaited| awaited.runs) {
-            let _run_already_open_again = run.send(fate.clone());
+            run.told(fate);
         }
     }
 
@@ -77,11 +92,7 @@ impl Carrying {
     }
 }
 
-fn joined(
-    held: &mut BTreeMap<SubmissionId, Awaited>,
-    carried: Carried,
-    runs: Vec<oneshot::Sender<Fate>>,
-) {
+fn joined(held: &mut BTreeMap<SubmissionId, Awaited>, carried: Carried, runs: Vec<Submitter>) {
     let awaited = held.entry(carried.id()).or_insert_with(|| Awaited {
         carried,
         runs: Vec::new(),

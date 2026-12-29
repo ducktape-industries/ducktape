@@ -47,6 +47,16 @@ pub enum Ended {
     LetGo,
 }
 
+impl Ended {
+    /// Whether neither side ended it.
+    pub(crate) fn broke_off(&self) -> bool {
+        match self {
+            Ended::Finished | Ended::Unreceived(_) | Ended::Unsent(_) => true,
+            Ended::Released | Ended::Closed { .. } | Ended::Text | Ended::LetGo => false,
+        }
+    }
+}
+
 #[cfg(feature = "sim")]
 impl Pipe {
     pub fn pair() -> (Pipe, Pipe) {

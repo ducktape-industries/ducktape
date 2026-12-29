@@ -1,4 +1,6 @@
 use abi::kernel::access::Party;
+use abi::open::{Later, Open};
+use abi::role::halo::{HaloCounted, PlacedAsk, PlacedRuns};
 use abi::{BlobId, CryptoOp, HashKind, HostOp, Message, Principal, Scan};
 
 fn framed(bytes: &[u8]) -> Vec<u8> {
@@ -389,4 +391,38 @@ fn a_grants_row_reaches_its_own_program_and_the_targets_it_names() {
     assert!(row.reaches("compute", "compute"));
     assert!(row.reaches("compute", "blobs"));
     assert!(!row.reaches("compute", "model"));
+}
+
+#[test]
+fn a_halo_from_before_its_asks_were_counted_is_read_with_none_told() {
+    let earlier = (
+        Vec::<PlacedRuns>::new(),
+        7u64,
+        70u64,
+        3u64,
+        1u64,
+        2u64,
+        Some(5u64),
+        9u64,
+    );
+    let told = HaloCounted {
+        landed: 7,
+        landing_us: 70,
+        links: 3,
+        links_relayed: 1,
+        links_ended: 2,
+        disk_free: Some(5),
+        began_ms: 9,
+        ..HaloCounted::default()
+    };
+    let read = |bytes: Vec<u8>| Open::<HaloCounted>::carried(bytes).read();
+    assert_eq!(read(abi::encode(&earlier)), Some(told.clone()));
+    let counted = HaloCounted {
+        asks: Later(Some(vec![Open::of(&PlacedAsk::default())])),
+        heads_begun: Later(Some(4)),
+        ..told
+    };
+    let bytes = abi::encode(&counted);
+    assert!(bytes.starts_with(&abi::encode(&earlier)));
+    assert_eq!(read(bytes), Some(counted));
 }

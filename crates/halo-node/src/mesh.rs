@@ -13,6 +13,7 @@ pub(crate) mod way_in;
 use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use abi::{ProgramId, Roles};
 use commonware_codec::{Copying, DecodeExt as _};
@@ -424,6 +425,14 @@ impl Mesh {
         move || {
             let member = way_in.borrow().through()?.member.clone();
             halo.path(&member)
+        }
+    }
+
+    pub(crate) fn round_trip_in(&self) -> impl Fn() -> Option<Duration> + Send + Sync + use<> {
+        let (way_in, halo) = (self.way_in(), self.halo.clone());
+        move || {
+            let member = way_in.borrow().through()?.member.clone();
+            halo.round_trip(&member)
         }
     }
 

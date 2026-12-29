@@ -156,6 +156,8 @@ fn every_placement_reads_its_placement_and_proves() {
     assert_eq!(needed(HEALTH, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(HEALTH_COUNTED, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(HALO_COUNTED, &[]).unwrap(), Needs::Every);
+    let of_a_stream = needed(HTTP_PACE, &[]).unwrap();
+    assert_eq!(of_a_stream, needed(HTTP_NEXT, &[]).unwrap());
     assert!(needed(node_client::wire::route::CATALOG_PUT, &[]).is_err());
     assert_eq!(needed(PROVE, &[]).unwrap(), Needs::Every);
     assert_eq!(needed(PROVE_FROM, &[]).unwrap(), Needs::Every);

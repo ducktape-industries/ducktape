@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 
 use super::*;
 use crate::placed::beyond::tests::seen_at;
+use crate::placed::counting::Counting;
 
 const OUTSIDE: Reach = Reach {
     beyond: true,
@@ -12,8 +13,12 @@ const LOOPBACK: Reach = Reach {
     loopback: true,
 };
 
+fn asker() -> Asker {
+    Counting::default().asker("model")
+}
+
 fn unasked() -> Pool {
-    Pool::new(seen_at(&[]))
+    Pool::new(seen_at(&[]), asker())
 }
 
 #[test]
@@ -32,7 +37,7 @@ fn a_router_learned_after_the_client_was_built_is_refused_from_then_on() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let told = seen.clone();
     let seen_at = Arc::new(move || told.lock().unwrap().clone());
-    let pool = Pool::new(Beyond::new(|| Ok(Vec::new()), seen_at));
+    let pool = Pool::new(Beyond::new(|| Ok(Vec::new()), seen_at), asker());
     let router: IpAddr = "8.8.4.4".parse().unwrap();
     let built = pool.beyond.clone();
     assert!(built.holds(router));
@@ -113,6 +118,69 @@ async fn a_server_on_loopback_answers_a_placement_granted_it() {
     server.abort();
 }
 
+#[tokio::test]
+async fn a_connection_is_counted_as_it_opens_and_not_for_each_request_it_carries() {
+    use axum::{Router, routing::get};
+
+    let connects = |counting: &Counting| {
+        let asked = counting.asked();
+        let named: Vec<_> = asked.iter().map(|ask| ask.ask.as_str()).collect();
+        assert_eq!(named, [HTTP_CONNECT]);
+        (asked[0].answered, asked[0].refused, asked[0].waiting)
+    };
+    let asking = |address: SocketAddr| {
+        let head = http::Head {
+            method: http::Method::Get,
+            target: format!("http://{address}/"),
+            headers: Vec::new(),
+        };
+        abi::encode(&(head, Vec::<u8>::new()))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = asking(listener.local_addr().unwrap());
+    let router = Router::new().route("/", get(|| async { "here" }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let counting = Counting::default();
+    let pool = Pool::new(seen_at(&[]), counting.asker("model"));
+    for _ in 0..2 {
+        fetched(&pool, LOOPBACK, &here).await.unwrap();
+    }
+    assert_eq!(connects(&counting), (1, 0, 0));
+    let unheard = tokio::net::TcpSocket::new_v4().unwrap();
+    unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let nowhere = asking(unheard.local_addr().unwrap());
+    assert!(fetched(&pool, LOOPBACK, &nowhere).await.is_err());
+    assert_eq!(connects(&counting), (2, 1, 0));
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_stream_tells_when_its_head_and_its_newest_chunk_came_for_as_long_as_it_is_open() {
+    let streams = Streams::default();
+    let talking = held(&streams, 0);
+    let ask = abi::encode(&0u64);
+    let told = || {
+        let told: Open<http::Pace> = abi::decode(&pace(&ask, &streams).unwrap()).unwrap();
+        told.read().unwrap()
+    };
+    assert_eq!(told().newest_us, None);
+    let mut newest = told().head_us;
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let chunk = bytes::Bytes::from_static(b"hi");
+        talking.unbounded_send(Ok(chunk)).unwrap();
+        next_chunk(&ask, &streams).await.unwrap();
+        let now = told().newest_us.unwrap();
+        assert!(now > newest, "{now} after {newest}");
+        newest = now;
+    }
+    drop(talking);
+    let ended = next_chunk(&ask, &streams).await.unwrap();
+    assert_eq!(ended, abi::encode(&None::<Vec<u8>>));
+    let over = pace(&ask, &streams).unwrap_err();
+    assert_eq!(over.reason, reason::NOT_FOUND);
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("error sending request for url (https://api.example.com/v1)")]
 struct Sending(#[source] Closed);
@@ -140,7 +208,7 @@ fn held(
     let response = reqwest::Response::from(axum::http::Response::new(body));
     streams
         .held()
-        .insert(stream, Arc::new(tokio::sync::Mutex::new(response)));
+        .insert(stream, Arc::new(Stream::of(Instant::now(), response)));
     send
 }
 
@@ -264,7 +332,7 @@ impl Asked {
         tokio::task::spawn_blocking(move || holding.recv());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let client = builder(seen_at(&[]))
+        let client = builder(seen_at(&[]), asker())
             .http2_prior_knowledge()
             .build()
             .unwrap();
@@ -362,7 +430,7 @@ async fn tls_offers_http2_and_http11() {
 
 fn resolving(address: SocketAddr) -> Pool {
     let pool = unasked();
-    let client = builder(pool.beyond.clone()).resolve("example.test", address);
+    let client = builder(pool.beyond.clone(), asker()).resolve("example.test", address);
     pool.client.set(client.build().unwrap()).unwrap();
     pool
 }

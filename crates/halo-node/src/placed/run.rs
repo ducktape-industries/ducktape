@@ -29,9 +29,10 @@ use abi::open::Open;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HALO_COUNTED, HEALTH, HEALTH_COUNTED, HOLD, HTTP, HTTP_NEXT,
-    HTTP_OPEN, Heads, INPUT, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES, PROVE,
-    PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY, QUERY_AS, QUERY_AT, QUERY_HERE, Row,
-    Rows, SCREEN, SECRETS, SUBMIT, Seeding, WORKDIR, WorkdirAsk,
+    HTTP_OPEN, HTTP_PACE, Heads, INPUT, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS,
+    PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY, QUERY_AS,
+    QUERY_AT, QUERY_HERE, Row, Rows, SCREEN, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding, WORKDIR,
+    WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -50,12 +51,15 @@ use tokio::task::AbortHandle;
 
 use super::aside::in_turn;
 use super::blobs::Blobs;
+use super::counting::{Asker, Asking};
 use super::follow::Follow;
 use super::lane::{Arrival, Doors, Held, Lanes, Lived};
 use super::query::Reader;
 use super::tenancy::{Begun, Left, Tenancy, Work};
 use super::workdir::Reach;
-use super::{Slotted, TARGET, approved, http, locks, process, retain, secrets, state, workdir};
+use super::{
+    RoundTrip, Slotted, TARGET, approved, http, locks, process, retain, secrets, state, workdir,
+};
 use crate::attached::OwnApi;
 use crate::{LightNode, Seek, Sought};
 
@@ -71,6 +75,7 @@ pub(crate) struct Served {
     pub(crate) home: PathBuf,
     pub(crate) plane: Plane<Arc<Links>>,
     pub(crate) peering: halo::Peering,
+    pub(crate) round_trip: RoundTrip,
     pub(crate) light: Arc<LightNode>,
     pub(crate) newest: watch::Sender<Option<Head>>,
     pub(crate) rejoined: watch::Sender<u64>,
@@ -96,6 +101,7 @@ pub(crate) struct Placed {
     lanes: Option<Lanes<Arc<Links>>>,
     locks: locks::Locks,
     http: http::Pool,
+    asker: Asker,
     follows: std::sync::Mutex<BTreeMap<u32, (FollowAsk, AbortHandle)>>,
 }
 
@@ -110,6 +116,7 @@ impl Placed {
         handing: Arc<Handing>,
         lanes: Option<Lanes<Arc<Links>>>,
         http: http::Pool,
+        asker: Asker,
     ) -> Placed {
         let Slotted {
             placement,
@@ -128,6 +135,7 @@ impl Placed {
             lanes,
             locks: locks::Locks::default(),
             http,
+            asker,
             follows: std::sync::Mutex::default(),
         }
     }
@@ -556,7 +564,9 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
         PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
         | QUERY_HERE | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH | HEALTH_COUNTED
         | HALO_COUNTED => Needs::Every,
-        HTTP | HTTP_OPEN | HTTP_NEXT => Needs::AnyOf(&[Capability::Http, Capability::Loopback]),
+        HTTP | HTTP_OPEN | HTTP_NEXT | HTTP_PACE => {
+            Needs::AnyOf(&[Capability::Http, Capability::Loopback])
+        }
         SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
         PROCESS => process_needs(&abi::decode(payload)?),
         WORKDIR => workdir_needs(&abi::decode(payload)?),
@@ -687,10 +697,9 @@ impl Answered {
 
 fn since_answered_by(target: &str) -> Since {
     match target {
-        HTTP | HTTP_OPEN | HTTP_NEXT | PROCESS_TAKES | WORKDIR | SCREEN | INPUT | SECRETS
-        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE | HALO_COUNTED => {
-            Since::Heard
-        }
+        HTTP | HTTP_OPEN | HTTP_NEXT | HTTP_PACE | PROCESS_TAKES | WORKDIR | SCREEN | INPUT
+        | SECRETS | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE
+        | HALO_COUNTED => Since::Heard,
         _ => Since::Now,
     }
 }
@@ -1214,6 +1223,7 @@ async fn run(
             let placing = (target == PROCESS).then(|| reading.again());
             let reads = (!waits_on_other_than_the_node(&target, &payload)).then(|| reading.clone());
             called(placement, begun, &target);
+            let asking = placed.asker.asks(&target);
             flying.push(async move {
                 let asked = Instant::now();
                 let told = process::Told::default();
@@ -1228,6 +1238,7 @@ async fn run(
                         answer: answered(served, placed, at, own, &target, &payload, lent).await,
                     },
                 };
+                asking.answered(answered.answer.is_err());
                 (ticket, target, asked, answered, reads, told)
             });
         }
@@ -1293,6 +1304,7 @@ async fn answered(
         HTTP => http::fetched(&placed.http, reach(placed), payload).await,
         HTTP_OPEN => http::opened(&placed.http, reach(placed), payload, own.streams).await,
         HTTP_NEXT => http::next_chunk(payload, own.streams).await,
+        HTTP_PACE => http::pace(payload, own.streams),
         PROCESS => process_asked(served, placed, payload, lent).await,
         WORKDIR => workdir_asked(served, placed, payload).await,
         SECRETS => {
@@ -1327,7 +1339,7 @@ async fn answered(
         HEALTH => health::asked(served, own.node, payload).await,
         HEALTH_COUNTED => health::counted(served, own.node, payload).await,
         HALO_COUNTED => {
-            let counted = served.counting.told(&served.peering, &served.home)?;
+            let counted = served.counting.told(served)?;
             Ok(abi::encode(&Open::of(&counted)))
         }
         QUERY => super::query::asked(reader, at, own.let_go, payload).await,
@@ -1574,8 +1586,9 @@ async fn submitted(
     let (program, op): (String, Vec<u8>) = abi::decode(payload)?;
     placed.reaches(&program)?;
     let variant = op.first().copied();
+    let landing = placed.asker.asks(SUBMIT_LANDED);
     let submitted = served
-        .submit(own.node, &program, op, &own.acts.submitted)
+        .submit(own.node, &program, op, &own.acts.submitted, landing)
         .await;
     let placement = &placed.placement;
     match &submitted {
@@ -1659,6 +1672,7 @@ impl Served {
         program: &str,
         op: Vec<u8>,
         submitted: &Submitted,
+        landing: Asking,
     ) -> Result<SubmissionId, Refusal> {
         let mut newest = self.newest.subscribe();
         let mut rejoins = self.rejoined.subscribe();
@@ -1667,12 +1681,17 @@ impl Served {
             let frame = self.signed(head, program, op.clone());
             let send = || node.submit(frame.encode(), Preconfirm::Off);
             match sent(self.posted(send).await) {
-                Sent::Landed => return Ok(self.carried_from(frame, program, op, submitted)),
+                Sent::Landed => {
+                    let run = submitted.another();
+                    let submitter = carry::Submitter { run, landing };
+                    return Ok(self.carried_from(frame, program, op, submitter));
+                }
                 Sent::Refused(refusal) => return Err(refusal),
                 Sent::AgedOut => {}
             }
             let located = self.located(node, &frame, &mut newest, &mut rejoins);
             if located.await?.is_some() {
+                landing.answered(false);
                 return Ok(frame.body.submission().id());
             }
         }
@@ -1858,7 +1877,7 @@ impl Served {
         frame: Frame,
         program: &str,
         op: Vec<u8>,
-        submitted: &Submitted,
+        submitter: carry::Submitter,
     ) -> SubmissionId {
         let id = frame.body.submission().id();
         let carried = carry::Carried {
@@ -1866,7 +1885,7 @@ impl Served {
             program: program.to_owned(),
             op,
         };
-        self.carrying.take(carried, submitted.another());
+        self.carrying.take(carried, submitter);
         id
     }
 

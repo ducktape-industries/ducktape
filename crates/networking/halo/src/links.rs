@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll, ready};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt as _};
@@ -1146,6 +1146,7 @@ pub struct Links {
     opened: Registered<Counter>,
     lost: watch::Sender<bool>,
     links_ended: AtomicU64,
+    links_broken: AtomicU64,
     older: Option<Older>,
     admission: Option<Arc<dyn Admission>>,
     proofs: Mutex<HashMap<PublicKey, Vec<u8>>>,
@@ -1286,6 +1287,7 @@ impl Links {
             opened,
             lost: watch::channel(false).0,
             links_ended: AtomicU64::new(0),
+            links_broken: AtomicU64::new(0),
             older,
             admission,
             proofs: Mutex::default(),
@@ -1527,6 +1529,12 @@ impl Links {
         self.links_ended.load(Ordering::Acquire)
     }
 
+    /// Of the links that ended, those neither side let go: the other end was gone by then, or the relay
+    /// between them broke off.
+    pub fn links_broken(&self) -> u64 {
+        self.links_broken.load(Ordering::Acquire)
+    }
+
     pub async fn direct(&self, key: &PublicKey) {
         self.reached(key, Peer::direct).await;
     }
@@ -1718,6 +1726,13 @@ impl Links {
 
     pub fn path(&self, key: &PublicKey) -> Option<Path> {
         self.known(key)?.path()
+    }
+
+    /// How long a word to it and back takes, on the link `path` tells of.
+    pub fn round_trip(&self, key: &PublicKey) -> Option<Duration> {
+        let peer = self.known(key)?;
+        let held = peer.held();
+        Peer::best(&held).map(|link| link.connection.rtt())
     }
 
     pub fn paths(&self, key: &PublicKey) -> Vec<Path> {
@@ -3040,6 +3055,15 @@ impl Links {
     }
 }
 
+/// Whether QUIC found the other end gone: it answered nothing for as long as a link may idle, or it had
+/// started over and knew nothing of the link.
+fn found_gone(why: &quinn::ConnectionError) -> bool {
+    matches!(
+        why,
+        quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset
+    )
+}
+
 impl Drop for Links {
     fn drop(&mut self) {
         self.quic.close(HALO_STOPPED);
@@ -3306,6 +3330,7 @@ async fn carried(
         connection,
         mut silent,
     } = wire;
+    let last_heard = silent.clone();
     let counted = quic::counted(connection.clone(), held.clone());
     let streams = async {
         let open = Arc::new(AtomicU32::new(0));
@@ -3390,6 +3415,12 @@ async fn carried(
         let relay = session.as_deref().and_then(Session::end);
         let peer_named = links.named(&peer);
         tracing::info!(target: "ducktape::halo", peer = peer_named, reason = ?why, ?relay, "halo lost a link to a member");
+        let broke = *last_heard.borrow()
+            || why.as_ref().is_some_and(found_gone)
+            || relay.as_ref().is_some_and(relay::Ended::broke_off);
+        if broke {
+            links.links_broken.fetch_add(1, Ordering::AcqRel);
+        }
         links.lost(&peer, &connection);
     }
 }
@@ -4283,6 +4314,8 @@ mod tests {
             let before = unix_ms();
             let stream = stranger.connect(&me).await.unwrap();
             node.linked(&stranger_key).await;
+            assert!(node.round_trip(&stranger_key).is_some());
+            assert_eq!(node.round_trip(&me), None, "it holds no link to itself");
             let connected = node.connected();
             assert_eq!(connected.len(), 1, "{connected:?}");
             let linked = &connected[0];
@@ -4297,6 +4330,7 @@ mod tests {
             drop(stranger);
             node.unlinked(&stranger_key).await;
             assert!(node.connected().is_empty(), "an ended link is not listed");
+            assert_eq!((node.links_ended(), node.links_broken()), (1, 0));
         });
     }
 
@@ -4892,6 +4926,11 @@ mod tests {
                 };
                 let ended = silent.closed().await;
                 assert_eq!(ended, quinn::ConnectionError::LocallyClosed, "case {case}");
+                while here.links_ended() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                let gone = (here.links_ended(), here.links_broken());
+                assert_eq!(gone, (1, 1), "case {case}");
                 assert!(other.close_reason().is_none(), "case {case}");
             }
         });

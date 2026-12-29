@@ -852,6 +852,7 @@ pub mod role {
     /// pauses or closes a pinned lane.
     pub mod halo {
         use crate::AccountNumber;
+        use crate::open::{Later, Open};
         use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
 
         /// The lane byte on the wire: a stream hello's first byte, a
@@ -1186,6 +1187,18 @@ pub mod role {
             pub links_ended: u64,
             pub disk_free: Option<u64>,
             pub began_ms: u64,
+            /// What the programs placed here asked of the halo, one row for each name a program asked by.
+            pub asks: Later<Option<Vec<Open<PlacedAsk>>>>,
+            /// Of `links_ended`, those neither side let go: the other end had fallen silent or started over,
+            /// or the relay between them broke off.
+            pub links_broken: Later<Option<u64>>,
+            /// What the lanes on its links carried, in bytes of payload.
+            pub bytes_received: Later<Option<u64>>,
+            pub bytes_sent: Later<Option<u64>>,
+            /// A round trip to the member its runs go through, while they go through one.
+            pub round_trip_us: Later<Option<u64>>,
+            /// How many times it began to hear its node's heads: once more each time the stream of them ended.
+            pub heads_begun: Later<Option<u64>>,
         }
 
         /// The runs of one program placed on this halo that ended, and how many of them ended refused.
@@ -1196,11 +1209,32 @@ pub mod role {
             pub refused: u64,
         }
 
+        /// What one program placed on this halo asked of it by one name, that of a host call,
+        /// `HTTP_CONNECT` or `SUBMIT_LANDED`: how many were answered, how many of those refused and how
+        /// long they took together; and of the ones it waits for now, how many there are and how long the
+        /// one that waits longest has.
+        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct PlacedAsk {
+            pub program: ProgramId,
+            pub ask: String,
+            pub answered: u64,
+            pub refused: u64,
+            pub took_us: u64,
+            pub waiting: u64,
+            pub longest_us: u64,
+        }
+
         pub const HTTP: &str = "http";
         /// Refused as `not_found` or `invalid_input` when no connection to the address opened, so
         /// nothing was sent; as `wrong_state` when it broke off after.
         pub const HTTP_OPEN: &str = "http.open";
         pub const HTTP_NEXT: &str = "http.next";
+        /// Takes a borsh `u64`, a stream the run has open, and answers an `Open<http::Pace>`. A halo from
+        /// before this refuses it `unsupported`.
+        pub const HTTP_PACE: &str = "http.pace";
+        /// No ask: the name `HaloCounted::asks` has for a connection that `HTTP` or `HTTP_OPEN` needed and
+        /// none was open for, refused where none opened.
+        pub const HTTP_CONNECT: &str = "http.connect";
         pub const SECRETS: &str = "secrets";
         pub const PROCESS: &str = "process";
         /// Answers the tags of the `ProcessAsk` variants this halo takes, a borsh `Vec<u8>` in
@@ -1210,6 +1244,9 @@ pub mod role {
         /// Answered once the node took the frame; if no block is known to hold it, the run's work
         /// is open again, and what its program answered only `LAND` tells.
         pub const SUBMIT: &str = "submit";
+        /// No ask: the name `HaloCounted::asks` has for the wait of an op `SUBMIT` sent until a block held
+        /// it, refused where none is known to.
+        pub const SUBMIT_LANDED: &str = "submit.landed";
         pub const LAND: &str = "land";
         pub const LANE: &str = "lane";
         /// Answers the caller's own `Placement`, granted to every placement.
@@ -2244,6 +2281,15 @@ pub mod role {
                 pub status: u16,
                 pub headers: Vec<(String, String)>,
                 pub stream: u64,
+            }
+
+            /// How long after the run asked for a stream its head came, and the newest of its body.
+            #[derive(
+                Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize,
+            )]
+            pub struct Pace {
+                pub head_us: u64,
+                pub newest_us: Option<u64>,
             }
 
             fn printable(text: &str) -> bool {

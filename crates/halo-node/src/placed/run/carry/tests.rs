@@ -2,11 +2,13 @@
 // other refusal drops it, and at a head each frame it carries is looked up by itself and nothing else.
 use abi::chain::Tip;
 use abi::reason;
+use abi::role::halo::SUBMIT_LANDED;
 use chain_frame::frame::Signing as _;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 
 use super::*;
+use crate::placed::counting::Counting;
 
 fn taken(anchored: u64) -> Carried {
     let anchor = Tip {
@@ -24,8 +26,13 @@ fn taken(anchored: u64) -> Carried {
 }
 
 fn submitted(carrying: &Carrying, carried: &Carried) -> oneshot::Receiver<Fate> {
+    counted(&Counting::default(), carrying, carried)
+}
+
+fn counted(counting: &Counting, carrying: &Carrying, carried: &Carried) -> oneshot::Receiver<Fate> {
     let (run, fate) = oneshot::channel();
-    carrying.take(carried.clone(), run);
+    let landing = counting.asker("model").asks(SUBMIT_LANDED);
+    carrying.take(carried.clone(), Submitter { run, landing });
     fate
 }
 
@@ -112,6 +119,26 @@ fn a_run_whose_frame_a_block_holds_is_told_it_landed_even_when_it_was_signed_aga
         in_block(&carrying, &again, 301);
     }
     assert_eq!(fate.try_recv(), Ok(Ok(())));
+}
+
+#[test]
+fn an_op_waits_for_a_block_until_it_is_told_its_fate_whether_its_run_still_goes_or_not() {
+    let (carrying, counting) = (Carrying::default(), Counting::default());
+    let landings = || {
+        let asked = counting.asked().remove(0);
+        assert_eq!(asked.ask, SUBMIT_LANDED);
+        (asked.waiting, asked.answered, asked.refused)
+    };
+    let (held, lost) = (taken(10), taken(20));
+    drop(counted(&counting, &carrying, &held));
+    let _fate = counted(&counting, &carrying, &lost);
+    assert_eq!(landings(), (2, 0, 0));
+    signed_again(&carrying, held, taken(300).frame);
+    assert_eq!(landings(), (2, 0, 0));
+    in_block(&carrying, &taken(300), 301);
+    assert_eq!(landings(), (1, 1, 0));
+    dropped(&carrying, &lost, &refusal());
+    assert_eq!(landings(), (0, 2, 1));
 }
 
 #[test]

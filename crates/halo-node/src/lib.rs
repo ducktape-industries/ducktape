@@ -291,6 +291,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     let host = light.map(|light| {
         placed::Host::new(
             placed::NodeApi {
+                round_trip: Arc::new(mesh.round_trip_in()),
                 client: client.clone(),
                 own: attached::OwnApi::new(bound, &key, mesh.path_in()),
                 blobs: placed::blobs::Blobs::kept_in(workspace.dir(), room),

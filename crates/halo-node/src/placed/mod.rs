@@ -55,6 +55,7 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use abi::carrier::{
     self,
@@ -95,7 +96,11 @@ const OUTSIDE: &str = "outside";
 const LOGS: &str = node_home::names::PROCESS_LOGS;
 const UNDISPLAYED: &str = "this computer's halo was handed no display";
 
+/// How long a word to the member the halo goes through and back takes, while it goes through one.
+pub(crate) type RoundTrip = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
+
 pub(crate) struct NodeApi {
+    pub(crate) round_trip: RoundTrip,
     pub(crate) client: Client,
     pub(crate) own: OwnApi,
     pub(crate) blobs: blobs::Blobs,
@@ -347,6 +352,7 @@ impl Host {
             home: home.to_path_buf(),
             plane: halo.plane().clone(),
             peering: halo.peering(),
+            round_trip: api.round_trip,
             light,
             newest: tokio::sync::watch::channel(None).0,
             rejoined: tokio::sync::watch::channel(0).0,
@@ -1265,9 +1271,12 @@ impl Host {
             }
             false => (None, None),
         };
-        let http = http::Pool::new(self.served.beyond.clone());
+        let asker = self.served.counting.asker(&placement.program);
+        let http = http::Pool::new(self.served.beyond.clone(), asker.clone());
         Ok((
-            Placed::new(tenancy, slotted, code, heads, folder, handing, lanes, http),
+            Placed::new(
+                tenancy, slotted, code, heads, folder, handing, lanes, http, asker,
+            ),
             arrivals,
         ))
     }

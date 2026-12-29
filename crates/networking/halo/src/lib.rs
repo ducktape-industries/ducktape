@@ -29,6 +29,7 @@ pub use traffic::{Traffic, TrafficKey, TrafficPage, TrafficRow};
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
@@ -158,6 +159,10 @@ impl Peering {
 
     pub fn links_ended(&self) -> u64 {
         self.links.links_ended()
+    }
+
+    pub fn links_broken(&self) -> u64 {
+        self.links.links_broken()
     }
 
     pub fn link_changes(&self, key: &PublicKey) -> tokio::sync::watch::Receiver<()> {
@@ -296,6 +301,10 @@ impl Halo {
 
     pub fn path(&self, member: &PublicKey) -> Option<Path> {
         self.links.path(member)
+    }
+
+    pub fn round_trip(&self, member: &PublicKey) -> Option<Duration> {
+        self.links.round_trip(member)
     }
 
     pub fn paths(&self, member: &PublicKey) -> Vec<Path> {

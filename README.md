@@ -2474,7 +2474,8 @@ keeps its programs' (`crates/halo-node/src/placed/images.rs`), a later start map
 it, and what no slot here runs any longer is removed,
 one run per event, each served only what its placement
 grants: `http` (a request through this halo, `http.open` and `http.next` for a
-body a chunk at a time, an open refused as `not_found` having sent nothing; both
+body a chunk at a time, an open refused as `not_found` having sent nothing, and `http.pace`, answered as an
+`Open<halo::http::Pace>`, for how long after its request an open stream's head and its newest chunk came; both
 request forms share the placement's connection
 pool, with HTTP/2 negotiated over TLS, but a response stream belongs to the
 run that opened it; a request may wait on a silent server for as long as that server
@@ -2580,10 +2581,16 @@ borsh `halo::HealthCounted`, asks the same with the lists of `/v1/health?counted
 did since it started (`halo.counted`, answered as an `Open<halo::HaloCounted>`: the runs of each
 program placed on it that ended and those that ended refused, a stream that went first being no refusal;
 the ops they waited to see in a block (`land`) and how long; the keys it is linked with, those it reaches through
-a relay alone and the links that ended; what it may still write to the disk its files are on; and when it
-began to count, in ms by its own clock (`began_ms`), so sums told beside another moment than the last ones
-started over from nothing; a halo from
-before either refuses the ask `unsupported`), and ask any program a query (`query`), asked as the
+a relay alone and the links that ended, of them those neither side let go; what it may still write to the disk
+its files are on; when it began to count, in ms by its own clock (`began_ms`), so sums told beside another moment
+than the last ones started over from nothing; for each program and each name it asked the halo by (`asks`, counted
+at the one place every host call passes, so for a program nobody has seen yet too), how many were answered, how many
+of those refused, how long they took, how many wait now and how long the oldest of those has, an answer of a server
+that fell silent being an `http.next` that waits, with two waits that no program asks for by name: `http.connect`, a
+connection its requests needed, and `submit.landed`, a block that holds what it submitted; what the lanes on its
+links carried; a round trip to the member it goes through; and how many times it began to hear its node's heads. A
+field an earlier halo does not have reads as none; one from
+before either ask refuses it `unsupported`), and ask any program a query (`query`), asked as the
 halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh
 `halo::QueryAt`: a pin below it is let go and the halo pins again at each head
