@@ -3125,6 +3125,9 @@ here is asked at once whether the far end followed, and goes on as it was when t
 is over once a direct link is up and not before, so an answer given while this end asks too says
 that it does, and a link to a coordinator made later says it without asking again. A link carries
 a word again only when it has changed, so two ends that both ask hear each other once and fall silent.
+An end that still holds a link asks for nobody. It only answers an ask, and dials where the ask came
+from. The moment its last link to a key it keeps goes, it asks for that key itself, though it answered
+before and though a dial is under way: the far end may have let it go by then, or be somewhere new.
 
 A way also ends with no system saying so: a router that starts again, or is given another address,
 forgets which packets are for whom, while the computers behind it keep the addresses they had. So a

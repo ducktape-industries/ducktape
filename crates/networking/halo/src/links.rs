@@ -329,12 +329,16 @@ impl Outbox {
         }
     }
 
-    fn ask(&mut self, to: &PublicKey, introduction: &Introduction) -> bool {
+    /// Asks for `to`, unless the word held says as much. An answer does for a key that asks for this node
+    /// itself, while one this node keeps may have let it go since, so it is asked for.
+    fn ask(&mut self, to: &PublicKey, introduction: &Introduction, kept: bool) -> bool {
         let settled = self.settled.contains(to);
         let held = self.introduce.get(to).map(|word| &word.introduction);
         let moved = match held {
             Some(held) => {
-                settled || held.place != introduction.place || held.proof != introduction.proof
+                let only_answered = kept && introduction.reply && !held.reply;
+                let same = held.place == introduction.place && held.proof == introduction.proof;
+                settled || only_answered || !same
             }
             None => !introduction.place.is_empty(),
         };
@@ -792,12 +796,12 @@ impl Peer {
             .find_map(|link| link.relayed_from)
     }
 
-    fn ask(&self, to: &PublicKey, introduction: &Introduction) {
+    fn ask(&self, to: &PublicKey, introduction: &Introduction, kept: bool) {
         let mut outbox = self
             .outbox
             .lock()
             .expect("the outbox lock is never poisoned");
-        let moved = outbox.ask(to, introduction);
+        let moved = outbox.ask(to, introduction, kept);
         drop(outbox);
         if moved {
             self.posted.send_replace(());
@@ -838,15 +842,6 @@ impl Peer {
             let direct = link.open() && link.path == Path::Direct;
             direct && !left_from_here && !link.silent()
         })
-    }
-
-    async fn linked_directly(&self) {
-        let mut changed = self.changed.subscribe();
-        while !self.direct() {
-            if changed.changed().await.is_err() {
-                return;
-            }
-        }
     }
 
     fn adopt(&self, link: Link) {
@@ -2237,7 +2232,7 @@ impl Links {
             };
             let mut carriers = self.carriers();
             carriers.hold(key, &carrier);
-            carrying.ask(key, &introduction);
+            carrying.ask(key, &introduction, kept);
         }
     }
 
@@ -2817,6 +2812,22 @@ impl Links {
         }
     }
 
+    /// The last link this end holds to a peer may go while another is dialed, and only from then on is it
+    /// asked for.
+    async fn asked_for_until_linked(
+        &self,
+        key: &PublicKey,
+        peer: &Peer,
+        mut changed: watch::Receiver<()>,
+    ) {
+        while !peer.direct() {
+            if changed.changed().await.is_err() {
+                return;
+            }
+            self.introduce(key, peer);
+        }
+    }
+
     async fn keep(
         self: &Arc<Self>,
         key: &PublicKey,
@@ -2850,7 +2861,7 @@ impl Links {
         }
         let attempt = {
             let dialed = self.dial(key, &peer, targets, &whereabouts);
-            let arrived = peer.linked_directly();
+            let arrived = self.asked_for_until_linked(key, &peer, changed.clone());
             futures::pin_mut!(dialed, arrived);
             match futures::future::select(dialed, arrived).await {
                 Either::Left((attempt, _)) => attempt,
@@ -5157,7 +5168,7 @@ mod tests {
             reply: true,
             proof: None,
         };
-        assert!(outbox.ask(&to, &asked));
+        assert!(outbox.ask(&to, &asked, true));
         assert_eq!(outbox.said().len(), 1);
         assert_eq!(outbox.said(), outbox.said());
         outbox.forget(&to);
@@ -5581,7 +5592,7 @@ mod tests {
             ..asking(&left, true)
         };
         let mut outbox = Outbox::default();
-        assert!(outbox.ask(&to, &asked));
+        assert!(outbox.ask(&to, &asked, true));
         outbox.answer(to.clone(), now.clone().into());
         let still = Introduction {
             place: now.clone().into(),
@@ -5609,7 +5620,7 @@ mod tests {
         let mut ends = [End::default(), End::default()];
         for (from, to) in [(0, 1), (1, 0)] {
             let asked = asking(&at[from], true);
-            assert!(ends[from].outbox.ask(&keys[to], &asked));
+            assert!(ends[from].outbox.ask(&keys[to], &asked, true));
         }
         let mut round = || {
             let mut heard = Vec::new();
@@ -5645,12 +5656,12 @@ mod tests {
         let to = PrivateKey::from_seed(2).public_key();
         let asked = asking(&["203.0.113.7:9100".parse().unwrap()], true);
         let mut outbox = Outbox::default();
-        assert!(outbox.ask(&to, &asked));
-        assert!(!outbox.ask(&to, &asked), "it was asked already");
+        assert!(outbox.ask(&to, &asked, true));
+        assert!(!outbox.ask(&to, &asked, true), "it was asked already");
         assert!(outbox.settle(&to));
         assert!(!outbox.introduce[&to].introduction.reply);
         assert!(!outbox.settle(&to), "nothing is said twice");
-        assert!(outbox.ask(&to, &asked), "the link it brought is gone");
+        assert!(outbox.ask(&to, &asked, true), "the link it brought is gone");
         assert!(outbox.introduce[&to].introduction.reply);
     }
 
@@ -5688,14 +5699,14 @@ mod tests {
         };
         let mut outbox = Outbox::default();
         let mut link = Spoken::default();
-        outbox.ask(&to, &asked);
+        outbox.ask(&to, &asked, true);
         assert_eq!(replies(&mut link, &outbox), [true]);
         outbox.settle(&to);
-        outbox.ask(&to, &asked);
+        outbox.ask(&to, &asked, true);
         assert_eq!(replies(&mut link, &outbox), [false, true]);
         outbox.settle(&to);
         assert_eq!(replies(&mut link, &outbox), [false]);
-        outbox.ask(&to, &asked);
+        outbox.ask(&to, &asked, true);
         assert_eq!(replies(&mut link, &outbox), [true]);
     }
 
@@ -6402,7 +6413,7 @@ mod tests {
             proof: Some(b"proof".to_vec()),
         };
         let mut outbox = Outbox::default();
-        assert!(outbox.ask(&key, &proven));
+        assert!(outbox.ask(&key, &proven, true));
         outbox.pass(&key, proven, true);
         let said: Vec<Said> = outbox.said().into_iter().map(|(_, said)| said).collect();
         let asked = Said::IntroduceProven {
@@ -6830,6 +6841,39 @@ mod tests {
             };
             assert_eq!(asks(&carrier), Some(false));
             assert_ne!(asks(&another), Some(true));
+        });
+    }
+
+    #[test]
+    fn a_kept_peer_whose_last_link_here_goes_while_it_is_dialed_is_asked_for_at_once() {
+        on_a_clock_that_waits(|context| async move {
+            let [node, gone, carrier, another] = linked_inside(&context).await;
+            tokio::time::sleep(quic::IDLE / 2).await;
+            let seats = [&node, &gone, &carrier, &another].map(|halo| unaddressed(&halo.me));
+            node.seated(node.members.seat(seats));
+            let elsewhere: Vec<SocketAddr> = vec!["203.0.113.9:9100".parse().unwrap()];
+            node.take(
+                node.peers(),
+                &carrier.me,
+                gone.me.clone(),
+                elsewhere.into(),
+                true,
+            );
+            let asks = || {
+                let carrying = node.peer(&carrier.me);
+                let outbox = carrying.outbox.lock().unwrap();
+                let word = outbox.introduce.get(&gone.me);
+                word.map(|word| word.introduction.reply)
+            };
+            tokio::time::sleep(quic::IDLE / 4).await;
+            assert!(
+                !node.peer(&gone.me).direct(),
+                "nobody is where it asked from"
+            );
+            assert_eq!(asks(), Some(false), "the link it left is still held here");
+            gone.hang_up().await;
+            tokio::time::sleep(quic::IDLE / 4).await;
+            assert_eq!(asks(), Some(true), "it waits out a dial to where nobody is");
         });
     }
 
@@ -7508,7 +7552,7 @@ mod tests {
             let at: Vec<SocketAddr> = vec!["203.0.113.7:9100".parse().unwrap()];
             node.mine.send_replace(at.clone());
             let carrying = node.peer(&member);
-            carrying.ask(&far, &asking(&at, true));
+            carrying.ask(&far, &asking(&at, true), true);
             let standing = carrying.said();
             let asked = || Said::Introduced {
                 from: far.as_ref().to_vec(),
@@ -7521,7 +7565,7 @@ mod tests {
             say(&node, &member, asked());
             let again = carrying.said();
             assert!(again != answered, "each ask is answered");
-            carrying.ask(&far, &asking(&at, true));
+            carrying.ask(&far, &asking(&at, true), true);
             assert_eq!(
                 carrying.said(),
                 again,
