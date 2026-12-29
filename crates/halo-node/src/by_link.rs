@@ -130,9 +130,10 @@ impl ByLink {
             ))
         })?;
         halo.plane().lanes(lanes);
-        let reached = reach::over(halo.clone(), computer, dir)?.owning(halo);
+        let reached = reach::over(halo.clone(), computer.clone(), dir)?.owning(halo);
         let found = reached.client.card_since(brings.set).await?;
-        let known = Sought::from(&self.link).opened(&found).map_err(|strange| {
+        let known = Sought::from(&self.link).opened_by(&found, &computer);
+        let known = known.map_err(|strange| {
             let network = self.link.network.authority();
             Error::Setup(format!(
                 "the computer the link names is not {network}'s: {strange}"

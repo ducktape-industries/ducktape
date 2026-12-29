@@ -2397,7 +2397,8 @@ link, which opens on a device that knows the network already. Its invitation nam
 on its own networks, such as a home's Wi-Fi or Tailscale (`ducklink::Computer`), never where it is on the internet, since a link
 is passed on and only members and invited people may learn that. Whoever opens it from one of those networks dials the computer
 there (`Halo::peer_at`), reads the card from it with `?since=` the set the link names, and takes that card by the rule it takes
-an introducer's by (`halo-node`'s `by_link.rs`). From then on the device finds the computer by what that computer told it
+an introducer's by, and only where that very computer signed it (`Sought::opened_by`), since a computer may answer with a card
+it was handed (`halo-node`'s `by_link.rs`). From then on the device finds the computer by what that computer told it
 at the last connection (`GET /v1/whereabouts`: each address on its own networks, and each it is seen at from outside),
 so it finds it again until all of those have changed, and by a new invitation after that.
 

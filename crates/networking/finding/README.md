@@ -25,7 +25,9 @@ minutes, so an id finds a network and proves nothing. Three things prove one:
   is which of the two a device has: a link says it (`ducklink::NetworkLink`), and a
   device that has been there says `Known::goes_by`. A computer of the network that a
   device reached by itself answers it as an introducer does (`Found`), and the device
-  takes that answer by the same rule.
+  takes that answer by the same rule (`Sought::opened`), but only where the card is that
+  computer's own (`Sought::opened_by`): anybody can pass on a card of the network. An
+  introducer names the computer by its card, so there the two are one.
 
 `Registry` is what an introducer knows. A network registers itself by the
 computers its first block names and keeps its place by following each change on

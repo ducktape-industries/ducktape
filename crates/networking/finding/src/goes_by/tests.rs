@@ -1,5 +1,5 @@
 use super::*;
-use crate::testkit::{FIRST, SECOND, Set, THIRD, founded_by, seated, signed, step};
+use crate::testkit::{FIRST, SECOND, Set, THIRD, computer, founded_by, seated, signed, step};
 
 fn found(epoch: u64, set: Set, since: Trust, steps: Vec<Header>) -> Found {
     Found {
@@ -110,5 +110,16 @@ fn a_link_finds_its_network_by_what_it_brings_and_a_bare_one_by_the_id() {
     for link in [&bare, &shown] {
         let known = Sought::from(link).opened(&found).unwrap();
         assert_eq!(known.goes_by(), goes_by(SECOND));
+    }
+}
+
+#[test]
+fn a_computer_that_gives_another_ones_card_runs_no_network() {
+    let found = found(1, FIRST, seated(1, FIRST), Vec::new());
+    let sought = Sought::Known(goes_by(FIRST));
+    assert!(sought.opened_by(&found, &computer(1)).is_ok());
+    for other in [2, 11] {
+        let passed_on = sought.opened_by(&found, &computer(other));
+        assert_eq!(passed_on, Err(Strange::PassedOn));
     }
 }

@@ -42,6 +42,8 @@ pub struct Known {
 pub enum Strange {
     #[error("the card is of another network")]
     Another,
+    #[error("the card is another computer's than the one that gave it")]
+    PassedOn,
     #[error("the card's computers do not follow on from the ones this device goes by")]
     Unfollowed,
     #[error("the card is unfit: {0}")]
@@ -83,6 +85,16 @@ impl Sought {
         match self {
             Sought::Id(id) => found.taken_on_its_word(id),
             Sought::Known(goes_by) => found.known_by(goes_by),
+        }
+    }
+
+    /// The same where a `computer` this device linked with by itself gave it. Anybody can pass a card on, so only one of
+    /// its own shows that the computer runs the network.
+    pub fn opened_by(&self, found: &Found, computer: &[u8]) -> Result<Known, Strange> {
+        let known = self.opened(found)?;
+        match known.card.computer == computer {
+            true => Ok(known),
+            false => Err(Strange::PassedOn),
         }
     }
 }
