@@ -2,8 +2,8 @@
 //! through its alloc and next exports and reads back the next request from its memory.
 
 use abi::founding::{
-    ALLOC, Action, Answer, Created, Details, Genesis, Key, LEVEL, LEVEL_EXPORT, MEMORY, NEXT,
-    Named, Next, PARTS_LEVEL, Progress, Request, SCHEME_LEVEL, Step,
+    ALLOC, Action, Answer, Created, Details, Genesis, KINDS_LEVEL, Key, LEVEL, LEVEL_EXPORT,
+    MEMORY, NEXT, Named, Next, PARTS_LEVEL, Part, Progress, Request, SCHEME_LEVEL, Step,
 };
 use borsh::{BorshDeserialize, BorshSerialize};
 use wasmtime::{Config, Engine, Instance, Memory, Module, Store, TypedFunc};
@@ -16,17 +16,64 @@ const BEFORE_NEWER_KEYS: Both<&str> = Both::new(
     "이 노드의 프로그램은 새 종류의 창립자 키를 모르는 예전 버전입니다. 프로그램을 업데이트한 뒤 다시 만드세요.",
 );
 
+/// What an earlier pack gives back, its steps in the shape they had then.
 #[derive(BorshSerialize, BorshDeserialize)]
-pub(super) struct Earlier {
-    pub(super) progress: Vec<EarlierStep>,
+pub(super) struct Earlier<S> {
+    pub(super) progress: Vec<S>,
     pub(super) request: Request,
 }
 
+/// A step from a pack before PARTS_LEVEL.
 #[derive(BorshSerialize, BorshDeserialize)]
-pub(super) struct EarlierStep {
+pub(super) struct StepBeforeParts {
     pub(super) title: String,
     pub(super) caption: String,
     pub(super) progress: Progress,
+}
+
+/// A step from a pack before KINDS_LEVEL.
+#[derive(BorshSerialize, BorshDeserialize)]
+pub(super) struct StepBeforeKinds {
+    pub(super) title: String,
+    pub(super) caption: String,
+    pub(super) progress: Progress,
+    pub(super) about: String,
+    pub(super) parts: Vec<PartBeforeKinds>,
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+pub(super) struct PartBeforeKinds {
+    pub(super) title: String,
+    pub(super) progress: Progress,
+}
+
+impl From<StepBeforeParts> for Step {
+    fn from(step: StepBeforeParts) -> Step {
+        Step {
+            title: step.title,
+            caption: step.caption,
+            progress: step.progress,
+            about: String::new(),
+            parts: Vec::new(),
+        }
+    }
+}
+
+impl From<StepBeforeKinds> for Step {
+    fn from(step: StepBeforeKinds) -> Step {
+        let part = |part: PartBeforeKinds| Part {
+            title: part.title,
+            progress: part.progress,
+            kind: String::new(),
+        };
+        Step {
+            title: step.title,
+            caption: step.caption,
+            progress: step.progress,
+            about: step.about,
+            parts: step.parts.into_iter().map(part).collect(),
+        }
+    }
 }
 
 /// A founder's key as a pack from before SCHEME_LEVEL reads it, when every one was an Ed25519 key.
@@ -114,21 +161,19 @@ pub(super) fn encoded(level: u32, answer: &Answer) -> Result<Vec<u8>, Phrase> {
 }
 
 pub(super) fn decoded(level: u32, bytes: &[u8]) -> Result<Next, abi::Refusal> {
-    if level >= PARTS_LEVEL {
-        return abi::decode(bytes);
+    match level {
+        ..PARTS_LEVEL => earlier::<StepBeforeParts>(bytes),
+        PARTS_LEVEL..KINDS_LEVEL => earlier::<StepBeforeKinds>(bytes),
+        KINDS_LEVEL.. => abi::decode(bytes),
     }
-    let Earlier { progress, request } = abi::decode(bytes)?;
-    let progress = progress
-        .into_iter()
-        .map(|step| Step {
-            title: step.title,
-            caption: step.caption,
-            progress: step.progress,
-            about: String::new(),
-            parts: Vec::new(),
-        })
-        .collect();
-    Ok(Next { progress, request })
+}
+
+fn earlier<S: BorshDeserialize + Into<Step>>(bytes: &[u8]) -> Result<Next, abi::Refusal> {
+    let Earlier::<S> { progress, request } = abi::decode(bytes)?;
+    Ok(Next {
+        progress: progress.into_iter().map(Into::into).collect(),
+        request,
+    })
 }
 
 pub(crate) struct Wasm {

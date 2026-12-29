@@ -23,10 +23,15 @@ pub(super) fn step(step: pack::Step) -> setup::Step {
 }
 
 fn part(part: pack::Part) -> setup::Part {
-    let pack::Part { title, progress } = part;
+    let pack::Part {
+        title,
+        progress,
+        kind,
+    } = part;
     setup::Part {
         title,
         progress: self::progress(progress),
+        kind,
     }
 }
 

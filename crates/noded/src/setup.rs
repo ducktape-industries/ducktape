@@ -690,7 +690,7 @@ mod tests {
         });
         super::drained(&founder, asked, serving).await.unwrap();
         let answered = hearing.await.unwrap();
-        assert!(matches!(answered, Ok(SetupAnswer::State(setup)) if setup.founding == FOUNDING));
+        assert!(matches!(answered, Ok(SetupAnswer::Shown(setup)) if setup.founding == FOUNDING));
     }
 
     #[test]

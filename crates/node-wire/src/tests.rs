@@ -1,7 +1,7 @@
 //! The bytes each message has had since a client first read it, and what an app at each setup level is shown.
 use abi::Root;
 use abi::chain::Tip;
-use abi::open::Open;
+use abi::open::{Later, Open};
 
 use super::setup::{
     Choice, Input, InputKind, ModelAccount, Named, Part, Progress, Reader, Reply, Step,
@@ -427,9 +427,12 @@ fn a_founding_is_shown_to_an_app_that_reads_what_it_waits_on() {
     ];
     for waiting in read {
         assert_eq!(state(waiting.clone()).at(setup::FIRST_LEVEL - 1), None);
-        for level in [setup::FIRST_LEVEL, setup::LEVEL, setup::LEVEL + 1] {
+        let earlier = state(waiting.clone()).at(setup::FIRST_LEVEL);
+        let as_before = state(waiting.clone()).with_parts();
+        assert_eq!(earlier, Some(SetupAnswer::State(as_before)));
+        for level in [setup::LEVEL, setup::LEVEL + 1] {
             let shown = state(waiting.clone()).at(level);
-            assert_eq!(shown, Some(state(waiting.clone())));
+            assert_eq!(shown, Some(SetupAnswer::Shown(state(waiting.clone()))));
         }
     }
 }
@@ -440,9 +443,91 @@ fn the_details_name_the_level_the_app_and_the_node_both_speak() {
         level,
         node: vec![7],
     };
-    let shown = |app| state(details(setup::LEVEL)).at(app).unwrap().waiting;
-    assert_eq!(shown(setup::FIRST_LEVEL), details(setup::FIRST_LEVEL));
-    assert_eq!(shown(setup::LEVEL + 1), details(setup::LEVEL));
+    let shown = |app| state(details(setup::LEVEL)).at(app);
+    let earlier = state(details(setup::FIRST_LEVEL)).with_parts();
+    assert_eq!(shown(setup::FIRST_LEVEL), Some(SetupAnswer::State(earlier)));
+    let newer = SetupAnswer::Shown(state(details(setup::LEVEL)));
+    assert_eq!(shown(setup::LEVEL + 1), Some(newer));
+}
+
+#[test]
+fn a_part_says_what_it_is_to_an_app_that_reads_it_and_an_earlier_one_reads_it_as_before() {
+    let part = Part {
+        title: "#founders".into(),
+        progress: Progress::Done,
+        kind: "room".into(),
+    };
+    let step = Step {
+        title: "Opening".into(),
+        caption: String::new(),
+        progress: Progress::Running,
+        about: String::new(),
+        parts: vec![part.clone()],
+    };
+    let founding = Setup {
+        progress: vec![step],
+        ..state(Waiting::Working)
+    };
+    let as_before = [&9u32.to_le_bytes()[..], b"#founders", &[2]].concat();
+    let ends = |answer: &SetupAnswer, part: &[u8]| {
+        let bytes = abi::encode(answer);
+        assert!(bytes.ends_with(&[part, &[0]].concat()), "{bytes:?}");
+        bytes[0]
+    };
+    let earlier = founding.clone().at(setup::KINDS_LEVEL - 1).unwrap();
+    assert_eq!(ends(&earlier, &as_before), 7);
+    let shown = founding.clone().at(setup::KINDS_LEVEL).unwrap();
+    let kind = [&4u32.to_le_bytes()[..], b"room"].concat();
+    assert_eq!(ends(&shown, &[as_before, kind].concat()), 8);
+    let SetupAnswer::State(earlier) = earlier else {
+        panic!("an earlier app is answered as it was");
+    };
+    let read: Setup = earlier.with_parts();
+    let unsaid = Part {
+        kind: String::new(),
+        ..part
+    };
+    assert_eq!(read.progress[0].parts, [unsaid]);
+}
+
+#[test]
+fn an_answer_is_written_for_the_level_the_ask_names_or_the_first() {
+    let at = Watching {
+        founding: 7,
+        seen: 2,
+    };
+    let level = setup::LEVEL;
+    let say = |bytes: Vec<u8>| SetupAsk::SayFor {
+        at,
+        said: Said::Restart,
+        reader: Open::carried(bytes),
+    };
+    let reader = Reader {
+        languages: Vec::new(),
+        level: Later(level),
+    };
+    let from_an_app_before_the_level = abi::encode(&reader.languages);
+    let asks = [
+        (
+            SetupAsk::Watch {
+                level,
+                watching: at,
+            },
+            level,
+        ),
+        (say(abi::encode(&reader)), level),
+        (say(from_an_app_before_the_level), setup::FIRST_LEVEL),
+        (
+            SetupAsk::Say {
+                at,
+                said: Said::Restart,
+            },
+            setup::FIRST_LEVEL,
+        ),
+    ];
+    for (ask, level) in asks {
+        assert_eq!(ask.level(), level, "{ask:?}");
+    }
 }
 
 #[test]
@@ -490,9 +575,10 @@ fn a_setup_ask_and_its_answer_keep_the_bytes_an_installed_app_speaks() {
     assert_eq!(abi::encode(&SetupAsk::Catalog), [3]);
     let reader = Reader {
         languages: vec!["ko".to_owned()],
+        level: Later(8),
     };
-    let spoken = [&[1, 0, 0, 0, 2, 0, 0, 0][..], b"ko"].concat();
-    let framed = [&[10, 0, 0, 0][..], &spoken].concat();
+    let spoken = [&[1, 0, 0, 0, 2, 0, 0, 0][..], b"ko", &[8, 0, 0, 0]].concat();
+    let framed = [&[14, 0, 0, 0][..], &spoken].concat();
     let watch = SetupAsk::WatchFor {
         level: 7,
         watching: at,
@@ -513,7 +599,7 @@ fn a_setup_ask_and_its_answer_keep_the_bytes_an_installed_app_speaks() {
     );
     assert_eq!(watch.languages(), ["ko"]);
     assert_eq!(restart.languages(), ["ko"]);
-    let grown = [&[11, 0, 0, 0][..], &spoken, &[1]].concat();
+    let grown = [&[15, 0, 0, 0][..], &spoken, &[1]].concat();
     let newer = bytes(18, &[&[3][..], &grown].concat());
     let newer = abi::decode::<SetupAsk>(&newer).unwrap();
     assert_eq!(
@@ -530,16 +616,22 @@ fn a_setup_ask_and_its_answer_keep_the_bytes_an_installed_app_speaks() {
         .is_empty()
     );
     assert_eq!(abi::encode(&SetupAnswer::Refused("a".into()))[0], 2);
-    let answer = SetupAnswer::State(state(Waiting::Details {
+    let details = state(Waiting::Details {
         level: 7,
         node: vec![9],
-    }));
-    let mut told = vec![7];
-    told.extend(4u64.to_le_bytes());
-    told.extend(2u64.to_le_bytes());
-    told.extend([0, 0, 0, 0, 6, 7, 0, 0, 0, 1, 0, 0, 0, 9]);
-    assert_eq!(abi::decode::<SetupAnswer>(&told).unwrap(), answer);
-    assert_eq!(abi::encode(&answer), told);
+    });
+    let answers = [
+        SetupAnswer::State(details.clone().with_parts()),
+        SetupAnswer::Shown(details),
+    ];
+    for (answer, tag) in answers.into_iter().zip([7, 8]) {
+        let mut told = vec![tag];
+        told.extend(4u64.to_le_bytes());
+        told.extend(2u64.to_le_bytes());
+        told.extend([0, 0, 0, 0, 6, 7, 0, 0, 0, 1, 0, 0, 0, 9]);
+        assert_eq!(abi::decode::<SetupAnswer>(&told).unwrap(), answer);
+        assert_eq!(abi::encode(&answer), told);
+    }
 }
 
 #[test]
@@ -613,6 +705,7 @@ fn a_step_and_each_question_and_answer_keep_the_bytes_an_installed_app_speaks() 
             parts: vec![Part {
                 title: "Keys".into(),
                 progress: Progress::Done,
+                kind: "key".into(),
             }],
         }],
         ..state(Waiting::Input(Input {
@@ -629,6 +722,7 @@ fn a_step_and_each_question_and_answer_keep_the_bytes_an_installed_app_speaks() 
         vec![1, 0, 0, 0],
         text("Keys"),
         vec![2],
+        text("key"),
     ];
     let told = [
         4u64.to_le_bytes().to_vec(),

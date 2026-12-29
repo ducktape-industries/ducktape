@@ -285,6 +285,7 @@ fn a_next_is_its_progress_then_its_request() {
             parts: vec![Part {
                 title: "p".into(),
                 progress: Progress::Done,
+                kind: "room".into(),
             }],
         }],
         request: Request::Done,
@@ -298,6 +299,7 @@ fn a_next_is_its_progress_then_its_request() {
         count(1).to_vec(),
         text("p"),
         vec![2],
+        text("room"),
         vec![7],
     ]
     .concat();
@@ -307,12 +309,13 @@ fn a_next_is_its_progress_then_its_request() {
 
 #[test]
 fn the_contract_names_its_level_and_exports() {
-    assert_eq!(abi::founding::LEVEL, 10);
+    assert_eq!(abi::founding::LEVEL, 11);
     assert_eq!(abi::founding::NAMED_LEVEL, 6);
     assert_eq!(abi::founding::GENESIS_LEVEL, 7);
     assert_eq!(abi::founding::SCHEME_LEVEL, 8);
     assert_eq!(abi::founding::LANGUAGES_LEVEL, 9);
     assert_eq!(abi::founding::CLOSED_LEVEL, 10);
+    assert_eq!(abi::founding::KINDS_LEVEL, 11);
     assert_eq!(abi::founding::FILE, "founding.wasm");
     assert_eq!(abi::founding::LEVEL_EXPORT, "founding_level");
     assert_eq!(abi::founding::ALLOC, "founding_alloc");

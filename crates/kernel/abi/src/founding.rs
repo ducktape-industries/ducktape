@@ -10,7 +10,7 @@ pub const FILE: &str = "founding.wasm";
 /// file or to the `kernel::programs::Genesis` its programs program is founded with raises it by one.
 /// No app is asked for it: the setup channel an app speaks has shapes and a level of its own
 /// (`node_wire::setup`), and the node turns one into the other.
-pub const LEVEL: u32 = 10;
+pub const LEVEL: u32 = 11;
 /// The first level whose Step says what it makes and each part it has started; a node reads an
 /// earlier pack's steps in their earlier shape.
 pub const PARTS_LEVEL: u32 = 5;
@@ -30,6 +30,7 @@ pub const SCHEME_LEVEL: u32 = 8;
 /// steps, questions and reasons come in one of them. A node opens an earlier pack with `Opened`.
 pub const LANGUAGES_LEVEL: u32 = 9;
 pub const CLOSED_LEVEL: u32 = 10;
+pub const KINDS_LEVEL: u32 = 11;
 /// `founding_level() -> u32`: the LEVEL the wasm was built against.
 pub const LEVEL_EXPORT: &str = "founding_level";
 /// `founding_alloc(len: u32) -> u32`: a buffer of len bytes in MEMORY, owned by the wasm, which the
@@ -138,11 +139,12 @@ pub struct Step {
     pub parts: Vec<Part>,
 }
 
-/// One thing a step makes, named as a person knows it, and where it stands.
+/// One thing a step makes, named as a person knows it, where it stands, and what it is (`kind`, a word).
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
 pub struct Part {
     pub title: String,
     pub progress: Progress,
+    pub kind: String,
 }
 
 /// Where a step stands.

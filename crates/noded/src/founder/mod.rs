@@ -288,13 +288,10 @@ impl Founder {
     pub(crate) async fn answer(&self, ask: SetupAsk) -> Option<SetupAnswer> {
         let languages = ask.languages();
         let tongue = Tongue::among(&languages);
+        let level = ask.level();
         let heard = match ask {
-            SetupAsk::Watch { level, watching }
-            | SetupAsk::WatchFor {
-                level, watching, ..
-            } => {
-                let shown = self.watched(watching, tongue).await;
-                shown.and_then(|setup| setup.at(level).ok_or_else(|| OLDER_APP.into()))
+            SetupAsk::Watch { watching, .. } | SetupAsk::WatchFor { watching, .. } => {
+                self.watched(watching, tongue).await
             }
             SetupAsk::Say { at, said } | SetupAsk::SayFor { at, said, .. } => {
                 self.heard(at, Heard { said, languages }, tongue)
@@ -304,8 +301,9 @@ impl Founder {
             | SetupAsk::Onboarding(_)
             | SetupAsk::Shapes(_) => return None,
         };
+        let shown = heard.and_then(|setup| setup.at(level).ok_or_else(|| OLDER_APP.into()));
         let refused = |why: Phrase| SetupAnswer::Refused(why.of(tongue).clone());
-        Some(heard.map_or_else(refused, SetupAnswer::State))
+        Some(shown.unwrap_or_else(refused))
     }
 
     /// The names the founder sent, and the languages of the app they were sent from.

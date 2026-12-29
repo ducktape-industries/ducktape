@@ -1399,8 +1399,10 @@ the node reports why and keeps running without a new direct address.
 The app collects the network's name and the founder's before starting a node. No device signs in to
 a model provider first: once the network runs, the procedure signs its first model account in itself
 through the generic inputs below.
-Every `Watch` names the level of the setup channel its app speaks. That level
-(`node_wire::setup::LEVEL`) is the channel's own and moves only when a founding must show an app
+Every `Watch` names the level of the setup channel its app speaks. What the founder says is
+answered with a state too, so a `SayFor` names that level in its `Reader`; an ask that names none is
+answered at `FIRST_LEVEL`. A `WatchFor` is answered at its own level, never at its `Reader`'s. That
+level (`node_wire::setup::LEVEL`) is the channel's own and moves only when a founding must show an app
 something an earlier app cannot read; what the node and the pack's procedure say to each other has
 another (`abi::founding::LEVEL`), so a pack and its node move without the apps. Each has shapes of
 its own too, and the node turns one into the other (`noded`'s `founder/shown.rs`). An app names the
@@ -1419,7 +1421,8 @@ between `GENESIS_LEVEL` and its own, and one before or past that is refused sayi
 first question. A new watch can start
 after the release changes. A saved founding reopens its own pack and input instead, a saved
 interview included. The node reads a pack's progress in the pack's own level: a
-step from a pack below `PARTS_LEVEL` comes with no `about` and no parts, a pack below
+step from a pack below `PARTS_LEVEL` comes with no `about` and no parts, the parts of one below
+`KINDS_LEVEL` do not say what they are, a pack below
 `LANGUAGES_LEVEL` is opened with no language and speaks the one it is written in, and a pack below
 `SCHEME_LEVEL` is handed the founder's key without its scheme, which it writes down as Ed25519, so
 a founder with a key of any other scheme is refused there. `Details` gives the app the setup level both speak and the public key of the
@@ -1440,7 +1443,12 @@ bundle is held, so what names them next finds them on chain), the node key's con
 writes and reads of the founding folder. Every state a watch hears names a step. A step says what
 it makes (`about`), the line it says now (`caption`: what is under way, its result once done, or,
 once it has failed, what the person has yet to get) and each thing it makes (`parts`), waiting,
-running, done or failed, so a reader shows a step's whole course without keeping any of it. Why it
+running, done or failed, so a reader shows a step's whole course without keeping any of it. A part
+says what it is in one word of the pack's (`kind`): `network`, `person`, `agent`, `room` or
+`message` so far, for an app to draw. The node carries the word and knows none of them, so a pack
+that makes something else says a word of its own with no change here, and an app that does not know
+a word shows the part's title alone. An app below `setup::KINDS_LEVEL` is answered `State`, whose
+parts have no kind, and any other `Shown`. Why it
 stopped is in what the founding waits on (`Failed` or `Stopped`), never in the caption. What the node does
 before the procedure's first request is its first step: the programs pack fetched (setup, its
 caption following the fetch: the release channel asked, the megabytes downloaded of the pack's
@@ -1451,7 +1459,7 @@ it does as a running step (a query, an op it sends, blobs it holds, the genesis,
 program's writes, the founder's answer taken), and a stopped founding with no failed step of its
 own shows that step failed, with no caption: the node knows what it was doing, not what the
 founder has yet to get. Start over runs the founding again from its first step.
-`Watch` answers `State` once the founding has moved
+`Watch` answers the founding's state (`Shown`, or `State` below `KINDS_LEVEL`) once it has moved
 past `seen`. What the founder says goes back in `Say { at, said }`, where `at` names the state it
 answers (`founding` and `seen`) and the node takes it while that state stands and at no other
 time, so an answer reaches the question its founder read. A state holds its steps and what it
@@ -1461,7 +1469,7 @@ for the network and time shown (`Keyed`: any scheme the node verifies a
 frame by; the app makes ML-DSA-65), the founder's signature of the frame body the state shows (`Signed`,
 the body built over the node's tip when it is shown and shown again over a fresh tip when its
 anchor ages out), `Done`, or why it stopped (`Restart` runs it again from its start; work done
-already is read back from the chain). `State` names the founding it counts in, a number the node
+already is read back from the chain). A state names the founding it counts in, a number the node
 picks afresh each time it starts showing a founding, so a watch counted in another one answers at
 once; leaving setup ends every watch open there. The node records the founding in the workspace's
 `open-founding` before it makes the genesis (a setup that starts again forgets a record whose

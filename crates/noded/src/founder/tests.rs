@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use abi::chain::Tip;
 use abi::founding::{
-    Action, Answer, Blob, Consent, GENESIS_LEVEL, Input, InputKind, Key, LANGUAGES_LEVEL, LEVEL,
-    Named, Next, Opened, PARTS_LEVEL, Request, SCHEME_LEVEL, Start,
+    Action, Answer, Blob, Consent, GENESIS_LEVEL, Input, InputKind, KINDS_LEVEL, Key,
+    LANGUAGES_LEVEL, LEVEL, Named, Next, Opened, PARTS_LEVEL, Request, SCHEME_LEVEL, Start,
 };
-use abi::open::Open;
+use abi::open::{Later, Open};
 use abi::{Outcome, Scheme};
 use blob::contract::{Entry, Op};
 use node::{Body, Frame};
@@ -270,7 +270,7 @@ async fn asked(founder: &Founder, ask: SetupAsk) -> SetupAnswer {
 }
 
 async fn moved(founder: &Founder, seen: u64) -> Setup {
-    let SetupAnswer::State(setup) = asked(founder, watch(FOUNDING, seen)).await else {
+    let SetupAnswer::Shown(setup) = asked(founder, watch(FOUNDING, seen)).await else {
         panic!("a watch answers the founding's state");
     };
     setup
@@ -289,7 +289,8 @@ async fn waiting(founder: &Founder, seen: &mut u64) -> Waiting {
 
 async fn said(founder: &Founder, said: Said) -> SetupAnswer {
     let at = founder.locked().standing;
-    asked(founder, SetupAsk::Say { at, said }).await
+    let reader = reader(Vec::new());
+    asked(founder, SetupAsk::SayFor { at, said, reader }).await
 }
 
 fn opening(named: Named, languages: Vec<String>) -> Opening {
@@ -301,7 +302,8 @@ fn opening(named: Named, languages: Vec<String>) -> Opening {
 }
 
 fn reader(languages: Vec<String>) -> Open<setup::Reader> {
-    Open::of(&setup::Reader { languages })
+    let level = Later(setup::LEVEL);
+    Open::of(&setup::Reader { languages, level })
 }
 
 fn korean() -> Vec<String> {
@@ -806,7 +808,7 @@ async fn closing_the_founding_ends_every_watch_it_holds_open() {
     };
     founder.close();
     let answer = watching.await.unwrap();
-    assert!(matches!(answer, Some(SetupAnswer::State(_))));
+    assert!(matches!(answer, Some(SetupAnswer::Shown(_))));
 }
 
 const FIRST: Naming = (
@@ -871,7 +873,7 @@ fn names_a_step(setup: &Setup) -> bool {
 }
 
 async fn heard_now(founder: &Founder) -> Setup {
-    let SetupAnswer::State(setup) = asked(founder, watch(FOUNDING + 1, 0)).await else {
+    let SetupAnswer::Shown(setup) = asked(founder, watch(FOUNDING + 1, 0)).await else {
         panic!("a watch answers the founding's state");
     };
     setup
@@ -966,7 +968,7 @@ async fn a_first_step_that_fails_shows_failed_with_why_and_start_over_runs_it_ag
         vec![unmade],
         "what was being done is not what the founder lacks"
     );
-    let SetupAnswer::State(again) = said(&founder, Said::Restart).await else {
+    let SetupAnswer::Shown(again) = said(&founder, Said::Restart).await else {
         panic!("a stopped founding takes a restart");
     };
     assert_eq!(named(&again), first(Progress::Running));
@@ -1025,7 +1027,7 @@ async fn work_the_procedure_leaves_unnamed_is_named_by_the_node_and_fails_where_
         Progress::Failed,
     );
     assert_eq!(named(&failed), vec![stopping]);
-    let SetupAnswer::State(again) = said(&founder, Said::Restart).await else {
+    let SetupAnswer::Shown(again) = said(&founder, Said::Restart).await else {
         panic!("a stopped founding takes a restart");
     };
     assert_eq!(named(&again), first(Progress::Running));
@@ -1126,7 +1128,7 @@ fn a_pack_newer_than_this_node_says_to_update_it_in_the_founders_language() {
 fn a_pack_before_parts_still_reads_its_steps_with_none() {
     use abi::founding::{Progress, Step};
     let earlier = super::wasm::Earlier {
-        progress: vec![super::wasm::EarlierStep {
+        progress: vec![super::wasm::StepBeforeParts {
             title: "Founding".into(),
             caption: "Making the genesis".into(),
             progress: Progress::Running,
@@ -1148,6 +1150,47 @@ fn a_pack_before_parts_still_reads_its_steps_with_none() {
     };
     assert_eq!(next, expected);
     assert!(super::wasm::decoded(PARTS_LEVEL, &bytes).is_err());
+}
+
+#[test]
+fn a_pack_before_kinds_still_reads_its_parts_with_none() {
+    use abi::founding::{Part, Progress, Step};
+    let earlier = super::wasm::Earlier {
+        progress: vec![super::wasm::StepBeforeKinds {
+            title: "Opening".into(),
+            caption: String::new(),
+            progress: Progress::Running,
+            about: "chief opens it".into(),
+            parts: vec![super::wasm::PartBeforeKinds {
+                title: "#founders".into(),
+                progress: Progress::Done,
+            }],
+        }],
+        request: Request::Done,
+    };
+    let bytes = abi::encode(&earlier);
+    let part = Part {
+        title: "#founders".into(),
+        progress: Progress::Done,
+        kind: String::new(),
+    };
+    let step = Step {
+        title: "Opening".into(),
+        caption: String::new(),
+        progress: Progress::Running,
+        about: "chief opens it".into(),
+        parts: vec![part],
+    };
+    let expected = Next {
+        progress: vec![step],
+        request: Request::Done,
+    };
+    for level in [PARTS_LEVEL, KINDS_LEVEL - 1] {
+        assert_eq!(super::wasm::decoded(level, &bytes).unwrap(), expected);
+    }
+    assert!(super::wasm::decoded(KINDS_LEVEL, &bytes).is_err());
+    let said = abi::encode(&expected);
+    assert_eq!(super::wasm::decoded(KINDS_LEVEL, &said), Ok(expected));
 }
 
 #[tokio::test]
@@ -1311,6 +1354,7 @@ fn what_a_procedure_says_is_shown_whole_and_what_the_founder_says_is_heard_whole
         parts: vec![pack::Part {
             title: "Keys".into(),
             progress: pack::Progress::Done,
+            kind: "key".into(),
         }],
     };
     let shown = Step {
@@ -1321,6 +1365,7 @@ fn what_a_procedure_says_is_shown_whole_and_what_the_founder_says_is_heard_whole
         parts: vec![setup::Part {
             title: "Keys".into(),
             progress: Progress::Done,
+            kind: "key".into(),
         }],
     };
     assert_eq!(super::shown::step(said), shown);
@@ -1382,7 +1427,7 @@ async fn an_app_newer_than_the_node_is_shown_the_level_the_node_speaks() {
             seen: 0,
         },
     };
-    let SetupAnswer::State(shown) = asked(&founder, newer).await else {
+    let SetupAnswer::Shown(shown) = asked(&founder, newer).await else {
         panic!("a newer app is shown the state");
     };
     let expected = Waiting::Details {
@@ -1447,7 +1492,7 @@ async fn a_founders_languages_open_a_pack_that_reads_them_and_an_earlier_one_as_
         };
         assert!(matches!(
             asked(&founder, named).await,
-            SetupAnswer::State(_)
+            SetupAnswer::Shown(_)
         ));
         waiting(&founder, &mut seen).await;
         said(&founder, keyed(vec![5; 32])).await;
@@ -1482,7 +1527,7 @@ async fn each_asker_reads_the_nodes_own_words_in_their_language_and_the_packs_as
             },
             reader: reader(languages),
         };
-        let SetupAnswer::State(setup) = asked(&founder, ask).await else {
+        let SetupAnswer::Shown(setup) = asked(&founder, ask).await else {
             panic!("a watch answers the founding's state");
         };
         setup

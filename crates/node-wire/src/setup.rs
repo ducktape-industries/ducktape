@@ -2,16 +2,17 @@
 //! The shapes and their LEVEL are this channel's alone: what the node and a pack's founding.wasm say
 //! is `abi::founding`, and the node turns one into the other, so a pack can move without the apps.
 use abi::Scheme;
-use abi::open::Open;
+use abi::open::{Later, Open};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::Offered;
 
 /// The newest level of this channel. A shape here keeps its bytes and only ever gains a variant at its
 /// end, and one gained in what an app is shown (`Setup`) takes the next level in its `level`.
-pub const LEVEL: u32 = 7;
+pub const LEVEL: u32 = 8;
 /// The level of the first app that names the state it speaks to.
 pub const FIRST_LEVEL: u32 = 7;
+pub const KINDS_LEVEL: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Join {
@@ -83,14 +84,30 @@ pub enum SetupAsk {
 }
 
 /// Whoever reads what the node answers. A field added here is a `Later`, which a node from before it
-/// passes over.
+/// passes over. A `SayFor` is answered at `level`; a `WatchFor` at its own, whatever this one says.
 #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Reader {
     /// The languages they want, the most wanted first, as `abi::locale::pick` takes them.
     pub languages: Vec<String>,
+    pub level: Later<u32>,
 }
 
 impl SetupAsk {
+    pub fn level(&self) -> u32 {
+        match self {
+            SetupAsk::Watch { level, .. } | SetupAsk::WatchFor { level, .. } => *level,
+            SetupAsk::SayFor { reader, .. } => {
+                let Later(level) = reader.read().unwrap_or_default().level;
+                level.max(FIRST_LEVEL)
+            }
+            SetupAsk::Say { .. }
+            | SetupAsk::Join(_)
+            | SetupAsk::Catalog
+            | SetupAsk::Onboarding(_)
+            | SetupAsk::Shapes(_) => FIRST_LEVEL,
+        }
+    }
+
     /// The languages of whoever reads the answer, none where the ask does not say.
     pub fn languages(&self) -> Vec<String> {
         let reader = match self {
@@ -130,10 +147,10 @@ pub struct Watching {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Setup {
+pub struct Setup<P = Part> {
     pub founding: u64,
     pub seen: u64,
-    pub progress: Vec<Step>,
+    pub progress: Vec<Step<P>>,
     pub waiting: Waiting,
 }
 
@@ -153,18 +170,46 @@ pub enum Waiting {
 /// the person has yet to get, empty where only why it failed is known; what comes of it; and each
 /// thing it makes.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct Step {
+pub struct Step<P = Part> {
     pub title: String,
     pub caption: String,
     pub progress: Progress,
     pub about: String,
-    pub parts: Vec<Part>,
+    pub parts: Vec<P>,
 }
 
+/// One thing a step makes, and what it is in the pack's word for it, empty where the pack says none.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Part {
     pub title: String,
     pub progress: Progress,
+    pub kind: String,
+}
+
+/// A part as an app before `KINDS_LEVEL` reads it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct EarlierPart {
+    pub title: String,
+    pub progress: Progress,
+}
+
+impl From<Part> for EarlierPart {
+    fn from(part: Part) -> EarlierPart {
+        EarlierPart {
+            title: part.title,
+            progress: part.progress,
+        }
+    }
+}
+
+impl From<EarlierPart> for Part {
+    fn from(part: EarlierPart) -> Part {
+        Part {
+            title: part.title,
+            progress: part.progress,
+            kind: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -282,6 +327,24 @@ impl Waiting {
     }
 }
 
+impl<P> Setup<P> {
+    pub fn with_parts<Q: From<P>>(self) -> Setup<Q> {
+        let step = |step: Step<P>| Step {
+            title: step.title,
+            caption: step.caption,
+            progress: step.progress,
+            about: step.about,
+            parts: step.parts.into_iter().map(Q::from).collect(),
+        };
+        Setup {
+            founding: self.founding,
+            seen: self.seen,
+            progress: self.progress.into_iter().map(step).collect(),
+            waiting: self.waiting,
+        }
+    }
+}
+
 impl Setup {
     /// The name of this state, which what the founder says to it carries.
     pub fn standing(&self) -> Watching {
@@ -301,14 +364,17 @@ impl Setup {
 
     /// This state as an app at `level` is shown it, `Details` naming the level both speak; none
     /// where that app cannot read it.
-    pub fn at(mut self, level: u32) -> Option<Setup> {
+    pub fn at(mut self, level: u32) -> Option<SetupAnswer> {
         if self.level() > level {
             return None;
         }
         if let Waiting::Details { level: spoken, .. } = &mut self.waiting {
             *spoken = level.min(LEVEL);
         }
-        Some(self)
+        Some(match level < KINDS_LEVEL {
+            true => SetupAnswer::State(self.with_parts()),
+            false => SetupAnswer::Shown(self),
+        })
     }
 }
 
@@ -317,9 +383,14 @@ impl Setup {
 #[repr(u8)]
 pub enum SetupAnswer {
     Refused(String) = 2,
-    Joined { node: Vec<u8> } = 3,
+    Joined {
+        node: Vec<u8>,
+    } = 3,
     Catalog(Vec<Offered>) = 4,
     Onboarding(OnboardingPage) = 5,
     Shapes(Vec<Shape>) = 6,
-    State(Setup) = 7,
+    /// The founding's state, for an app before `KINDS_LEVEL`.
+    State(Setup<EarlierPart>) = 7,
+    /// The founding's state.
+    Shown(Setup) = 8,
 }
