@@ -427,17 +427,6 @@ impl crate::Runner for Runner {
             &mut runtime_registry,
         );
 
-        // Under the hold, a prior run's operations have finished. Linux flushes the filesystem
-        // where the storage directory holds a partition. Other platforms sync the storage
-        // directory here so inherited partition removals are durable, then partition directories
-        // and existing blob contents on first access.
-        if let Err(e) = crate::storage::sync(&self.cfg.storage_directory) {
-            panic!(
-                "failed to sync storage at startup ({}): {e}",
-                self.cfg.storage_directory.display()
-            );
-        }
-
         // Initialize network
         let config = TokioNetworkConfig::default()
             .with_connect_timeout(self.cfg.network_cfg.connect_timeout)
@@ -1034,36 +1023,29 @@ mod tests {
         );
     }
 
-    /// A flush of the filesystem waits for all the computer has yet to write, so a start flushes
-    /// only for a partition an earlier run left.
+    /// A flush of the filesystem waits for all the computer has yet to write, so a run waits for
+    /// one only where it uses its storage, whatever lies there.
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_start_flushes_filesystem_only_for_inherited_partitions() {
+    fn test_first_use_of_storage_flushes_once() {
         let cfg = Config::new();
-        let partition = "partition";
-        let partition_directory = cfg.storage_directory().join(partition);
-        let flushes_of_a_start = |creates_a_blob: bool| {
+        let directory = cfg.storage_directory().clone();
+        let flushes_of_a_run = |opened: &'static [&'static str]| {
             Runner::new(cfg.clone()).start(|context| async move {
-                if creates_a_blob {
+                for partition in opened {
                     context.open(partition, b"blob").await.unwrap();
                 }
             });
-            crate::storage::tests::FILESYSTEM_FLUSHES.take()
+            let mut flushed = crate::storage::tests::FLUSHED.lock().unwrap();
+            let all = flushed.len();
+            flushed.retain(|flushed| *flushed != directory);
+            all - flushed.len()
         };
 
-        assert_eq!(flushes_of_a_start(false), 0, "the start made the directory");
-        assert_eq!(
-            flushes_of_a_start(true),
-            0,
-            "the directory holds no partition"
-        );
-        assert_eq!(
-            flushes_of_a_start(false),
-            1,
-            "the directory holds a partition"
-        );
-        std::fs::remove_dir_all(partition_directory).unwrap();
-        assert_eq!(flushes_of_a_start(false), 0, "its partition is gone");
+        assert_eq!(flushes_of_a_run(&[]), 0);
+        assert_eq!(flushes_of_a_run(&["one", "other"]), 1);
+        assert_eq!(flushes_of_a_run(&[]), 0);
+        assert_eq!(flushes_of_a_run(&["one"]), 1);
 
         let _ = std::fs::remove_dir_all(cfg.storage_directory());
     }

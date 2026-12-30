@@ -16,11 +16,13 @@
 //! warning, until then. A `Context`, `Storage`, or `Blob` kept past `start`
 //! keeps the hold.
 //!
-//! Before user code starts, Linux flushes the storage filesystem. Other
-//! platforms synchronize the storage directory, then each existing partition
-//! before its first scan or open. These directory flushes make inherited
-//! partition and blob removals durable before a scan or open observes their
-//! absence. Creation and removal synchronize subsequent directory changes.
+//! The first use of the storage makes what earlier runs left there durable, so
+//! a run that uses none waits for no disk. Linux flushes the storage
+//! filesystem. Other platforms synchronize the storage directory, then each
+//! existing partition before its first scan or open. These directory flushes
+//! make inherited partition and blob removals durable before a scan or open
+//! observes their absence. Creation and removal synchronize subsequent
+//! directory changes.
 //!
 //! Other platforms also flush existing blobs individually on their first open.
 //! Directory synchronization covers names. This separate flush covers file

@@ -93,23 +93,12 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
             /// Make what a prior process wrote crash-durable before any storage structure reads by
             /// flushing the whole filesystem containing `dir` with `syncfs(2)`.
             ///
-            /// The flush waits for all that any program of the computer has yet to write. A `dir`
-            /// that holds no partition has nothing for a structure to read, so `dir` is synced
-            /// alone, for the partitions a prior process removed, and then its parent, for the
-            /// entry of `dir` itself. A parent that cannot be opened leaves both to the flush.
-            ///
             /// Assumes storage lives on a single filesystem. Reliable error detection needs
             /// kernel >= 5.8.
             pub(crate) fn sync(dir: &Path) -> io::Result<()> {
                 let file = File::open(dir)?;
-                let parent = File::open(dir.join(".."));
-                if let (false, Ok(parent)) = (holds_partitions(dir)?, parent) {
-                    file.sync_all()?;
-                    return parent.sync_all();
-                }
-
                 #[cfg(test)]
-                tests::FILESYSTEM_FLUSHES.set(tests::FILESYSTEM_FLUSHES.get() + 1);
+                tests::FLUSHED.lock().unwrap().push(dir.to_owned());
                 // SAFETY: `file` owns a valid fd that lives across the call; `syncfs` takes only
                 // that fd, performs no memory access, and returns -1 on error.
                 if unsafe { libc::syncfs(file.as_raw_fd()) } == -1 {
@@ -117,18 +106,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                 }
                 Ok(())
             }
-
-            /// Whether `dir` has any entry beside its hold file.
-            fn holds_partitions(dir: &Path) -> io::Result<bool> {
-                for entry in std::fs::read_dir(dir)? {
-                    if entry?.file_name() != hold::HOLD_NAME {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
         } else {
-            /// Make inherited partition entries durable before user code starts. Partition
+            /// Make inherited partition entries durable before the storage's first use. Partition
             /// directories and existing blob contents are synchronized on their first access.
             pub(crate) fn sync(dir: &Path) -> io::Result<()> {
                 File::open(dir)?.sync_all()
@@ -271,35 +250,10 @@ pub(crate) mod tests {
     use futures::FutureExt;
     use std::sync::Arc;
 
+    /// Every storage directory whose filesystem [super::sync] flushed.
     #[cfg(target_os = "linux")]
-    std::thread_local! {
-        /// How many whole filesystems [super::sync] flushed on this thread.
-        pub(crate) static FILESYSTEM_FLUSHES: std::cell::Cell<usize> =
-            const { std::cell::Cell::new(0) };
-    }
-
-    /// A directory with no partition is synced without the flush only through its parent, so one
-    /// whose parent cannot be read is flushed. Whoever runs this as root reads every parent.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_sync_flushes_where_the_parent_cannot_be_read() {
-        use std::{fs, os::unix::fs::PermissionsExt as _};
-
-        let parent =
-            std::env::temp_dir().join(format!("storage_unread_parent_{}", std::process::id()));
-        let directory = parent.join("storage");
-        fs::create_dir_all(&directory).unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
-        let is_read = fs::File::open(&parent).is_ok();
-
-        let synced = super::sync(&directory);
-        let flushes = FILESYSTEM_FLUSHES.take();
-
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::remove_dir_all(&parent).unwrap();
-        synced.unwrap();
-        assert_eq!(flushes, usize::from(!is_read));
-    }
+    pub(crate) static FLUSHED: std::sync::Mutex<Vec<std::path::PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
 
     /// A filesystem that takes `O_DIRECT` is not read directly for that alone. The file here is
     /// tmpfs's, which takes it since Linux 6.6 and is none of those whose direct reads are known

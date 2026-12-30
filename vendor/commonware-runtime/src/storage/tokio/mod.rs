@@ -12,7 +12,7 @@ use std::{
     io::ErrorKind,
     ops::RangeInclusive,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Once},
 };
 use tokio::sync::Mutex;
 
@@ -63,6 +63,9 @@ pub struct Storage {
     cfg: Config,
     /// Directory exclusion also retained by opened files and dispatched blocking operations.
     hold: Arc<Hold>,
+    /// Done once what earlier runs left in the directory is durable. The first use sees to it,
+    /// since that waits for the disk, and a run that keeps nothing here has no reason to.
+    inherited: Arc<Once>,
     /// The live open of each blob and the debt its dropped handles left behind.
     pending: Arc<Pending>,
 }
@@ -178,7 +181,8 @@ impl Storage {
     ///
     /// # Panics
     ///
-    /// Panics if the directory cannot be created or its hold cannot be acquired.
+    /// Panics if the directory cannot be created or its hold cannot be acquired. Every use panics
+    /// if the first one could not make durable what earlier runs left in the directory.
     pub fn new(cfg: Config) -> Self {
         let hold = Hold::acquire(&cfg.storage_directory).unwrap_or_else(|e| {
             panic!(
@@ -190,6 +194,7 @@ impl Storage {
             locks: Arc::default(),
             cfg,
             hold,
+            inherited: Arc::new(Once::new()),
             pending: Arc::new(Pending::default()),
         }
     }
@@ -203,7 +208,8 @@ impl Storage {
             .clone()
     }
 
-    /// Run `f` to completion on the blocking pool while owning `partition`'s
+    /// Make what earlier runs left in the directory durable, if no use did yet, then
+    /// run `f` to completion on the blocking pool while owning `partition`'s
     /// namespace lock and the directory hold, so dropping the returned future neither
     /// abandons `f` mid-sequence nor lets a successor storage instance
     /// initialize before `f` has finished. Results are delivered or dropped before
@@ -216,6 +222,8 @@ impl Storage {
     ) -> Result<T, Error> {
         let guard = self.namespace(partition).lock_owned().await;
         let hold = self.hold.clone();
+        let inherited = self.inherited.clone();
+        let root = self.cfg.storage_directory.clone();
         let (sender, receiver) = oneshot::channel();
         #[cfg(test)]
         let after_dispatch = self.pending.test.after_dispatch.lock().take();
@@ -223,6 +231,11 @@ impl Storage {
             {
                 let _hold = hold;
                 let mut guard = guard;
+                inherited.call_once(|| {
+                    super::sync(&root).unwrap_or_else(|e| {
+                        panic!("failed to sync inherited storage ({}): {e}", root.display())
+                    });
+                });
                 let _ = sender.send(f(&mut guard));
             }
             #[cfg(test)]
@@ -1479,7 +1492,6 @@ mod tests {
             fs::create_dir_all(&partition).unwrap();
             fs::create_dir_all(&other).unwrap();
             let storage = Storage::new(Config::new(directory.clone(), Layout::ALL));
-            crate::storage::sync(&directory).unwrap();
 
             // Pause the first directory barrier while it owns the namespace lock.
             let (entered, entering) = oneshot::channel();
@@ -1539,7 +1551,6 @@ mod tests {
         let partition = directory.join("partition");
         fs::create_dir_all(&partition).unwrap();
         let storage = Storage::new(Config::new(directory.clone(), Layout::ALL));
-        crate::storage::sync(&directory).unwrap();
         storage.namespace("partition").lock().await.sync_hook.fail = Some(Error::WriteFailed);
 
         assert!(matches!(
@@ -1570,7 +1581,6 @@ mod tests {
         }
 
         let storage = Storage::new(config);
-        crate::storage::sync(&directory).unwrap();
         let (blob, size) = storage.open("partition", b"blob").await.unwrap();
         assert_eq!(size, 0);
         assert!(synced(&storage, &partition).await);
@@ -1611,7 +1621,6 @@ mod tests {
         }
 
         let storage = Storage::new(config);
-        crate::storage::sync(&directory).unwrap();
 
         // Creation synchronizes the partition, so its first scan can use the cache.
         drop(storage.open("created", b"blob").await.unwrap());
@@ -1668,7 +1677,6 @@ mod tests {
         }
 
         let storage = Storage::new(config);
-        crate::storage::sync(&directory).unwrap();
         assert_eq!(
             storage.scan("partition").await.unwrap(),
             vec![b"blob".to_vec()]
@@ -1788,7 +1796,6 @@ mod tests {
         }
 
         let storage = Storage::new(config);
-        crate::storage::sync(&directory).unwrap();
         storage.namespace("partition").lock().await.sync_hook.fail = Some(Error::WriteFailed);
         assert!(matches!(
             storage.open("partition", b"blob").await,
