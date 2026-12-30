@@ -1,4 +1,4 @@
-"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check kept it, whether or not that check passed, page by page. What a process asked to write is told beside what its disk was charged for it. What a computer's owner lets each program do is read from halo's own answer. The network it founds has nothing that reaches out, so it links with no other, and what does is measured on the halo that joins."""
+"""A release's cost is shown beside the newest release measured on the same machine and joins the list of all of them, and that list is read from the newest release whose `cost` check kept it, whether or not that check passed, page by page. What a process asked to write is told beside what its disk was charged for it. What a computer's owner lets each program do is read from halo's own answer. The network it founds may reach out, as any does, so its links are closed as soon as it is founded, and nothing of another network comes while it is measured."""
 import importlib.util
 import json
 import os
@@ -94,15 +94,21 @@ yes = {"asks": ["http"], "may": ["http"]}
 assert Answered([{**stands, **yes}, {**idle, **yes}]).placed_on("ab") == {"o/egress": ["http"]}
 assert Answered([stands, idle]).placed_on("ab") == {"o/egress": None}, "a halo from before it kept a yes for each program"
 
-left_out = {"program": cost.REACHES_OUT, "stands": None, "asks": ["http"], "may": []}
-every = Answered([{**stands, **yes}, left_out]).placed_on("ab")
-assert every == {"o/egress": ["http"], cost.REACHES_OUT: ["http"]}, every
+with tempfile.TemporaryDirectory() as folder:
+    linked = Answered([])
+    linked.home = linked.release = pathlib.Path(folder)
+    linked.account = lambda *asked: "0a0b\n" if asked == ("encode", "crosspond", "close_all") else sys.exit(f"asked {asked}")
+    (linked.release / "ducktape").write_text('#!/bin/sh\necho "$1 $2 $3 $4 $5" > "$2/voted"; cat "$6" >> "$2/voted"\n')
+    (linked.release / "ducktape").chmod(0o755)
+    linked.links_with_nobody(folder)
+    voted = (pathlib.Path(folder) / "voted").read_bytes()
+    assert voted == f"--workspace {folder} vote role crosspond\n".encode() + b"\x0a\x0b", voted
 
-ASKS = f"""The founding asks: Let these apps do this on your computer?
+ASKS = """The founding asks: Let these apps do this on your computer?
   Choose what you allow.
   all  All of these\x20
   o/models  Models: use the internet\x20
-  {cost.REACHES_OUT}  Egress: use the internet\x20
+  o/egress  Egress: use the internet\x20
   o/secrets  Secrets: keep keys\x20
   later  None of these yet\x20
 Answer with:
@@ -111,9 +117,9 @@ found = f"""import sys
 if sys.argv[1] == "--found":
     print({ASKS!r})
     sys.exit({cost.founding.ASKS_ON})
-sys.exit(sys.argv[1:] != ["--at", "7.3", "--choose", "o/models,o/secrets"])"""
-assert cost.founding.founded("cost", [sys.executable, "-c", found], None, [cost.REACHES_OUT]) == 0
-assert cost.founding.answer(ASKS, ()) == "all"
+sys.exit(sys.argv[1:] != ["--at", "7.3", "--choose", "all"])"""
+assert cost.founding.founded("cost", [sys.executable, "-c", found]) == 0
+assert cost.founding.answer(ASKS.replace("[,<id>...]", "")) == "later"
 
 with tempfile.NamedTemporaryFile() as kept:
     before = cost.spent(os.getpid())

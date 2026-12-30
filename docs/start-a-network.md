@@ -64,6 +64,14 @@ Either prints JSON with the `address` the node answers at, the `setup_code` it w
 
 ## 3. Found the network
 
+Nothing asks which apps may work on this computer, so tell the person now, the commands above all. Three do from the start:
+
+- **Models** keeps the sign-in of an AI account here and calls that AI.
+- **Workspace** runs the agents' commands here, each agent's in an empty folder of its own, for anyone who can write to the agents.
+- **Egress** fetches from the web and brings the apps' updates.
+
+Each has a switch on this computer's page in Nodes. Whatever else an app asks to do here waits for the person's yes.
+
 The founder's key is made on this computer, in a wallet in `$ROOT/account`, and the founding signs with it. Put the wallet's password, at least 8 characters, in `DUCKTAPE_PASSWORD` from your secret store. Then run:
 
 ```sh
@@ -81,9 +89,9 @@ ducktape-found --node "$URL" --workspace "$ROOT/account" --code-file "$ROOT/node
 
 When a run exits 1, read why with `grep '^ducktape-found:' "$ROOT/recovery-words"` and nothing else of that file. Once the key is made, tell the person to open the file, write the words down and delete it.
 
-The node then founds the network as its one validator and makes the founder's account. Before any app runs on this computer it asks what each may do here, app by app and power by power: which of them may use the internet, keep keys on it, run any command, and so on. It is one list to answer with `--choose`, and nothing comes chosen in it: name with commas each app the person allows, or answer `all` for every one, or `later` for none of them yet. That choice is the person's, so read the whole list to them and give back what they chose. An app left out runs nothing here until they allow it on this computer's page in Nodes; without Models no account is asked for and the network opens with its rooms and no team.
+The node then founds the network as its one validator and makes the founder's account.
 
-A new network holds no model account, so the founding asks for one before it makes the team: first which AI to work with, then the way to sign in to it, each a list to answer with `--choose`. It says what the team does with the account: agents answer with it, and run commands only in empty folders of their own, on the node's computer where the founder allowed that, and on each computer added later once the founder allows it there.
+A new network holds no model account, so the founding asks for one before it makes the team: first which AI to work with, then the way to sign in to it, each a list to answer with `--choose`. It says what the team does with the account: agents answer with it, and run commands on this computer as above. Where this computer can't run them, it says so. A computer added later runs them once the founder allows it there.
 
 - A person with no model account answers `later` (`--choose later`): the network opens with its rooms and no team, and they add a model account in the app's Models, then make agents in Agents, whenever they like. Then step 4 does not apply.
 - An API key is a secret: answer it by naming the environment variable that holds it (`--answer-env ANTHROPIC_API_KEY`); have the person set that variable, and never read the key into your context or a chat. A plan way prints a page the person opens; in a terminal `ducktape-found` takes back the address the browser returns to by itself, and otherwise the code the page shows, or the address the browser ended on, comes back with `--answer`.
@@ -132,7 +140,7 @@ Follow events with `changes` rather than a timed query loop. A routed agent or a
 
 ## 5. Sign what chief asks
 
-What only the founder may sign (placing compute or the agents' workspace on this computer, another node, a vote), chief asks as an approvals request and posts its link, `duck://<network>/@ducktape-industries/approvals/<n>`. With no app, read it with approvals `approval {n}` and decode its target with `ducktape decode <program> <payload hex>`. Read what it does before signing. Send an `op` target as the founder with `ducktape --workspace "$ROOT/account" --node "$URL" op <program> '<the decoded JSON>' --land`. A `vote` target is the validators' vote, signed by the node as the network's one validator with its own key, not by the founder's wallet: `ducktape --workspace "$ROOT/node" vote role <role> <file>`, the file holding the op's bytes (its hex decoded). Then record it with approvals `ran {n}`.
+What only the founder may sign (placing compute on this computer, placing the agents' workspace on one added later, another node, a vote), chief asks as an approvals request and posts its link, `duck://<network>/@ducktape-industries/approvals/<n>`. With no app, read it with approvals `approval {n}` and decode its target with `ducktape decode <program> <payload hex>`. Read what it does before signing. Send an `op` target as the founder with `ducktape --workspace "$ROOT/account" --node "$URL" op <program> '<the decoded JSON>' --land`. A `vote` target is the validators' vote, signed by the node as the network's one validator with its own key, not by the founder's wallet: `ducktape --workspace "$ROOT/node" vote role <role> <file>`, the file holding the op's bytes (its hex decoded). Then record it with approvals `ran {n}`.
 
 ## When the node is down
 

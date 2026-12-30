@@ -26,7 +26,7 @@ MB = 1024 * 1024
 UDP_AND_IP = 28
 RUSAGE_INFO_V4 = 4
 UUID_WORDS = 2
-REACHES_OUT = "ducktape-industries/egress"
+ENDS_EVERY_LINK = "close_all"
 OF_THE_CALLER = ("DUCKTAPE_WORKSPACE", "DUCKTAPE_HOME", "DUCKTAPE_NODE", "DUCKTAPE_NETWORK")
 ENV = {name: value for name, value in os.environ.items() if name not in OF_THE_CALLER}
 ENV["DUCKTAPE_PASSWORD"] = "the-measurement-throws-this-away"
@@ -211,11 +211,17 @@ class Network:
             self.told(process, r"()")
             time.sleep(0.1)
         asks = [self.release / "ducktape-found", "--node", self.url, "--workspace", self.home / "account"]
-        ended = founding.founded("cost", [str(part) for part in [*asks, "--code-file", code]], ENV, [REACHES_OUT])
+        ended = founding.founded("cost", [str(part) for part in [*asks, "--code-file", code]], ENV)
         if ended:
             sys.exit(f"the founding ended {ended}: {process.log.read_text()[-3000:]}")
+        self.links_with_nobody(node)
         said(self.release / "ducktape", "--workspace", node, "halo", f"{self.ip}:{halo}")
         return process
+
+    def links_with_nobody(self, node):
+        ends = self.home / "ends-every-link"
+        ends.write_bytes(bytes.fromhex(self.account("encode", "crosspond", ENDS_EVERY_LINK)))
+        said(self.release / "ducktape", "--workspace", node, "vote", "role", "crosspond", ends)
 
     def halo(self, name, *joining):
         http, udp = free_port(socket.SOCK_STREAM), free_port()
@@ -226,11 +232,10 @@ class Network:
         return said(*account, verb, program, json.dumps(asked), *more)
 
     def placed_on(self, key):
-        """Each program placed on `key`, with what the computer's owner lets it do there: None where its halo keeps no yes for each program, but one list for them all (`allowed_on`). With them the one the founding left out, and what it asks for."""
+        """Each program placed on `key`, with what the computer's owner lets it do there: None where its halo keeps no yes for each program, but one list for them all (`allowed_on`)."""
         page = {"does": {"node": key, "after": None, "limit": 100}}
         does = json.loads(self.account("query", "halo", page))["does"]["programs"]
-        placed = {row["program"]: row.get("may") for row in does if row["stands"]}
-        return {row["program"]: row["asks"] for row in does if row["program"] == REACHES_OUT and "asks" in row} | placed
+        return {row["program"]: row.get("may") for row in does if row["stands"]}
 
     def allowed_on(self, key):
         return json.loads(self.account("query", "halo", {"hosting": {"key": key}}))["hosting"]["allowed"]

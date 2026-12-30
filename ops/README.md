@@ -122,7 +122,7 @@ changing what is built.
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64`, `ducktape-found-linux-aarch64`, `git-remote-duck-linux-aarch64` and `ducktape-sealed-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64`, `ducktape-found-macos-aarch64`, `git-remote-duck-macos-aarch64` and `ducktape-sealed-macos-aarch64`, each with its `.sha256` |
 | `same` | a compute machine, building nothing | none: it passes when each platform's `ducktape` and `halo` is the file that the network the run reached voted for, or that the channel names |
-| `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | `told.json`, what the node of the network the run reached told at `/v1/health`, which only `cost` reads. It passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, letting every app do what it asks for and answering the model account with `later` (`ops/founding.py`; `ducktape-found` ends 0) |
+| `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | `told.json`, what the node of the network the run reached told at `/v1/health`, which only `cost` reads. It passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later`, and `all` where an earlier pack asks which apps may work on the computer (`ops/founding.py`; `ducktape-found` ends 0) |
 | `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached had spent on its programs by then (`founds`' `told.json`), this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
 | `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` as far as the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
@@ -353,9 +353,9 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 - `cost.py RELEASE` measures what a release spends while nobody uses it, on the machine it runs on: it founds a
   throwaway network with the release's own binaries, allows each program on a joined halo what the founding allowed it
   on its own node, places there the programs it placed on that node, and prints one table that names the build, the
-  machine and the programs. Egress is left out on the node and runs on the joined halo alone: a founding whose node
-  reaches the internet links its network with the one that publishes its programs and takes their updates, so each
-  release would leave a link there to a network that is gone, and updates would land in the minutes measured.
+  machine and the programs. Once the network is founded it closes every link of it (crosspond's `close_all`): a founding
+  links its network with the one that publishes its programs and takes their updates, so each release would leave a
+  link there that waits for a network that is gone, and updates would land in the minutes measured.
   `RELEASE` is `stable`, the published release, or a folder holding `ducktape`, `halo`, `ducktape-found` and, for
   programs other than the pack that release's channel names, `programs/`.
   The rows are the node, a halo with nothing placed, that halo as its programs are placed and once it started again,

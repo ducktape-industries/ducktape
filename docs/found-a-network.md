@@ -177,16 +177,18 @@ ducktape --workspace "$ROOT/node" start
 people can write again. Give this computer the ports and the proxy of step 2 and
 point the network's names at it, so that their apps find it.
 
-The server also called the models for the agents and fetched from the web, and
-nothing does that until this computer is given the work. That takes the
-founder's wallet here, from your backup or from the words as above, and `URL`
-set to this node's address. The first command lists both computers' halos: set
-`HERE` to the key of this one's and `LOST` to the server's. The rest hand over
-what the founding had given the server: this computer may run what the network
-places, lets two programs do there what you allowed them on the server, runs
-those and `crosspond`, speaks for the network on its links to others, and answers
-for the app catalog the agents read. For a program you had not allowed on the
-server, leave out its `allow_program` line and its name in the loop after those.
+The server also called the models for the agents, ran their commands and fetched
+from the web, and nothing does that until this computer is given the work. That
+takes the founder's wallet here, from your backup or from the words as above,
+and `URL` set to this node's address. The first command lists both computers'
+halos: set `HERE` to the key of this one's and `LOST` to the server's. The rest
+hand over what the founding had given the server. The network may then place
+programs on this computer. Models, Egress and Workspace may do here what the founding let
+them do there: Workspace runs your agents' commands, and the other two run for
+everyone, as `crosspond` does. This computer also speaks for the network on its
+links to others and answers for the app catalog the agents read. For a program
+you had switched off on the server, leave out its `allow_program` line and what
+places it: its name in the loop or, for Workspace, the `place_for` line.
 The last one takes the server off the list:
 
 ```sh
@@ -194,6 +196,8 @@ ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit"
 ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"attach\":{\"node\":\"$HERE\",\"attached\":true}}" --land
 ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/model\",\"add\":[\"http\",\"secrets\"],\"remove\":[]}}" --land
 ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/egress\",\"add\":[\"http\"],\"remove\":[]}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/workspace\",\"add\":[\"workdir\",\"shell\"],\"remove\":[]}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"place_for\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/workspace\",\"callers\":null}}" --land
 for program in ducktape-industries/model ducktape-industries/egress crosspond; do
   ducktape --workspace "$ROOT/account" --node "$URL" encode --raw halo "{\"place_on\":{\"node\":\"$HERE\",\"program\":\"$program\"}}" |
     ducktape --workspace "$ROOT/node" vote role halo
@@ -213,6 +217,11 @@ Secrets opens on their own devices, so it did not go with the server. The one
 exception is a value put in on an earlier version of Secrets whose owner has not
 opened Secrets since the update: it was on the server alone, and its owner puts
 it in again.
+
+Once the account answers, write in the founders room and ask chief to give the
+team its tools for this computer. The files in each agent's home that run a
+command or open a file name the computer they work on, and they still name the
+server. What the agents had in their folders there is gone with it.
 
 If you never claimed this computer, it does not ask for an owner yet: put
 `halo_owner = 1` in its `node.toml` before it starts, then claim it before the
