@@ -5,8 +5,8 @@ use abi::section::source::{SECTION, Source};
 use abi::{ProgramId, Roles, role};
 use host::Layer;
 use noded::{Client, Workspace};
-use program_client::Section;
-use serde_json::{Value, json};
+use program_client::{Section, asks};
+use serde_json::Value;
 
 use crate::{Sentence as _, json as spoken};
 
@@ -33,7 +33,9 @@ pub async fn checked(
     let Some(candidate) = set(&decoded)? else {
         return Ok(());
     };
-    let sources = programs.encode_query(&json!("sources")).sentence()?;
+    let sources = programs
+        .encode_query(&asks::programs::sources())
+        .sentence()?;
     let asked = spoken::ask(
         client,
         &key,
@@ -150,7 +152,7 @@ impl std::fmt::Display for Unanswered {
 }
 
 fn compare(repo: &str, from: &str, into: &str) -> Value {
-    json!({"compare": {"repo": repo, "from": {"oid": from}, "into": {"oid": into}}})
+    asks::forge::compare(repo, from, into)
 }
 
 async fn repository_holding<'a>(

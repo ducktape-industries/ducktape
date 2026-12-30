@@ -11,8 +11,9 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use node_client::wire::Status;
 use node_client::{Client, carrier};
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use crate::asks::{halo, validators};
 use crate::{Caller, Error, ask, interface, reply};
 
 /// Whoever speaks for a computer to one node: where it keeps the interfaces it read, and the name its frames carry.
@@ -37,12 +38,11 @@ struct Held {
 impl Speaker<'_> {
     /// Has the network hold that a node and the halo beside it are of one computer, so that whoever takes one out takes
     /// out both. It holds it once each has said so of the other. False where the halo program takes no such word.
-    pub async fn pairs(&self, node: &PrivateKey, halo: &PrivateKey) -> Result<bool, Error> {
+    pub async fn pairs(&self, node: &PrivateKey, beside: &PrivateKey) -> Result<bool, Error> {
         let status = self.client.status().await?;
         let spoken = self.spoken(&status, role::HALO).await?;
-        let beside = |key: &str| json!({ "beside": { "key": key } });
-        let [node_key, halo_key] = [node, halo].map(key_of);
-        let Ok(asked) = spoken.interface.encode_query(&beside(&node_key)) else {
+        let [node_key, halo_key] = [node, beside].map(key_of);
+        let Ok(asked) = spoken.interface.encode_query(&halo::beside(&node_key)) else {
             return Ok(false);
         };
         let asks = Caller {
@@ -55,8 +55,9 @@ impl Speaker<'_> {
         if holds["beside"] == halo_key.as_str() {
             return Ok(true);
         }
-        for (signs, other) in [(halo, node_key), (node, halo_key)] {
-            self.lands(&status, signs, &spoken, &beside(&other)).await?;
+        for (signs, other) in [(beside, node_key), (node, halo_key)] {
+            let said = halo::stands_beside(other);
+            self.lands(&status, signs, &spoken, &said).await?;
         }
         Ok(true)
     }
@@ -74,21 +75,23 @@ impl Speaker<'_> {
         if !is_held {
             return Ok(None);
         }
-        let halo = self.spoken(&status, role::HALO).await?;
+        let list = self.spoken(&status, role::HALO).await?;
         let valset = self.spoken(&status, role::VALIDATORS).await?;
         let mut out = None;
         for key in keys {
             let status = self.client.status().await?;
             let held = self.held(&status, key).await?;
-            let whole = json!({ "take_out": { "node": key_of(key) } });
-            let leave = json!("leave");
-            let by_one_op = halo.interface.encode_op(&whole).is_ok();
+            let whole = halo::take_out(key_of(key));
+            let by_one_op = list.interface.encode_op(&whole).is_ok();
             let ops = match by_one_op {
-                true => vec![(held != Held::default(), &halo, &whole)],
-                false => vec![(held.listed, &halo, &leave), (held.member, &valset, &leave)],
+                true => vec![(held != Held::default(), &list, whole)],
+                false => vec![
+                    (held.listed, &list, halo::leave()),
+                    (held.member, &valset, validators::leave()),
+                ],
             };
             for (_, to, op) in ops.into_iter().filter(|(holds, ..)| *holds) {
-                out = Some(self.lands(&status, key, to, op).await?);
+                out = Some(self.lands(&status, key, to, &op).await?);
             }
         }
         Ok(out)

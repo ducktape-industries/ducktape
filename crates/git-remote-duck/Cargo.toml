@@ -35,7 +35,6 @@ keyscheme = { workspace = true }
 keystore = { workspace = true, features = ["device"] }
 
 [dev-dependencies]
-borsh = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 node-client = { workspace = true, features = ["sim"] }
 zstd = { workspace = true }

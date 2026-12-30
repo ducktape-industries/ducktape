@@ -13,8 +13,9 @@ use light::Trust;
 use node_client::Client;
 use node_home::{HaloNode, Hold, Invited, LightSettings, Place, Workspace};
 use node_seal::reach::Pass;
+use program_client::asks::identity as asks;
 use seating::endpoint::Endpoint;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::by_link::{Joined, Taken};
 use crate::mesh::book::{Book, Entry};
@@ -166,10 +167,10 @@ async fn inviter(dir: &Path, client: &Client, key: &PrivateKey, pass: &Pass) -> 
         program_client::Error::Client(why) => Error::Client(why),
         why => setup(why.to_string()),
     })?;
-    let invite = json!({ "key": abi::hex(&invite) });
-    let (asked, reply, owner) = match interface.encode_query(&json!({ "node_invite": invite })) {
+    let invite = abi::hex(&invite);
+    let (asked, reply, owner) = match interface.encode_query(&asks::node_invite(&invite)) {
         Err(borsh_json::Fault::UnknownVariant { .. }) => {
-            let asked = interface.encode_query(&json!({ "invite": invite }));
+            let asked = interface.encode_query(&asks::invited_by(&invite));
             (asked, "/number", "/number")
         }
         asked => (asked, "/node_invite", "/node_invite/owner"),

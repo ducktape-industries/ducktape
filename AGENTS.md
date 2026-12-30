@@ -281,8 +281,11 @@ under `ops/`.
   tool says to a program (a forge query, a files commit) goes by the interface
   that program's live code carries (`crates/program-client`, borsh-json over
   its `ducktape.schema` section), so a program changes its ops with no change
-  here. Never add a program's contract crate as a dependency. A role finds the
-  program (`abi::role`): what fills it is that network's to name.
+  here. Each such op and query stands once, in `crates/program-client/src/asks.rs`
+  (git's in `forge/asks.rs` beside it), with what is read of the answer: programs'
+  tests hold what fills a role to that list. Never add a program's contract crate
+  as a dependency. A role finds the program (`abi::role`): what fills it is that
+  network's to name.
 - A crate a program needs from here (`abi`, `blob`, `borsh-json`, `ducklink`,
   `gitcore`, `keyscheme`) lives here once, and programs and app take it by git
   at the commit they pin. abi's kernel and carrier asks and `ProgramCall` are

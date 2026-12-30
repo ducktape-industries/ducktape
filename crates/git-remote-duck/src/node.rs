@@ -17,9 +17,9 @@ use identity_client::{Identity, Live, Tool};
 use keyscheme::Signer;
 use node_client::wire::Served;
 use node_client::{Client, Keepalive, Upload};
+use program_client::asks;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
 
 const CLIENT: &str = concat!("git-remote-duck/", env!("CARGO_PKG_VERSION"));
 
@@ -270,7 +270,7 @@ impl Node {
             kind: kind.to_owned(),
         };
         if !self.signs() {
-            let release = json!({ "release": { "from": bundle, "to": bundle + 1, "kind": kind } });
+            let release = asks::blobs::release(bundle, bundle + 1, kind);
             return crate::workspace::called(&self.blobs, &release).map(|_| ());
         }
         let frame = self.frame(&self.blobs, abi::encode(&release)).await?;

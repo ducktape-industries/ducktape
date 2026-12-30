@@ -6,7 +6,8 @@ use abi::role;
 use abi::role::halo::{Capability, Share};
 use node_client::Client;
 use node_home::Invited;
-use serde_json::{Value, json};
+use program_client::asks::halo as asks;
+use serde_json::Value;
 
 use super::run::{Served, Unlanded};
 use super::telling::Untaken;
@@ -55,23 +56,15 @@ pub(super) fn lacks(lacked: &Lacked) -> Value {
         .iter()
         .map(|(grant, why)| (grant.as_str(), why.as_str()))
         .collect();
-    json!({ "lacks": { "grants": grants } })
+    asks::lacks(grants)
 }
 
 pub(super) fn lends(most: &Share) -> Value {
-    json!({ "lends": { "most": {
-        "cpu": most.cpu,
-        "memory": most.memory,
-        "disk": most.disk,
-    } } })
+    asks::lends(most.cpu, most.memory, most.disk)
 }
 
 pub(crate) fn register_invited(name: &str, invited: &Invited) -> Value {
-    json!({ "register_invited": {
-        "name": name,
-        "invite": invited.invite,
-        "proof": invited.proof,
-    } })
+    asks::register_invited(name, &invited.invite, &invited.proof)
 }
 
 pub(super) async fn said(served: &Served, node: &Client, op: &Value) -> Result<(), Unsaid> {

@@ -15,6 +15,7 @@ use host::Layer;
 use node_home::adopted::{self, Role, moves};
 use noded::wire::{CORE_KIND, CoreBinary, CoreOffer};
 use noded::{Client, Workspace};
+use program_client::asks;
 use serde_json::{Value, json};
 
 use crate::{Put, Sentence as _, blob_id, blob_json};
@@ -96,7 +97,7 @@ impl Valset<'_> {
         let mut cores = Vec::new();
         let mut after = Value::Null;
         loop {
-            let page = json!({ "waiting": { "page": { "after": after, "limit": PAGE } } });
+            let page = asks::validators::waiting(after, PAGE);
             let Some(answer) = self.asked(&page).await? else {
                 return Ok(cores);
             };
@@ -111,7 +112,7 @@ impl Valset<'_> {
     }
 
     async fn turns(&self) -> Result<Value, String> {
-        let answer = self.asked(&json!("turns")).await?;
+        let answer = self.asked(&asks::validators::turns()).await?;
         Ok(answer.map_or(Value::Null, |answer| answer["turns"].clone()))
     }
 
@@ -120,13 +121,13 @@ impl Valset<'_> {
             Some(version) => version,
             None => {
                 let height = self.client.status().await.sentence()?.height;
-                let at = json!({ "protocol_at": { "height": height } });
+                let at = asks::validators::protocol_at(height);
                 let at = self.asked(&at).await?.unwrap_or_default();
                 let version = at["protocol_at"]["version"].as_u64();
                 version.ok_or("this network's validators program names no protocol version")?
             }
         };
-        let core = json!({ "core": { "version": version } });
+        let core = asks::validators::core(version);
         let core = self.asked(&core).await?.unwrap_or_default();
         Ok(core["core"].clone())
     }
@@ -215,7 +216,7 @@ pub async fn talk(
         }
         Some(CoreVerb::Put { commit }) => {
             let tried = adopted::commit(&commit).ok_or("a core is named by its whole commit id")?;
-            let previous = valset.asked(&json!("decisions")).await?;
+            let previous = valset.asked(&asks::validators::decisions()).await?;
             let previous = previous
                 .ok_or("this network's validators program is from before it could move to a core by vote: update it first")?;
             let offer = client.core_offered(Vec::new()).await.sentence()?;
@@ -254,23 +255,22 @@ fn motion(
     let source = source
         .filter(|source| source.commit == tried)
         .ok_or("the release channel does not say what this core was built from")?;
-    let named = |binary: &CoreBinary| json!({ "blob": blob_json(&binary.blob), "len": binary.len });
+    let named = |binary: &CoreBinary| asks::core_binary(blob_json(&binary.blob), binary.len);
     let platforms = offer.platforms.iter().map(|platform| {
         let (node, halo) = (named(&platform.node), named(&platform.halo));
-        json!({ "name": platform.name, "node": node, "halo": halo })
+        asks::core_platform(&platform.name, node, halo)
     });
     let inputs = source.inputs.iter();
-    let inputs = inputs.map(|input| json!({ "name": input.name, "value": input.value }));
-    Ok(json!({ "core_update": {
-        "previous": previous,
-        "platforms": platforms.collect::<Vec<_>>(),
-        "source": {
-            "repository": source.repository,
-            "commit": blob_json(&source.commit),
-            "inputs": inputs.collect::<Vec<_>>(),
-            "executes": source.executes,
-        },
-    } }))
+    let inputs = inputs.map(|input| asks::core_input(&input.name, &input.value));
+    let mut vote = asks::validators::core_update(
+        previous,
+        platforms.collect::<Vec<_>>(),
+        &source.repository,
+        blob_json(&source.commit),
+        inputs.collect::<Vec<_>>(),
+        source.executes,
+    );
+    Ok(vote["vote"].take())
 }
 
 /// Has the node take a file from its release channel and put it, unless the network holds it.

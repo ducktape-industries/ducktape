@@ -1,10 +1,10 @@
 use std::cell::Cell;
 
-use abi::kernel::identity::Consent;
 use borsh_json::Interface;
 use device_code::{Answer, Asked, Asking, Fault, Standing};
 use futures::{StreamExt as _, stream};
 use keyscheme::KeyScheme;
+use program_client::asks;
 use serde_json::json;
 
 use crate::{shapes, watched};
@@ -38,40 +38,22 @@ async fn a_wait_ends_with_its_connection_and_says_so() {
 #[test]
 fn identity_takes_what_a_key_says_and_answers_what_it_reads() {
     let identity = identity();
-    let consent = Consent {
-        key: vec![1, 2],
-        account: 17,
-        expires_at: u64::MAX,
-        proof: vec![3],
-    };
+    let consent = asks::consent("0102", 17, u64::MAX, "03");
     let answer = Answer {
         hello: vec![1],
         sealed: vec![2],
     };
     for scheme in [KeyScheme::Ed25519, KeyScheme::MlDsa65] {
         for op in [
-            shapes::add_key("git", scheme, &consent),
-            shapes::ask_to_join(scheme, &[4]),
+            asks::identity::add_key(scheme, "git", &consent),
+            asks::identity::ask_to_join(scheme, "04"),
         ] {
             let encoded = identity.encode_op(&op).unwrap();
             assert_eq!(identity.decode_op(&encoded).unwrap(), op);
         }
     }
-    for op in [
-        shapes::remove_key(17, &[1]),
-        shapes::stop_asking(5),
-        shapes::answer_asking(5, &answer),
-    ] {
-        identity.encode_op(&op).unwrap();
-    }
-    for query in [
-        shapes::of_key(&[1]),
-        shapes::generation(&[1]),
-        shapes::profile(17),
-        shapes::asking(5),
-        shapes::asking_answer(5, 0),
-    ] {
-        identity.encode_query(&query).unwrap();
+    for ask in asks::identity::all() {
+        assert_eq!(ask.taken_by(&identity), Ok(()), "{}", ask.name());
     }
     let standing = json!({
         "request": 5, "key": "03", "scheme": "ml_dsa65", "hello": "04", "answered": 1, "takes": 1024,
@@ -99,7 +81,7 @@ fn identity_takes_what_a_key_says_and_answers_what_it_reads() {
     let taken = json!({ "hello": "01", "sealed": "02" });
     assert_eq!(shapes::answer(&taken), Some(answer));
 
-    let ask = shapes::ask_to_join(KeyScheme::MlDsa65, &[4]);
+    let ask = asks::identity::ask_to_join(KeyScheme::MlDsa65, "04");
     let ask = identity.encode_op(&ask).unwrap();
     let returned = identity.returned("identity", &ask, &abi::encode(&(98305u64, 1u64)));
     let asked = Asked {

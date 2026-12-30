@@ -12,6 +12,7 @@ use borsh_json::spoken;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use noded::wire::TxEnd;
+use program_client::asks;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -33,7 +34,7 @@ const LATEST: &str = "2025-06-18";
 const AGENTS_ONLY: &str =
     "ducktape mcp signs only as an agent account, so a model never holds a person's key";
 
-const FILES: &str = "ducktape-industries/files";
+const FILES: &str = asks::files::OF;
 const READ: &str = "files_read";
 const WRITE: &str = "files_write";
 const ENDED: &str = "network_ended";
@@ -459,12 +460,12 @@ struct ReadArgs {
 async fn read<N: Network>(network: &N, arguments: Value) -> Result<Value, String> {
     let asked: ReadArgs = args(READ, arguments)?;
     let files = one(network, FILES).await?.interface?;
-    let query = json!({ "read": {
-        "path": asked.path,
-        "at": snapshot(asked.snapshot.as_deref())?,
-        "offset": asked.offset.unwrap_or(0),
-        "len": asked.length.unwrap_or(u64::MAX),
-    }});
+    let query = asks::files::read(
+        asked.path,
+        snapshot(asked.snapshot.as_deref())?,
+        asked.offset.unwrap_or(0),
+        asked.length.unwrap_or(u64::MAX),
+    );
     let reply = ask(network, &files, query).await?;
     let contents = told(&reply, "contents")?;
     let bytes = contents["bytes"]
@@ -514,16 +515,8 @@ async fn write<N: Network>(network: &N, arguments: Value) -> Result<Value, Strin
     let message = asked
         .message
         .unwrap_or_else(|| format!("ducktape mcp writes {}", asked.path));
-    let commit = json!({ "commit": {
-        "base": base,
-        "message": message,
-        "changes": [{ "put": {
-            "path": asked.path,
-            "exec": asked.executable.unwrap_or(exec),
-            "meta": meta,
-            "content": { "chunks": { "size": bytes.len(), "chunks": chunks } },
-        }}],
-    }});
+    let exec = asked.executable.unwrap_or(exec);
+    let commit = asks::files::commit(base, message, asked.path, exec, meta, bytes.len(), chunks);
     let payload = files
         .encode_op(&commit)
         .map_err(|fault| fault.to_string())?;
@@ -537,7 +530,7 @@ async fn write<N: Network>(network: &N, arguments: Value) -> Result<Value, Strin
 }
 
 async fn head<N: Network>(network: &N, files: &Interface) -> Result<Value, String> {
-    let reply = ask(network, files, json!("head")).await?;
+    let reply = ask(network, files, asks::files::head()).await?;
     Ok(told(&reply, "head")?["id"].clone())
 }
 
@@ -547,8 +540,7 @@ async fn kept<N: Network>(
     path: &str,
     at: &Value,
 ) -> Result<(bool, Value), String> {
-    let query = json!({ "stat": { "path": path, "at": at } });
-    let reply = ask(network, files, query).await?;
+    let reply = ask(network, files, asks::files::stat(path, at)).await?;
     let entry = &told(&reply, "stat")?["entry"];
     Ok(match entry["node"]["file"]["exec"].as_bool() {
         Some(exec) => (exec, entry["meta"].clone()),

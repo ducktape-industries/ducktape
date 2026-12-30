@@ -21,7 +21,8 @@ use node_client::Client;
 use node_client::wire::Status;
 use node_home::Invited;
 use node_seal::invite::Invite;
-use serde_json::{Value, json};
+use program_client::asks::identity::reads_as;
+use serde_json::Value;
 
 use crate::join::By;
 use crate::placed::register_invited;
@@ -294,7 +295,7 @@ impl Asking<'_> {
     async fn who_knows(&self) -> Result<WhoKnows> {
         let status = self.client.status().await?;
         let (program, interface) = self.program(&status, role::IDENTITY).await?;
-        let asked = interface.encode_query(&reads_as(self.key.public_key().as_ref()));
+        let asked = interface.encode_query(&reads_as(abi::hex(self.key.public_key().as_ref())));
         let asked = asked.map_err(|fault| older(&status, &fault))?;
         Ok(WhoKnows {
             program,
@@ -385,12 +386,8 @@ pub async fn joins_by_link(client: &Client, dir: &Path, status: &Status) -> Resu
         proof: String::new(),
     };
     let takes_the_invite = halo.encode_op(&register_invited("", &unsaid)).is_ok();
-    let says_who_is_known = identity.encode_query(&reads_as(&[])).is_ok();
+    let says_who_is_known = identity.encode_query(&reads_as("")).is_ok();
     Ok(takes_the_invite && says_who_is_known)
-}
-
-fn reads_as(key: &[u8]) -> Value {
-    json!({ "reads_as": { "key": abi::hex(key) } })
 }
 
 fn older(status: &Status, fault: &borsh_json::Fault) -> Error {

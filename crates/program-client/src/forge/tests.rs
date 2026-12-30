@@ -1,33 +1,13 @@
 use serde_json::{Value, json};
 
+use super::asks::{all, deep, ops, queries, walk};
 use super::*;
-use crate::tests::carried;
 
-fn walk() -> Walk {
-    Walk {
-        haves: vec!["aa".into()],
-        commits: vec![QueuedCommit {
-            oid: "bb".into(),
-            time: -3,
-            uninteresting: true,
-        }],
-        objects: Vec::new(),
-        trees: vec![PendingTree {
-            tree: "cc".into(),
-            against: vec!["dd".into()],
-            from: 4,
-        }],
-    }
-}
-
-fn deep() -> DeepWalk {
-    DeepWalk {
-        walk: walk(),
-        deepen: Some(1),
-        client_shallows: vec!["ee".into()],
-        depths: vec![("ff".into(), 2)],
-        frontier: Vec::new(),
-    }
+fn carried(schema: &str) -> borsh_json::Interface {
+    let of = borsh::schema::BorshSchemaContainer::for_type::<borsh::schema::BorshSchemaContainer>();
+    let written = serde_json::from_str(schema).unwrap();
+    let section = borsh_json::encode(&of, of.declaration(), "schema", &written).unwrap();
+    borsh_json::Interface::read(&section).unwrap()
 }
 
 fn bounds() -> Value {
@@ -41,80 +21,25 @@ fn bounds() -> Value {
 #[test]
 fn each_query_and_op_is_one_forge_takes_and_reads_back_the_same() {
     let forge = carried(include_str!("forge.schema"));
-    let repo = || "app".to_owned();
-    let queries = [
-        Query::Repo { repo: repo() },
-        Query::Advertise {
-            repo: repo(),
-            service: Service::UploadPack,
-        },
-        Query::Upload {
-            repo: repo(),
-            request: vec![1, 0xff],
-        },
-        Query::History {
-            repo: repo(),
-            walk: walk(),
-        },
-        Query::Shallow {
-            repo: repo(),
-            walk: deep(),
-        },
-        Query::Bounds,
-        Query::Entries {
-            repo: repo(),
-            oids: vec!["aa".into()],
-            first_entry_from: 6,
-        },
-        Query::Boundaries {
-            repo: repo(),
-            oids: vec!["aa".into()],
-        },
-    ];
-    for query in queries {
+    for (query, _) in queries() {
         let said = serde_json::to_value(&query).unwrap();
         let bytes = forge.encode_query(&said).unwrap();
         let heard = borsh_json::decode(&forge.schema, &forge.query, "query", &bytes).unwrap();
         assert_eq!(serde_json::from_value::<Query>(heard).unwrap(), query);
     }
-    let pack = Blob::from(BlobId::Sha256([7; 32]));
-    let ops = [
-        Op::Create {
-            repo: repo(),
-            hash: HashKind::Sha1.into(),
-        },
-        Op::Stage {
-            repo: repo(),
-            pack: pack.clone(),
-        },
-        Op::Push {
-            repo: repo(),
-            request: vec![2],
-            pack: Some(pack),
-        },
-        Op::Push {
-            repo: repo(),
-            request: Vec::new(),
-            pack: None,
-        },
-        Op::Receive {
-            repo: repo(),
-            pack: Some(PackFrom {
-                pack: Blob::from(BlobId::Sha256([7; 32])),
-                from: 12,
-            }),
-            shallow: vec!["aa".into()],
-            refs: vec![RefMove {
-                name: vec![b'r', 0xff],
-                old: None,
-                new: Some("bb".into()),
-            }],
-        },
-    ];
-    for op in ops {
+    let bare = Op::Push {
+        repo: "app".to_owned(),
+        request: Vec::new(),
+        pack: None,
+    };
+    let ops = ops().into_iter().map(|(op, ..)| op);
+    for op in ops.chain([bare]) {
         let said = serde_json::to_value(&op).unwrap();
         let heard = forge.decode_op(&forge.encode_op(&said).unwrap()).unwrap();
         assert_eq!(serde_json::from_value::<Op>(heard).unwrap(), op);
+    }
+    for ask in all() {
+        assert_eq!(ask.taken_by(&forge), Ok(()), "{}", ask.name());
     }
 }
 

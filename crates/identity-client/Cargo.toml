@@ -15,6 +15,7 @@ hex = "0.4"
 keyscheme = { workspace = true }
 node-client = { workspace = true }
 node-home = { workspace = true }
+program-client = { workspace = true }
 rand = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }

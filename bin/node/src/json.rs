@@ -10,7 +10,7 @@ use node::{Frame, Preconfirm};
 use node_seal::invite::Invite;
 use noded::wire::{Status, Submitted, TxEnd};
 use noded::{Client, Workspace};
-use program_client::{Caller, Section, carried, keep, kept, schema_of, schemas};
+use program_client::{Caller, Section, asks, carried, keep, kept, schema_of, schemas};
 pub use program_client::{guide, reply, unknown};
 use serde_json::{Map, Value, json};
 
@@ -366,7 +366,7 @@ pub async fn consent(
         .await
         .sentence()?;
     let request = identity
-        .encode_query(&json!({"generation": {"key": hex::encode(&key)}}))
+        .encode_query(&asks::identity::generation(hex::encode(&key)))
         .sentence()?;
     let answer = ask(
         client,
@@ -400,33 +400,23 @@ pub fn signed(signer: &dyn Signer, admission: &abi::kernel::identity::Admission)
         abi::kernel::identity::CONSENT_NAMESPACE,
         &admission.preimage(),
     );
-    json!({
-        "key": hex::encode(signer.public_key()),
-        "account": admission.account,
-        "expires_at": admission.expires_at,
-        "proof": hex::encode(proof),
-    })
+    let (key, proof) = (hex::encode(signer.public_key()), hex::encode(proof));
+    asks::consent(key, admission.account, admission.expires_at, proof)
 }
 
 /// The op that makes `signer`'s key an account: by `invite`, or uninvited without one.
 pub fn account(signer: &dyn Signer, network: &str, name: &str, invite: Option<Invite>) -> Value {
     let scheme = signer.scheme();
     let Some(invite) = invite else {
-        return json!({ "create": { "name": name, "scheme": scheme } });
+        return asks::identity::create(name, scheme);
     };
     let used = abi::kernel::identity::InviteUse {
         network: network.as_bytes().to_vec(),
         scheme: scheme.scheme(),
         key: signer.public_key(),
     };
-    json!({
-        "create_invited": {
-            "name": name,
-            "scheme": scheme,
-            "invite": hex::encode(invite.key()),
-            "proof": hex::encode(invite.proves(&used)),
-        }
-    })
+    let proof = hex::encode(invite.proves(&used));
+    asks::identity::create_invited(name, scheme, hex::encode(invite.key()), proof)
 }
 
 #[cfg(test)]

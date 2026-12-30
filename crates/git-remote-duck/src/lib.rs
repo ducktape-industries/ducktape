@@ -9,7 +9,6 @@ pub mod chain;
 pub mod duck;
 mod entries;
 pub mod fetch;
-mod forge;
 pub mod keys;
 pub mod link;
 mod listing;
@@ -23,6 +22,7 @@ use std::process::ExitCode;
 
 use abi::{HashKind, Refusal};
 use blob::contract::Entry as Put;
+use program_client::forge;
 
 pub fn helped() -> Option<ExitCode> {
     let called = std::env::args_os().next()?;

@@ -34,8 +34,7 @@ use abi::carrier::{
     self,
     valset::{Grant, Invite},
 };
-use abi::protocol::{History, after_opening};
-use abi::version::Version;
+use abi::protocol::after_opening;
 use abi::{BlobId, HashKind, Outcome, ProgramId, Receipt, role};
 use borsh_json::discover::Ask;
 use clap::{Args, Parser, Subcommand};
@@ -55,6 +54,7 @@ use noded::{
     KeepBlocks, LoadConfig, LoadSettings, Logs, NodeConfig, Pass, Place, Settings, Source, Upload,
     Workspace, runtime_config,
 };
+use program_client::asks;
 use program_client::computer::Speaker;
 use runtime::heap::Heap;
 
@@ -1182,28 +1182,24 @@ impl ProtocolVote {
         }
     }
 
-    fn motion(self, status: &Status) -> Result<serde_json::Value, String> {
+    fn vote(self, status: &Status) -> Result<serde_json::Value, String> {
         Ok(match self {
-            Self::Import { history, requested } => {
-                let import = match history {
-                    Some(history) => given_json(Some(history))?,
-                    None => {
-                        let import = composed(status, requested)?;
-                        println!("{import}");
-                        import
-                    }
-                };
-                serde_json::json!({ "import_protocol": import })
-            }
+            Self::Import { history, requested } => match history {
+                Some(history) => asks::validators::import_protocol(given_json(Some(history))?),
+                None => {
+                    let vote = composed(status, requested)?;
+                    println!("{}", vote["vote"]["import_protocol"]);
+                    vote
+                }
+            },
             Self::Upgrade {
                 previous_version,
                 previous_from,
                 next_version,
                 next_from,
-            } => serde_json::json!({ "upgrade": {
-                "previous": { "version": previous_version, "from": previous_from },
-                "next": { "version": next_version, "from": next_from },
-            } }),
+            } => {
+                asks::validators::upgrade(previous_version, previous_from, next_version, next_from)
+            }
         })
     }
 }
@@ -1239,29 +1235,12 @@ fn entrance(door: &HaloDoor) -> String {
 fn composed(status: &Status, requested: Option<u64>) -> Result<serde_json::Value, String> {
     let opening = |at| after_opening(at, status.epoch_length);
     let requested = requested.or_else(|| opening(opening(status.height)?));
-    let history = History::FROM_THE_FIRST_BLOCK;
-    Ok(serde_json::json!({
-        "network": hex::encode(&status.network),
-        "founding": {
-            "genesis": hex::encode(status.genesis),
-            "epoch_length": status.epoch_length,
-            "version": Version::First as u64,
-        },
-        "history": {
-            "layout": history.layout,
-            "reads": history.reads,
-            "measured_depth": history.measured_depth,
-            "counted_depth": history.counted_depth,
-            "renamed": history.renamed,
-            "carrier": history.carrier,
-            "kernel": history.kernel,
-            "follows": history.follows,
-            "calls_follow": history.calls_follow,
-            "preparation_responder": null,
-            "read_responder": null,
-        },
-        "requested": requested.ok_or("the node counts no epochs")?,
-    }))
+    Ok(asks::validators::import_first_protocol(
+        hex::encode(&status.network),
+        hex::encode(status.genesis),
+        status.epoch_length,
+        requested.ok_or("the node counts no epochs")?,
+    ))
 }
 
 #[derive(Subcommand)]
@@ -1338,17 +1317,13 @@ impl ScheduledSet {
             code => blob_json(&blob_id(code)?),
         };
         hex::decode(&self.params).sentence()?;
-        Ok(serde_json::json!({"schedule_over": {
-            "scheduled": {
-                "height": self.at,
-                "change": {"set": {
-                    "program": self.program,
-                    "code": blob_json(&self.code),
-                    "params": self.params.to_ascii_lowercase(),
-                }},
-            },
-            "expected": expected,
-        }}))
+        Ok(asks::programs::schedule_over(
+            self.at,
+            self.program,
+            blob_json(&self.code),
+            self.params.to_ascii_lowercase(),
+            expected,
+        ))
     }
 }
 
@@ -2194,7 +2169,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let leads = link::leads(client, &reader, &status, &card, invites).await?;
             let link = link::written(&card, invite, &leads)?;
             if let Some(invite) = invite {
-                let op = serde_json::json!({ "invite": { "key": hex::encode(invite.key()) } });
+                let op = asks::identity::invite(hex::encode(invite.key()));
                 identity_landed(workspace, client, &status, &op).await?;
             }
             println!("{link}");
@@ -2208,7 +2183,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let pass = Pass::inviting(pass.signed);
             let invite = pass.invite_key().ok_or("a new invite holds no key")?;
             let status = client.status().await.sentence()?;
-            let op = serde_json::json!({ "invite": { "key": hex::encode(invite) } });
+            let op = asks::identity::invite(hex::encode(invite));
             identity_landed(workspace, client, &status, &op).await?;
             println!("{}", pass.linked());
             if pass.signed.access.coordinators.is_empty() {
@@ -2229,8 +2204,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             let access = pass.signed;
             let text =
                 link::for_a_computer(workspace, client, &reader, &status, access, invite).await?;
-            let named = serde_json::json!({ "key": hex::encode(invite.key()), "owner": owner });
-            let op = serde_json::json!({ "invite_node": named });
+            let op = asks::identity::invite_node(hex::encode(invite.key()), owner);
             let made = identity_landed(workspace, client, &status, &op).await?;
             let join = made["returned"]["join"].as_str();
             let join = join.ok_or_else(|| format!("identity answered no command: {made}"))?;
@@ -2269,12 +2243,11 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
                 return Ok(());
             }
             lineage::checked(workspace, client, motion.role.as_ref(), rollback).await?;
-            let vote = serde_json::json!({ "vote": motion.json });
-            let (height, answered) = membership(workspace, client, vote.clone()).await?;
+            let (height, answered) = membership(workspace, client, motion.vote.clone()).await?;
             let voted = &answered["returned"];
             match (voted.as_str(), voted.get("counted")) {
                 (Some("enacted"), _) if motion.role.is_some() => {
-                    let decision = decision(workspace, client, &vote["vote"]).await?;
+                    let decision = decision(workspace, client, &motion.vote["vote"]).await?;
                     println!("{}", became(height, &decision)?);
                 }
                 (Some("enacted"), _) => println!("enacted at block {height}"),
@@ -2300,7 +2273,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
         }
         Verb::Halo { halo } => register_halo(workspace, client, halo).await,
         Verb::ClearHalo => {
-            let clear = serde_json::json!("clear_halo");
+            let clear = asks::validators::clear_halo();
             let (height, _) = membership(workspace, client, clear).await?;
             println!("halo address cleared at block {height}");
             Ok(())
@@ -2565,7 +2538,7 @@ fn print_receipt(at: &str, receipt: Receipt) {
 }
 
 async fn register_halo(workspace: &Workspace, client: &Client, halo: String) -> Result<(), String> {
-    let set_halo = serde_json::json!({ "set_halo": { "halo": halo } });
+    let set_halo = asks::validators::set_halo(halo);
     let (height, _) = membership(workspace, client, set_halo).await?;
     println!("halo address registered at block {height}");
     Ok(())
@@ -2673,7 +2646,7 @@ async fn decision(
         .bound(role::VALIDATORS)
         .map_err(|refusal| refusal.sentence)?;
     let valset = json::of_role(workspace, client, &status, role::VALIDATORS).await?;
-    let asked = serde_json::json!({ "decision": { "motion": motion } });
+    let asked = asks::validators::decision(motion);
     let Ok(request) = valset.encode_query(&asked) else {
         return Ok(serde_json::Value::Null);
     };
@@ -2711,29 +2684,22 @@ fn became(height: u64, decision: &serde_json::Value) -> Result<String, String> {
 }
 
 struct Motion {
-    json: serde_json::Value,
+    /// The whole op, `vote` with the motion in it.
+    vote: serde_json::Value,
     role: Option<(String, Vec<u8>)>,
 }
 
 async fn motion(workspace: &Workspace, client: &Client, verb: VoteVerb) -> Result<Motion, String> {
     let key = |hex: String| hex::decode(&hex).map(|_| hex).sentence();
-    let plain = |json: serde_json::Value| Motion { json, role: None };
+    let plain = |vote: serde_json::Value| Motion { vote, role: None };
     Ok(match verb {
-        VoteVerb::Promote { key: member } => {
-            plain(serde_json::json!({ "promote": { "key": key(member)? } }))
-        }
-        VoteVerb::Demote { key: member } => {
-            plain(serde_json::json!({ "demote": { "key": key(member)? } }))
-        }
-        VoteVerb::Remove { key: member } => {
-            plain(serde_json::json!({ "remove": { "key": key(member)? } }))
-        }
-        VoteVerb::Open => plain(serde_json::json!({ "door": { "open": true } })),
-        VoteVerb::Close => plain(serde_json::json!({ "door": { "open": false } })),
+        VoteVerb::Promote { key: member } => plain(asks::validators::promote(key(member)?)),
+        VoteVerb::Demote { key: member } => plain(asks::validators::demote(key(member)?)),
+        VoteVerb::Remove { key: member } => plain(asks::validators::remove(key(member)?)),
+        VoteVerb::Open => plain(asks::validators::door(true)),
+        VoteVerb::Close => plain(asks::validators::door(false)),
         VoteVerb::Role { role, op, .. } => voted(role, bytes(op)?),
-        VoteVerb::Queries { policy } => {
-            plain(serde_json::json!({ "queries": { "policy": policy.spoken() } }))
-        }
+        VoteVerb::Queries { policy } => plain(asks::validators::queries(policy.spoken())),
         VoteVerb::Protocol(vote) => plain(scheduled(workspace, client, vote).await?),
         VoteVerb::Programs(ProgramsVote::ScheduleOver { set, .. }) => {
             let status = client.status().await.sentence()?;
@@ -2752,9 +2718,9 @@ async fn scheduled(
 ) -> Result<serde_json::Value, String> {
     let unheard = vote.begins_where_no_node_says_what_it_runs();
     let status = client.status().await.sentence()?;
-    let motion = vote.motion(&status)?;
+    let vote = vote.vote(&status)?;
     let Some(version) = unheard else {
-        return Ok(motion);
+        return Ok(vote);
     };
     let voter = workspace.identity().sentence()?;
     if status.identity != voter.public_key() {
@@ -2765,13 +2731,19 @@ async fn scheduled(
     let node = client.build().await.sentence()?;
     this_node_executes(version, node.as_deref(), node_home::build_commit())?;
     let valset = json::of_role(workspace, client, &status, role::VALIDATORS).await?;
-    let vouched = serde_json::json!({ "upgrade_vouched": motion["upgrade"] });
-    let knows_it = valset
-        .encode_op(&serde_json::json!({ "vote": vouched }))
-        .is_ok();
-    Ok(match knows_it {
+    let (previous, next) = (
+        &vote["vote"]["upgrade"]["previous"],
+        &vote["vote"]["upgrade"]["next"],
+    );
+    let vouched = asks::validators::upgrade_vouched(
+        &previous["version"],
+        &previous["from"],
+        &next["version"],
+        &next["from"],
+    );
+    Ok(match valset.encode_op(&vouched).is_ok() {
         true => vouched,
-        false => motion,
+        false => vote,
     })
 }
 
@@ -2805,13 +2777,13 @@ fn declared(json: serde_json::Value) -> Result<Motion, String> {
             Some((role.to_owned(), hex::decode(op).sentence()?))
         }
     };
-    Ok(Motion { json, role })
+    let vote = asks::validators::vote(json);
+    Ok(Motion { vote, role })
 }
 
 fn voted(role: String, op: Vec<u8>) -> Motion {
-    let json = serde_json::json!({ "role": { "role": role, "op": hex::encode(&op) } });
     Motion {
-        json,
+        vote: asks::validators::role(&role, hex::encode(&op)),
         role: Some((role, op)),
     }
 }
@@ -3144,7 +3116,7 @@ fn withdrawal(invite: &Invite, node: &[u8]) -> Result<serde_json::Value, String>
         ));
     }
     let nonce = hex::encode(invite.grant.nonce);
-    Ok(serde_json::json!({ "withdraw_invite": { "nonce": nonce } }))
+    Ok(asks::validators::withdraw_invite(nonce))
 }
 
 fn nonce() -> [u8; 16] {
@@ -3628,7 +3600,7 @@ mod tests {
             else {
                 panic!("not a protocol vote");
             };
-            vote.motion(&status())
+            vote.vote(&status())
         };
         let import = |requested: u64| {
             serde_json::json!({
@@ -3650,14 +3622,15 @@ mod tests {
                 "requested": requested,
             })
         };
-        let motion =
-            |import: serde_json::Value| Ok(serde_json::json!({ "import_protocol": import }));
-        assert_eq!(voted(&[]), motion(import(193)));
-        assert_eq!(voted(&["--requested", "900"]), motion(import(900)));
+        let votes = |import: serde_json::Value| {
+            Ok(serde_json::json!({ "vote": { "import_protocol": import } }))
+        };
+        assert_eq!(voted(&[]), votes(import(193)));
+        assert_eq!(voted(&["--requested", "900"]), votes(import(900)));
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), import(500).to_string()).unwrap();
-        assert_eq!(voted(&[file.path().to_str().unwrap()]), motion(import(500)));
-        assert_eq!(voted(&[&import(500).to_string()]), motion(import(500)));
+        assert_eq!(voted(&[file.path().to_str().unwrap()]), votes(import(500)));
+        assert_eq!(voted(&[&import(500).to_string()]), votes(import(500)));
         let upgrade = super::ProtocolVote::Upgrade {
             previous_version: 1,
             previous_from: 0,
@@ -3665,11 +3638,11 @@ mod tests {
             next_from: 640,
         };
         assert_eq!(
-            upgrade.motion(&status()),
-            Ok(serde_json::json!({ "upgrade": {
+            upgrade.vote(&status()),
+            Ok(serde_json::json!({ "vote": { "upgrade": {
                 "previous": { "version": 1, "from": 0 },
                 "next": { "version": 2, "from": 640 },
-            } }))
+            } } }))
         );
     }
 
@@ -3721,11 +3694,11 @@ mod tests {
         }
         assert!(super::given_json(Some("{\"web\"".into())).is_err());
         let motion = super::declared(web.clone()).unwrap();
-        assert_eq!((motion.json, motion.role), (web, None));
+        assert_eq!((&motion.vote["vote"], motion.role), (&web, None));
         let role =
             |op: serde_json::Value| serde_json::json!({ "role": { "role": "programs", "op": op } });
         let motion = super::declared(role("043c".into())).unwrap();
-        assert_eq!(motion.json, role("043c".into()));
+        assert_eq!(motion.vote["vote"], role("043c".into()));
         assert_eq!(motion.role, Some(("programs".to_owned(), vec![4, 60])));
         for unread in [
             serde_json::json!("04g"),

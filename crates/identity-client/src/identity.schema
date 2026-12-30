@@ -92,6 +92,16 @@
        "Category__Agent"
       ],
       [
+       1,
+       "Resource",
+       "Category__Resource"
+      ],
+      [
+       2,
+       "Computer",
+       "Category__Computer"
+      ],
+      [
        255,
        "Other",
        "Category__Other"
@@ -109,10 +119,49 @@
    }
   ],
   [
+   "Category__Computer",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
    "Category__Other",
    {
     "struct": {
      "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Category__Resource",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "ComputerInvite",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
+       ],
+       [
+        "join",
+        "String"
+       ],
+       [
+        "line",
+        "Option<String>"
+       ]
+      ]
+     }
     }
    }
   ],
@@ -267,11 +316,35 @@
    }
   ],
   [
+   "NodeInvite",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "owner",
+        "u64"
+       ],
+       [
+        "asks",
+        "bool"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Op",
    {
     "enum": {
      "tag_width": 1,
      "variants": [
+      [
+       1,
+       "Create",
+       "Op__Create"
+      ],
       [
        3,
        "AddKey",
@@ -281,6 +354,16 @@
        4,
        "RemoveKey",
        "Op__RemoveKey"
+      ],
+      [
+       29,
+       "Invite",
+       "Op__Invite"
+      ],
+      [
+       31,
+       "CreateInvited",
+       "Op__CreateInvited"
       ],
       [
        36,
@@ -296,6 +379,11 @@
        38,
        "AnswerAsking",
        "Op__AnswerAsking"
+      ],
+      [
+       49,
+       "InviteNode",
+       "Op__InviteNode"
       ]
      ]
     }
@@ -367,6 +455,86 @@
    }
   ],
   [
+   "Op__Create",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "name",
+        "String"
+       ],
+       [
+        "scheme",
+        "Scheme"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op__CreateInvited",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "name",
+        "String"
+       ],
+       [
+        "scheme",
+        "Scheme"
+       ],
+       [
+        "invite",
+        "Vec<u8>"
+       ],
+       [
+        "proof",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op__Invite",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Op__InviteNode",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Option<Vec<u8>>"
+       ],
+       [
+        "owner",
+        "Option<u64>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Op__RemoveKey",
    {
     "struct": {
@@ -427,6 +595,19 @@
    }
   ],
   [
+   "Open<NodeInvite>",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
    "Option<Open<Asking>>",
    {
     "enum": {
@@ -441,6 +622,26 @@
        1,
        "Some",
        "Open<Asking>"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<Open<NodeInvite>>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "Open<NodeInvite>"
       ]
      ]
     }
@@ -501,6 +702,26 @@
        1,
        "Some",
        "String"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<Vec<u8>>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "Vec<u8>"
       ]
      ]
     }
@@ -571,6 +792,16 @@
        "Query__Generation"
       ],
       [
+       15,
+       "ReadsAs",
+       "Query__ReadsAs"
+      ],
+      [
+       35,
+       "Invite",
+       "Query__Invite"
+      ],
+      [
        45,
        "Asking",
        "Query__Asking"
@@ -579,6 +810,11 @@
        46,
        "AskingAnswers",
        "Query__AskingAnswers"
+      ],
+      [
+       64,
+       "NodeInvite",
+       "Query__NodeInvite"
       ]
      ]
     }
@@ -638,6 +874,36 @@
    }
   ],
   [
+   "Query__Invite",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__NodeInvite",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Query__OfKey",
    {
     "struct": {
@@ -661,6 +927,21 @@
        [
         "number",
         "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
+   "Query__ReadsAs",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
        ]
       ]
      }
@@ -697,6 +978,11 @@
        34,
        "AskingAnswers",
        "Reply__AskingAnswers"
+      ],
+      [
+       49,
+       "NodeInvite",
+       "Reply__NodeInvite"
       ]
      ]
     }
@@ -739,6 +1025,18 @@
    }
   ],
   [
+   "Reply__NodeInvite",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "Option<Open<NodeInvite>>"
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Reply__Number",
    {
     "struct": {
@@ -769,8 +1067,20 @@
      "fields": {
       "named_fields": [
        [
+        "Create",
+        "u64"
+       ],
+       [
+        "CreateInvited",
+        "u64"
+       ],
+       [
         "AskToJoin",
         "Asked"
+       ],
+       [
+        "InviteNode",
+        "ComputerInvite"
        ]
       ]
      }
@@ -970,6 +1280,12 @@
      },
      "length_width": 4
     }
+   }
+  ],
+  [
+   "bool",
+   {
+    "primitive": 1
    }
   ],
   [

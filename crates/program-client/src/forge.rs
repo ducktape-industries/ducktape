@@ -1,5 +1,7 @@
-//! What this helper says to forge and hears back, in the words of the interface forge's live code
-//! carries, and how a repository is named in a duck:// link.
+//! What git's helper (`git-remote-duck`) says to forge and hears back, in the words of the interface
+//! forge's live code carries, and how a repository is named in a duck:// link.
+pub(crate) mod asks;
+
 use abi::{BlobId, HashKind};
 use gitcore::{Hash, Kind, Oid};
 use serde::{Deserialize, Serialize};
@@ -307,7 +309,6 @@ fn oids(hash: Hash, hexes: &[String]) -> Option<Vec<Oid>> {
 }
 
 impl Listed {
-    #[cfg(test)]
     pub fn of(listed: gitcore::walk::Listed) -> Listed {
         Listed {
             oid: listed.id.to_hex(),

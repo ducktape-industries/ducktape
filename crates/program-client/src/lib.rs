@@ -1,7 +1,10 @@
 //! A running node's program spoken to through the interface its live code carries: the code found by
 //! the program's id or the name it was renamed to, its `ducktape.schema` section fetched once and
-//! kept by code id, and a query signed, sent and its reply read as JSON.
+//! kept by code id, and a query signed, sent and its reply read as JSON. `asks` holds every ask that
+//! this repository makes so of a program.
+pub mod asks;
 pub mod computer;
+pub mod forge;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -14,7 +17,7 @@ use keyscheme::Signer;
 use node_client::Client;
 pub use node_client::Section;
 use node_client::wire::{Served, Status};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// The folder it keeps the interfaces it read in, in the one it is given.
 pub const SCHEMAS: &str = "schemas";
@@ -129,7 +132,7 @@ async fn renames(
         .map_err(|refusal| refusal.sentence)?;
     let interface = interface(dir, client, programs).await?;
     let request = interface
-        .encode_query(&json!({ "renames": status.height }))
+        .encode_query(&asks::programs::renames(status.height))
         .map_err(|error| error.to_string())?;
     let layer = Layer::Preconfirmed;
     let answer = ask(client, caller, status, programs, request, layer).await?;

@@ -17,6 +17,7 @@ use device_code::{Answer, Asked, Fault, Holder, Network, Standing};
 use futures::{Stream, StreamExt as _};
 use keyscheme::Signer;
 use node_client::Client;
+use program_client::asks::{consent as consented, identity as asks};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -57,7 +58,7 @@ impl Identity {
     }
 
     pub async fn account_of(&self, key: &[u8]) -> Result<Option<u64>, Fault<String>> {
-        self.said(&shapes::of_key(key), "number").await
+        self.said(&asks::of_key(abi::hex(key)), "number").await
     }
 
     /// The account this key is on, once it is on one.
@@ -67,17 +68,23 @@ impl Identity {
     }
 
     pub async fn add_key(&self, label: &str, consent: &Consent) -> Result<(), Fault<String>> {
-        let add = shapes::add_key(label, self.key.scheme(), consent);
-        self.land(&add).await.map(drop)
+        self.land(&self.adds(label, consent)).await.map(drop)
     }
 
     /// `add_key`'s bytes, for whoever else signs it: an agent's manager.
     pub fn add_key_encoded(&self, label: &str, consent: &Consent) -> Result<Vec<u8>, Refusal> {
-        self.encoded(&shapes::add_key(label, self.key.scheme(), consent))
+        self.encoded(&self.adds(label, consent))
+    }
+
+    fn adds(&self, label: &str, consent: &Consent) -> Value {
+        let (key, proof) = (abi::hex(&consent.key), abi::hex(&consent.proof));
+        let consent = consented(key, consent.account, consent.expires_at, proof);
+        asks::add_key(self.key.scheme(), label, consent)
     }
 
     pub async fn remove_key(&self, account: u64, key: &[u8]) -> Result<(), Fault<String>> {
-        self.land(&shapes::remove_key(account, key)).await.map(drop)
+        let remove = asks::remove_key(account, abi::hex(key));
+        self.land(&remove).await.map(drop)
     }
 
     fn encoded(&self, op: &Value) -> Result<Vec<u8>, Refusal> {
@@ -164,12 +171,12 @@ impl Network for Identity {
     }
 
     async fn asking(&self, place: u64) -> Result<Standing, Fault<String>> {
-        let said: Value = self.said(&shapes::asking(place), "asking").await?;
+        let said: Value = self.said(&asks::asking(place), "asking").await?;
         Ok(shapes::standing(&said))
     }
 
     async fn answer(&self, request: u64, nth: u32) -> Result<Option<Answer>, Fault<String>> {
-        let one = shapes::asking_answer(request, nth);
+        let one = asks::asking_answer(request, nth);
         let said: Value = self.said(&one, "asking_answers").await?;
         Ok(shapes::answer(&said[0]))
     }
@@ -178,7 +185,7 @@ impl Network for Identity {
         let Some(account) = self.account_of(key).await? else {
             return Ok(None);
         };
-        let profile: Value = self.said(&shapes::profile(account), "profile").await?;
+        let profile: Value = self.said(&asks::profile(account), "profile").await?;
         Ok(Some(Holder {
             account,
             name: profile["name"].as_str().unwrap_or_default().to_owned(),
@@ -186,11 +193,12 @@ impl Network for Identity {
     }
 
     async fn generation(&self, key: &[u8]) -> Result<u64, Fault<String>> {
-        self.said(&shapes::generation(key), "generation").await
+        self.said(&asks::generation(abi::hex(key)), "generation")
+            .await
     }
 
     async fn ask_to_join(&self, hello: Vec<u8>) -> Result<Asked, Fault<String>> {
-        let ask = shapes::ask_to_join(self.key.scheme(), &hello);
+        let ask = asks::ask_to_join(self.key.scheme(), abi::hex(&hello));
         let returned = self.land(&ask).await?;
         shapes::asked(&returned).ok_or_else(|| {
             Fault::Failed(format!("identity took a request and returned {returned}"))
@@ -198,12 +206,13 @@ impl Network for Identity {
     }
 
     async fn answer_asking(&self, request: u64, answer: Answer) -> Result<(), Fault<String>> {
-        let answer = shapes::answer_asking(request, &answer);
+        let (hello, sealed) = (abi::hex(&answer.hello), abi::hex(&answer.sealed));
+        let answer = asks::answer_asking(request, hello, sealed);
         self.land(&answer).await.map(drop)
     }
 
     async fn stop_asking(&self, request: u64) -> Result<(), Fault<String>> {
-        self.land(&shapes::stop_asking(request)).await.map(drop)
+        self.land(&asks::stop_asking(request)).await.map(drop)
     }
 
     async fn watch<T>(

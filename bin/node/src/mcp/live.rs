@@ -8,7 +8,8 @@ use keyscheme::Signer;
 use node::{Frame, Signing as _};
 use noded::wire::Status;
 use noded::{Client, Workspace};
-use serde_json::{Value, json};
+use program_client::asks;
+use serde_json::Value;
 
 use super::{Landed, Network};
 use crate::json::{self, Code};
@@ -110,7 +111,7 @@ impl Live<'_> {
             .bound(role::IDENTITY)
             .map_err(|refusal| refusal.sentence)?
             .to_string();
-        let of_key = json!({"of_key": {"key": self.public()}});
+        let of_key = asks::identity::of_key(self.public());
         let answered = self.identity(&status, &program, of_key).await?;
         let Some(number) = answered.get("number") else {
             return Err(format!("program {program} answered no account: {answered}"));
@@ -125,7 +126,7 @@ impl Live<'_> {
         let profile = match number {
             None => None,
             Some(number) => {
-                let asked = json!({"profile": {"number": number}});
+                let asked = asks::identity::profile(number);
                 let answered = self.identity(&status, &program, asked).await?;
                 match answered.get("profile") {
                     Some(Value::Null) => None,
