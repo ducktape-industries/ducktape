@@ -56,6 +56,8 @@ pub enum Outcome {
 }
 
 pub const STOPPED: &str = "stopped";
+pub const NO_MEMORY: &str = "memory ran out on this computer and a part of the run was ended, which \
+                             says nothing of what it ran";
 pub const TAIL_LINES: usize = 80;
 pub const TAIL_BYTES: u64 = 2048;
 
@@ -79,10 +81,15 @@ pub fn last_line(end: &[u8]) -> String {
         .to_owned()
 }
 
-pub fn ended(end: &End, ending: Ending) -> (Outcome, Option<i32>, String) {
+pub fn ended(end: &End, ending: Ending, ran_out_of_memory: bool) -> (Outcome, Option<i32>, String) {
     match (ending, end) {
         (Ending::Stopped, _) => (Outcome::Cancelled, None, STOPPED.to_owned()),
         (_, End::Exited(0)) => (Outcome::Passed, Some(0), "exit code 0".to_owned()),
+        (_, End::Exited(code)) if ran_out_of_memory => {
+            let line = format!("{NO_MEMORY}: exit code {code}");
+            (Outcome::Errored, Some(*code), line)
+        }
+        (_, End::Signalled) if ran_out_of_memory => (Outcome::Errored, None, NO_MEMORY.to_owned()),
         (_, End::Exited(code)) => (Outcome::Failed, Some(*code), format!("exit code {code}")),
         (_, End::Signalled) => (Outcome::Failed, None, "ended by a signal".to_owned()),
         (_, End::Unwaited(why)) => (Outcome::Errored, None, why.clone()),
@@ -142,18 +149,37 @@ mod tests {
     #[test]
     fn an_end_reads_as_passed_failed_errored_or_cancelled() {
         let running = Ending::Running;
-        assert_eq!(ended(&End::Exited(0), running).0, Outcome::Passed);
+        assert_eq!(ended(&End::Exited(0), running, false).0, Outcome::Passed);
         assert_eq!(
-            ended(&End::Exited(3), running),
+            ended(&End::Exited(3), running, false),
             (Outcome::Failed, Some(3), "exit code 3".to_owned())
         );
-        assert_eq!(ended(&End::Signalled, running).0, Outcome::Failed);
+        assert_eq!(ended(&End::Signalled, running, false).0, Outcome::Failed);
         assert_eq!(
-            ended(&End::Unwaited("gone".into()), running).0,
+            ended(&End::Unwaited("gone".into()), running, false).0,
             Outcome::Errored
         );
         assert_eq!(
-            ended(&End::Exited(0), Ending::Stopped).0,
+            ended(&End::Exited(0), Ending::Stopped, false).0,
+            Outcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_run_that_memory_ran_out_on_says_so_and_is_no_failure_of_what_it_ran() {
+        let running = Ending::Running;
+        let (outcome, code, line) = ended(&End::Exited(101), running, true);
+        assert_eq!((outcome, code), (Outcome::Errored, Some(101)));
+        assert!(line.starts_with(NO_MEMORY) && line.ends_with("exit code 101"));
+        let killed = (Outcome::Errored, None, NO_MEMORY.to_owned());
+        assert_eq!(ended(&End::Signalled, running, true), killed);
+        assert_eq!(
+            ended(&End::Exited(0), running, true).0,
+            Outcome::Passed,
+            "it passed without the part that was ended"
+        );
+        assert_eq!(
+            ended(&End::Signalled, Ending::Stopped, true).0,
             Outcome::Cancelled
         );
     }

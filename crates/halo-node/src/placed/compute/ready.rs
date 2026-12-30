@@ -34,6 +34,7 @@ pub struct Readiness {
 #[derive(Clone, Debug, Default)]
 pub struct Ready {
     pub xcode: Option<Xcode>,
+    /// The cgroup of all this halo starts, which each keeper enters in a leaf of its own.
     pub keepers: Option<PathBuf>,
     pub opened: Vec<PathBuf>,
     /// Why no network here leads past this computer alone, as an approved command's does on Linux.
@@ -75,7 +76,8 @@ const NO_PASTA: &str = "pasta is not installed: install the package passt, which
 
 const NAMESPACES_BY_PROFILE: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
-pub async fn checked(opened: Vec<PathBuf>, home: &Path) -> Readiness {
+/// `halo` names this halo beside any other of its process.
+pub async fn checked(opened: Vec<PathBuf>, home: &Path, halo: &str) -> Readiness {
     let kernel = match System::THIS {
         System::Linux | System::Mac => sandbox::backend().map_err(|refused| refused.to_string()),
         System::Other => Err(UNCONFINED.to_owned()),
@@ -92,7 +94,7 @@ pub async fn checked(opened: Vec<PathBuf>, home: &Path) -> Readiness {
                 Ok(()) => led_beyond(&bwrap, home).await,
                 Err(why) => Err(why.clone()),
             };
-            let confiner = entered(kernel, bwrap, &networked).await;
+            let confiner = entered(kernel, bwrap, &networked, halo).await;
             (confiner, led, None)
         }
         System::Mac | System::Other => (Ok(None), Ok(()), xcode().await),
@@ -146,12 +148,13 @@ async fn entered(
     kernel: sandbox::Backend,
     bwrap: Result<PathBuf, String>,
     networked: &Result<(), String>,
+    halo: &str,
 ) -> Result<Option<PathBuf>, String> {
     bwrap?;
     if kernel.scoped().is_err() {
         networked.clone()?;
     }
-    super::cgroup::keepers_here().await.map(Some)
+    super::cgroup::group_here(halo).await.map(Some)
 }
 
 async fn xcode() -> Option<Xcode> {

@@ -15,6 +15,7 @@ pub(crate) mod out;
 pub(crate) mod ready;
 pub(crate) mod run;
 pub(crate) mod seats;
+pub(crate) mod used;
 pub(crate) mod wrap;
 
 pub(crate) const TARGET: &str = "halo::compute";

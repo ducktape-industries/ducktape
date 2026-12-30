@@ -1,13 +1,15 @@
 //! What `$carrier` has no word for, said to the network's halo program in the op the interface its
-//! live code carries names: why this computer can do none of a grant, and whose it is by an invite.
+//! live code carries names: why this computer can do none of a grant, the most of it that its halo can
+//! hold what it starts to, and whose it is by an invite.
 //! A network whose halo program reads no such op, or tells this key none, is told nothing.
 use abi::role;
-use abi::role::halo::Capability;
+use abi::role::halo::{Capability, Share};
 use node_client::Client;
 use node_home::Invited;
 use serde_json::{Value, json};
 
 use super::run::{Served, Unlanded};
+use super::telling::Untaken;
 
 pub(super) type Lacked = Vec<(Capability, String)>;
 
@@ -23,6 +25,16 @@ pub(super) enum Unsaid {
 impl From<node_client::Error> for Unsaid {
     fn from(error: node_client::Error) -> Unsaid {
         Unsaid::Unread(error.to_string())
+    }
+}
+
+impl From<Unsaid> for Untaken {
+    fn from(unsaid: Unsaid) -> Untaken {
+        match unsaid {
+            Unsaid::Untaken(why) => Untaken::VersionBelow(why),
+            Unsaid::Unread(_) => Untaken::NodeAway,
+            Unsaid::Unlanded(unlanded) => unlanded.refusal().into(),
+        }
     }
 }
 
@@ -44,6 +56,14 @@ pub(super) fn lacks(lacked: &Lacked) -> Value {
         .map(|(grant, why)| (grant.as_str(), why.as_str()))
         .collect();
     json!({ "lacks": { "grants": grants } })
+}
+
+pub(super) fn lends(most: &Share) -> Value {
+    json!({ "lends": { "most": {
+        "cpu": most.cpu,
+        "memory": most.memory,
+        "disk": most.disk,
+    } } })
 }
 
 pub(crate) fn register_invited(name: &str, invited: &Invited) -> Value {
@@ -68,11 +88,14 @@ pub(super) async fn said(served: &Served, node: &Client, op: &Value) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use abi::role::halo::Capability;
+    use abi::open::Open;
+    use abi::role::halo::{Capability, Share};
     use borsh_json::Interface;
     use node_home::Invited;
 
-    use super::{Unsaid, lacks, register_invited};
+    use super::{Unsaid, lacks, lends, register_invited};
+    use crate::placed::state::Moved;
+    use crate::placed::telling::Telling;
 
     #[derive(borsh::BorshSchema)]
     #[allow(dead_code)]
@@ -92,6 +115,9 @@ mod tests {
             name: String,
             invite: Vec<u8>,
             proof: Vec<u8>,
+        },
+        Lends {
+            most: Open<Share>,
         },
     }
 
@@ -136,9 +162,34 @@ mod tests {
                 proof: vec![7; 64],
             }
         );
-        for op in [reasons, register] {
+        let most = Share {
+            cpu: Some(2400),
+            memory: Some(u64::MAX),
+            disk: None,
+        };
+        let shares = lends(&most);
+        let most = Open::of(&most);
+        assert_eq!(read(&shares), Told::Lends { most });
+        for op in [reasons, register, shares] {
             assert!(interface::<Older>().encode_op(&op).is_err());
         }
+    }
+
+    #[test]
+    fn what_a_computer_can_lend_is_told_again_once_the_halo_program_reads_it() {
+        let halo = Some("halo");
+        let mut lending = Telling::new();
+        let untaken = Unsaid::Untaken("halo has no op lends".to_owned());
+        assert!(lending.answered(1, Err(untaken.into())).is_some());
+        lending.moved(&Moved::Placements(2), halo);
+        assert!(!lending.due(2));
+        lending.moved(&Moved::Codes(vec!["halo".to_owned()]), halo);
+        assert!(lending.due(3));
+        let unread = Unsaid::Unread("the node did not say what it runs".to_owned());
+        assert!(lending.answered(3, Err(unread.into())).is_none());
+        assert!(lending.due(4));
+        assert!(lending.answered(4, Ok(())).is_none());
+        assert!(!lending.due(5));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! One confined run from its ask to what it kept: its tree in its folder or its first line's seat,
 //! its files placed, its steps handed to its keeper and waited on (by any halo that finds its
 //! folder), each line's cache kept as its layer or cleared, its log and kept folders put, and its
-//! end kept in its folder until a run of its program that was told it ended well.
+//! end and what it used kept in its folder until a run of its program that was told it ended well.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,13 +12,14 @@ use crate::attached::way::{Network, Way};
 
 use super::ask::KeptAsk;
 use super::backend::{self, Wrapping};
-use super::cache::{Cache, Lease, Leasing, Released, Unadded, removed};
+use super::cache::{Allowance, Cache, Lease, Leasing, Released, Unadded, removed};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::end::KeptEnd;
 use super::handed::{self, Handed};
 use super::keep;
 use super::log::Log;
 use super::seats::{Place, Turn};
+use super::used::{self, USED};
 use super::wrap;
 use super::{Machine, Talk, out};
 
@@ -91,7 +92,8 @@ pub(crate) fn end_recorded(dir: &Path, kept: &KeptFiles) -> Result<(), String> {
     std::fs::rename(dir.join(ENDED_WRITING), dir.join(ENDED)).map_err(said)?;
     for entry in std::fs::read_dir(dir).map_err(said)? {
         let entry = entry.map_err(said)?;
-        if entry.file_name() != ENDED {
+        let stays = [ENDED, USED].iter().any(|name| entry.file_name() == *name);
+        if !stays {
             removed(&entry.path())?;
         }
     }
@@ -144,23 +146,31 @@ async fn over(
     handed.released(&asked.talk, &named).await;
 }
 
-async fn settled(cache: Option<Arc<Cache>>) {
-    let Some(cache) = cache else {
-        return;
-    };
-    match backend::blocking(move || cache.settle()).await {
+pub(crate) async fn settled(cache: Option<Arc<Cache>>) {
+    if let Some(cache) = cache {
+        lines_emptied(move || cache.settle()).await;
+    }
+}
+
+/// Holds what every cache keeps to what the computer's owner lends them now.
+pub(crate) async fn caches_held_to(allowance: Arc<Allowance>) {
+    lines_emptied(move || allowance.settle()).await;
+}
+
+async fn lines_emptied(settle: impl FnOnce() -> Result<usize, String> + Send + 'static) {
+    match backend::blocking(settle).await {
         Ok(0) => {}
         Ok(lines) => tracing::info!(
             target: super::TARGET,
             event = "cache_lines_emptied",
             lines,
-            "lines emptied to leave the disk room to build an ended run's line again"
+            "lines emptied to leave the disk room to build an ended run's line again, or to keep to what this computer's owner lends"
         ),
         Err(error) => tracing::warn!(
             target: super::TARGET,
             event = "cache_unsettled",
             %error,
-            "the disk may lack the room to build an ended run's line again"
+            "the disk may lack the room to build an ended run's line again, or keep more than this computer's owner lends"
         ),
     }
 }
@@ -654,7 +664,8 @@ async fn kept_end(
         Ending::Running | Ending::Stopped => {}
     }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
-    let (outcome, exit_code, line) = decide::ended(&end, ending);
+    let used = used::of_the_one_in(&folder(asked), None);
+    let (outcome, exit_code, line) = decide::ended(&end, ending, used.ran_out_of_memory);
     let seats = seats_of(&leases);
     if let Some(cache) = cache.clone() {
         let passed = outcome == Outcome::Passed;
@@ -887,6 +898,44 @@ mod tests {
             panic!("a halo started since finds the end");
         };
         assert_eq!(*heard.borrow(), Heard::Kept(kept));
+    }
+
+    #[test]
+    fn what_a_run_used_stays_beside_its_end() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [USED, "log", "end"] {
+            std::fs::write(root.path().join(name), "{}").unwrap();
+        }
+        end_recorded(root.path(), &errored("lost".to_owned())).unwrap();
+        let mut left: Vec<_> = (std::fs::read_dir(root.path()).unwrap())
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [ENDED, USED]);
+    }
+
+    #[tokio::test]
+    async fn a_run_memory_ran_out_on_ends_errored_and_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        let mut asked = asked(root.path(), "run");
+        asked.talk.client = node_client::sim::client(axum::Router::new());
+        let dir = folder(&asked);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log"), "said\n").unwrap();
+        let ended = r#"{"cpu_us":5,"ran_out_of_memory":true}"#;
+        std::fs::write(dir.join(USED), ended).unwrap();
+        let (said, _heard) = watch::channel(Heard::Phase(Phase::Running));
+        let (_ask, mut stop) = ending();
+        let held = Held {
+            leases: Vec::new(),
+            tree: dir.join(backend::TREE),
+        };
+        let waited = (End::Signalled, Ending::Running);
+        let handed = Handed::default();
+        let kept = kept_end(&asked, &said, &mut stop, waited, held, Ok(()), &handed);
+        let kept = kept.await.unwrap();
+        assert_eq!(kept.outcome, RunOutcome::Errored);
+        assert!(kept.line.starts_with(decide::NO_MEMORY), "{}", kept.line);
     }
 
     #[tokio::test]

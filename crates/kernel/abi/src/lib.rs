@@ -1482,6 +1482,24 @@ pub mod role {
         /// The state prefix of what each computer's owner approved a program to start there, an `Approved`
         /// keyed by the node, the program and the command's name.
         pub const APPROVED: &str = "approved/";
+        /// The state prefix of how much of each computer its owner lets the network use, an `Open<Share>`
+        /// keyed by the node. A computer without a row is used without a limit.
+        pub const SHARES: &str = "share/";
+
+        /// An amount of a computer: the most of it that everything its halo starts there may use together,
+        /// or the most its halo can hold that to. None is no limit, or a kind it can hold to none.
+        #[derive(
+            Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
+        pub struct Share {
+            /// In hundredths of a CPU.
+            pub cpu: Option<u32>,
+            /// In bytes. What goes past it is ended.
+            pub memory: Option<u64>,
+            /// The bytes its build caches may keep between runs: they are emptied to stay under it, and a
+            /// run that goes on may pass it until it ends.
+            pub disk: Option<u64>,
+        }
 
         /// A command a computer's owner approved for one program: the computer reads this row at each start and
         /// takes nothing of it from the program. Its file runs with these words after it, fully confined: its
@@ -1930,6 +1948,41 @@ pub mod role {
                 ask: String,
                 answer: Vec<u8>,
             } = 33,
+            /// What is in use of this computer: an `Open<InUse>`.
+            Used = 34,
+        }
+
+        /// What everything this computer's halo started uses of it, and each run and named command of the
+        /// program that asks, one that ended too until its end is let go. None is what this computer
+        /// doesn't measure, never nothing.
+        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct InUse {
+            /// The CPU time taken so far, in microseconds. It starts again from nothing as the halo's
+            /// service does.
+            pub cpu_us: Option<u64>,
+            /// The bytes of memory that can't be given back, so without `files_read`.
+            pub memory: Option<u64>,
+            /// The bytes of memory that hold files a command read, given back once something needs them.
+            pub files_read: Option<u64>,
+            /// The bytes build caches keep.
+            pub disk: Option<u64>,
+            /// The bytes a run could still write: what is free and what the caches would give up, within
+            /// what the computer's owner lends.
+            pub disk_room: Option<u64>,
+            pub disk_free: Option<u64>,
+            pub runs: Vec<Open<RunInUse>>,
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct RunInUse {
+            pub name: String,
+            pub cpu_us: Option<u64>,
+            pub memory: Option<u64>,
+            pub files_read: Option<u64>,
+            /// The most memory it held at once, the files it read among it.
+            pub memory_most: Option<u64>,
+            /// Whether the system ended a part of it because memory ran out.
+            pub ran_out_of_memory: bool,
         }
 
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

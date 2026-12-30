@@ -1,15 +1,18 @@
 //! The halo and its runs in sibling cgroups of one delegated to it, by its service or by a scope of
 //! the user's systemd: the halo's leaf keeps all it uses out of reclaim, each run's own leaf gives it
-//! an equal share of the CPU and goes first when memory runs out; and a run's `run_cpus`. A halo in a
-//! process that is another program's leaves it where it is: its runs get a scope of their own, whose
-//! `halo` leaf an anchor keeps.
-use std::ffi::OsString;
+//! an equal share of the CPU and goes first when memory runs out; and a run's `run_cpus`. All that one
+//! halo starts lies in one group, which is held to what its computer's owner lends its network. A halo
+//! in a process that is another program's leaves it where it is: its runs get a scope of their own,
+//! whose `halo` leaf an anchor keeps.
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use abi::role::halo::Share;
 use node_home::adopted::{self, Role};
 use node_home::cpus::pin;
 use node_home::{CpuList, Workspace};
@@ -29,6 +32,15 @@ const KEEPERS: &str = "keepers";
 const CONTROL: &str = ".control";
 const PROCS: &str = "cgroup.procs";
 const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
+const CPU: &str = "+cpu";
+const MEMORY: &str = "+memory";
+const CPU_MAX: &str = "cpu.max";
+const MEMORY_MAX: &str = "memory.max";
+const SWAP_MAX: &str = "memory.swap.max";
+const UNLIMITED: &str = "max";
+const PERIOD_US: u64 = 100_000;
+const WHOLE_CPU: u64 = 100;
+const COMMAND: &str = "command-";
 const DELEGATE: &str = "start it where systemd's user manager runs, or as its service with \
                         Delegate=yes and DelegateSubgroup=halo";
 const SYSTEMD_RUN: &str = "systemd-run";
@@ -85,9 +97,8 @@ fn made(cgroup: &Path) -> Result<(), String> {
     })
 }
 
-fn cpu_shared_by_run(delegated: &Path, keepers: &Path) -> Result<(), String> {
-    taken(&delegated.join(SUBTREE_CONTROL), "+cpu")?;
-    taken(&keepers.join(SUBTREE_CONTROL), "+cpu")
+fn handed_down(controller: &str, from: &[&Path]) -> Result<(), String> {
+    (from.iter()).try_for_each(|cgroup| taken(&cgroup.join(SUBTREE_CONTROL), controller))
 }
 
 pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
@@ -103,17 +114,97 @@ pub(crate) fn split(mount: &Path, own: &Path) -> Result<PathBuf, String> {
     };
     let keepers = delegated.join(KEEPERS);
     made(&keepers)?;
-    if let Err(why) = cpu_shared_by_run(&delegated, &keepers) {
+    written(&delegated.join(SUBTREE_CONTROL), MEMORY)?;
+    written(&halo.join("memory.min"), UNLIMITED)?;
+    Ok(keepers)
+}
+
+/// The cgroup in `keepers` of what one halo starts, by the halo's name: the halos of one process share
+/// `keepers`, and each has a network of its own that its computer's owner lends something else.
+fn group_of(keepers: &Path, halo: &str) -> Result<PathBuf, String> {
+    if let Err(error) = left_empty_removed(keepers, is_a_leaf) {
+        tracing::info!(target: super::TARGET, event = "leaves_left", %error, "the cgroups of runs that ended stay until the next start");
+    }
+    let group = keepers.join(halo);
+    made(&group)?;
+    let delegated = keepers.parent().unwrap_or(keepers);
+    if let Err(why) = handed_down(CPU, &[delegated, keepers, &group]) {
         tracing::warn!(
             target: super::TARGET,
             event = "cpu_shared_by_thread",
             %why,
-            "runs share this computer's CPU by thread, so a run of one thread gets little beside a run of many"
+            "runs share this computer's CPU by thread, so a run of one thread gets little beside a run of many, and no limit of its CPU is kept"
         );
     }
-    written(&delegated.join(SUBTREE_CONTROL), "+memory")?;
-    written(&halo.join("memory.min"), "max")?;
-    Ok(keepers)
+    if let Err(why) = handed_down(MEMORY, &[keepers, &group]) {
+        tracing::warn!(
+            target: super::TARGET,
+            event = "memory_undivided",
+            %why,
+            "the memory of this computer's runs is not measured, and no limit of it is kept"
+        );
+    }
+    Ok(group)
+}
+
+fn limited(group: &Path, file: &str, limit: Option<String>) -> Result<(), String> {
+    let at = group.join(file);
+    match limit {
+        None if !at.exists() => Ok(()),
+        limit => taken(&at, limit.as_deref().unwrap_or(UNLIMITED)),
+    }
+}
+
+/// Holds a halo's group to what its computer's owner lends. Memory gets no swap beside it, or what goes
+/// past the limit would slow the owner's disk in place of ending.
+pub(crate) fn held_to(group: &Path, share: &Share) -> Result<(), String> {
+    let quota = |hundredths| u64::from(hundredths) * PERIOD_US / WHOLE_CPU;
+    let cpu = (share.cpu).map(|hundredths| format!("{} {PERIOD_US}", quota(hundredths)));
+    let has_swap = group.join(SWAP_MAX).exists();
+    let swap = share.memory.filter(|_| has_swap).map(|_| "0".to_owned());
+    let memory = share.memory.map(|bytes| bytes.to_string());
+    let limits = [(CPU_MAX, cpu), (SWAP_MAX, swap), (MEMORY_MAX, memory)];
+    let unkept: Vec<String> = (limits.into_iter())
+        .filter_map(|(file, limit)| limited(group, file, limit).err())
+        .collect();
+    match unkept.is_empty() {
+        true => Ok(()),
+        false => Err(unkept.join("; ")),
+    }
+}
+
+fn hundredths_in(limit: &str) -> Option<u64> {
+    let (quota, period) = limit.trim().split_once(' ')?;
+    let quota: u64 = quota.parse().ok()?;
+    (quota * WHOLE_CPU).checked_div(period.parse().ok()?)
+}
+
+fn bytes_in(limit: &str) -> Option<u64> {
+    limit.trim().parse().ok()
+}
+
+/// The least that `group` is held to by those it lies in.
+fn bounded(group: &Path, file: &str, read: fn(&str) -> Option<u64>) -> Option<u64> {
+    (group.ancestors().skip(1))
+        .filter_map(|cgroup| read(&std::fs::read_to_string(cgroup.join(file)).ok()?))
+        .min()
+}
+
+/// The most that `group` can be held to on a computer of so many CPUs and so much memory, none of a kind
+/// whose controller it has not.
+pub(crate) fn most_of(group: &Path, cpus: usize, memory: Option<u64>) -> Share {
+    let whole = u64::try_from(cpus)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(WHOLE_CPU);
+    let cpu = bounded(group, CPU_MAX, hundredths_in).map_or(whole, |bound| bound.min(whole));
+    let memory = (bounded(group, MEMORY_MAX, bytes_in).into_iter())
+        .chain(memory)
+        .min();
+    Share {
+        cpu: (u32::try_from(cpu).ok()).filter(|_| group.join(CPU_MAX).exists()),
+        memory: memory.filter(|_| group.join(MEMORY_MAX).exists()),
+        disk: None,
+    }
 }
 
 fn own_here() -> Result<PathBuf, String> {
@@ -169,10 +260,10 @@ async fn keepers_beside(
     Ok(lent.insert(lend(mount, anchor).await?).keepers.clone())
 }
 
-async fn takes_a_run(image: &Path, keepers: &Path) -> Result<(), String> {
+async fn takes_a_run(image: &Path, group: &Path) -> Result<(), String> {
     let mut run = Command::new(image);
     let runs = Runs {
-        keepers: Some(keepers.to_path_buf()),
+        keepers: Some(group.to_path_buf()),
         cpus: None,
     };
     entering(&mut run, &runs);
@@ -185,15 +276,23 @@ async fn takes_a_run(image: &Path, keepers: &Path) -> Result<(), String> {
     }
 }
 
-pub(crate) async fn keepers_here() -> Result<PathBuf, String> {
+pub(crate) async fn group_here(halo: &str) -> Result<PathBuf, String> {
     let image = own_image()
         .map_err(|error| format!("this program does not find its own image: {error}"))?;
     let mut anchor = Spawned::new(SYSTEMD_RUN);
     anchor.args(delegated_scope(&image, [ANCHOR.into()]));
     let mut lent = LENT.lock().await;
     let keepers = keepers_beside(Path::new(MOUNT), &own_here()?, &mut lent, anchor).await?;
-    takes_a_run(&image, &keepers).await?;
-    Ok(keepers)
+    let group = group_of(&keepers, halo)?;
+    takes_a_run(&image, &group).await?;
+    Ok(group)
+}
+
+/// This process's cgroup, where it entered one of its own as a keeper does.
+pub(crate) fn leaf_here() -> Option<PathBuf> {
+    let own = own_here().ok()?;
+    let is_its_leaf = own.file_name()? == std::process::id().to_string().as_str();
+    is_its_leaf.then(|| at(Path::new(MOUNT), &own))
 }
 
 /// Says the cgroup it is in, then keeps it until whoever started it closes its stdin.
@@ -233,9 +332,26 @@ fn unsplit(mount: &Path, own: &Path) -> Result<(), String> {
     };
     let keepers = delegated.join(KEEPERS);
     if keepers.is_dir() {
+        for group in
+            groups_in(&keepers).map_err(|error| format!("{}: {error}", keepers.display()))?
+        {
+            handed_down_no_more(&group)?;
+        }
         handed_down_no_more(&keepers)?;
     }
     handed_down_no_more(delegated)
+}
+
+fn groups_in(keepers: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut groups = Vec::new();
+    for entry in std::fs::read_dir(keepers)? {
+        let entry = entry?;
+        let is_a_group = entry.file_type()?.is_dir() && !is_a_leaf(&entry.file_name());
+        if is_a_group {
+            groups.push(entry.path());
+        }
+    }
+    Ok(groups)
 }
 
 pub fn unsplit_here() -> Result<(), String> {
@@ -315,17 +431,48 @@ pub(crate) fn onto(cpus: Option<&CpuList>) -> std::io::Result<()> {
     }
 }
 
-fn held_alone(keepers: &Path) -> io::Result<File> {
-    let entrance = File::open(keepers)?;
+fn held_alone(group: &Path) -> io::Result<File> {
+    let entrance = File::open(group)?;
     entrance.lock()?;
     Ok(entrance)
 }
 
-fn left_empty_removed(keepers: &Path) -> io::Result<()> {
-    for entry in std::fs::read_dir(keepers)? {
-        let _still_held = std::fs::remove_dir(entry?.path());
+/// A keeper's leaf is named by its pid, and a halo's group by its key.
+fn is_a_leaf(name: &OsStr) -> bool {
+    (name.to_str()).is_some_and(|name| name.parse::<u32>().is_ok() || name.starts_with(COMMAND))
+}
+
+fn left_empty_removed(cgroup: &Path, removes: fn(&OsStr) -> bool) -> io::Result<()> {
+    for entry in std::fs::read_dir(cgroup)? {
+        let entry = entry?;
+        if removes(&entry.file_name()) {
+            let _still_held = std::fs::remove_dir(entry.path());
+        }
     }
     Ok(())
+}
+
+/// Runs a command that ends with the halo and has no keeper, in a leaf of its own in `group`.
+pub(crate) fn output_in(group: &Path, mut command: Command) -> io::Result<Output> {
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+    let started = STARTED.fetch_add(1, Ordering::Relaxed);
+    let leaf = group.join(format!("{COMMAND}{started}"));
+    let entrance = held_alone(group)?;
+    left_empty_removed(group, is_a_leaf)?;
+    std::fs::create_dir_all(&leaf)?;
+    let procs = File::create(leaf.join(PROCS))?;
+    // SAFETY: the hook calls only write, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || Ok(rustix::io::write(&procs, b"0").map(drop)?));
+    }
+    let piped = (command.stdin(Stdio::null()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let running = piped.spawn();
+    drop(entrance);
+    let output = running?.wait_with_output();
+    let _still_held = std::fs::remove_dir(&leaf);
+    output
 }
 
 fn in_a_leaf_of_its_own(keepers: &Path, oom: &Path) -> Result<(), String> {
@@ -338,7 +485,7 @@ fn in_a_leaf_of_its_own(keepers: &Path, oom: &Path) -> Result<(), String> {
     let pid = std::process::id().to_string();
     let own = keepers.join(&pid);
     let entrance = held_alone(keepers).map_err(unentered)?;
-    left_empty_removed(keepers).map_err(unentered)?;
+    left_empty_removed(keepers, is_a_leaf).map_err(unentered)?;
     made(&own)?;
     written(&own.join(PROCS), &pid)?;
     drop(entrance);
@@ -400,8 +547,96 @@ mod tests {
         assert!(!unit.join("halo/cgroup.procs").exists());
         assert_eq!(read(&unit.join("halo/memory.min")), "max");
         assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "+memory");
-        assert_eq!(read(&unit.join("keepers").join(SUBTREE_CONTROL)), "+cpu");
         assert_eq!(keepers, unit.join("keepers"));
+        let left = keepers.join("4021");
+        std::fs::create_dir(&left).unwrap();
+        let group = group_of(&keepers, HALO_KEY).unwrap();
+        assert_eq!(group, keepers.join(HALO_KEY));
+        assert!(!left.exists(), "a leaf an earlier halo left is removed");
+        assert_eq!(read(&unit.join(SUBTREE_CONTROL)), CPU);
+        for cgroup in [&keepers, &group] {
+            assert_eq!(read(&cgroup.join(SUBTREE_CONTROL)), MEMORY);
+        }
+    }
+
+    const HALO_KEY: &str = "0f3a";
+
+    #[test]
+    fn a_group_is_held_to_what_the_owner_lends_and_let_go_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = [CPU_MAX, SWAP_MAX, MEMORY_MAX];
+        let now = || limits.map(|file| read(&dir.path().join(file)));
+        for file in limits {
+            std::fs::write(dir.path().join(file), "").unwrap();
+        }
+        let lent = Share {
+            cpu: Some(1920),
+            memory: Some(64 << 30),
+            disk: Some(200 << 30),
+        };
+        held_to(dir.path(), &lent).unwrap();
+        assert_eq!(now(), ["1920000 100000", "0", "68719476736"]);
+        held_to(dir.path(), &Share::default()).unwrap();
+        assert_eq!(now(), [UNLIMITED; 3]);
+    }
+
+    #[test]
+    fn a_group_without_a_controller_is_lent_whole_and_says_a_limit_it_does_not_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("group");
+        std::fs::create_dir(&bare).unwrap();
+        held_to(&bare, &Share::default()).unwrap();
+        assert_eq!(std::fs::read_dir(&bare).unwrap().count(), 0);
+        let lent = Share {
+            cpu: Some(100),
+            ..Share::default()
+        };
+        std::fs::create_dir(bare.join(CPU_MAX)).unwrap();
+        assert!(held_to(&bare, &lent).unwrap_err().contains(CPU_MAX));
+    }
+
+    #[test]
+    fn the_most_a_group_can_be_held_to_is_the_computer_or_what_holds_the_cgroups_it_lies_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = dir.path().join("halo.service");
+        let group = service.join(KEEPERS).join(HALO_KEY);
+        std::fs::create_dir_all(&group).unwrap();
+        let most = || most_of(&group, 24, Some(125 << 30));
+        assert_eq!(most(), Share::default(), "no controller, no limit to keep");
+        std::fs::write(group.join(CPU_MAX), "max 100000\n").unwrap();
+        std::fs::write(group.join(MEMORY_MAX), "max\n").unwrap();
+        let whole = Share {
+            cpu: Some(2400),
+            memory: Some(125 << 30),
+            disk: None,
+        };
+        assert_eq!(most(), whole);
+        std::fs::write(service.join(CPU_MAX), "1920000 100000\n").unwrap();
+        std::fs::write(service.join(MEMORY_MAX), "1073741824\n").unwrap();
+        let bounded = Share {
+            cpu: Some(1920),
+            memory: Some(1 << 30),
+            disk: None,
+        };
+        assert_eq!(most(), bounded);
+    }
+
+    #[test]
+    fn a_command_without_a_keeper_runs_in_a_leaf_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo said; exit 3"]);
+        let ran = output_in(dir.path(), command).unwrap();
+        assert_eq!(ran.status.code(), Some(3));
+        assert_eq!(ran.stdout, b"said\n");
+        let leaves: Vec<PathBuf> = (std::fs::read_dir(dir.path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let [leaf] = &leaves[..] else {
+            panic!("{leaves:?}");
+        };
+        assert!(is_a_leaf(leaf.file_name().unwrap()));
+        assert_eq!(read(&leaf.join(PROCS)), "0", "it moves itself");
     }
 
     #[test]
@@ -410,10 +645,11 @@ mod tests {
         let unit = mount.path().join("system.slice/halo-f2.service");
         std::fs::create_dir_all(unit.join(HALO)).unwrap();
         std::fs::create_dir_all(unit.join("keepers").join(SUBTREE_CONTROL)).unwrap();
-        assert!(cpu_shared_by_run(&unit, &unit.join("keepers")).is_err());
         let own = Path::new("/system.slice/halo-f2.service/halo");
-        assert_eq!(split(mount.path(), own).unwrap(), unit.join("keepers"));
-        assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "+memory");
+        let keepers = split(mount.path(), own).unwrap();
+        assert_eq!(keepers, unit.join("keepers"));
+        assert!(handed_down(CPU, &[&unit, &keepers]).is_err());
+        assert!(group_of(&keepers, HALO_KEY).unwrap().is_dir());
         assert_eq!(read(&unit.join("halo/memory.min")), "max");
     }
 
@@ -422,11 +658,15 @@ mod tests {
         let mount = tempfile::tempdir().unwrap();
         let unit = mount.path().join("system.slice/halo-f2.service");
         let keepers = unit.join(KEEPERS);
-        let living = holding(&keepers, "11");
+        let group = keepers.join(HALO_KEY);
+        let living = holding(&group, "11");
+        holding(&keepers, "12");
+        std::fs::write(group.join(SUBTREE_CONTROL), "cpu memory\n").unwrap();
         std::fs::write(keepers.join(SUBTREE_CONTROL), "cpu\n").unwrap();
         std::fs::write(unit.join(SUBTREE_CONTROL), "cpu memory\n").unwrap();
         let own = Path::new("/system.slice/halo-f2.service/.control");
         unsplit(mount.path(), own).unwrap();
+        assert_eq!(read(&group.join(SUBTREE_CONTROL)), "-cpu -memory");
         assert_eq!(read(&keepers.join(SUBTREE_CONTROL)), "-cpu");
         assert_eq!(read(&unit.join(SUBTREE_CONTROL)), "-cpu -memory");
         assert_eq!(read(&living.join(PROCS)), "11");

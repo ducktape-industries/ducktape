@@ -621,6 +621,7 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
         }
         ProcessAsk::Next { .. }
         | ProcessAsk::NextFiles { .. }
+        | ProcessAsk::Used
         | ProcessAsk::Stop { .. }
         | ProcessAsk::Held { .. } => {
             Needs::AnyOf(&[Capability::Process, Capability::Shell, Capability::Command])
@@ -662,6 +663,7 @@ fn waits_on_a_process(ask: &ProcessAsk) -> bool {
         | ProcessAsk::KeptIn { .. }
         | ProcessAsk::AskingIn { .. }
         | ProcessAsk::Held { .. }
+        | ProcessAsk::Used
         | ProcessAsk::Answer { .. }
         | ProcessAsk::AnswerIn { .. }
         | ProcessAsk::PutAsked { .. }
@@ -1386,6 +1388,7 @@ async fn process_asked(
         | ProcessAsk::Answer { .. }
         | ProcessAsk::PutAsked { .. }
         | ProcessAsk::Held { .. }
+        | ProcessAsk::Used
         | ProcessAsk::RunIn { .. }
         | ProcessAsk::KeptIn { .. }
         | ProcessAsk::AskingIn { .. }

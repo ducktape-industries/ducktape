@@ -3681,12 +3681,14 @@ cgroup holds no process of its own once the halo runs. A new halo starts even wh
 keepers of an earlier one still run in `keepers` after a restart or a crash. For that the
 service undoes the split below after every end of the halo and before the next start:
 `halo service install` writes `ExecStopPost` with the halo's own program and `unsplit`,
-which turns every controller off in `keepers` and then in the service's cgroup. From version
+which turns every controller off in each halo's group in `keepers`, in `keepers` and then in the service's
+cgroup. From version
 258 systemd starts a service's process in the service's own cgroup before it moves it into
 the leaf, and the kernel takes no process into a cgroup that hands a controller down.
 systemd turns those off by itself from version 260.2, but only in the service's own cgroup,
 and the kernel keeps on there what `keepers` still hands down. Until the new halo splits the
-cgroup again, the keepers share the CPU by thread. A service written by hand needs the same
+cgroup again, the keepers share the CPU by thread and nothing limits them, and of a run that went on
+through it the kernel counts only the memory it takes from then on. A service written by hand needs the same
 four lines: `Delegate=yes`, `DelegateSubgroup=halo`, `KillMode=process` and that
 `ExecStopPost`. Started any other way (`ducktape start`, a shell),
 a node's keeper, or a node or halo that serves without one, finds itself outside a `halo` leaf, and
@@ -3703,14 +3705,17 @@ itself, and where that is refused they say so in what they print, as
 `stops_at_logout`. Where the user's systemd gives no such scope
 (none runs, or it may not take the process), the process runs where it started.
 As the halo starts it makes `keepers` beside its leaf, turns the memory and cpu
-controllers on for both and writes `max` to `halo/memory.min`; `keepers` has no limit.
+controllers on for both and writes `max` to `halo/memory.min`.
 The two weigh alike to the kernel, so the halo gets half of the CPU whenever it needs that much.
-It turns the cpu controller on for what lies in `keepers` too, where each run and each
-command with a keeper has a cgroup of its own, so the kernel shares the CPU between runs and not between
+In `keepers` it makes a group named by its key, in which lies all it starts: each run and each
+command has a cgroup of its own there. The group is held to what the computer's owner lends the
+network (below), and `keepers` itself has no limit. The halo turns both controllers on for what lies in
+`keepers` and in its group too, so the kernel shares the CPU between runs and not between
 their threads: a run on one thread, such as the last link of a release, gets what a
 run on thirty gets, for all it can use of it. Where systemd hands the halo no cpu
 controller, the halo says so as it starts (`cpu_shared_by_thread`) and its runs share the CPU by
-thread.
+thread; where it hands it no memory controller, the halo says that too (`memory_undivided`), and the
+memory of its runs is neither measured nor limited.
 
 A halo that starts outside a `halo` leaf is in a process that is not its own to move, such as the
 app's (`RunBy::Host`), where Chromium takes a scope for itself as it starts. It leaves that process
@@ -3718,8 +3723,8 @@ where it is and asks the user's systemd for a scope for its runs alone, by the s
 and `lead`, whose line is the halo's own program with `anchor`: a process that says which cgroup it
 is in and waits in the scope's `halo` leaf until its stdin closes, as it does when the process that
 asked ends. The halo makes `keepers` beside that leaf, and every run enters it as it would beside the
-halo's own. All halos of one process share one such scope, so their runs together weigh as much as
-the app beside them, and a halo that starts after its anchor has ended asks for another. Each halo
+halo's own. All halos of one process share one such scope, each with its own group in `keepers`, so
+their runs together weigh as much as the app beside them, and a halo that starts after its anchor has ended asks for another. Each halo
 sends one process through `halo enter` as it starts. Where the user's systemd lends no scope, or that
 process may not move into it, as from the session's scope a login over ssh is in, the halo runs no
 confined work, and says so.
@@ -3733,16 +3738,52 @@ writes, or a scope of the user's systemd, sits under `user.slice` and `user@<uid
 protects: the halo still splits from its runs and the kernel still kills a run
 first, but reclaim under memory pressure reaches the halo as it reaches its
 runs. Every keeper, of a run or of a command a program starts,
-starts under `halo enter`, which makes itself a cgroup in `keepers` named by its pid, moves
+starts under `halo enter`, which makes itself a cgroup in its halo's group named by its pid, moves
 into it and writes 1000, the
 kernel's highest, to its `oom_score_adj` before it execs the keeper, so the
 keeper and every process it starts (pasta or bubblewrap, or a shell's command)
 are in that cgroup and are what the kernel takes first when memory runs out, never
-the halo. The halo's leaf holds the halo and the commands without a keeper, which end with it
-(a `Run` in an unconfined or `Folder` env); those share the halo's part of the CPU. On its way in it removes each cgroup whose run has ended,
-which the kernel refuses for one that still holds a process, and a lock on `keepers`
-keeps it from one another `halo enter` has made and not entered yet. Where the halo made no
-`keepers`, a command's keeper stays in the halo's own cgroup.
+the halo. A command without a keeper, which ends with the halo (a `Run` in an unconfined or `Folder`
+env), has a cgroup in the group too, named `command-` and a count, so the halo's leaf holds the halo
+alone. On its way in each removes the cgroups whose runs have ended,
+which the kernel refuses for one that still holds a process, and a lock on the group
+keeps it from one another has made and not entered yet. Where the halo made no
+`keepers`, as where it runs no confined work, every command stays in the halo's own cgroup.
+
+A computer's owner may lend the network a part of it: so many hundredths of a CPU, so many bytes of
+memory and so many of disk, each by itself or none of them (`abi::role::halo::Share`). The halo program
+keeps it in a row of the computer (`SHARES`), which the halo reads proven as it reads its placements. A
+computer without the row, or a kind the row leaves out, is lent whole. The halo holds to it what every
+program placed on it starts, together, whatever goes on already included:
+
+- The CPU is the group's `cpu.max`, by which the kernel makes what is past it wait, and the memory its
+  `memory.max`, with no swap beside it. Files a command read count as memory too, and the kernel gives
+  those back before it ends anything. What still needs more is ended by it, and a run that lost a part
+  this way and did not pass ends `Errored` and says that memory ran out, not that it failed.
+- The disk is what the caches of the halo's runs keep between runs (below), each counted once its program
+  ran something since the halo began. The caches share it. As a run ends, a cache opens or the owner lends
+  less, one pass at a time empties lines until all of them together keep no more, picked from the lines of
+  every cache in the order in which a short disk empties one cache's: so what a program that ran nothing
+  for long keeps gives way to one that works. No line a run holds is emptied, and a run may write past the
+  limit until it ends: none is refused or ended for its disk.
+
+What the halo does itself, such as running placed code, model calls and requests to the web, is not held to
+it. A run reserves nothing of it either: runs beside each other share it as they would a whole computer.
+A limit the kernel doesn't take is said in the halo's log (`share_unkept`). The halo tells the network the
+most it can hold to of each kind (`lends`, in the op the halo program's interface names): the CPUs its runs
+may take and the memory of the computer, or less where a cgroup above limits it, and the size of its disk;
+none of a kind it can't hold to. It tells it once it is listed and after each time it told which grants
+its computer accepts. A halo program that has no such op, or refuses it, is told again as its code moves,
+with no restart of the halo. On macOS there is no cgroup, so only the disk is held to a limit there, and a computer that runs no
+confined work holds to none.
+
+A placed program with `process`, `shell` or `command` may ask what is in use (`Used`, a `process` ask, answered as an
+`Open<halo::InUse>`): the CPU time all that this halo started has taken, the memory it holds with the files
+it read told apart, what the caches keep and what a run could still write; and, of each run and
+named command of the program that asks, the CPU time, the memory and the most memory it held. Each is read
+from the kernel's own counts as it is asked, and nothing is read while nobody asks. A run's keeper leaves
+what it used in its folder as it ends (`used`), which stays beside its end. What a computer doesn't
+count is none, never 0: without a cgroup that is all but the CPU time of a run that ended.
 
 On Linux `run_cpus` in the halo's `halo-node.toml` keeps what the halo runs on CPUs of
 its own. It is a CPU list, such as `run_cpus = "6-27,34-55"`.
@@ -3979,7 +4020,8 @@ counts as the largest, or a few first builds begun together would each ask for
 what the whole machine had written and empty every line. Where
 runs copy the layer, a lease first makes room for the copy beside what those
 builds have still to write. It copies while no other run makes room, and its run
-builds from nothing where the layer does not fit. The
+builds from nothing where the layer does not fit. Where the lines keep more than the computer's owner lends the caches (above), lines are
+emptied for that by the same order. The
 last run to end on the line it built in leaves the disk room to build that line
 again, as much as the record says and, where runs copy it, the layer once more,
 whether it added a layer or not: on a disk its line filled,

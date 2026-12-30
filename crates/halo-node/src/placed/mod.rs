@@ -65,7 +65,7 @@ use abi::chain::Layer;
 use abi::open::Open;
 use abi::role::halo::{
     Capability, Event, GRANTS, Grants, MAX_PAGE, OPTIONAL, OWNER_GRANTS, Placement, PlacementId,
-    SLOTS, Slot,
+    SHARES, SLOTS, Share, Slot,
 };
 use abi::{AccountNumber, BlobId, ProgramId, Refusal, reason};
 use commonware_cryptography::Signer as _;
@@ -131,6 +131,7 @@ pub(crate) struct Host {
     lacked: halo_op::Lacked,
     describing: Telling,
     telling: Telling,
+    lending: Telling,
     way_moves: watch::Receiver<u64>,
     moves: bool,
     ends_once_off_the_list: bool,
@@ -387,6 +388,7 @@ impl Host {
             lacked,
             describing: Telling::new(),
             telling: Telling::new(),
+            lending: Telling::new(),
             way_moves,
             moves,
             ends_once_off_the_list,
@@ -486,7 +488,7 @@ impl Host {
         self.reconciled = Reconciled::Owed;
         let roles = self.served.roles.borrow().clone();
         let halo = roles.as_ref().and_then(|roles| roles.get(abi::role::HALO));
-        for telling in [&mut self.describing, &mut self.telling] {
+        for telling in [&mut self.describing, &mut self.telling, &mut self.lending] {
             telling.moved(moved, halo.map(String::as_str));
         }
         forget_rewritten(&mut self.unrunnable, moved);
@@ -544,6 +546,11 @@ impl Host {
             *self.registration.borrow() == Registration::Held && self.telling.due(head.height);
         if tells {
             self.says_what_it_runs(head.height).await;
+        }
+        let lends =
+            *self.registration.borrow() == Registration::Held && self.lending.due(head.height);
+        if lends {
+            self.says_what_it_can_lend(head.height).await;
         }
         if self.reconciled == Reconciled::Owed {
             self.reconciliation(&head).await;
@@ -657,8 +664,9 @@ impl Host {
             return;
         }
         self.reconciled = Reconciled::Owed;
-        self.describing.unlisted();
-        self.telling.unlisted();
+        self.describing.forgotten();
+        self.telling.forgotten();
+        self.lending.forgotten();
         let stands_on = was != now && !self.ends_once_off_the_list;
         if stands_on {
             tracing::warn!(
@@ -698,6 +706,7 @@ impl Host {
                 unrunnable.answered = None;
             }
             self.say_lacked().await;
+            self.lending.forgotten();
         }
         let answer = answer.map_err(|unlanded| Untaken::from(unlanded.refusal()));
         let why = self.describing.answered(height, answer);
@@ -800,6 +809,28 @@ impl Host {
         }
     }
 
+    async fn says_what_it_can_lend(&mut self, height: u64) {
+        let most = self.served.processes.most(&self.home).await;
+        let node = self.served.node();
+        let said = halo_op::said(&self.served, &node, &halo_op::lends(&most)).await;
+        let why = self.lending.answered(height, said.map_err(Untaken::from));
+        match why {
+            None => {}
+            Some(Untaken::Refused(why)) => tracing::warn!(
+                target: TARGET,
+                event = "halo_lends_refused",
+                %why,
+                "the network refused to record how much of itself this computer can lend; the halo tells it again once its row, a placement or the halo program's code moves"
+            ),
+            Some(why) => tracing::info!(
+                target: TARGET,
+                event = "halo_lends_untold",
+                ?why,
+                "the network does not record yet how much of itself a computer can lend; the halo tells it once the network's version or its halo program moves"
+            ),
+        }
+    }
+
     async fn tell_unrunnable(&mut self, program: &str, id: PlacementId, code: BlobId) {
         let Some(unrunnable) = self.unrunnable.get_mut(program) else {
             return;
@@ -834,6 +865,9 @@ impl Host {
             .collect();
         for program in unlisted {
             self.ended(&program).await;
+        }
+        if *self.registration.borrow() != Registration::TakenOff {
+            self.served.processes.lend(self.share().await?).await;
         }
         let slots = judged(&self.home, &listed)?;
         (self.slots).send_if_modified(|known| listed_since(known, &slots, proven));
@@ -1168,6 +1202,16 @@ impl Host {
             _ => None,
         };
         Ok(taken(&self.accepts, allowed))
+    }
+
+    async fn share(&self) -> std::result::Result<Share, String> {
+        let halo = self.bound(abi::role::HALO)?;
+        let sought = [Seek {
+            key: keyed(SHARES.as_bytes(), &self.me),
+            value: None,
+        }];
+        let found = self.served.light.seek(&halo, &sought, 0).await?;
+        lent(found.into_iter().next().unwrap_or(Sought::Missing))
     }
 
     async fn codes(
@@ -1678,6 +1722,16 @@ fn offered(found: Sought) -> std::result::Result<Vec<Capability>, String> {
     }
 }
 
+fn lent(found: Sought) -> std::result::Result<Share, String> {
+    match found {
+        Sought::Written(bytes) => {
+            let share: Open<Share> = abi::decode(&bytes).map_err(|refusal| refusal.sentence)?;
+            (share.read()).ok_or_else(|| "this halo does not read its owner's share".to_owned())
+        }
+        Sought::Missing => Ok(Share::default()),
+    }
+}
+
 fn taken(accepts: &[Capability], allowed: Option<Vec<Capability>>) -> Vec<Capability> {
     match allowed {
         Some(allowed) => (allowed.into_iter())
@@ -1707,6 +1761,21 @@ mod current_tests {
         assert!(!current(&now, b"placed v1"));
         assert!(!current(&now, b"placed"));
         assert!(!current(&Sought::Missing, b"placed v2"));
+    }
+
+    #[test]
+    fn a_computer_is_lent_whole_until_its_owner_sets_how_much_of_it() {
+        assert_eq!(lent(Sought::Missing), Ok(Share::default()));
+        let share = Share {
+            memory: Some(64 << 30),
+            ..Share::default()
+        };
+        let mut written = abi::encode(&share);
+        written.extend(b"a later field");
+        let row = abi::encode(&Open::<Share>::carried(written));
+        assert_eq!(lent(Sought::Written(row)), Ok(share));
+        let unread = abi::encode(&Open::<Share>::carried(vec![7]));
+        assert!(lent(Sought::Written(unread)).is_err());
     }
 
     #[test]

@@ -67,7 +67,8 @@ impl Telling {
         self.due_from.is_some_and(|from| height >= from)
     }
 
-    pub(super) fn unlisted(&mut self) {
+    /// The network keeps nothing of what it was told.
+    pub(super) fn forgotten(&mut self) {
         self.due_from = Some(0);
         self.untaken = None;
     }

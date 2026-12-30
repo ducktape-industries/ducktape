@@ -1,19 +1,25 @@
 //! A machine's build cache in lines: each keeps one layer, a passed run's folder, that a run starts
 //! from as a private copy-on-write clone (Linux FICLONE, macOS clonefile), or as a plain copy on a
 //! disk that makes none. Only a run at the line's stable path can leave a layer for the next one.
+//! Lines are emptied where the disk lacks the room a run needs, or where they keep more than the
+//! computer's owner lends its caches.
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::seats::{Place, Seats, Turn};
+
+mod allowance;
+
+pub use allowance::Allowance;
 
 const RUNS: &str = "runs";
 const LINES: &str = "lines";
@@ -28,18 +34,22 @@ const FILES_AT_ONCE: usize = 8;
 
 type Cloner = fn(&Path, &Path) -> io::Result<()>;
 
+type SharedLine = Arc<Mutex<Line>>;
+
+type Lines = Mutex<BTreeMap<LineKey, SharedLine>>;
+
 pub struct Cache {
     root: PathBuf,
     lending: Lending,
     cloner: Cloner,
     copies: bool,
-    lines: Mutex<BTreeMap<LineKey, Arc<Mutex<Line>>>>,
+    lines: Arc<Lines>,
     seats: Arc<Seats>,
-    runs_leased: AtomicU64,
     builds_from_nothing: Mutex<BuildsFromNothing>,
     making_room: Mutex<()>,
     leaving: Mutex<Leaving>,
     removing: Mutex<()>,
+    allowance: Arc<Allowance>,
 }
 
 /// What ended runs left for `settle`: folders no line and no run holds any more, and the lines whose run ended.
@@ -186,7 +196,7 @@ struct Room {
 
 struct Weighed {
     key: LineKey,
-    line: Arc<Mutex<Line>>,
+    line: SharedLine,
     manifest: Manifest,
 }
 
@@ -200,6 +210,60 @@ impl Weighed {
 fn largest_build(lines: &[Weighed]) -> u64 {
     let recorded = (lines.iter()).filter_map(|line| line.manifest.build_from_nothing);
     recorded.max().unwrap_or_default()
+}
+
+fn every_line(lines: &Lines) -> Result<Vec<(LineKey, SharedLine)>, String> {
+    let lines = lines.lock().map_err(poisoned)?;
+    Ok((lines.iter())
+        .map(|(key, line)| (key.clone(), line.clone()))
+        .collect())
+}
+
+fn layered(lines: &Lines, counts: fn(&Line) -> bool) -> Result<u64, String> {
+    let mut bytes = 0;
+    for (_, line) in every_line(lines)? {
+        let held = line.lock().map_err(poisoned)?;
+        if counts(&held) {
+            bytes += held.layered_bytes();
+        }
+    }
+    Ok(bytes)
+}
+
+fn weighed(lines: &Lines) -> Result<Vec<Weighed>, String> {
+    let mut weighed = Vec::new();
+    for (key, line) in every_line(lines)? {
+        let read = unbusy(&line)?.map(|held| held.manifest.clone());
+        if let Some(manifest) = read {
+            weighed.push(Weighed {
+                key,
+                line,
+                manifest,
+            });
+        }
+    }
+    Ok(weighed)
+}
+
+/// The order in which lines give way: those that gathered many builds, then the stalest.
+fn in_turn(mut lines: Vec<Weighed>) -> Vec<Weighed> {
+    let largest = largest_build(&lines);
+    lines.sort_by_key(|line| (Reverse(line.builds(largest)), line.manifest.last_leased));
+    lines
+}
+
+/// Empties a line, and answers the bytes that gives; none where a run holds it or it keeps nothing.
+fn given_way(line: &Mutex<Line>, to_remove: &mut Vec<PathBuf>) -> Result<Option<u64>, String> {
+    let Some(mut held) = unbusy(line)? else {
+        return Ok(None);
+    };
+    let emptiable = held.leases == 0 && held.manifest.layer.is_some();
+    if !emptiable {
+        return Ok(None);
+    }
+    let bytes = held.layered_bytes();
+    emptied(&mut held, to_remove)?;
+    Ok(Some(bytes))
 }
 
 fn said(path: &Path) -> impl Fn(io::Error) -> String + '_ {
@@ -448,22 +512,42 @@ impl Cache {
             .filter(|lease| lease.builds && lease.layer.is_none())
             .map(|lease| (lease.cache.clone(), lease.line.clone()))
             .collect();
+        let lines = Arc::new(Mutex::new(lines));
+        let allowance = Allowance::default();
+        allowance.joined(&lines, leased_before)?;
         Ok(Cache {
             root: root.to_path_buf(),
             lending,
             cloner,
             copies,
-            lines: Mutex::new(lines),
+            lines,
             seats: Arc::default(),
-            runs_leased: AtomicU64::new(leased_before),
             builds_from_nothing: Mutex::new(builds_from_nothing),
             making_room: Mutex::default(),
             leaving: Mutex::default(),
             removing: Mutex::default(),
+            allowance: Arc::new(allowance),
         })
     }
 
-    fn line(&self, key: &LineKey) -> Result<Arc<Mutex<Line>>, String> {
+    pub fn within(self, allowance: Arc<Allowance>) -> Result<Self, String> {
+        allowance.joined(&self.lines, self.allowance.leased_so_far())?;
+        Ok(Cache { allowance, ..self })
+    }
+
+    /// The bytes a run could still write: what is free and what the lines no run holds would leave for
+    /// it, or what is left of what the owner lends once every such line gave way, where that is less.
+    pub fn room(&self) -> Result<u64, String> {
+        self.room_within(free_on_disk(&self.root)?)
+    }
+
+    fn room_within(&self, free: u64) -> Result<u64, String> {
+        let on_the_disk = free.saturating_add(layered(&self.lines, |line| line.leases == 0)?);
+        let lent = self.allowance.room()?;
+        Ok(lent.map_or(on_the_disk, |lent| lent.min(on_the_disk)))
+    }
+
+    fn line(&self, key: &LineKey) -> Result<SharedLine, String> {
         let mut lines = self.lines.lock().map_err(poisoned)?;
         let dir = self.root.join(LINES).join(key.dir_name());
         let line = lines.entry(key.clone()).or_insert_with(|| {
@@ -511,7 +595,7 @@ impl Cache {
         };
         let Leasing { writes, builds, .. } = *leasing;
         let line = self.line(&key)?;
-        let number = self.runs_leased.fetch_add(1, Ordering::Relaxed);
+        let number = self.allowance.leased();
         let run = self.run_dir(number);
         removed(&run)?;
         fs::create_dir_all(&run).map_err(said(&run))?;
@@ -640,7 +724,9 @@ impl Cache {
     fn settled(&self, free: impl Fn() -> Result<u64, String>) -> Result<usize, String> {
         self.left_removed()?;
         let ended = std::mem::take(&mut self.leaving()?.lines);
-        self.room_made(|| self.most_to_build_again(&ended), free)
+        let past_what_is_lent = self.allowance.settle();
+        let short_of_room = self.room_made(|| self.most_to_build_again(&ended), free)?;
+        Ok(past_what_is_lent? + short_of_room)
     }
 
     fn most_to_build_again(&self, ended: &BTreeSet<LineKey>) -> Result<u64, String> {
@@ -673,28 +759,9 @@ impl Cache {
         Ok(())
     }
 
-    fn weighed(&self) -> Result<Vec<Weighed>, String> {
-        let every_line: Vec<(LineKey, Arc<Mutex<Line>>)> = (self.lines.lock().map_err(poisoned)?)
-            .iter()
-            .map(|(key, line)| (key.clone(), line.clone()))
-            .collect();
-        let mut weighed = Vec::new();
-        for (key, line) in every_line {
-            let read = unbusy(&line)?.map(|held| held.manifest.clone());
-            if let Some(manifest) = read {
-                weighed.push(Weighed {
-                    key,
-                    line,
-                    manifest,
-                });
-            }
-        }
-        Ok(weighed)
-    }
-
     fn left_to_build(&self) -> Result<u64, String> {
         let going = self.builds_from_nothing()?.clone();
-        let lines = self.weighed()?;
+        let lines = weighed(&self.lines)?;
         let largest = largest_build(&lines);
         let left = going.iter().map(|(folder, key)| {
             let line = lines.iter().find(|line| line.key == *key);
@@ -766,24 +833,16 @@ impl Cache {
 
     fn lines_emptied(&self, weight: Weight, to_remove: &mut Vec<PathBuf>) -> Result<Room, String> {
         let Weight { need, mut free, .. } = weight;
-        let mut lines = self.weighed()?;
-        let largest = largest_build(&lines);
-        lines.sort_by_key(|line| (Reverse(line.builds(largest)), line.manifest.last_leased));
         let mut lines_emptied = 0;
-        for Weighed { line, .. } in lines {
+        for Weighed { line, .. } in in_turn(weighed(&self.lines)?) {
             let has_room = free >= need;
             if has_room {
                 break;
             }
-            let Some(mut held) = unbusy(&line)? else {
+            let Some(bytes) = given_way(&line, to_remove)? else {
                 continue;
             };
-            let emptiable = held.leases == 0 && held.manifest.layer.is_some();
-            if !emptiable {
-                continue;
-            }
-            free = free.saturating_add(held.layered_bytes());
-            emptied(&mut held, to_remove)?;
+            free = free.saturating_add(bytes);
             lines_emptied += 1;
         }
         Ok(Room {

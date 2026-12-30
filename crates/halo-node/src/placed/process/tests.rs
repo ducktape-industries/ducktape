@@ -845,6 +845,86 @@ async fn a_halo_finds_the_runs_kept_in_their_folders_once_and_clears_what_no_one
     assert!(since.exists(), "a run started since keeps its folder");
 }
 
+fn counted(cgroup: &Path, cpu_us: u64) {
+    std::fs::create_dir_all(cgroup).unwrap();
+    std::fs::write(cgroup.join("cpu.stat"), format!("usage_usec {cpu_us}\n")).unwrap();
+}
+
+fn grouped(group: &Path) -> Readiness {
+    let runs = Ready {
+        keepers: Some(group.to_owned()),
+        ..Ready::default()
+    };
+    Readiness {
+        runs: Ok(runs),
+        shells: Ok(()),
+    }
+}
+
+#[tokio::test]
+async fn what_is_in_use_is_all_the_halo_started_and_the_runs_of_the_program_that_asks_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let group = dir.path().join("group");
+    counted(&group, 900);
+    let processes = Processes::new(grouped(&group), None);
+    let root = dir.path().join(COMPUTE);
+    let opened = processes
+        .cache_with_kept_runs("compute", &root, Cache::copying)
+        .await;
+    assert!(opened.is_ok());
+    let _driving = [("compute", 1, 40), ("transcripts", 2, 70)].map(|(service, id, cpu_us)| {
+        let name = format!("7-{id}");
+        let leaf = group.join(id.to_string());
+        counted(&leaf, cpu_us);
+        let folder = root.join("runs").join(&name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("cgroup"), leaf.to_str().unwrap()).unwrap();
+        let first = Heard::Phase(Phase::Running);
+        let (run, driving) = Confining::began(7, name, folder.join("log"), first);
+        processes.confining().insert((service.to_owned(), id), run);
+        driving
+    });
+    let in_use = processes.in_use("compute", dir.path()).await.unwrap();
+    assert_eq!((in_use.cpu_us, in_use.memory), (Some(900), None));
+    assert_eq!(in_use.disk, Some(0));
+    assert!(in_use.disk_room.is_some() && in_use.disk_free.is_some());
+    let runs: Vec<Option<RunInUse>> = in_use.runs.iter().map(Open::read).collect();
+    let run = RunInUse {
+        name: "7-1".to_owned(),
+        cpu_us: Some(40),
+        ..RunInUse::default()
+    };
+    assert_eq!(runs, [Some(run)]);
+}
+
+#[tokio::test]
+async fn all_a_halo_starts_is_held_to_what_the_owner_lends_and_no_more_than_that_can_be_lent() {
+    let dir = tempfile::tempdir().unwrap();
+    let group = dir.path().join("group");
+    std::fs::create_dir(&group).unwrap();
+    let limit = group.join("cpu.max");
+    std::fs::write(&limit, "max 100000\n").unwrap();
+    let run_cpus = CpuList::parse("0-1").unwrap();
+    let processes = Processes::new(grouped(&group), Some(run_cpus));
+    let most = processes.most(dir.path()).await;
+    assert_eq!((most.cpu, most.memory), (Some(200), None));
+    assert!(most.disk.is_some());
+    let half = Share {
+        cpu: Some(50),
+        ..Share::default()
+    };
+    processes.lend(half).await;
+    assert_eq!(std::fs::read_to_string(&limit).unwrap(), "50000 100000");
+    processes.lend(Share::default()).await;
+    assert_eq!(std::fs::read_to_string(&limit).unwrap(), "max");
+    let unconfined = Readiness {
+        runs: Err("this system confines nothing".to_owned()),
+        shells: Ok(()),
+    };
+    let most = Processes::new(unconfined, None).most(dir.path()).await;
+    assert_eq!(most, Share::default());
+}
+
 #[tokio::test]
 async fn a_command_outlives_the_thread_its_run_was_polled_on() {
     use std::io::Write as _;
@@ -852,7 +932,7 @@ async fn a_command_outlives_the_thread_its_run_was_polled_on() {
     let argv = ["/bin/cat".to_owned()];
     let mut command = std::process::Command::new(&argv[0]);
     command.stdin(input);
-    let mut running = Box::pin(async move { ran(command, &argv, None).await });
+    let mut running = Box::pin(async move { ran(command, &argv, Runs::default()).await });
     let halo = tokio::runtime::Handle::current();
     let polled = std::thread::spawn(move || {
         let _halo = halo.enter();
@@ -1272,6 +1352,7 @@ fn process_takes_names_each_ask_this_halo_answers_and_not_the_retired_confined_o
             ask: "a".into(),
             answer: Vec::new(),
         },
+        ProcessAsk::Used,
     ];
     let tags: Vec<u8> = asks.iter().map(|ask| abi::encode(ask)[0]).collect();
     assert_eq!(tags, TAKES);

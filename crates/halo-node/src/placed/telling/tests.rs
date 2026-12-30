@@ -137,7 +137,7 @@ fn a_refused_record_is_told_again_once_the_halos_row_moves() {
     assert_eq!(heads(&mut telling, 1..500, |_| refused()), heard(&[1], 1));
     telling.moved(&Moved::Placements(7), HALO);
     assert_eq!(heads(&mut telling, 500..900, |_| Ok(())), heard(&[500], 0));
-    telling.unlisted();
+    telling.forgotten();
     assert_eq!(heads(&mut telling, 900..999, |_| Ok(())), heard(&[900], 0));
 }
 

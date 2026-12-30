@@ -1,6 +1,7 @@
 //! A kept command's keeper: its parent in a session of its own, so the command lives on when the
 //! halo that started it goes. It holds its folder's lock for its life, runs the command or a run's
-//! steps in turn, writes their output as its keeping says, takes a stop and leaves the end there.
+//! steps in turn, writes their output as its keeping says, takes a stop and leaves the end there,
+//! beside what the command used.
 mod capture;
 
 use std::ffi::{CString, OsStr, OsString};
@@ -21,6 +22,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::cgroup::{OOM_SCORE_ADJ, Runs};
 use super::decide::{self, End, Ending};
+use super::used;
 use crate::placed::{asks, beyond, dialogue};
 
 pub const VERB: &str = "keep";
@@ -450,12 +452,14 @@ pub fn kept(
     let Handed { lock, stop } = handed;
     rustix::io::fcntl_setfd(&lock, rustix::io::FdFlags::CLOEXEC)?;
     rustix::io::fcntl_setfd(&stop, rustix::io::FdFlags::CLOEXEC)?;
+    let _unmeasured_while_it_runs = used::began(folder);
     let held = asks::heard_while_running(folder)
         .and_then(|asked| Ok((asked, beyond::heard_while_running(folder)?)));
     let kept = held
         .map_err(|error| format!("the command's folder is not kept open: {error}"))
         .and_then(|_held| ran(folder, keeping, runs, stop, report))
         .unwrap_or_else(Kept::Unstarted);
+    let _unmeasured = used::ended(folder);
     let written = written(folder, &kept);
     drop(lock);
     written

@@ -37,6 +37,15 @@ fn cache_of(root: &Path, lending: Lending) -> Cache {
     Cache::opened(root, lending, copied, &[]).unwrap()
 }
 
+fn sharing(root: &Path, allowance: &Arc<Allowance>) -> Cache {
+    let cache = cache_of(root, Lending::Bound);
+    cache.within(allowance.clone()).unwrap()
+}
+
+fn kept_by(cache: &Cache) -> u64 {
+    layered(&cache.lines, |_| true).unwrap()
+}
+
 fn line_of(name: &str) -> LineKey {
     LineKey {
         line: name.to_owned(),
@@ -935,6 +944,95 @@ fn a_reader_that_ends_last_leaves_the_room_a_layer_added_before_it_took() {
     assert_eq!(ended.released, Released::Unadded(Unadded::Read));
     assert_eq!(ended.emptied, 1);
     assert_eq!((layers_of(&cache, "a"), layers_of(&cache, "idle")), (1, 0));
+}
+
+#[test]
+fn caches_that_keep_more_than_the_owner_lends_empty_the_stalest_lines_however_free_the_disk_is() {
+    let root = tempfile::tempdir().unwrap();
+    let allowance = Arc::new(Allowance::default());
+    let cache = sharing(root.path(), &allowance);
+    let took = |name: &str, seed: u64| written(&cache, name, seed, TOOK, u64::MAX);
+    assert_eq!((took("a", 1).emptied, took("b", 2).emptied), (0, 0));
+    let one = kept_by(&cache) / 2;
+    assert!(one >= TOOK, "a line keeps what its run wrote");
+    allowance.is(Some(2 * one));
+    assert_eq!(
+        cache.settled(|| Ok(u64::MAX)),
+        Ok(0),
+        "all of it is no more"
+    );
+    assert_eq!(took("c", 3).emptied, 1);
+    let kept = ["a", "b", "c"].map(|name| layers_of(&cache, name));
+    assert_eq!(kept, [0, 1, 1]);
+    allowance.is(Some(one));
+    assert_eq!(cache.settled(|| Ok(u64::MAX)), Ok(1));
+    assert_eq!(kept_by(&cache), one);
+    allowance.is(None);
+    assert_eq!(took("a", 4).emptied, 0);
+}
+
+#[test]
+fn what_an_idle_programs_cache_keeps_gives_way_to_the_cache_of_the_one_that_works() {
+    let (idles, works) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let allowance = Arc::new(Allowance::default());
+    let idle = sharing(idles.path(), &allowance);
+    for (name, seed) in [("a", 1), ("b", 2), ("c", 3)] {
+        written(&idle, name, seed, TOOK, u64::MAX);
+    }
+    let one = kept_by(&idle) / 3;
+    allowance.is(Some(3 * one));
+    let working = sharing(works.path(), &allowance);
+    let took = |name: &str, seed: u64| written(&working, name, seed, TOOK, u64::MAX).emptied;
+    assert_eq!((took("a", 4), took("b", 5)), (1, 1));
+    let left = ["a", "b", "c"].map(|name| layers_of(&idle, name));
+    assert_eq!((left, kept_by(&working)), ([0, 0, 1], 2 * one));
+    assert_eq!(working.room_within(u64::MAX), Ok(3 * one));
+    assert_eq!(allowance.kept(), Ok(Some(3 * one)));
+}
+
+#[test]
+fn caches_that_settle_at_once_give_up_no_more_than_the_owner_took_back() {
+    let roots: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let allowance = Arc::new(Allowance::default());
+    let caches: Vec<Cache> = (roots.iter())
+        .map(|root| sharing(root.path(), &allowance))
+        .collect();
+    for (cache, seed) in caches.iter().zip(1..) {
+        written(cache, "a", seed, TOOK, u64::MAX);
+    }
+    let one = kept_by(&caches[0]);
+    allowance.is(Some(3 * one));
+    let emptied: usize = std::thread::scope(|threads| {
+        let settling: Vec<_> = (caches.iter())
+            .map(|cache| threads.spawn(|| cache.settled(|| Ok(u64::MAX)).unwrap()))
+            .collect();
+        settling
+            .into_iter()
+            .map(|going| going.join().unwrap())
+            .sum()
+    });
+    assert_eq!(emptied, 1);
+    let left: Vec<usize> = caches.iter().map(|cache| layers_of(cache, "a")).collect();
+    assert_eq!(left, [0, 1, 1, 1]);
+}
+
+#[test]
+fn the_room_a_run_has_is_what_is_free_and_what_lines_no_run_holds_would_leave_it() {
+    let root = tempfile::tempdir().unwrap();
+    let allowance = Arc::new(Allowance::default());
+    let cache = sharing(root.path(), &allowance);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    written(&cache, "b", 2, TOOK, u64::MAX);
+    let one = kept_by(&cache) / 2;
+    assert_eq!(cache.room_within(10), Ok(10 + 2 * one));
+    let going = cache.leased_with(&writing("a"), || Ok(u64::MAX)).unwrap();
+    assert_eq!(cache.room_within(10), Ok(10 + one));
+    allowance.is(Some(3 * one));
+    assert_eq!(cache.room_within(u64::MAX), Ok(2 * one));
+    assert_eq!(cache.room_within(10), Ok(10 + one));
+    allowance.is(Some(0));
+    assert_eq!(cache.room_within(u64::MAX), Ok(0));
+    ended_in(&cache, going, false, u64::MAX);
 }
 
 #[test]

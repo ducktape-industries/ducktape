@@ -1,7 +1,8 @@
 //! The commands a placed program runs through `process`: a whole run in its own process group that
 //! dies with the halo, or a started command or confined run kept by a keeper of its own, found again
 //! by its name after a code change or a halo's restart, stopped once asked or its slot leaves, and let
-//! go, its end told, once the run it was told to ended well.
+//! go, its end told, once the run it was told to ended well. All of them are held to what the
+//! computer's owner lends its network, and what they use of it is told to a program that asks.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
@@ -12,9 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use abi::open::Open;
 use abi::role::halo::{
-    Approved, ApprovedAsk, ApprovedSaid, ApprovedStart, Ended, Env, Isolation, Phase, PlacementId,
-    ProcessAsk, Scope, Started, Steps, Stopped, Waited,
+    Approved, ApprovedAsk, ApprovedSaid, ApprovedStart, Ended, Env, InUse, Isolation, Phase,
+    PlacementId, ProcessAsk, RunInUse, Scope, Share, Started, Steps, Stopped, Waited,
 };
 use abi::{Refusal, reason};
 use node_home::CpuList;
@@ -27,12 +29,13 @@ use super::asks::{self, Asking, Carrying, Hearing, OfHalo};
 use super::beyond::{self, Beyond};
 use super::compute::Talk;
 use super::compute::backend::{blocking, log_end};
-use super::compute::cache::{Cache, Lease, removed};
+use super::compute::cache::{Allowance, Cache, Lease, removed};
 use super::compute::cgroup::{self, Runs};
 use super::compute::decide::{Ending, last_line};
 use super::compute::keep::{self, Keeping, Kept, Within};
 use super::compute::ready::{Readiness, Ready};
 use super::compute::run::{self as confined_run, Asked, Found, Heard};
+use super::compute::used::{self, Used};
 use super::dialogue::Dialogue;
 use super::env::{self, Made};
 
@@ -41,9 +44,9 @@ const SEEN: &str = "seen";
 const KEPT: &str = "kept";
 const RECORD: &str = "command";
 const COMPUTE: &str = "compute";
-pub(super) const TAKES: [u8; 28] = [
+pub(super) const TAKES: [u8; 29] = [
     0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
-    31, 32, 33,
+    31, 32, 33, 34,
 ];
 const NUMBERED: &str = "numbered";
 const NUMBERED_WRITING: &str = "numbered.new";
@@ -348,6 +351,9 @@ struct Table {
     closing: tokio::sync::Mutex<()>,
     ready: Readiness,
     run_cpus: Option<CpuList>,
+    /// What this computer's owner lends, once everything started here is held to it.
+    share: tokio::sync::Mutex<Option<Share>>,
+    allowance: Arc<Allowance>,
 }
 
 #[derive(Clone)]
@@ -397,6 +403,7 @@ enum AskedAs {
         ask: String,
         answer: Vec<u8>,
     },
+    Used,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -562,6 +569,25 @@ fn asked_as(ask: ProcessAsk) -> AskedAs {
         ProcessAsk::AnswerApproved { id, ask, answer } => {
             AskedAs::AnswerApproved { id, ask, answer }
         }
+        ProcessAsk::Used => AskedAs::Used,
+    }
+}
+
+fn run_in_use(name: String, used: Used) -> RunInUse {
+    let Used {
+        cpu_us,
+        memory,
+        files_read,
+        memory_most,
+        ran_out_of_memory,
+    } = used;
+    RunInUse {
+        name,
+        cpu_us,
+        memory,
+        files_read,
+        memory_most,
+        ran_out_of_memory,
     }
 }
 
@@ -572,7 +598,7 @@ fn failed(why: String) -> Refusal {
 async fn ran(
     mut command: std::process::Command,
     argv: &[String],
-    cpus: Option<CpuList>,
+    runs: Runs,
 ) -> Result<Ended, Refusal> {
     super::compute::group::dies_with_parent(&mut command);
     let unrun = |why: String| failed(format!("{} could not run: {why}", argv[0]));
@@ -580,10 +606,16 @@ async fn ran(
         status,
         stdout,
         stderr,
-    } = keep::apart(move || cgroup::onto(cpus.as_ref()).and_then(|()| command.output()))
-        .await
-        .map_err(|lost| unrun(lost.to_string()))?
-        .map_err(|error| unrun(error.to_string()))?;
+    } = keep::apart(move || {
+        cgroup::onto(runs.cpus.as_ref())?;
+        match runs.keepers {
+            Some(group) => cgroup::output_in(&group, command),
+            None => command.output(),
+        }
+    })
+    .await
+    .map_err(|lost| unrun(lost.to_string()))?
+    .map_err(|error| unrun(error.to_string()))?;
     Ok(Ended {
         exit_code: status.code(),
         signal: status.signal(),
@@ -751,7 +783,102 @@ impl Processes {
             closing: tokio::sync::Mutex::default(),
             ready,
             run_cpus,
+            share: tokio::sync::Mutex::default(),
+            allowance: Arc::default(),
         }))
+    }
+
+    /// Holds all that is started here to what this computer's owner lends, that which goes on already too.
+    pub(crate) async fn lend(&self, share: Share) {
+        let mut held = self.0.share.lock().await;
+        if held.as_ref() == Some(&share) {
+            return;
+        }
+        self.0.allowance.is(share.disk);
+        if let Some(group) = self.runs().keepers {
+            let to = share.clone();
+            let held = blocking(move || cgroup::held_to(&group, &to)).await;
+            if let Err(why) = held {
+                tracing::warn!(
+                    target: super::TARGET,
+                    event = "share_unkept",
+                    %why,
+                    "what this computer's owner lends the network is not kept in full"
+                );
+            }
+        }
+        tokio::spawn(confined_run::caches_held_to(self.0.allowance.clone()));
+        *held = Some(share);
+    }
+
+    /// The most this halo can hold what it starts to, none of a kind it can hold to nothing.
+    pub(crate) async fn most(&self, home: &Path) -> Share {
+        if self.0.ready.runs.is_err() {
+            return Share::default();
+        }
+        let Runs { keepers, cpus } = self.runs();
+        let home = home.to_owned();
+        let most = blocking(move || {
+            let cpus = match &cpus {
+                Some(cpus) => cpus.cpus().len(),
+                None => node_home::cpus::usable().map_or(0, |cpus| cpus.len()),
+            };
+            let kept_by =
+                (keepers.as_deref()).map(|group| cgroup::most_of(group, cpus, used::memory_here()));
+            Ok(Share {
+                disk: disk::space(&home).ok().flatten().map(|space| space.total),
+                ..kept_by.unwrap_or_default()
+            })
+        });
+        most.await.unwrap_or_default()
+    }
+
+    async fn in_use(&self, service: &str, dir: &Path) -> Result<InUse, Refusal> {
+        let root = dir.join(COMPUTE);
+        if root.is_dir() {
+            self.cache_with_kept_runs(service, &root, Cache::open)
+                .await?;
+        }
+        let group = self.runs().keepers;
+        let started = self.started_by(service);
+        let cache = self.0.caches.lock().await.get(service).cloned();
+        let allowance = self.0.allowance.clone();
+        let dir = dir.to_owned();
+        let measured = blocking(move || {
+            let all = group.as_deref().map(used::of).unwrap_or_default();
+            let runs = started.into_iter().map(|(name, folder)| {
+                let run = used::of_the_one_in(&folder, group.as_deref());
+                Open::of(&run_in_use(name, run))
+            });
+            let kept = allowance.kept()?;
+            let room = cache.map(|cache| cache.room()).transpose()?;
+            let space = disk::space(&dir).map_err(|error| error.to_string())?;
+            Ok(InUse {
+                cpu_us: all.cpu_us,
+                memory: all.memory,
+                files_read: all.files_read,
+                disk: kept,
+                disk_room: room,
+                disk_free: space.map(|space| space.available),
+                runs: runs.collect(),
+            })
+        });
+        measured.await.map_err(failed)
+    }
+
+    /// The runs and named commands of a program that are held here, each by its name and its folder.
+    fn started_by(&self, service: &str) -> Vec<(String, PathBuf)> {
+        let is_its = |key: &Key| key.0 == service;
+        let mut started: Vec<(String, PathBuf)> = Vec::new();
+        for (key, run) in &self.confining().runs {
+            let folder = run.log.parent().filter(|_| is_its(key));
+            started.extend(folder.map(|folder| (run.name.clone(), folder.to_owned())));
+        }
+        for (key, run) in &self.commands().runs {
+            let name = run.record.name.clone().filter(|_| is_its(key));
+            started.extend(name.map(|name| (name, run.folder.clone())));
+        }
+        started
     }
 
     fn commands(&self) -> MutexGuard<'_, Held<Commanded>> {
@@ -851,6 +978,10 @@ impl Processes {
                 let heard = self.hear_approved(service, id, held).await?;
                 Ok(abi::encode(&heard))
             }
+            AskedAs::Used => {
+                let in_use = self.in_use(service, dir).await?;
+                Ok(abi::encode(&Open::of(&in_use)))
+            }
             AskedAs::AnswerApproved { id, ask, answer } => {
                 let run = self.kept_command(service, id, None)?;
                 run.dialogue()?;
@@ -930,7 +1061,7 @@ impl Processes {
         argv: &[String],
     ) -> Result<Ended, Refusal> {
         if let Some(command) = made.command(argv)? {
-            return ran(command, argv, self.0.run_cpus.clone()).await;
+            return ran(command, argv, self.runs()).await;
         }
         let starting = Starting {
             placement,
@@ -1279,7 +1410,10 @@ impl Processes {
         if let Some(cache) = caches.get(service) {
             return Ok(cache.clone());
         }
-        let cache = Arc::new(blocking(open).await.map_err(failed)?);
+        let allowance = self.0.allowance.clone();
+        let opened = blocking(move || open()?.within(allowance)).await;
+        let cache = Arc::new(opened.map_err(failed)?);
+        tokio::spawn(confined_run::settled(Some(cache.clone())));
         caches.insert(service.to_owned(), cache.clone());
         Ok(cache)
     }
