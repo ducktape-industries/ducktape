@@ -15,7 +15,7 @@ use tracing::warn;
 /// It cannot collide with stored data: blobs live inside partition directories,
 /// and `validate_partition_name` rejects the `.`, so no partition can take this
 /// name.
-const HOLD_NAME: &str = ".hold";
+pub(super) const HOLD_NAME: &str = ".hold";
 
 /// An exclusive hold on a storage directory, backed by an OS advisory lock on
 /// a file within it.

@@ -427,9 +427,10 @@ impl crate::Runner for Runner {
             &mut runtime_registry,
         );
 
-        // Under the hold, a prior run's operations have finished. Linux flushes the filesystem.
-        // Other platforms sync the storage directory here so inherited partition removals are
-        // durable, then partition directories and existing blob contents on first access.
+        // Under the hold, a prior run's operations have finished. Linux flushes the filesystem
+        // where the storage directory holds a partition. Other platforms sync the storage
+        // directory here so inherited partition removals are durable, then partition directories
+        // and existing blob contents on first access.
         if let Err(e) = crate::storage::sync(&self.cfg.storage_directory) {
             panic!(
                 "failed to sync storage at startup ({}): {e}",
@@ -1031,6 +1032,40 @@ mod tests {
             ready_branch_ran,
             "the sibling branch must run while the job is in flight"
         );
+    }
+
+    /// A flush of the filesystem waits for all the computer has yet to write, so a start flushes
+    /// only for a partition an earlier run left.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_start_flushes_filesystem_only_for_inherited_partitions() {
+        let cfg = Config::new();
+        let partition = "partition";
+        let partition_directory = cfg.storage_directory().join(partition);
+        let flushes_of_a_start = |creates_a_blob: bool| {
+            Runner::new(cfg.clone()).start(|context| async move {
+                if creates_a_blob {
+                    context.open(partition, b"blob").await.unwrap();
+                }
+            });
+            crate::storage::tests::FILESYSTEM_FLUSHES.take()
+        };
+
+        assert_eq!(flushes_of_a_start(false), 0, "the start made the directory");
+        assert_eq!(
+            flushes_of_a_start(true),
+            0,
+            "the directory holds no partition"
+        );
+        assert_eq!(
+            flushes_of_a_start(false),
+            1,
+            "the directory holds a partition"
+        );
+        std::fs::remove_dir_all(partition_directory).unwrap();
+        assert_eq!(flushes_of_a_start(false), 0, "its partition is gone");
+
+        let _ = std::fs::remove_dir_all(cfg.storage_directory());
     }
 
     #[test]
