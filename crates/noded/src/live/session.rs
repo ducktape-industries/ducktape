@@ -233,7 +233,10 @@ impl Egress {
         }
     }
 
+    /// The close is read before the queue: whoever closes may do it at any moment here, and what it sent
+    /// just before is then in the queue still.
     fn ready_now(&mut self) -> Option<Drained> {
+        let closing = self.closing.borrow().is_some();
         match self.ordered.try_recv() {
             Ok(out) => return Some(Drained::Out(out)),
             Err(mpsc::error::TryRecvError::Disconnected) => return Some(Drained::Close),
@@ -243,7 +246,6 @@ impl Egress {
         if !pending.is_empty() {
             return Some(Drained::Datagrams(pending));
         }
-        let closing = self.closing.borrow().is_some();
         closing.then_some(Drained::Close)
     }
 
@@ -1299,6 +1301,41 @@ mod tests {
         }
         assert_eq!(outlet.send(message), Sent::Behind);
         assert_eq!(outlet.closed(), Some("behind"));
+    }
+
+    #[test]
+    fn the_last_word_before_a_close_goes_out_whenever_the_close_comes() {
+        const CLOSES: usize = 20_000;
+        let refused = Out::Control(Control::Refused {
+            request: 0,
+            code: live_wire::Code::Malformed,
+        });
+        let (closes, outlets) = std::sync::mpsc::channel::<Outlet>();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                for outlet in outlets {
+                    outlet.send(refused.clone());
+                    outlet.close("malformed_request");
+                }
+            });
+            for close in 0..CLOSES {
+                let (outlet, mut egress) = outlet(&Config::default());
+                closes.send(outlet).unwrap();
+                let mut heard = 0;
+                loop {
+                    match egress.ready_now() {
+                        Some(Drained::Out(_)) => heard += 1,
+                        Some(Drained::Close) => break,
+                        Some(Drained::Datagrams(_)) | None => std::hint::spin_loop(),
+                    }
+                }
+                assert_eq!(
+                    heard, 1,
+                    "close {close} went out before what was sent before it"
+                );
+            }
+            drop(closes);
+        });
     }
 
     #[test]
