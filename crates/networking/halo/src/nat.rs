@@ -30,22 +30,25 @@ struct Packet {
 pub enum Kind {
     Open,
     Cone,
-    /// Shows a host to each remote at another port, far from the last.
     Symmetric,
-    /// Shows a host to each remote at another port of one block, as a phone's carrier does.
+    /// Keeps a host at one port and lets anyone in there, as a phone's carrier does, but loses what the host
+    /// sends wherever a packet came to it from before it sent one there.
     Carrier,
     Firewalled,
 }
 
-impl Kind {
-    fn wanted_for_a_remote(self, mapped: usize) -> u16 {
-        match self {
-            Kind::Carrier => 0,
-            Kind::Open | Kind::Cone | Kind::Symmetric | Kind::Firewalled => {
-                u16::try_from(mapped).unwrap_or(0).wrapping_mul(1024)
-            }
-        }
-    }
+/// Which end of a flow through a carrier sent its first packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Host,
+    Remote,
+}
+
+type Began = Arc<Mutex<HashMap<SocketAddr, End>>>;
+
+fn first_to_send(began: &Began, remote: SocketAddr, sends: End) -> End {
+    let mut began = began.lock().unwrap_or_else(PoisonError::into_inner);
+    *began.entry(remote).or_insert(sends)
 }
 
 #[derive(Clone, Default)]
@@ -67,6 +70,7 @@ enum Filter {
     Nothing,
     Only(SocketAddr),
     SentTo(Sent),
+    Noted(Began),
 }
 
 impl Internet {
@@ -93,6 +97,10 @@ impl Internet {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains(&from),
+            Filter::Noted(began) => {
+                first_to_send(began, from, End::Remote);
+                true
+            }
         };
         if !passes {
             port.dropped.send_modify(|dropped| *dropped += 1);
@@ -181,11 +189,6 @@ impl Router {
         self.dropped.subscribe()
     }
 
-    pub fn ports_in_use(&self) -> usize {
-        let ports = self.internet.ports();
-        ports.keys().filter(|at| at.ip() == self.public()).count()
-    }
-
     pub fn free_port(&self) -> io::Result<u16> {
         free(&self.internet.ports(), self.public(), 0).map(|at| at.port())
     }
@@ -242,6 +245,7 @@ struct Place {
     router: Arc<Router>,
     mappings: HashMap<Flow, SocketAddr>,
     sent: Sent,
+    began: Began,
 }
 
 impl Place {
@@ -250,7 +254,13 @@ impl Place {
             router: router.clone(),
             mappings: HashMap::new(),
             sent: Arc::default(),
+            began: Arc::default(),
         }
+    }
+
+    fn loses(&self, to: SocketAddr) -> bool {
+        let is_carried = self.router.kind == Kind::Carrier;
+        is_carried && first_to_send(&self.began, to, End::Host) == End::Remote
     }
 }
 
@@ -325,13 +335,13 @@ impl Host {
             _ if router.opened(port) => Filter::Everything,
             Kind::Open => Filter::Everything,
             Kind::Cone => sent.clone(),
-            Kind::Symmetric | Kind::Carrier | Kind::Firewalled => Filter::Nothing,
+            Kind::Carrier => Filter::Noted(place.began.clone()),
+            Kind::Symmetric | Kind::Firewalled => Filter::Nothing,
         };
         let six = router.six.map(IpAddr::V6);
-        let for_a_remote = router.kind.wanted_for_a_remote(place.mappings.len());
         let (ip, wanted, filter) = match flow {
             Flow::Every => (router.public(), port, kept),
-            Flow::To(remote) => (router.public(), for_a_remote, Filter::Only(remote)),
+            Flow::To(remote) => (router.public(), 0, Filter::Only(remote)),
             Flow::Six => (six.ok_or(io::ErrorKind::NetworkUnreachable)?, port, sent),
         };
         let inside = match flow {
@@ -354,7 +364,7 @@ impl Host {
         let flow = match (place.router.kind, to) {
             (Kind::Firewalled, _) => return Err(io::ErrorKind::PermissionDenied.into()),
             (_, SocketAddr::V6(_)) => Flow::Six,
-            (Kind::Symmetric | Kind::Carrier, _) if !opened => Flow::To(to),
+            (Kind::Symmetric, _) if !opened => Flow::To(to),
             (Kind::Open | Kind::Cone | Kind::Symmetric | Kind::Carrier, _) => Flow::Every,
         };
         self.mapping(place, flow)
@@ -409,6 +419,10 @@ impl AsyncUdpSocket for Host {
         let to = SocketAddr::new(to.ip().to_canonical(), to.port());
         let mut place = self.place();
         let seen = self.seen(&mut place, to)?;
+        if place.loses(to) {
+            place.router.dropped.send_modify(|dropped| *dropped += 1);
+            return Ok(());
+        }
         place
             .sent
             .lock()
@@ -467,6 +481,45 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[test]
+    fn a_carrier_loses_what_a_host_sends_only_to_whoever_sent_to_it_first() {
+        let internet = Internet::default();
+        let behind = |kind, public: SocketAddr| {
+            let IpAddr::V4(ip) = public.ip() else {
+                unreachable!()
+            };
+            Router::new(kind, ip, &internet)
+                .behind(public.port())
+                .unwrap()
+        };
+        let places = ["203.0.113.1:9100", "198.51.100.1:9100", "198.51.100.2:9100"];
+        let [phones, first, seconds] = places.map(|at| at.parse::<SocketAddr>().unwrap());
+        let phone = behind(Kind::Carrier, phones);
+        let came_first = behind(Kind::Open, first);
+        let came_second = behind(Kind::Open, seconds);
+        let sends = |from: &Host, destination| {
+            let packet = Transmit {
+                destination,
+                ecn: None,
+                contents: b"sent",
+                segment_size: None,
+                src_ip: None,
+            };
+            from.try_send(&packet).unwrap();
+        };
+        let arrived = |host: &Host| {
+            let mut inbound = host.inbound.lock().unwrap();
+            std::iter::from_fn(|| inbound.try_recv().ok()).count()
+        };
+        sends(&came_first, phones);
+        sends(&phone, first);
+        sends(&phone, seconds);
+        sends(&came_second, phones);
+        assert_eq!(arrived(&phone), 2);
+        assert_eq!(arrived(&came_first), 0);
+        assert_eq!(arrived(&came_second), 1);
+    }
 
     #[test]
     fn a_host_that_sends_as_it_moves_is_at_the_router_it_moved_behind_and_nowhere_else() {

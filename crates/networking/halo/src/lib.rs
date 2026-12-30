@@ -473,7 +473,8 @@ impl<T: Medium> Halo<T> {
     }
 
     /// Peers `key` at each of the addresses `at`, tried all at once beside whatever is told of it, until
-    /// others are given.
+    /// others are given. Where coordinators introduce it, the dial there goes out before they do, as some
+    /// carriers need, and [`Halo::sought`] waits on it only until one of them has told of `key`.
     pub fn peer_at(&self, key: &PublicKey, at: Vec<String>) {
         self.peers.peer_at(key, at);
     }

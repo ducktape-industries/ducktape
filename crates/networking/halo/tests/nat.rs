@@ -710,27 +710,40 @@ async fn links(met: &Met) {
     met.home.halo.direct(&met.phone.key).await;
 }
 
-const FEW_OF_A_CARRIERS_PORTS: usize = 16;
-
 #[test]
-fn a_phone_its_carrier_shows_at_another_port_to_each_address_reaches_home() {
+fn a_phone_whose_carrier_loses_its_answer_to_a_stranger_reaches_home_where_it_knew_home_to_be() {
     runtime::Runner::default().start(|context| async move {
         let web = Web::new();
-        let phone = Router::new(Kind::Carrier, BOX, &web.internet);
+        let elsewhere = Router::new(Kind::Cone, OTHER_BOX, &web.internet);
         let home = Router::new(Kind::Cone, NODE, &web.internet);
-        links(&met(&context, &phone, &home, None, &web).await).await;
-        assert!(phone.ports_in_use() < FEW_OF_A_CARRIERS_PORTS);
+        let met = met(&context, &elsewhere, &home, None, &web).await;
+        let carrier = Router::new(Kind::Carrier, BOX, &web.internet);
+        let phone = placed(&context.child("carried"), 3, &carrier, None, None, &web);
+        phone
+            .halo
+            .peer_at(&met.home.key, vec![met.home.at.to_string()]);
+        meets_at(&phone, &met.meeting);
+        let sought = phone.halo.sought(&met.home.key).await;
+        assert!(sought.is_ok(), "{sought:?}");
+        assert_eq!(phone.halo.path(&met.home.key), Some(Path::Direct));
+        assert_eq!(pulled(&phone, &met.home.key).await, PULLED);
     });
 }
 
 #[test]
-fn a_home_its_carrier_shows_at_another_port_to_each_address_is_reached() {
+fn a_coordinators_word_is_told_while_the_address_a_key_was_given_at_is_dialed_still() {
     runtime::Runner::default().start(|context| async move {
         let web = Web::new();
         let phone = Router::new(Kind::Cone, BOX, &web.internet);
-        let home = Router::new(Kind::Carrier, NODE, &web.internet);
-        links(&met(&context, &phone, &home, None, &web).await).await;
-        assert!(home.ports_in_use() < FEW_OF_A_CARRIERS_PORTS);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        let met = met(&context, &phone, &home, None, &web).await;
+        let absent = PrivateKey::from_seed(4).public_key();
+        let nobody_there = SocketAddr::new(OTHER_NODE.into(), 9100);
+        met.phone
+            .halo
+            .peer_at(&absent, vec![nobody_there.to_string()]);
+        let sought = met.phone.halo.sought(&absent).await;
+        assert_eq!(sought, Err(vec![(met.meeting.clone(), Unmet::Unlinked)]));
     });
 }
 
@@ -843,30 +856,6 @@ fn a_phone_or_a_home_that_moves_is_linked_to_where_it_is_before_its_old_link_end
             leads_to(far, &mover.key, there).await;
             mover.halo.direct(&far.key).await;
         }
-    });
-}
-
-#[test]
-fn a_phone_that_leaves_its_wifi_for_its_carrier_reaches_home_and_takes_few_of_its_ports() {
-    runtime::Runner::default().start(|context| async move {
-        let web = Web::new();
-        let wifi = Router::new(Kind::Cone, BOX, &web.internet);
-        let home = Router::new(Kind::Cone, NODE, &web.internet);
-        let met = met(&context, &wifi, &home, None, &web).await;
-        links(&met).await;
-        let nowhere = Router::new(Kind::Cone, MEETING, &Internet::default());
-        let carrier = Router::new(Kind::Carrier, OTHER_BOX, &web.internet);
-        for behind in [&nowhere, &carrier] {
-            met.phones_door.moves_behind(behind).unwrap();
-            met.phone.host.moves_behind(behind).unwrap();
-        }
-        let (home, phone) = (&met.home.halo, &met.phone.key);
-        let mut changes = home.link_changes(phone);
-        while home.standing(phone).map(|at| at.ip()) != Some(carrier.public()) {
-            changes.changed().await.unwrap();
-        }
-        met.phone.halo.direct(&met.home.key).await;
-        assert!(carrier.ports_in_use() < FEW_OF_A_CARRIERS_PORTS);
     });
 }
 

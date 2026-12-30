@@ -273,7 +273,6 @@ struct Link {
     relayed_from: Option<IpAddr>,
     by_door: bool,
     near: Option<IpAddr>,
-    near_as_it_came_up: Option<IpAddr>,
     left: Option<Left>,
     silent: quic::Silence,
     answers: mpsc::Sender<Said>,
@@ -588,11 +587,6 @@ impl Told {
     fn asked_from(&self, asked: &[SocketAddr]) -> bool {
         self.introduced.values().any(|at| at.udp == asked)
     }
-
-    fn an_introducer_saw_it_at(&self, at: &SocketAddr) -> bool {
-        let mut introduced = self.introduced.values();
-        introduced.any(|place| place.udp.first() == Some(at))
-    }
 }
 
 /// All that says where a key is, which a dial to it goes by: the addresses it is kept at, none where
@@ -604,17 +598,22 @@ struct Whereabouts {
 }
 
 impl Whereabouts {
-    fn kept_at_halo(&self) -> &[String] {
-        self.kept_at.as_ref().map_or(&[], |kept_at| &kept_at.halo)
+    fn seated_at(&self) -> Option<&String> {
+        self.kept_at.as_ref()?.halo.as_ref()
     }
 
-    fn kept_at_web(&self) -> Option<&str> {
-        self.kept_at.as_ref()?.https.as_deref()
+    fn given(&self) -> &[String] {
+        self.kept_at.as_ref().map_or(&[], |kept_at| &kept_at.given)
+    }
+
+    fn is_seated_somewhere(&self) -> bool {
+        let at_the_web = self.kept_at.as_ref().is_some_and(|at| at.https.is_some());
+        at_the_web || self.seated_at().is_some()
     }
 
     /// Whether whoever keeps the key says where it is, so that this node asks there itself.
     fn is_kept_somewhere(&self) -> bool {
-        !self.kept_at_halo().is_empty() || self.kept_at_web().is_some()
+        self.is_seated_somewhere() || !self.given().is_empty()
     }
 
     fn web_if_kept(&self) -> Option<&str> {
@@ -640,6 +639,19 @@ enum LetIn {
     Known,
     /// A key nobody here knows, dialed only where a coordinator saw it.
     Stranger,
+}
+
+/// The addresses a key is dialed at: its seat's, those it was told to be at, and those it was given.
+struct Targets {
+    seated: Option<SocketAddr>,
+    told: Vec<SocketAddr>,
+    given: Vec<SocketAddr>,
+}
+
+impl Targets {
+    fn is_empty(&self) -> bool {
+        self.seated.is_none() && self.told.is_empty() && self.given.is_empty()
+    }
 }
 
 /// Where one dial goes: to an address, or over the relay at a web address.
@@ -668,9 +680,21 @@ impl Dialing {
 
 /// That a round of dials to a peer brought no direct link: by what whereabouts it went, and whether a link
 /// stands beside it all the same. Such a round leaves the web address alone, so that link's end begins another.
+/// It says so of the dials that are over already while others are `under_way`.
 struct Ended {
     whereabouts: Whereabouts,
     beside_a_link: bool,
+    under_way: UnderWay,
+}
+
+/// What a round of dials to a peer has left once the one to its seat is over, less in each than in the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UnderWay {
+    Nothing,
+    /// Dials to addresses the peer was given.
+    TheGiven,
+    /// Dials to addresses it was told to be at, and maybe to given ones.
+    TheTold,
 }
 
 /// What a peer is sought for: any link that stands, or one with nobody between the two.
@@ -1043,12 +1067,37 @@ impl Peer {
         asks.insert(by.clone(), asked.clone()) != Some(asked)
     }
 
-    /// Whether the dials by `whereabouts` are over and left nothing that could still bring what is sought.
-    fn undialed(&self, seeking: Seeking, whereabouts: &Whereabouts) -> bool {
+    /// Whether the dials by `whereabouts` are over, `but` for those, and left nothing that could still bring
+    /// what is sought.
+    fn undialed(&self, seeking: Seeking, but: UnderWay, whereabouts: &Whereabouts) -> bool {
         self.ended.borrow().as_ref().is_some_and(|ended| {
             let was_the_last = seeking == Seeking::ADirectOne || !ended.beside_a_link;
-            was_the_last && ended.whereabouts == *whereabouts
+            was_the_last && ended.under_way <= but && ended.whereabouts == *whereabouts
         })
+    }
+
+    /// Of the dials by `whereabouts` only those are left that are `under_way`. An earlier round by the same
+    /// whereabouts that came further said as much already, unless a link stood beside it that is gone.
+    fn has_left(&self, under_way: UnderWay, whereabouts: &Whereabouts, web_left: bool) {
+        if self.direct() {
+            return;
+        }
+        let beside_a_link = web_left || self.stands();
+        self.ended.send_if_modified(|ended| {
+            let is_known = ended.as_ref().is_some_and(|ended| {
+                let as_much = ended.under_way <= under_way;
+                let is_the_last_too = beside_a_link || !ended.beside_a_link;
+                as_much && is_the_last_too && ended.whereabouts == *whereabouts
+            });
+            if !is_known {
+                *ended = Some(Ended {
+                    whereabouts: whereabouts.clone(),
+                    beside_a_link,
+                    under_way,
+                });
+            }
+            !is_known
+        });
     }
 
     fn unmet(&self, by: &PublicKey, step: Unmet) -> bool {
@@ -1577,12 +1626,14 @@ impl Links {
     }
 
     /// Returns once `key` is linked, or once nothing is left to come of it: this node dials no such
-    /// key, or the dial to the web address it is seated at has ended, named here by `key` itself, and
+    /// key, or its own dials to the addresses it keeps `key` at have ended, named here by `key` itself, and
     /// so has the step of each coordinator that could introduce it, named by its own. What a coordinator
     /// says of `key` last is its step: an address it introduced it at earlier is dialed still, but says
-    /// nothing of where `key` is now. Nor does what it said over a link that is gone: it is asked again
-    /// over the next. It names none once this node's own socket is gone, which is `endpoint_lost`'s to
-    /// tell.
+    /// nothing of where `key` is now. Nor does an address `key` was given beside its seat's
+    /// ([`crate::Halo::peer_at`]) once a coordinator has told of it: until one has, the dial there is
+    /// waited on as the one to its seat is. Nor does what a coordinator said over a link that is gone: it
+    /// is asked again over the next. It names none once this node's own socket is gone, which is
+    /// `endpoint_lost`'s to tell.
     pub async fn sought(self: &Arc<Self>, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
         self.sought_until(key, Seeking::AnyLink).await
     }
@@ -1645,8 +1696,14 @@ impl Links {
             let told = &whereabouts.told;
             let mut unmet = Vec::new();
             let mut asking = false;
-            if whereabouts.is_kept_somewhere() {
-                match peer.undialed(seeking, &whereabouts) {
+            let one_has_told =
+                (coordinators.iter()).any(|(_, _, has_told)| *has_told == Some(true));
+            let (dials_there, but) = match one_has_told {
+                true => (whereabouts.is_seated_somewhere(), UnderWay::TheTold),
+                false => (whereabouts.is_kept_somewhere(), UnderWay::Nothing),
+            };
+            if dials_there {
+                match peer.undialed(seeking, but, &whereabouts) {
                     true => unmet.push((key.clone(), Unmet::Unreached)),
                     false => asking = true,
                 }
@@ -1654,12 +1711,14 @@ impl Links {
             for (coordinator, carrier, has_told) in coordinators {
                 let said_since = told.unmet.get(&coordinator).copied();
                 let step = match (has_told, told.introduced.get(&coordinator)) {
-                    (None, _) => carrier
-                        .undialed(Seeking::AnyLink, &self.whereabouts(&coordinator, &carrier))
-                        .then_some(Unmet::Unreached),
+                    (None, _) => {
+                        let by = self.whereabouts(&coordinator, &carrier);
+                        let undialed = carrier.undialed(Seeking::AnyLink, UnderWay::Nothing, &by);
+                        undialed.then_some(Unmet::Unreached)
+                    }
                     (Some(false), _) => None,
                     (Some(true), Some(at)) if said_since.is_none() => peer
-                        .undialed(seeking, &whereabouts)
+                        .undialed(seeking, UnderWay::TheGiven, &whereabouts)
                         .then(|| Unmet::Undialed {
                             inside: self.dials_inside(&at.udp),
                         }),
@@ -2049,13 +2108,25 @@ impl Links {
         }
     }
 
-    async fn targets(&self, peer: &Peer, whereabouts: &Whereabouts) -> Vec<SocketAddr> {
-        let mut targets = Vec::new();
-        for halo in whereabouts.kept_at_halo() {
-            let at = resolved(&self.quic, halo).await;
-            let another = at.filter(|at| !targets.contains(at));
-            targets.extend(another);
+    async fn targets(&self, peer: &Peer, whereabouts: &Whereabouts) -> Targets {
+        let seated = match whereabouts.seated_at() {
+            Some(halo) => resolved(&self.quic, halo).await,
+            None => None,
+        };
+        let mut given = Vec::new();
+        for at in whereabouts.given() {
+            given.extend(resolved(&self.quic, at).await);
         }
+        let told = self.told_to_be_at(peer, whereabouts);
+        Targets {
+            seated,
+            told,
+            given,
+        }
+    }
+
+    fn told_to_be_at(&self, peer: &Peer, whereabouts: &Whereabouts) -> Vec<SocketAddr> {
+        let mut targets = Vec::new();
         let told = whereabouts.told.clone();
         let kept = whereabouts.kept_at.is_some();
         if !self.shows_itself(kept, peer) {
@@ -2095,17 +2166,17 @@ impl Links {
         self: &Arc<Self>,
         to: &PublicKey,
         peer: &Peer,
-        targets: Vec<SocketAddr>,
+        targets: Targets,
         whereabouts: &Whereabouts,
     ) -> Attempt {
         if peer.direct() {
             return Attempt::Linked;
         }
         let mut began = Instant::now();
-        let mut dials: FuturesUnordered<_> = targets
-            .into_iter()
-            .map(|at| self.dial_at(to, peer, At::Address(at), whereabouts))
-            .collect();
+        let dial_at = |at| self.dial_at(to, peer, At::Address(at), whereabouts);
+        let mut seated: FuturesUnordered<_> = targets.seated.into_iter().map(dial_at).collect();
+        let mut told: FuturesUnordered<_> = targets.told.into_iter().map(dial_at).collect();
+        let mut given: FuturesUnordered<_> = targets.given.into_iter().map(dial_at).collect();
         let mut https = whereabouts.web_if_kept();
         let mut changed = peer.changed.subscribe();
         loop {
@@ -2113,8 +2184,18 @@ impl Links {
                 return Attempt::Outdated;
             }
             if let Some(https) = https.take_if(|_| !peer.stands()) {
-                dials.push(self.dial_at(to, peer, At::Web(https.to_owned()), whereabouts));
+                seated.push(self.dial_at(to, peer, At::Web(https.to_owned()), whereabouts));
             }
+            let left = match (seated.is_empty(), told.is_empty(), given.is_empty()) {
+                (true, false, _) => Some(UnderWay::TheTold),
+                (true, true, false) => Some(UnderWay::TheGiven),
+                (false, _, _) | (true, true, true) => None,
+            };
+            if let Some(left) = left {
+                peer.has_left(left, whereabouts, https.is_some());
+            }
+            let others = stream::select(&mut told, &mut given);
+            let mut dials = stream::select(&mut seated, others);
             let moved = changed.changed();
             futures::pin_mut!(moved);
             match futures::future::select(dials.next(), moved).await {
@@ -2150,14 +2231,10 @@ impl Links {
             return dial;
         }
         let (links, to, there) = (self.clone(), to.clone(), at.clone());
-        let told = whereabouts.told.clone();
         let dial = async move {
             let began = Instant::now();
             let dialed = match &there {
-                At::Address(at) => {
-                    links.opens_its_router_to_the_ports_beside(*at, &told);
-                    links.dial_directly(&to, *at).await
-                }
+                At::Address(at) => links.dial_directly(&to, *at).await,
                 At::Web(https) => links.dial_at_web(&to, https).await,
             };
             dialed.map_err(|_| began)
@@ -2169,25 +2246,6 @@ impl Links {
             dial,
         }));
         dial
-    }
-
-    fn opens_its_router_to_the_ports_beside(&self, at: SocketAddr, told: &Told) {
-        let far_end_was_seen_there = public(at.ip()) && told.an_introducer_saw_it_at(&at);
-        let behind_another_router = !self.outside().contains(&at.ip());
-        let a_carrier_may_show_it_beside =
-            at.is_ipv4() && far_end_was_seen_there && behind_another_router;
-        let opens = a_carrier_may_show_it_beside && self.keeps_its_port_on_the_way_to(at);
-        if opens {
-            self.quic.sends_a_byte_to_the_ports_beside(at);
-        }
-    }
-
-    fn keeps_its_port_on_the_way_to(&self, at: SocketAddr) -> bool {
-        let (Ok(bound), Some(near)) = (self.quic.local(), self.quic.leaves(at)) else {
-            return false;
-        };
-        let seeing = self.seen.lock().expect("the seen lock is never poisoned");
-        seeing.is_seen_at_the_port_it_is_bound_to(bound.port(), near)
     }
 
     async fn dial_directly(
@@ -2747,15 +2805,15 @@ impl Links {
             return;
         };
         let held = peer.held();
-        let direct = held.iter().find(|held| {
+        let direct = held.iter().any(|held| {
             let direct = held.open() && held.path == Path::Direct && !held.by_door;
             direct && held.connection.stable_id() == link
         });
-        let Some(near) = direct.map(|link| link.near_as_it_came_up) else {
+        if !direct {
             return;
-        };
+        }
         let moved = self.publish(|seeing| {
-            seeing.saw(link, at, near);
+            seeing.saw(link, at);
         });
         self.sighted.send_replace(());
         drop(held);
@@ -2792,7 +2850,7 @@ impl Links {
         }
         let seeing = self.seen.lock().expect("the seen lock is never poisoned");
         let seen = links.iter().filter_map(|link| seeing.seen.get(link));
-        seen.map(|sight| sight.at.ip()).collect()
+        seen.map(SocketAddr::ip).collect()
     }
 
     fn unlearned(&self) -> bool {
@@ -2858,7 +2916,6 @@ impl Links {
             relayed_from,
             by_door,
             near,
-            near_as_it_came_up: near,
             left: None,
             silent: wire.silent.clone(),
             answers: answers.clone(),
@@ -3053,6 +3110,7 @@ impl Links {
                 (!peer.direct()).then(|| Ended {
                     whereabouts,
                     beside_a_link: web_left || peer.stands(),
+                    under_way: UnderWay::Nothing,
                 })
             }
         };
@@ -3096,7 +3154,11 @@ impl Links {
         self.introduce(key, &peer);
         let began = Instant::now();
         let whereabouts = self.whereabouts(key, &peer);
-        let halo = whereabouts.kept_at_halo().to_vec();
+        let halo = whereabouts
+            .seated_at()
+            .into_iter()
+            .chain(whereabouts.given());
+        let halo: Vec<String> = halo.cloned().collect();
         let targets = self.targets(&peer, &whereabouts).await;
         let unaddressed = targets.is_empty() && whereabouts.web_if_kept().is_none();
         if unaddressed {
@@ -3624,33 +3686,26 @@ fn where_seen(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     addrs
 }
 
-/// Where the far end of a link saw this end as the link came up, which it says once, and the address this
-/// computer had then: it tells of the router before that address, wherever the link goes on from.
-struct Sight {
-    at: SocketAddr,
-    near: Option<IpAddr>,
-}
-
 #[derive(Default)]
 struct Seeing {
     guessed: Option<SocketAddr>,
     door: Option<u16>,
     opened: Option<SocketAddr>,
     own: Option<SocketAddr>,
-    seen: HashMap<usize, Sight>,
+    seen: HashMap<usize, SocketAddr>,
     ports: BTreeMap<IpAddr, BTreeMap<u16, usize>>,
 }
 
 impl Seeing {
-    fn saw(&mut self, link: usize, at: SocketAddr, near: Option<IpAddr>) {
+    fn saw(&mut self, link: usize, at: SocketAddr) {
         self.closed(link);
-        self.seen.insert(link, Sight { at, near });
+        self.seen.insert(link, at);
         let links = self.ports.entry(at.ip()).or_default().entry(at.port());
         *links.or_default() += 1;
     }
 
     fn closed(&mut self, link: usize) {
-        let Some(Sight { at, .. }) = self.seen.remove(&link) else {
+        let Some(at) = self.seen.remove(&link) else {
             return;
         };
         let Some(ports) = self.ports.get_mut(&at.ip()) else {
@@ -3676,15 +3731,6 @@ impl Seeing {
             only.then(|| SocketAddr::new(*ip, *port))
         };
         self.ports.iter().filter_map(at_one_port).collect()
-    }
-
-    fn is_seen_at_the_port_it_is_bound_to(&self, bound: u16, near: IpAddr) -> bool {
-        let from_there = self.seen.values().filter(|sight| sight.near == Some(near));
-        let seen = from_there.map(|sight| sight.at).filter(SocketAddr::is_ipv4);
-        let (own, others): (Vec<SocketAddr>, Vec<SocketAddr>) =
-            seen.partition(|at| at.port() == bound);
-        own.iter()
-            .any(|own| others.iter().all(|other| other.ip() != own.ip()))
     }
 
     fn by_hand(&self) -> Vec<SocketAddr> {
@@ -4037,11 +4083,14 @@ mod tests {
         Ended {
             whereabouts: whereabouts(node, key),
             beside_a_link: false,
+            under_way: UnderWay::Nothing,
         }
     }
 
     async fn targets(node: &Arc<Links>, key: &PublicKey) -> Vec<SocketAddr> {
-        node.targets(&node.peer(key), &whereabouts(node, key)).await
+        let by = whereabouts(node, key);
+        let at = node.targets(&node.peer(key), &by).await;
+        [Vec::from_iter(at.seated), at.told, at.given].concat()
     }
 
     struct Quiet {
@@ -4943,32 +4992,6 @@ mod tests {
     }
 
     #[test]
-    fn a_link_that_goes_on_from_another_address_says_nothing_of_the_router_there() {
-        runtime::Runner::default().start(|context| async move {
-            let (computer, here, there, far) = on_a_computer(&context).await;
-            let link = dialed(&here, &far, &there).await;
-            let own = SocketAddr::new([203, 0, 113, 7].into(), at(&here).port());
-            let keeps_its_port = || {
-                let home: SocketAddr = "198.51.100.2:9100".parse().unwrap();
-                here.keeps_its_port_on_the_way_to(home)
-            };
-            here.saw(&far, link.stable_id(), own.to_string());
-            assert!(keeps_its_port());
-            computer.sends_from(ANOTHER, false);
-            assert!(!keeps_its_port(), "nobody saw it from there");
-            here.rerouted();
-            followed(Arc::downgrade(&here), far.clone(), link.clone()).await;
-            assert!(here.known(&far).unwrap().direct(), "the link goes on");
-            assert!(!keeps_its_port(), "its far end says it once");
-            here.saw(&far, link.stable_id(), own.to_string());
-            assert!(!keeps_its_port(), "the word was under way as it moved");
-            let newer = dialed(&here, &far, &there).await;
-            here.saw(&far, newer.stable_id(), own.to_string());
-            assert!(keeps_its_port());
-        });
-    }
-
-    #[test]
     fn another_link_ends_only_one_this_computer_has_no_address_left_for() {
         runtime::Runner::default().start(|context| async move {
             for keeps in [true, false] {
@@ -5561,10 +5584,10 @@ mod tests {
             ..Seeing::default()
         };
         assert_eq!(seeing.reached(), [guessed]);
-        seeing.saw(1, seen, None);
-        seeing.saw(2, seen, None);
+        seeing.saw(1, seen);
+        seeing.saw(2, seen);
         assert_eq!(seeing.reached(), [seen]);
-        seeing.saw(3, other, None);
+        seeing.saw(3, other);
         assert!(seeing.reached().is_empty());
         seeing.closed(3);
         assert_eq!(seeing.reached(), [seen]);
@@ -5576,28 +5599,6 @@ mod tests {
         );
         seeing.closed(2);
         assert_eq!(seeing.reached(), [guessed]);
-    }
-
-    #[test]
-    fn a_router_keeps_ports_only_where_a_link_sees_this_end_at_its_own_and_none_at_another() {
-        let own: SocketAddr = "203.0.113.7:9100".parse().unwrap();
-        let another: SocketAddr = "203.0.113.7:39563".parse().unwrap();
-        let [near, elsewhere] = [[192, 168, 0, 7], [10, 0, 0, 7]].map(IpAddr::from);
-        let keeps = |seeing: &Seeing| seeing.is_seen_at_the_port_it_is_bound_to(own.port(), near);
-        let mut seeing = Seeing {
-            guessed: Some(own),
-            ..Seeing::default()
-        };
-        assert!(!keeps(&seeing), "a guess is no sight of it");
-        seeing.saw(1, another, Some(near));
-        assert!(!keeps(&seeing), "a carrier gave it another");
-        seeing.saw(2, own, Some(near));
-        assert!(!keeps(&seeing), "it is seen at both");
-        seeing.closed(1);
-        assert!(keeps(&seeing));
-        seeing.saw(3, another, Some(elsewhere));
-        assert!(keeps(&seeing), "another router gave it another");
-        assert!(!seeing.is_seen_at_the_port_it_is_bound_to(own.port(), elsewhere));
     }
 
     #[test]
@@ -5937,14 +5938,14 @@ mod tests {
             ..Seeing::default()
         };
         assert_eq!(seeing.mine(), [at("[2001:db8::7]:50060")]);
-        seeing.saw(1, at("203.0.113.7:9100"), None);
+        seeing.saw(1, at("203.0.113.7:9100"));
         let by_hand = [
             "203.0.113.7:9100",
             "203.0.113.7:50060",
             "[2001:db8::7]:50060",
         ];
         assert_eq!(seeing.mine(), by_hand.map(at));
-        seeing.saw(2, at("198.51.100.4:9100"), None);
+        seeing.saw(2, at("198.51.100.4:9100"));
         let at_each = [
             "198.51.100.4:9100",
             "203.0.113.7:9100",
@@ -6767,8 +6768,8 @@ mod tests {
             let mut ended = peer.ended.subscribe();
             ended.wait_for(Option::is_some).await.unwrap();
             let by = whereabouts(&asker, &asked);
-            assert!(!peer.undialed(Seeking::AnyLink, &by));
-            assert!(peer.undialed(Seeking::ADirectOne, &by));
+            assert!(!peer.undialed(Seeking::AnyLink, UnderWay::Nothing, &by));
+            assert!(peer.undialed(Seeking::ADirectOne, UnderWay::Nothing, &by));
             passing.send_replace(false);
             peer.live().unwrap().close(0u32.into(), b"relay ended");
             asker.unlinked(&asked).await;
@@ -6807,6 +6808,36 @@ mod tests {
     }
 
     #[test]
+    fn the_dial_to_an_address_a_key_was_given_is_waited_on_while_no_coordinator_has_told_of_it() {
+        runtime::Runner::default().start(|context| async move {
+            let near = PrivateKey::from_seed(1).public_key();
+            let far = PrivateKey::from_seed(2).public_key();
+            let coordinator = PrivateKey::from_seed(9).public_key();
+            let here = started(&context.child("here"), 1, Vec::new());
+            let there = started(&context.child("there"), 2, vec![unaddressed(&near)]);
+            let holder = here.members.holder();
+            let given = |at: SocketAddr| {
+                let changed = here.members.peer_at(holder, &far, vec![at.to_string()]);
+                here.peered(changed.into_iter().collect());
+            };
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            given(silent.local_addr().unwrap());
+            let unresolved = Seat {
+                halo: Some("a name with no port".to_owned()),
+                ..seat(coordinator.clone(), 1)
+            };
+            here.seated(here.members.coordinate([unresolved]));
+            let mut ended = here.peer(&coordinator).ended.subscribe();
+            ended.wait_for(Option::is_some).await.unwrap();
+            let sought = here.sought(&far);
+            futures::pin_mut!(sought);
+            assert!(futures::poll!(sought.as_mut()).is_pending());
+            given(there.udp().unwrap());
+            assert_eq!(sought.await, Ok(()));
+        });
+    }
+
+    #[test]
     fn a_computer_tells_where_it_is_on_its_own_networks_apart_from_where_it_is_seen() {
         runtime::Runner::default().start(|context| async move {
             let at_home = IpAddr::from([192, 168, 0, 7]);
@@ -6814,7 +6845,7 @@ mod tests {
             let node = computer.started(&context, 1, Vec::new());
             let port = node.udp().unwrap().port();
             let seen: SocketAddr = "203.0.113.7:4000".parse().unwrap();
-            node.publish(|seeing| seeing.saw(0, seen, None));
+            node.publish(|seeing| seeing.saw(0, seen));
             let here = node.here();
             assert_eq!(here.inside, [SocketAddr::new(at_home, port)]);
             assert_eq!(here.outside, [seen]);
@@ -6895,7 +6926,7 @@ mod tests {
                 let mine: SocketAddr = outside.parse().unwrap();
                 asker.publish(|seeing| {
                     *seeing = Seeing::default();
-                    seeing.saw(0, mine, None);
+                    seeing.saw(0, mine);
                 });
                 let at = ["203.0.113.7:9100", "192.168.0.7:9100"];
                 let at: Vec<SocketAddr> = at.map(|at| at.parse().unwrap()).to_vec();
@@ -7489,7 +7520,11 @@ mod tests {
             let far = PrivateKey::from_seed(2).public_key();
             let peer = here.peer(&far);
             let began_by = whereabouts(&here, &far);
-            let nobody = vec!["198.51.100.9:9100".parse().unwrap()];
+            let nobody = Targets {
+                seated: Some("198.51.100.9:9100".parse().unwrap()),
+                told: Vec::new(),
+                given: Vec::new(),
+            };
             let dialed = here.dial(&far, &peer, nobody, &began_by);
             let moves = async {
                 host.moves_behind(&behind(2)).unwrap();
@@ -7702,6 +7737,47 @@ mod tests {
                 asked.elapsed() < quic::IDLE,
                 "a kept key is dialed again as soon as a dial has waited out QUIC's idle timeout"
             );
+        });
+    }
+
+    #[test]
+    fn a_coordinators_last_word_is_told_while_every_address_but_the_seats_is_dialed_still() {
+        runtime::Runner::default().start(|context| async move {
+            let (_coordinator, key, meeting) = coordinated(&context);
+            let asked = PrivateKey::from_seed(2).public_key();
+            let (relay, _refused) = mpsc::unbounded_channel();
+            let reach = Arc::new(Refusing(relay));
+            let asker = reaching(&context.child("asker"), 1, Vec::new(), reach);
+            let silent = [(); 2].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+            let [introduced, given] = silent.each_ref().map(|udp| udp.local_addr().unwrap());
+            let at_the_web = Seat {
+                https: Some("wss://far.example".to_owned()),
+                ..unaddressed(&asked)
+            };
+            let holder = asker.members.holder();
+            let mut changed = asker.members.peer(holder, [at_the_web]);
+            let given_at = vec![given.to_string()];
+            changed.extend(asker.members.peer_at(holder, &asked, given_at));
+            asker.peered(changed);
+            meeting(&asker);
+            asker.linked(&key).await;
+            asker.peer(&asked).introduced(&key, vec![introduced].into());
+            let unlinked = Said::Unlinked {
+                to: asked.as_ref().to_vec(),
+            };
+            say(&asker, &key, unlinked);
+            assert_eq!(
+                asker.sought(&asked).await,
+                Err(vec![
+                    (asked.clone(), Unmet::Unreached),
+                    (key, Unmet::Unlinked)
+                ])
+            );
+            let peer = asker.peer(&asked);
+            let dialing = peer.dialing.lock().unwrap();
+            let under_way = dialing.iter().filter(|dial| dial.under_way().is_some());
+            let at: Vec<&At> = under_way.map(|dial| &dial.at).collect();
+            assert_eq!(at, [&At::Address(introduced), &At::Address(given)]);
         });
     }
 
