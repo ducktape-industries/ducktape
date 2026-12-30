@@ -466,7 +466,7 @@ before it parks again, and moves once after each submission and once more at
 the block's end, where answers that scheduled runs, expired reads and code
 changes gave are settled too; one it has not taken by then, or that a block
 with limits had no room for ("What a run may spend"), stays kept for the next
-block, the oldest first. The kernel's own calls to the awaits role run at depth 0 on a
+block, where the accounts that wait take turns. The kernel's own calls to the awaits role run at depth 0 on a
 frame's whole fuel as well, never on the caller's. A ticket stays open until the called
 program answers it; the kernel puts no deadline on a wait. A frame that finishes answers whoever waited
 on it: the emitter of a message that wanted a reply is owed its `Completion`
@@ -1973,6 +1973,8 @@ which no version has a validator vote for. A heading begins with such a record t
 block of the form before. The genesis block is whole on any version, since its id is made from the
 network's facts. A network founded at this version has headed blocks from height 1, where no core from
 before it can follow; one founded earlier has whole ones all through its first epoch.
+`Version::Turns` gives what a block has no room to give waiting programs in turns, a line an account
+("What a run may spend").
 `ducktape vote programs schedule-over --program <name> --code <id> --expected
 <id>|none --at <height> --params <hex>` builds the programs op from its flags: a
 Set of the program to the code and params at that height, refused unless the
@@ -2106,7 +2108,16 @@ another while its share lasts, so no step starves another and no piece waits for
 budget is whole whatever ran before it, so its result never depends on its place. What a block had
 no room for is not lost: a submission not begun gets no receipt and stays in the pool, and a
 cancelled frame, a scheduled run (`$network/scheduled` says how far they got), an expired read or an
-answer owed to a waiting program goes on in the next block, the oldest answer first.
+answer owed to a waiting program goes on in the next block.
+
+What a submission's answers bring runs in that submission's step, the oldest first. What is owed still as
+the block ends stands in line, a line for each account (`crates/kernel/host/src/turns.rs`), the oldest
+first, and the lines take turns: one whose run came stands behind every other. So a crowd of answers one
+account waits for makes another's wait for one run of each account that has some, however many any of them
+has. An answer stands in the line of the account the waiting run was sent as, and a reply in that of the
+account that sent the message it answers. A program that sends as itself has its own account's line, and
+one account that puts up many programs a line for each. Below `Version::Turns` all of it is one line, the
+oldest first, and what stands there as the version begins becomes a line of nobody's.
 
 A parked frame resumes on a budget of its own, and each thing the kernel asks the awaits role for it
 takes another: a frame that spends all it has is refused, and its caller is told so. What they burn

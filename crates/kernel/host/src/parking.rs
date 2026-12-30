@@ -14,14 +14,14 @@ use blob::{Layered, Stage};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use runtime::{Image, OUT_OF_FUEL, PAGE_BYTES, Suspended, price};
-use state::{Checkpoint, Overlay};
+use state::{Checkpoint, Overlay, View};
 
 use crate::Source;
 use crate::clock::{Came, Owner, Wait, Work};
 use crate::outlasting::Outlasting;
 use crate::parked::{self, Owed, Parked, Waiter};
 use crate::unit::{self, Called, Frame, Resumed, refusal_of};
-use crate::{Error, NETWORK, Result, corrupt, deepest_nesting, namespace, rejected};
+use crate::{Error, NETWORK, Result, corrupt, deepest_nesting, namespace, rejected, turns};
 
 pub const PAGE_FUEL: u64 = 4_096;
 
@@ -73,6 +73,30 @@ pub struct Start {
 struct Placed {
     ready: VecDeque<(Ticket, Answer)>,
     open: Vec<Call>,
+}
+
+/// One pass over what is owed. A frame moves once in it, and one that parked since it began not at
+/// all, or two frames that answer each other would hold the block open for good.
+struct Pass {
+    parked_from_now: FrameId,
+    moved: BTreeSet<FrameId>,
+}
+
+impl Pass {
+    fn over(view: &View<'_>) -> Result<Pass> {
+        Ok(Pass {
+            parked_from_now: parked::next_frame(view)?,
+            moved: BTreeSet::new(),
+        })
+    }
+
+    fn leaves_to_the_next(&mut self, view: &View<'_>, owed: &Owed) -> Result<bool> {
+        let Owed::Answer { frame } = owed else {
+            return Ok(false);
+        };
+        let moved_in_this_one = *frame >= self.parked_from_now || !self.moved.insert(*frame);
+        Ok(moved_in_this_one && parked::has_answer(view, *frame)?)
+    }
 }
 
 fn answer_of(outcome: Outcome) -> Answer {
@@ -472,7 +496,7 @@ where
                     outcome,
                     client: frame.client.clone(),
                 };
-                return parked::owe(self.committed.reads(), overlay, &owed);
+                return self.owe(env.height, env.sender.clone(), owed, overlay);
             }
             (Waiter::Reply { emitter, item }, false) => {
                 Box::pin(self.complete(
@@ -545,15 +569,39 @@ where
         parked::next_owed(&self.committed.view(vec![overlay]))
     }
 
-    pub(crate) fn keep_answer(&self, resumed: &Resumed, overlay: &mut Overlay) -> Result<()> {
+    pub(crate) fn takes_turns_at(&self, height: u64) -> bool {
+        self.schedule.runs(height, Version::Turns)
+    }
+
+    fn owe(
+        &self,
+        height: u64,
+        whose: Option<Principal>,
+        owed: Owed,
+        overlay: &mut Overlay,
+    ) -> Result<()> {
+        let in_turns = self.takes_turns_at(height);
+        parked::owe(self.committed.reads(), overlay, in_turns, whose, owed)
+    }
+
+    pub(crate) fn keep_answer(
+        &self,
+        resumed: &Resumed,
+        height: u64,
+        overlay: &mut Overlay,
+    ) -> Result<()> {
         let Resumed {
             frame,
             ticket,
             answer,
         } = resumed;
-        parked::keep_answer(self.committed.reads(), overlay, *frame, *ticket, answer)
+        parked::keep_answer(overlay, *frame, *ticket, answer);
+        let waits = parked::record(&self.committed.view(vec![&*overlay]), *frame)?;
+        let whose = waits.and_then(|waits| waits.sender);
+        self.owe(height, whose, Owed::Answer { frame: *frame }, overlay)
     }
 
+    /// Runs what was owed since `first`, the oldest first.
     pub(crate) async fn settle(
         &self,
         first: u64,
@@ -562,29 +610,89 @@ where
         overlay: &mut Overlay,
         stage: &mut Stage,
     ) -> Result<Vec<Receipt>> {
-        let parked_from_now = parked::next_frame(&self.committed.view(vec![&*overlay]))?;
-        let mut resumed = BTreeSet::new();
+        let in_turns = self.takes_turns_at(height);
+        let mut pass = Pass::over(&self.committed.view(vec![&*overlay]))?;
         let mut receipts = Vec::new();
         let mut from = first;
         loop {
             let view = self.committed.view(vec![&*overlay]);
-            let Some((id, owed)) = parked::oldest_owed(&view, from)? else {
+            let Some(due) = parked::oldest_owed(&view, in_turns, from)? else {
                 return Ok(receipts);
             };
-            from = id + 1;
-            if let Owed::Answer { frame } = &owed {
-                let moved_in_this_pass = *frame >= parked_from_now || !resumed.insert(*frame);
-                let waits_for_the_next = moved_in_this_pass && parked::has_answer(&view, *frame)?;
-                if waits_for_the_next {
-                    continue;
-                }
+            from = due.id + 1;
+            if pass.leaves_to_the_next(&view, &due.owed)? {
+                continue;
             }
             if !self.room() {
                 return Ok(receipts);
             }
-            parked::settled(overlay, id);
-            let ran = self.run_owed(owed, height, time, overlay, stage).await?;
+            parked::no_longer_owed(overlay, in_turns, due.id);
+            let ran = self
+                .run_owed(due.owed, height, time, overlay, stage)
+                .await?;
             receipts.extend(ran);
+        }
+    }
+
+    /// The block's last step: what is owed still. It stands in line by the account it is for, and the
+    /// lines take turns until the block has no room for another run.
+    pub(crate) async fn settle_what_is_left(
+        &self,
+        height: u64,
+        time: u64,
+        overlay: &mut Overlay,
+        stage: &mut Stage,
+    ) -> Result<()> {
+        if !self.takes_turns_at(height) {
+            self.settle(0, height, time, overlay, stage).await?;
+            return Ok(());
+        }
+        let reads = self.committed.reads();
+        let mut pass = Pass::over(&self.committed.view(vec![&*overlay]))?;
+        let mut from = 0;
+        let mut left_to_the_next = Vec::new();
+        loop {
+            from = self.stand_in_line(true, from, overlay)?;
+            let view = self.committed.view(vec![&*overlay]);
+            let Some(due) = turns::next(&view)? else {
+                break;
+            };
+            if pass.leaves_to_the_next(&view, &due.owed)? {
+                turns::had(reads, overlay, &due)?;
+                left_to_the_next.push(due);
+                continue;
+            }
+            if !self.room() {
+                break;
+            }
+            turns::had(reads, overlay, &due)?;
+            self.run_owed(due.owed, height, time, overlay, stage)
+                .await?;
+        }
+        for due in left_to_the_next {
+            turns::stand(reads, overlay, &due)?;
+        }
+        Ok(())
+    }
+
+    /// Stands in line what blocks before [`Version::Turns`] owe still. They kept no account of it, so
+    /// it is one line, nobody's.
+    pub(crate) fn stand_what_was_owed_in_line(&self, overlay: &mut Overlay) -> Result<()> {
+        self.stand_in_line(false, 0, overlay)?;
+        Ok(())
+    }
+
+    /// Moves what was owed since `from` into its lines, and answers the number the next run owed gets.
+    fn stand_in_line(&self, in_turns: bool, from: u64, overlay: &mut Overlay) -> Result<u64> {
+        let mut from = from;
+        loop {
+            let view = self.committed.view(vec![&*overlay]);
+            let Some(due) = parked::oldest_owed(&view, in_turns, from)? else {
+                return parked::next_owed(&view);
+            };
+            from = due.id + 1;
+            parked::no_longer_owed(overlay, in_turns, due.id);
+            turns::stand(self.committed.reads(), overlay, &due)?;
         }
     }
 

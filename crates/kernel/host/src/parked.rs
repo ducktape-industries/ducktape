@@ -20,6 +20,7 @@ const NEXT_FRAME: &[u8] = b"next/frame";
 const NEXT_TICKET: &[u8] = b"next/ticket";
 const NEXT_OWED: &[u8] = b"next/owed";
 const OWED: &[u8] = b"owed/";
+const OWING: &[u8] = b"owing/";
 const ANSWERS: &[u8] = b"answer/";
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -60,6 +61,15 @@ pub enum Owed {
     },
 }
 
+/// A run the kernel owes, by the number it got as it was owed. `whose` is the account that what
+/// waits for it was sent as, none where no account sent it or a block before `Version::Turns` owed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Due {
+    pub id: u64,
+    pub whose: Option<Principal>,
+    pub owed: Owed,
+}
+
 fn frame_key(id: FrameId) -> Vec<u8> {
     [FRAMES, &id.to_be_bytes()].concat()
 }
@@ -92,8 +102,17 @@ fn of_key(program: &str, id: FrameId) -> Vec<u8> {
     [of_program(program), id.to_be_bytes().to_vec()].concat()
 }
 
-fn owed_key(id: u64) -> Vec<u8> {
-    [OWED, &id.to_be_bytes()].concat()
+/// Below `Version::Turns` what is owed stands here until it ran. From there on a block's last step
+/// leaves nothing here: what it did not run stands in line (`turns`).
+fn owed_in(in_turns: bool) -> &'static [u8] {
+    match in_turns {
+        true => OWING,
+        false => OWED,
+    }
+}
+
+fn owed_key(in_turns: bool, id: u64) -> Vec<u8> {
+    [owed_in(in_turns), &id.to_be_bytes()].concat()
 }
 
 fn answers_to(id: FrameId) -> Vec<u8> {
@@ -104,7 +123,7 @@ fn answer_key(id: FrameId, ticket: Ticket) -> Vec<u8> {
     [answers_to(id), ticket.to_be_bytes().to_vec()].concat()
 }
 
-fn number_after(prefix: usize, key: &[u8]) -> Result<u64> {
+pub fn number_after(prefix: usize, key: &[u8]) -> Result<u64> {
     key.get(prefix..)
         .and_then(|number| number.try_into().ok())
         .map(u64::from_be_bytes)
@@ -119,7 +138,7 @@ pub fn counter(view: &View<'_>, space: &str, key: &[u8]) -> Result<u64> {
         .unwrap_or(0))
 }
 
-fn take(storage: &Reads, overlay: &mut Overlay, key: &[u8]) -> Result<u64> {
+pub fn take(storage: &Reads, overlay: &mut Overlay, key: &[u8]) -> Result<u64> {
     let next = counter(&View::new(storage, vec![&*overlay]), PARKED, key)?;
     overlay.set(PARKED, key.to_vec(), (next + 1).to_be_bytes().to_vec());
     Ok(next)
@@ -141,35 +160,48 @@ pub fn next_owed(view: &View<'_>) -> Result<u64> {
     counter(view, PARKED, NEXT_OWED)
 }
 
-pub fn owe(storage: &Reads, overlay: &mut Overlay, owed: &Owed) -> Result<()> {
+pub fn owe(
+    storage: &Reads,
+    overlay: &mut Overlay,
+    in_turns: bool,
+    whose: Option<Principal>,
+    owed: Owed,
+) -> Result<()> {
     let id = take(storage, overlay, NEXT_OWED)?;
-    overlay.set(PARKED, owed_key(id), abi::encode(owed));
+    let row = match in_turns {
+        true => abi::encode(&(whose, owed)),
+        false => abi::encode(&owed),
+    };
+    overlay.set(PARKED, owed_key(in_turns, id), row);
     Ok(())
 }
 
-pub fn oldest_owed(view: &View<'_>, from: u64) -> Result<Option<(u64, Owed)>> {
-    let mut scan = Scan::prefix(OWED).limit(1);
-    scan.lo = owed_key(from);
-    let Some(entry) = view.scan(PARKED, &scan)?.pop() else {
+pub fn oldest_owed(view: &View<'_>, in_turns: bool, from: u64) -> Result<Option<Due>> {
+    let table = owed_in(in_turns);
+    let since = Scan {
+        lo: owed_key(in_turns, from),
+        ..Scan::prefix(table)
+    };
+    let Some(entry) = view.scan(PARKED, &since.limit(1))?.pop() else {
         return Ok(None);
     };
-    let id = number_after(OWED.len(), &entry.key)?;
-    Ok(Some((id, abi::decode(&entry.value).map_err(corrupt)?)))
+    let (whose, owed): (Option<Principal>, Owed) = match in_turns {
+        true => abi::decode(&entry.value).map_err(corrupt)?,
+        false => (None, abi::decode(&entry.value).map_err(corrupt)?),
+    };
+    Ok(Some(Due {
+        id: number_after(table.len(), &entry.key)?,
+        whose,
+        owed,
+    }))
 }
 
-pub fn settled(overlay: &mut Overlay, id: u64) {
-    overlay.delete(PARKED, owed_key(id));
+pub fn no_longer_owed(overlay: &mut Overlay, in_turns: bool, id: u64) {
+    overlay.delete(PARKED, owed_key(in_turns, id));
 }
 
-pub fn keep_answer(
-    storage: &Reads,
-    overlay: &mut Overlay,
-    id: FrameId,
-    ticket: Ticket,
-    answer: &Answer,
-) -> Result<()> {
+pub fn keep_answer(overlay: &mut Overlay, id: FrameId, ticket: Ticket, answer: &Answer) {
     overlay.set(PARKED, answer_key(id, ticket), abi::encode(answer));
-    owe(storage, overlay, &Owed::Answer { frame: id })
 }
 
 pub fn has_answer(view: &View<'_>, id: FrameId) -> Result<bool> {

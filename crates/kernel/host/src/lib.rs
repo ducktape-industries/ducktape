@@ -17,6 +17,7 @@ mod scheduling;
 mod snapshot;
 pub mod stowed;
 pub mod trial;
+mod turns;
 mod unit;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1712,6 +1713,9 @@ where
         if settles {
             self.source().name_by_place(&mut overlay)?;
         }
+        if self.protocol.schedule.opens(block.height, Version::Turns) {
+            self.source().stand_what_was_owed_in_line(&mut overlay)?;
+        }
         let mut admissions = self
             .tell_running(block.height, block.time, &mut overlay, &mut stage)
             .await?;
@@ -1829,7 +1833,7 @@ where
         self.meter.open_step();
         self.source()
             .keeping(&answers)
-            .settle(0, block.height, block.time, &mut overlay, &mut stage)
+            .settle_what_is_left(block.height, block.time, &mut overlay, &mut stage)
             .await?;
         let expired = self.store.clock().current();
         let epoch_length = self.epoch_length()?;
@@ -2778,7 +2782,7 @@ where
         let owes = self.owes_at(env.height);
         for resumed in resumes {
             if owes {
-                self.keep_answer(&resumed, overlay)?;
+                self.keep_answer(&resumed, env.height, overlay)?;
                 continue;
             }
             let ran = Box::pin(self.resume_parked(

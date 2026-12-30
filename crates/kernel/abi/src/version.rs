@@ -70,6 +70,8 @@ versions! {
     /// the first epoch that opens after a block has run under it, and in a network founded with it from
     /// the block after genesis.
     Headed,
+    /// What a block has no room to give waiting programs is given in turns, a line an account.
+    Turns,
 }
 
 impl Version {
@@ -110,6 +112,7 @@ mod tests {
             (22, "AsOne"),
             (23, "Closed"),
             (24, "Headed"),
+            (25, "Turns"),
         ]
         .map(|(number, name)| (number, name.to_owned()));
         assert_eq!(numbered, given);

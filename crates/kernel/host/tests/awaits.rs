@@ -31,6 +31,7 @@ use host::{
 use state::{Commitment, SyncTarget, commitment_name};
 
 const SIGNER: &[u8] = b"signer";
+const OTHER: &[u8] = b"other";
 const AGENT: u64 = 77;
 const TIME: u64 = 1_700_000_000;
 const RENAMED: &str = "owner/awaiter";
@@ -78,6 +79,7 @@ fn genesis() -> Genesis {
                 IDENTITY,
                 abi::encode(&vec![
                     (SIGNER.to_vec(), 1u64),
+                    (OTHER.to_vec(), 2),
                     (b"#runs/awaiter".to_vec(), AGENT),
                 ]),
             ),
@@ -1458,6 +1460,15 @@ fn a_frame_answered_again_while_answers_are_settled_moves_again_at_the_blocks_en
     });
 }
 
+fn owes_nothing(host: &Host<Ctx>) {
+    for kept in ["owed/", "owing/", "answer/", "line/", "oldest/", "turn/"] {
+        let left = host
+            .view(Layer::Confirmed)
+            .scan(PARKED, &Scan::prefix(kept.as_bytes()));
+        assert!(left.unwrap().is_empty(), "{kept}");
+    }
+}
+
 fn given_block_by_block(limits: Option<Limits>) -> Vec<(usize, Vec<Answer>)> {
     const GIVEN: [(Ticket, &[u8]); 3] = [(1, b"first"), (0, b"second"), (2, b"third")];
 
@@ -1488,12 +1499,7 @@ fn given_block_by_block(limits: Option<Limits>) -> Vec<(usize, Vec<Answer>)> {
             }
             seen.push((frames(&host), answers(&host, "awaiter")));
         }
-        for kept in [b"owed/".as_slice(), b"answer/"] {
-            let left = host
-                .view(Layer::Confirmed)
-                .scan(PARKED, &Scan::prefix(kept));
-            assert!(left.unwrap().is_empty());
-        }
+        owes_nothing(&host);
         seen
     })
 }
@@ -1518,4 +1524,93 @@ fn answers_are_all_given_in_the_block_that_has_room_or_no_limit() {
         let given = given_block_by_block(limits);
         assert_eq!(given[0], (0, vec![Ok(b"third".to_vec())]), "{limits:?}");
     }
+}
+
+#[test]
+fn a_crowd_of_answers_one_account_waits_for_holds_up_nobody_elses() {
+    const CROWD: u64 = 5;
+    const ANSWERED: u64 = CROWD + 2;
+
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut host = found_from(context.child("found"), "net", dir.path(), tight()).await;
+        for height in 1..=CROWD {
+            park(&mut host, height).await;
+        }
+        let anothers = Submission {
+            signer: OTHER.to_vec(),
+            ..submit("outer", waits_in_a_chain(1))
+        };
+        apply(&mut host, CROWD + 1, vec![anothers]).await;
+        let all = (0..=CROWD).map(|ticket| ("oracle", answering(ticket, b"A"), false));
+        let all = submit("ping", sending(all.collect()));
+        apply(&mut host, ANSWERED, vec![all]).await;
+        assert_eq!(stored(&host, "outer", ANSWERS), None);
+        apply(&mut host, ANSWERED + 1, Vec::new()).await;
+        assert_eq!(answers(&host, "outer"), vec![Ok(b"A".to_vec())]);
+        for left in (0..CROWD - 1).rev() {
+            assert_eq!(frames(&host) as u64, left + 1);
+            let height = host.height().unwrap() + 1;
+            apply(&mut host, height, Vec::new()).await;
+        }
+        assert_eq!(frames(&host), 0);
+        owes_nothing(&host);
+    });
+}
+
+#[test]
+fn a_reply_waits_for_its_turn_as_the_account_that_asked_for_it() {
+    const TURNS_OF_BOTH: u64 = 4;
+
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut host = found_from(context.child("found"), "net", dir.path(), tight()).await;
+        let asks = |count| {
+            let one = ("awaiter", waits_in_a_chain(1), true);
+            sending(vec![one; count])
+        };
+        apply(&mut host, 1, vec![submit("echo", asks(3))]).await;
+        let applied = apply(&mut host, 2, vec![submit("ping", asks(1))]).await;
+        let pings: Vec<ItemRef> = abi::decode(output(&applied.submissions[0])).unwrap();
+        let all = (0..4).map(|ticket| ("oracle", answering(ticket, b"A"), false));
+        let all = submit("echo", sending(all.collect()));
+        apply(&mut host, 3, vec![all]).await;
+        let told = |host: &Host<Ctx>| stored(host, "ping", &fixture_relay::done(&pings[0]));
+        for height in 4..3 + TURNS_OF_BOTH {
+            assert_eq!(told(&host), None, "before block {height}");
+            apply(&mut host, height, Vec::new()).await;
+        }
+        assert!(told(&host).is_some());
+    });
+}
+
+#[test]
+fn an_answer_a_founding_comes_to_owe_is_given_in_the_first_block() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let emits = |target: &str, payload| {
+            Step::Op(HostOp::Emit(Message {
+                target: target.into(),
+                payload,
+                reply: false,
+                acting: None,
+            }))
+        };
+        let asks = vec![
+            emits("awaiter", waits_in_a_chain(1)),
+            emits("oracle", answering(0, b"A")),
+        ];
+        let mut genesis = genesis();
+        for founding in &mut genesis.programs {
+            if founding.program == "probe" {
+                founding.params = abi::encode(&asks);
+            }
+        }
+        let mut host = found_from(context.child("found"), "net", dir.path(), genesis).await;
+        assert_eq!(frames(&host), 1);
+        apply(&mut host, 1, Vec::new()).await;
+        assert_eq!(answers(&host, "awaiter"), vec![Ok(b"A".to_vec())]);
+        assert_eq!(frames(&host), 0);
+        owes_nothing(&host);
+    });
 }
