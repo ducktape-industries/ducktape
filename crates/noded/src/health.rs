@@ -574,6 +574,7 @@ mod tests {
         let framed = |tag: u64| host::clock::Framed {
             frames: 1,
             spent: std::time::Duration::from_micros(tag),
+            ..host::clock::Framed::default()
         };
         let block = || {
             let kinds = (1..=30).map(|tag| ((Came::Booked, kind(tag)), framed(tag)));

@@ -1,12 +1,14 @@
-//! What this halo did since it started, and when that was, as sums, for a program placed here that asks:
-//! the runs of each program and what it asked of the halo by each name, the ops they waited to see in a
-//! block, its links and the way to its node, and the room on its disk.
+//! What this halo did since it started, and when that was, for a program placed here that asks: the runs
+//! of each program and what it asked of the halo by each name, the ops they waited to see in a block, its
+//! links and the way to its node, and the room on its disk. What it did is told as sums, and a sum of
+//! durations with their spread.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use abi::open::{Later, Open};
 use abi::role::halo::{HaloCounted, PlacedAsk, PlacedRuns};
+use abi::spread::Spread;
 use abi::{ProgramId, Refusal, reason};
 use halo::Linked;
 
@@ -33,6 +35,7 @@ struct Sums {
     runs: BTreeMap<ProgramId, Ended>,
     landed: u64,
     landing: Duration,
+    landing_spread: Spread,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -59,6 +62,7 @@ struct Asked {
     answered: u64,
     refused: u64,
     took: Duration,
+    spread: Spread,
     begun: u64,
     waiting: BTreeMap<u64, Instant>,
 }
@@ -98,11 +102,13 @@ pub(crate) struct Asking {
 
 impl Asking {
     pub(crate) fn answered(self, is_refused: bool) {
+        let took = self.since.elapsed();
         let mut asks = self.asks.held();
         let asked = asks.entry(self.of.clone()).or_default();
         asked.answered += 1;
         asked.refused += u64::from(is_refused);
-        asked.took += self.since.elapsed();
+        asked.took += took;
+        asked.spread.took(took);
     }
 }
 
@@ -141,6 +147,7 @@ impl Counting {
         let mut sums = self.sums();
         sums.landed += 1;
         sums.landing += took;
+        sums.landing_spread.took(took);
     }
 
     pub(super) fn asked(&self) -> Vec<PlacedAsk> {
@@ -154,6 +161,7 @@ impl Counting {
             waiting: asked.waiting.len() as u64,
             longest_us: (asked.waiting.first_key_value())
                 .map_or(0, |(_, since)| micros(since.elapsed())),
+            spread: Later(asked.spread.clone()),
         });
         asks.collect()
     }
@@ -189,6 +197,7 @@ impl Counting {
             bytes_sent: Later(Some(carried.bytes_sent)),
             round_trip_us: Later((served.round_trip)().map(micros)),
             heads_begun: Later(Some(*served.rejoined.borrow())),
+            landing_spread: Later(sums.landing_spread.clone()),
         })
     }
 }
@@ -199,6 +208,8 @@ fn is_relayed(link: &Linked) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use abi::spread::bucket_of;
+
     use super::*;
 
     #[test]
@@ -216,6 +227,10 @@ mod tests {
             .collect();
         assert_eq!(runs, [("egress", 1, 0), ("model", 2, 1)]);
         assert_eq!((sums.landed, sums.landing.as_millis()), (2, 100));
+        assert_eq!(
+            sums.landing_spread.buckets(),
+            [(bucket_of(40_000), 1), (bucket_of(60_000), 1)]
+        );
     }
 
     #[test]
@@ -248,11 +263,13 @@ mod tests {
         let waits = &counting.asked()[1];
         assert_eq!((waits.answered, waits.refused, waits.waiting), (1, 0, 1));
         assert!(waits.took_us >= 20_000, "{waits:?}");
+        assert_eq!(waits.spread.0.buckets(), [(bucket_of(waits.took_us), 1)]);
         drop(second);
         let let_go = &counting.asked()[1];
         assert_eq!(
             (let_go.answered, let_go.waiting, let_go.longest_us),
             (1, 0, 0)
         );
+        assert_eq!(let_go.spread, waits.spread);
     }
 }

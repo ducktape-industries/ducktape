@@ -14,6 +14,7 @@ pub mod protocol;
 pub mod prove;
 pub mod section;
 pub mod session;
+pub mod spread;
 pub mod stowed;
 pub mod version;
 pub mod view_sign;
@@ -853,6 +854,7 @@ pub mod role {
     pub mod halo {
         use crate::AccountNumber;
         use crate::open::{Later, Open};
+        use crate::spread::Spread;
         use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
 
         /// The lane byte on the wire: a stream hello's first byte, a
@@ -1199,6 +1201,8 @@ pub mod role {
             pub round_trip_us: Later<Option<u64>>,
             /// How many times it began to hear its node's heads: once more each time the stream of them ended.
             pub heads_begun: Later<Option<u64>>,
+            /// How long each of `landed` took; empty from a halo that keeps their sum alone.
+            pub landing_spread: Later<Spread>,
         }
 
         /// The runs of one program placed on this halo that ended, and how many of them ended refused.
@@ -1222,6 +1226,8 @@ pub mod role {
             pub took_us: u64,
             pub waiting: u64,
             pub longest_us: u64,
+            /// How long each of `answered` took; empty from a halo that keeps their sum alone.
+            pub spread: Later<Spread>,
         }
 
         pub const HTTP: &str = "http";

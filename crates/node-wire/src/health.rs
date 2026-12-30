@@ -170,6 +170,9 @@ pub struct Applied {
     pub total_us: u64,
     pub executing_us: u64,
     pub committing_us: u64,
+    /// How many blocks took how long, whole: `abi::spread`'s buckets, each with its count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spread: Vec<(u16, u64)>,
     #[serde(default)]
     pub steps: Vec<Stepped>,
     pub programs: Vec<Ran>,
@@ -263,6 +266,9 @@ pub struct Framed {
     pub kind: Kind,
     pub frames: u64,
     pub us: u64,
+    /// How many took how long: `abi::spread`'s buckets, each with its count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spread: Vec<(u16, u64)>,
 }
 
 /// Runs of one kind, at any depth of any frame, how many of them were refused or faulted, and the time
@@ -281,6 +287,9 @@ pub struct Worked {
     pub loading_us: u64,
     pub parking_us: u64,
     pub instances_us: u64,
+    /// How many took how long, all of that together: `abi::spread`'s buckets, each with its count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spread: Vec<(u16, u64)>,
 }
 
 /// One question and the program it was asked by, none where the kernel asked between runs. Of its
@@ -296,6 +305,9 @@ pub struct Asked {
     pub again: u64,
     pub anew: u64,
     pub us: u64,
+    /// How many took how long: `abi::spread`'s buckets, each with its count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spread: Vec<(u16, u64)>,
 }
 
 /// One table by the prefix the program's code declares, none for the rows under no declared one: the
@@ -349,6 +361,9 @@ pub struct Answered {
     pub most_fuel: u64,
     pub us: u64,
     pub most_us: u64,
+    /// How many took how long: `abi::spread`'s buckets, each with its count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spread: Vec<(u16, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

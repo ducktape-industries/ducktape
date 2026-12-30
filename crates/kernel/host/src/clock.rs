@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use abi::spread::Spread;
 use abi::{HostOp, ProgramCall, ProgramId, Purpose};
 
 /// A program, and what it is called for.
@@ -89,7 +90,8 @@ impl Wait {
 
 /// Runs and their time: their own, and their waits while they were what ran. A query a program answers
 /// another is a run, and so is each part of one that parked. `refused` are the runs that answered a
-/// refusal or faulted, `instances` is what making and dropping the instance each ran in took.
+/// refusal or faulted, `instances` is what making and dropping the instance each ran in took, and
+/// `spread` how long each run took, all of that together.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ran {
     pub runs: u64,
@@ -101,6 +103,7 @@ pub struct Ran {
     pub loading: Duration,
     pub parking: Duration,
     pub instances: Duration,
+    pub spread: Spread,
 }
 
 impl Ran {
@@ -114,6 +117,7 @@ impl Ran {
         self.loading += other.loading;
         self.parking += other.parking;
         self.instances += other.instances;
+        self.spread.add(&other.spread);
     }
 
     pub fn total(&self) -> Duration {
@@ -145,16 +149,18 @@ pub enum Came {
 }
 
 /// Frames of one kind, and their time: what one leaves owed is a frame of its own.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Framed {
     pub frames: u64,
     pub spent: Duration,
+    pub spread: Spread,
 }
 
 impl Framed {
     pub fn add(&mut self, other: &Framed) {
         self.frames += other.frames;
         self.spent += other.spent;
+        self.spread.add(&other.spread);
     }
 }
 
@@ -175,12 +181,13 @@ pub enum Given {
 }
 
 /// The askings of one question, and how many of them the block had asked before.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Asked {
     pub asked: u64,
     pub again: u64,
     pub anew: u64,
     pub spent: Duration,
+    pub spread: Spread,
 }
 
 impl Asked {
@@ -189,6 +196,7 @@ impl Asked {
         self.again += other.again;
         self.anew += other.anew;
         self.spent += other.spent;
+        self.spread.add(&other.spread);
     }
 }
 
@@ -244,10 +252,12 @@ impl Inside {
 #[derive(Debug, Default)]
 pub struct Clock(Mutex<Ticking>);
 
+/// `took` is what each run among the owners took so far, the innermost last.
 #[derive(Debug, Default)]
 struct Ticking {
     mark: Option<Instant>,
     owners: Vec<Owner>,
+    took: Vec<Duration>,
     inside: Inside,
 }
 
@@ -262,6 +272,9 @@ impl Ticking {
             .and_then(|work| self.inside.runs.get_mut(work))
             .unwrap_or(&mut self.inside.outside_programs);
         *ran.part(owner) += spent;
+        if let Some(took) = self.took.last_mut() {
+            *took += spent;
+        }
     }
 }
 
@@ -306,6 +319,7 @@ impl Clock {
         ticking.charge(at);
         if let Owner::Run(work) = &owner {
             ticking.inside.runs.entry(work.clone()).or_default().runs += 1;
+            ticking.took.push(Duration::ZERO);
         }
         ticking.owners.push(owner);
     }
@@ -313,7 +327,11 @@ impl Clock {
     pub fn leave_at(&self, at: Instant) {
         let mut ticking = self.ticking();
         ticking.charge(at);
-        ticking.owners.pop();
+        if let Some(Owner::Run(work)) = ticking.owners.pop() {
+            let took = ticking.took.pop().unwrap_or_default();
+            let ran = ticking.inside.runs.entry(work).or_default();
+            ran.spread.took(took);
+        }
     }
 
     pub fn refused(&self, work: Work) {
@@ -325,6 +343,7 @@ impl Clock {
         let framed = ticking.inside.frames.entry((came, work)).or_default();
         framed.frames += 1;
         framed.spent += spent;
+        framed.spread.took(spent);
     }
 
     pub fn asking(&self, of: Work) -> Asking<'_> {
@@ -344,6 +363,7 @@ impl Clock {
         asked.again += u64::from(given == Given::Again);
         asked.anew += u64::from(given == Given::Anew);
         asked.spent += spent;
+        asked.spread.took(spent);
     }
 
     pub fn read(&self, read: Read) {
@@ -374,6 +394,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
+    use abi::spread::Spread;
     use abi::{HostOp, Purpose};
 
     use super::{
@@ -383,6 +404,14 @@ mod tests {
     fn a_block() -> impl Fn(u64) -> Instant {
         let began = Instant::now();
         move |ms| began + Duration::from_millis(ms)
+    }
+
+    fn spread(took_ms: &[u64]) -> Spread {
+        let mut spread = Spread::default();
+        for ms in took_ms {
+            spread.took(Duration::from_millis(*ms));
+        }
+        spread
     }
 
     fn op(program: &str, tag: u8) -> Work {
@@ -415,12 +444,14 @@ mod tests {
             own: Duration::from_millis(40),
             state: Duration::from_millis(30),
             queries: Duration::from_millis(10),
+            spread: spread(&[80]),
             ..Ran::default()
         };
         let access = Ran {
             runs: 1,
             own: Duration::from_millis(13),
             state: Duration::from_millis(7),
+            spread: spread(&[20]),
             ..Ran::default()
         };
         assert_eq!(
@@ -441,6 +472,7 @@ mod tests {
                 own: Duration::from_millis(53),
                 state: Duration::from_millis(37),
                 queries: Duration::from_millis(10),
+                spread: spread(&[20, 80]),
                 ..Ran::default()
             }
         );
@@ -504,6 +536,7 @@ mod tests {
             runs,
             own: Duration::from_millis(7 * runs),
             instances: Duration::from_millis(3 * runs),
+            spread: spread(&vec![10; runs as usize]),
             ..Ran::default()
         };
         let inside = clock.take();
@@ -555,6 +588,7 @@ mod tests {
         let kernels = Asked {
             asked: 1,
             spent: ms(9),
+            spread: spread(&[9]),
             ..Asked::default()
         };
         let chats = Asked {
@@ -562,6 +596,7 @@ mod tests {
             again: 1,
             anew: 1,
             spent: ms(9),
+            spread: spread(&[5, 0, 4]),
         };
         assert_eq!(
             inside.questions,
@@ -577,13 +612,14 @@ mod tests {
         for (came, spent) in [(Came::Booked, 4), (Came::Sent, 2), (Came::Booked, 5)] {
             clock.framed(came, op("chat", 1), Duration::from_millis(spent));
         }
-        let framed = |frames: u64, spent: u64| Framed {
-            frames,
-            spent: Duration::from_millis(spent),
+        let framed = |spent: &[u64]| Framed {
+            frames: spent.len() as u64,
+            spent: Duration::from_millis(spent.iter().sum()),
+            spread: spread(spent),
         };
         let frames = BTreeMap::from([
-            ((Came::Sent, op("chat", 1)), framed(1, 2)),
-            ((Came::Booked, op("chat", 1)), framed(2, 9)),
+            ((Came::Sent, op("chat", 1)), framed(&[2])),
+            ((Came::Booked, op("chat", 1)), framed(&[4, 5])),
         ]);
         assert_eq!(clock.take().frames, frames);
         assert_eq!(clock.take(), Inside::default());

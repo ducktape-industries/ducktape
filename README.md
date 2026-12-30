@@ -2585,7 +2585,8 @@ a relay alone and the links that ended, of them those neither side let go; what 
 its files are on; when it began to count, in ms by its own clock (`began_ms`), so sums told beside another moment
 than the last ones started over from nothing; for each program and each name it asked the halo by (`asks`, counted
 at the one place every host call passes, so for a program nobody has seen yet too), how many were answered, how many
-of those refused, how long they took, how many wait now and how long the oldest of those has, an answer of a server
+of those refused, how long they took, together and one by one (`spread`, the buckets of `/v1/health` below, as
+`landing_spread` has them for the ops seen in a block), how many wait now and how long the oldest of those has, an answer of a server
 that fell silent being an `http.next` that waits, with two waits that no program asks for by name: `http.connect`, a
 connection its requests needed, and `submit.landed`, a block that holds what it submitted; what the lanes on its
 links carried; a round trip to the member it goes through; and how many times it began to hear its node's heads. A
@@ -5495,7 +5496,15 @@ reader takes no more than the question needs. `&program=<name>` keeps in them on
 which the answer then names: its own frames, runs and tables, the questions it asked or was asked, and the queries it answered. No
 list is cut short, since a row missing from one of two answers would spoil what the one less the other
 tells. A name that no program runs under, and none has since the node started, is refused, so a wrong name
-never reads as a program that did nothing, whose lists are empty. A node from before these counts refuses the question. Each list has its most first:
+never reads as a program that did nothing, whose lists are empty. A node from before these counts refuses the question.
+
+A row of `frames`, `runs`, `questions` or `queries`, and `applied` itself for whole blocks, tells beside how many
+there were and their time together how many of them took how long (`spread`), since a slow few leave an average
+almost as it was. It is a list of `[bucket, count]`, lowest first, of the buckets that hold any: bucket `n` holds the
+times of at most 2^(n/8) microseconds that the one before it does not (`abi::spread`, where a program finds the same
+buckets in whole numbers), so what 95 of 100 stayed under reads to within a tenth, and Prometheus and OpenTelemetry take
+them as they are. The counts add up as the sums do, so two answers taken one from the other tell the spread of the
+time between them. A node from before it tells none. Each list has its most first:
 
 - `frames`: each kind of frame by how it came (`sent` signed, `booked` with the scheduler, `hook` as a
   hook told what the block's frames did, or `owed`, the answer or reply that an earlier one left), how many,

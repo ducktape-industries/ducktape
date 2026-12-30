@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use abi::ProgramId;
+use abi::spread::Spread;
 use host::{Cost, Hears};
 use tokio::sync::{mpsc, watch};
 
@@ -74,7 +75,7 @@ pub(crate) struct Asked(watch::Sender<Sums>);
 
 type Sums = BTreeMap<(By, Way, Arc<Kind>), Sum>;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Sum {
     queries: u64,
     ran_out: u64,
@@ -82,23 +83,25 @@ struct Sum {
     most_fuel: u64,
     spent: Duration,
     most: Duration,
+    spread: Spread,
 }
 
 impl Sum {
-    fn and(self, other: Sum) -> Sum {
-        Sum {
-            queries: self.queries + other.queries,
-            ran_out: self.ran_out + other.ran_out,
-            fuel: self.fuel.saturating_add(other.fuel),
-            most_fuel: self.most_fuel.max(other.most_fuel),
-            spent: self.spent + other.spent,
-            most: self.most.max(other.most),
-        }
+    fn add(&mut self, other: &Sum) {
+        self.queries += other.queries;
+        self.ran_out += other.ran_out;
+        self.fuel = self.fuel.saturating_add(other.fuel);
+        self.most_fuel = self.most_fuel.max(other.most_fuel);
+        self.spent += other.spent;
+        self.most = self.most.max(other.most);
+        self.spread.add(&other.spread);
     }
 }
 
 impl From<&Cost> for Sum {
     fn from(cost: &Cost) -> Sum {
+        let mut spread = Spread::default();
+        spread.took(cost.spent);
         Sum {
             queries: 1,
             ran_out: u64::from(cost.ran_out),
@@ -106,6 +109,7 @@ impl From<&Cost> for Sum {
             most_fuel: cost.fuel,
             spent: cost.spent,
             most: cost.spent,
+            spread,
         }
     }
 }
@@ -117,7 +121,7 @@ impl Asked {
         }
         self.0.send_modify(|kinds| {
             let sum = kinds.entry((queried.by, queried.way, kind)).or_default();
-            *sum = sum.and(Sum::from(&queried.cost));
+            sum.add(&Sum::from(&queried.cost));
         });
     }
 
@@ -134,8 +138,7 @@ impl Asked {
         for ((by, way, kind), sum) in self.0.borrow().iter() {
             let program = kind.program.as_ref().filter(|_| a_clients(*by, *way));
             if let Some(program) = program {
-                let kept = programs.entry(program.clone()).or_default();
-                *kept = kept.and(*sum);
+                programs.entry(program.clone()).or_default().add(sum);
             }
         }
         let mut told: Vec<crate::wire::health::Queried> = programs
@@ -171,6 +174,7 @@ impl Asked {
                 most_fuel: sum.most_fuel,
                 us: us(sum.spent),
                 most_us: us(sum.most),
+                spread: sum.spread.buckets().to_vec(),
             })
             .collect();
         told.sort_by_key(|row| Reverse(row.us));
@@ -308,6 +312,7 @@ fn tipped(tally: Tally, epoch_length: u64, tips: &mut watch::Receiver<u64>) -> T
 #[cfg(test)]
 mod tests {
     use abi::Purpose;
+    use abi::spread::bucket_of;
 
     use super::*;
     use crate::wire::health::Call;
@@ -378,7 +383,7 @@ mod tests {
             (By::Node, Way::Once, 1, 9),
             (By::Stranger, Way::Once, 0, 0),
         ]);
-        let row = |by: By, way: Way, name: &str, queries: u64, sum: u64, most: u64| Answered {
+        let row = |by: By, way: Way, name: &str, took: &[u64]| Answered {
             by,
             way,
             kind: Kind {
@@ -386,17 +391,18 @@ mod tests {
                 call: Call::Query,
                 name: name.to_owned(),
             },
-            queries,
+            queries: took.len() as u64,
             ran_out: 0,
-            fuel: sum,
-            most_fuel: most,
-            us: sum,
-            most_us: most,
+            fuel: took.iter().sum(),
+            most_fuel: took.iter().copied().max().unwrap(),
+            us: took.iter().sum(),
+            most_us: took.iter().copied().max().unwrap(),
+            spread: took.iter().map(|us| (bucket_of(*us), 1)).collect(),
         };
         let told = [
-            row(By::Account, Way::Same, "room", 1, 50, 50),
-            row(By::Account, Way::Once, "room", 2, 35, 30),
-            row(By::Node, Way::Once, "rooms_of", 1, 9, 9),
+            row(By::Account, Way::Same, "room", &[50]),
+            row(By::Account, Way::Once, "room", &[5, 30]),
+            row(By::Node, Way::Once, "rooms_of", &[9]),
         ];
         let everything = wanted(&[List::Queries], None);
         assert_eq!(asked.told_by_kind(&everything).unwrap(), told);

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use abi::role::reads;
 use abi::section::schema::{SECTION, returned, roots};
+use abi::spread::Spread;
 use abi::{BlobId, ProgramId, Purpose};
 use borsh::BorshDeserialize;
 use borsh::schema::{BorshSchemaContainer, Definition};
@@ -50,6 +51,7 @@ struct Sums {
     total: Duration,
     executing: Duration,
     committing: Duration,
+    spread: Spread,
     steps: BTreeMap<Step, Duration>,
     counts: Counts,
 }
@@ -450,6 +452,7 @@ impl Counts {
                 loading_us: us(ran.loading),
                 parking_us: us(ran.parking),
                 instances_us: us(ran.instances),
+                spread: ran.spread.buckets().to_vec(),
             })
             .collect()
     }
@@ -465,6 +468,7 @@ impl Counts {
                 again: asked.again,
                 anew: asked.anew,
                 us: us(asked.spent),
+                spread: asked.spread.buckets().to_vec(),
             })
             .collect();
         told.sort_by_key(|row| Reverse(row.us));
@@ -519,6 +523,7 @@ pub(crate) fn framed<'f>(
             kind: Kind::clone(kind),
             frames: framed.frames,
             us: us(framed.spent),
+            spread: framed.spread.buckets().to_vec(),
         })
         .collect();
     told.sort_by_key(|row| Reverse(row.us));
@@ -536,6 +541,7 @@ impl Every {
             sums.total += block.total;
             sums.executing += block.executing;
             sums.committing += block.committing;
+            sums.spread.took(block.total);
             for (step, spent) in &block.steps {
                 *sums.steps.entry(*step).or_default() += *spent;
             }
@@ -566,6 +572,7 @@ impl Every {
             total_us: us(sums.total),
             executing_us: us(sums.executing),
             committing_us: us(sums.committing),
+            spread: sums.spread.buckets().to_vec(),
             steps,
             programs: programs
                 .into_iter()
@@ -593,6 +600,7 @@ pub(crate) fn us(spent: Duration) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use abi::section::schema::{interface, table};
+    use abi::spread::bucket_of;
     use borsh::BorshSchema;
     use host::clock::Question;
 
@@ -632,6 +640,14 @@ pub(crate) mod tests {
         Duration::from_micros(us)
     }
 
+    fn spread(took_us: &[u64]) -> Spread {
+        let mut spread = Spread::default();
+        for took in took_us {
+            spread.took(us(*took));
+        }
+        spread
+    }
+
     #[test]
     fn work_has_the_name_its_programs_code_gives_it_or_its_tag_and_no_name_nobody_runs_under() {
         let mut known = known();
@@ -660,11 +676,13 @@ pub(crate) mod tests {
         let framed = |spent: u64| Framed {
             frames: 1,
             spent: us(spent),
+            spread: spread(&[spent]),
         };
         let posted = Ran {
             runs: 1,
             own: us(200),
             instances: us(50),
+            spread: spread(&[250]),
             ..Ran::default()
         };
         let carried_on = Ran {
@@ -672,11 +690,13 @@ pub(crate) mod tests {
             refused: 1,
             own: us(300),
             state: us(300),
+            spread: spread(&[600]),
             ..Ran::default()
         };
         let read = Ran {
             runs: 1,
             own: us(800),
+            spread: spread(&[800]),
             ..Ran::default()
         };
         let asked = Asked {
@@ -684,6 +704,7 @@ pub(crate) mod tests {
             again: 1,
             anew: 1,
             spent: us(40),
+            spread: spread(&[24, 1, 15]),
         };
         let rows = BTreeMap::from([
             (b"room/1".to_vec(), Some(b"tidy".to_vec())),
@@ -790,6 +811,7 @@ pub(crate) mod tests {
                 "total_us": 4_000,
                 "executing_us": 1_800,
                 "committing_us": 1_600,
+                "spread": [[88, 2]],
                 "steps": [
                     {"within": "block", "step": "executing", "us": 1_800},
                     {"within": "block", "step": "committing", "us": 1_600},
@@ -819,6 +841,7 @@ pub(crate) mod tests {
                 (health::Came::Sent, "#7", 4, 20),
             ]
         );
+        assert_eq!(told[2].spread, [(bucket_of(5), 4)]);
         assert_eq!(told[2].kind.program, None);
         let told = counted.runs.unwrap();
         let runs: Vec<_> = told
@@ -833,6 +856,7 @@ pub(crate) mod tests {
                 ("post", 2, 0, 400)
             ]
         );
+        assert_eq!(told[1].spread, [(bucket_of(600), 2)]);
         let kind = Kind {
             program: Some("chat".to_owned()),
             call: Call::Query,
@@ -847,6 +871,7 @@ pub(crate) mod tests {
                 again: 2,
                 anew: 2,
                 us: 80,
+                spread: vec![(bucket_of(1), 2), (bucket_of(15), 2), (bucket_of(24), 2)],
             }]
         );
         let table = |table: Option<&str>| Table {
