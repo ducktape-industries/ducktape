@@ -26,12 +26,17 @@ out beside the very pack the channel already founds networks with: `ran` leaves 
 channel's `release.json`, `programs` hands on the pack it names (`next.py beside`), and
 `codes` and `founding` make nothing. The core the channel offers already passes with a new
 pack beside it, for new programs or a new web app, and there the payload is the full commit
-of programs' `main` new networks are founded with from then on. It has no default, because
+of programs new networks are founded with from then on. It has no default, because
 `main` is often ahead of what other networks are given: its `founding.toml` may name a
 program `stable-codes` lacks, which `founding` refuses, or ask an op of one that the listed
 code doesn't know, which leaves a founder halfway. So the dispatch names the newest commit
 that founds a network over the listed codes to its end, one with a recommended network too,
-which `founds` doesn't try. A release thus moves the core or what a new network is founded
+which `founds` doesn't try. Where `main` holds something back from other networks, the commit
+that fits the listed codes is on the branch `stable/*` those codes were built from, as tools
+`publish-stable.py` takes them, so a commit held by such a branch passes as one held by
+`main` does. That branch has to be protected in forge as `main` is, so that nothing founds a
+network which nobody but its author has read, and it stays for as long as the channel's pack names
+a commit of it, since every new core is built beside that pack. A release thus moves the core or what a new network is founded
 with, never both, and a hole closes without waiting until all that `main` founds with is
 released. Whatever the checks make of programs is made at that commit, or at the one in the
 channel's pack, which `ran` leaves as `programs.commit` (`programs_of_this_release` in
@@ -124,7 +129,7 @@ changing what is built.
 | `same` | a compute machine, building nothing | none: it passes when each platform's `ducktape` and `halo` is the file that the network the run reached voted for, or that the channel names |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | `told.json`, what the node of the network the run reached told at `/v1/health`, which only `cost` reads. It passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later`, and `all` where an earlier pack asks which apps may work on the computer (`ops/founding.py`; `ducktape-found` ends 0) |
 | `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached had spent on its programs by then (`founds`' `told.json`), this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
-| `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: each repository's `main` as far as the commit this release is of, with its history, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
+| `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: core's and app's `main` as far as the commit this release is of, and programs' commit in the pack, on `main` or on a branch `stable/*`, each with its history and under the name `main`, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
 Every Linux check wants `after-landing`, the label of machines that the merge line does not use and that may build what ships ([`../README.md`](../README.md) § Develop). So no landing waits behind a release, and no machine kept for checks alone, which a slot labelled `check` may be, writes a part of one (`ops/release-ducktape-test.py` holds the workflow to it). A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
@@ -137,6 +142,9 @@ is read by plain git, with no key and no node. Nothing serves it, so git takes t
 needs a server that speaks git), and the pack holds the pinned commits other repositories name:
 `git config --global url."https://dl.ducktape.industries/source/".insteadOf "duck://<network>/forge/"`, with the
 network their `Cargo.toml` names, builds programs and app from there, and no address in them changes.
+While the pack is of a branch `stable/*`, programs' copy ends in that branch: it builds what the release founds
+with, but it lacks what `main` got since the branch left it, so app builds from there only once a pack of `main`
+that holds app's pin of programs is out.
 
 `mirror` records what the binaries were built from, core (`commit`, `time`), where they come from (`source`:
 the repository its env `SOURCE` names, `source`'s copy of core, so that anyone's `ducktape core check` clones it, and the one `source.json` every platform left) and app

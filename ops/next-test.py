@@ -86,7 +86,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, temp
     root, at = pathlib.Path(temp), ["http://node", f"http://127.0.0.1:{channel.server_port}"]
     offered, founds_with = root / "release.json", root / "programs.commit"
     for unnamed in ("", WHY, "main", NEITHER[:12]):
-        refused(["full commit of programs' main", "stable-codes"], "ran", *at, OFFERED, temp, why=unnamed)
+        refused(["full commit of programs", "stable-codes"], "ran", *at, OFFERED, temp, why=unnamed)
     assert not founds_with.exists()
     assert said("ran", *at, OFFERED, temp, why=NEITHER, turns=json.dumps({"turns": None})) == (0, "", ""), "nothing newer goes out, so nobody is asked"
     assert founds_with.read_text() == NEITHER + "\n"

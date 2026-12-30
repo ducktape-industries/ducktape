@@ -83,7 +83,7 @@ def ran(node, channel, commit, out):
     said, founds_with = os.environ.get("DISPATCH_PAYLOAD", "").strip(), Path(out, "programs.commit")
     if release["commit"] == commit:
         if not re.fullmatch("[0-9a-f]{40}", said):
-            sys.exit("the channel offers this core already, so the dispatch makes a new pack beside it: its payload is the full commit of programs' main new networks are founded with from now on, the newest whose founding.toml names no program stable-codes lacks and asks no op of one that its listed code doesn't know")
+            sys.exit("the channel offers this core already, so the dispatch makes a new pack beside it: its payload is the full commit of programs, held by main or by a branch stable/*, that new networks are founded with from now on, the newest whose founding.toml names no program stable-codes lacks and asks no op of one that its listed code doesn't know")
         founds_with.write_text(said + "\n")
         return
     with valset(node, release) as asked:

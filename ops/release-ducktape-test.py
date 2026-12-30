@@ -126,7 +126,17 @@ class Served(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def packs(offered=None, founds_with=lambda released: released):
+def commits_on(branch):
+    def beside_main(programs):
+        git(programs, "checkout", "-qb", branch)
+        git(programs, "commit", "-q", "--allow-empty", "-m", "what main holds back")
+        commit = git(programs, "rev-parse", "HEAD")
+        git(programs, "checkout", "-q", "-")
+        return commit
+    return beside_main
+
+
+def packs(offered=None, founds_with=lambda programs: git(programs, "rev-parse", "HEAD")):
     with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         needs, work, core = root / "needs", root / "work", root / "core"
@@ -149,7 +159,7 @@ def packs(offered=None, founds_with=lambda released: released):
             for asked in (["init", "-q"], ["add", "."], ["commit", "-qm", "listed"]):
                 git(repository, *asked, GIT_COMMITTER_DATE="1792500000 +0000")
         commits = {made: git(repository, "rev-parse", "HEAD") for made, repository in (("anchors", work / "tools"), ("codes", released), ("commit", core))}
-        (needs / "ran" / "programs.commit").write_text(founds_with(git(work / "programs", "rev-parse", "HEAD")) + "\n")
+        (needs / "ran" / "programs.commit").write_text(founds_with(work / "programs") + "\n")
         (work / "programs" / "Makefile").write_text(MAKEFILE.replace("cat ", "echo -n 'newer programs, ' | cat - "))
         git(work / "programs", "commit", "-qam", "newer")
         forge = (work / "programs").rename(root / "forge")
@@ -217,18 +227,21 @@ released = f"the programs, carried from {REACHED}: the released codes, the coord
 assert (packed, sorted(made)) == (released, ["codes.tar.gz", "founding.tar.gz"]), (packed, made)
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
 assert {made: record[made] for made in commits} == commits and record["codes_time"] == 1792500000, record
+packed, *_ = packs(founds_with=commits_on("stable/round"))
+assert packed == released, f"a branch stable/* founds networks while main holds something back: {packed}"
 packed, record, commits, made = packs(offered=CHANNEL)
 assert (packed, made) == (OFFERED, []), f"a new core goes out beside the pack the channel names: {packed}, {made}"
 assert record == {**CHANNEL, "commit": commits["commit"], "time": 1792500000}, record
 source()
 source(founds_with=lambda earlier, newest: newest)
-for made_of_programs in (lambda: packs(founds_with=lambda released: "0" * 40), lambda: source(founds_with=lambda *tips: "0" * 40)):
+nowhere, unmerged = lambda *_: "0" * 40, commits_on("work/unmerged")
+for made_of_programs in (lambda: packs(founds_with=nowhere), lambda: packs(founds_with=unmerged), lambda: source(founds_with=nowhere)):
     try:
         made_of_programs()
     except subprocess.CalledProcessError as refused:
         assert {"founding", "source"} & set(map(str, refused.cmd)), refused.cmd
     else:
-        raise AssertionError("a commit that programs' main does not hold founds nobody")
+        raise AssertionError("a commit that neither main nor a branch stable/* of programs holds founds nobody")
 asked = {NAMED: (APPS.format(at="7.3"), 3), "--at 7.3 --choose all": (AI, 3)}
 done = {**asked, "--at 7.5 --choose later": ("The network is made.", 0)}
 finished, told = founds(done)
