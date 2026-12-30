@@ -50,7 +50,7 @@ use tokio::task::AbortHandle;
 
 use super::aside::in_turn;
 use super::blobs::Blobs;
-use super::counting::{Asker, Asking};
+use super::counting::{Asker, Asking, Whose};
 use super::follow::Follow;
 use super::lane::{Arrival, Doors, Held, Lanes, Lived};
 use super::query::Reader;
@@ -118,6 +118,7 @@ impl Placed {
     ) -> Placed {
         let Slotted {
             placement,
+            allowed: _,
             targets,
             earlier,
         } = slotted;
@@ -1336,7 +1337,9 @@ async fn answered(
         HEALTH => health::asked(served, own.node, payload).await,
         HEALTH_COUNTED => health::counted(served, own.node, payload).await,
         HALO_COUNTED => {
-            let counted = served.counting.told(served)?;
+            let grants = placed.tenancy.grants();
+            let whose = Whose::told_to(&placed.placement.program, &grants);
+            let counted = served.counting.told(served, whose)?;
             Ok(abi::encode(&Open::of(&counted)))
         }
         QUERY => super::query::asked(reader, at, own.let_go, payload).await,
@@ -1621,7 +1624,8 @@ async fn landed(served: &Served, node: &Client, placed: &Placed, payload: &[u8])
         let asked = Instant::now();
         let landing = served.landing(node, &program, op).await;
         if landing.is_ok() {
-            served.counting.landed(asked.elapsed());
+            let asker = &placed.placement.program;
+            served.counting.landed(asker, asked.elapsed());
         }
         landing.map_err(Unlanded::refusal)
     };

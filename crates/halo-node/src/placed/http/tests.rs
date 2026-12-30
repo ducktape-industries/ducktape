@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use super::*;
 use crate::placed::beyond::tests::seen_at;
-use crate::placed::counting::Counting;
+use crate::placed::counting::{Counting, Whose};
 
 const OUTSIDE: Reach = Reach {
     beyond: true,
@@ -123,7 +123,7 @@ async fn a_connection_is_counted_as_it_opens_and_not_for_each_request_it_carries
     use axum::{Router, routing::get};
 
     let connects = |counting: &Counting| {
-        let asked = counting.asked();
+        let asked = counting.asked(Whose::Everyones);
         let named: Vec<_> = asked.iter().map(|ask| ask.ask.as_str()).collect();
         assert_eq!(named, [HTTP_CONNECT]);
         (asked[0].answered, asked[0].refused, asked[0].waiting)

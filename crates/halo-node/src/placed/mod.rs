@@ -62,8 +62,8 @@ use abi::carrier::{
 use abi::chain::Layer;
 use abi::open::Open;
 use abi::role::halo::{
-    Capability, Event, GRANTS, Grants, MAX_PAGE, OPTIONAL, OWNER_GRANTS, Placement, PlacementId,
-    SHARES, SLOTS, Share, Slot,
+    COUNTS_BY_NAME, Capability, Event, GRANTS, Grants, MAX_PAGE, OPTIONAL, OWNER_GRANTS, Placement,
+    PlacementId, SHARES, SLOTS, Share, Slot,
 };
 use abi::{AccountNumber, BlobId, ProgramId, Refusal, reason};
 use commonware_cryptography::Signer as _;
@@ -889,6 +889,7 @@ impl Host {
             program,
             Slotted {
                 placement,
+                allowed,
                 targets,
                 earlier,
             },
@@ -914,7 +915,8 @@ impl Host {
                     .await;
                 continue;
             }
-            let runs = self.kept_running(&program, &placement, &targets).await;
+            let runs = self.kept_running(&program, placement.id, &allowed, &targets);
+            let runs = runs.await;
             let held = (runs.as_ref())
                 .filter(|placed| placed.targets == targets && placed.earlier == earlier)
                 .map(|placed| &placed.placement);
@@ -926,10 +928,11 @@ impl Host {
             let (id, code) = (placement.id, placement.code);
             let tenancy = match &runs {
                 Some(placed) => placed.tenancy.clone(),
-                None => Arc::new(Tenancy::new(&placement.grants, &targets)),
+                None => Arc::new(Tenancy::new(&allowed, &targets)),
             };
             let slotted = Slotted {
                 placement,
+                allowed,
                 targets,
                 earlier,
             };
@@ -1041,13 +1044,14 @@ impl Host {
     async fn kept_running(
         &mut self,
         program: &str,
-        placement: &Placement,
+        slot: PlacementId,
+        allowed: &[Capability],
         targets: &[String],
     ) -> Option<Arc<Placed>> {
         let placed = self.running.of(program)?;
-        let same_slot = placed.placement.id == placement.id;
+        let same_slot = placed.placement.id == slot;
         if same_slot {
-            placed.tenancy.allow(&placement.grants, targets);
+            placed.tenancy.allow(allowed, targets);
             return Some(placed);
         }
         self.ended(program).await;
@@ -1096,6 +1100,7 @@ impl Host {
             let optional = self.optional(&halo, &programs).await?;
             let codes = self.codes(&programs).await?;
             let takes = self.takes(&halo).await?;
+            let unnamed = self.unnamed(&halo).await?;
             for granted in proven {
                 let Some(code) = codes.get(&granted.slot.program).copied() else {
                     tracing::info!(
@@ -1112,9 +1117,10 @@ impl Host {
                 let grants = granted.grants.granted(offered, &takes);
                 let earlier = earlier_ids(&renames, &granted.slot.program);
                 let targets = granted.grants.targets;
-                let placement = granted.slot.placed(code, grants);
+                let allowed = [&grants[..], &unnamed].concat();
                 let slotted = Slotted {
-                    placement,
+                    placement: granted.slot.placed(code, grants),
+                    allowed,
                     targets,
                     earlier,
                 };
@@ -1202,6 +1208,15 @@ impl Host {
             _ => None,
         };
         Ok(taken(&self.accepts, allowed))
+    }
+
+    async fn unnamed(&self, halo: &str) -> std::result::Result<Vec<Capability>, String> {
+        let sought = [Seek {
+            key: COUNTS_BY_NAME.as_bytes().to_vec(),
+            value: None,
+        }];
+        let found = self.served.light.seek(halo, &sought, 0).await?;
+        Ok(unnamed(found.into_iter().next().unwrap_or(Sought::Missing)))
     }
 
     async fn share(&self) -> std::result::Result<Share, String> {
@@ -1668,6 +1683,8 @@ fn grants_key(program: &str) -> Vec<u8> {
 
 pub(crate) struct Slotted {
     pub(crate) placement: Placement,
+    /// What its asks are judged by: the grants its placement names, and those `unnamed` for anyone.
+    pub(crate) allowed: Vec<Capability>,
     pub(crate) targets: Vec<String>,
     pub(crate) earlier: Vec<String>,
 }
@@ -1720,6 +1737,15 @@ fn offered(found: Sought) -> std::result::Result<Vec<Capability>, String> {
     }
 }
 
+/// What every program placed here may do though no row names it for one: a halo program from before
+/// `Capability::Counts` gives it to none by name, and what reads the counts there goes on reading them.
+fn unnamed(by_name: Sought) -> Vec<Capability> {
+    match by_name {
+        Sought::Written(_) => Vec::new(),
+        Sought::Missing => vec![Capability::Counts],
+    }
+}
+
 fn lent(found: Sought) -> std::result::Result<Share, String> {
     match found {
         Sought::Written(bytes) => {
@@ -1750,6 +1776,12 @@ mod current_tests {
         let row = abi::encode(&vec![8u8, 7, 9, 42]);
         let offered = offered(Sought::Written(row));
         assert_eq!(offered, Ok(vec![Capability::Screen, Capability::Input]));
+    }
+
+    #[test]
+    fn every_program_has_the_counts_until_the_halo_program_gives_them_by_name() {
+        assert_eq!(unnamed(Sought::Missing), [Capability::Counts]);
+        assert!(unnamed(Sought::Written(abi::encode(&true))).is_empty());
     }
 
     #[test]
@@ -1803,7 +1835,14 @@ mod current_tests {
         let left_out: Vec<Capability> = (Capability::BY_DEFAULT.into_iter())
             .filter(|grant| !told.contains(grant))
             .collect();
-        assert_eq!(left_out, [Capability::Loopback, Capability::Command]);
+        assert_eq!(
+            left_out,
+            [
+                Capability::Loopback,
+                Capability::Command,
+                Capability::Counts
+            ]
+        );
         assert_eq!(named_at_first(&told), told);
     }
 
@@ -1899,7 +1938,8 @@ mod current_tests {
             grants: grants.clone(),
         };
         Slotted {
-            placement: slot.running(&code, grants),
+            placement: slot.running(&code, grants.clone()),
+            allowed: grants,
             targets: Vec::new(),
             earlier: Vec::new(),
         }

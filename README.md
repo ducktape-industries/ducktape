@@ -2542,6 +2542,8 @@ its owner alone, `is_its_owners_alone`: where the owner's row names it, never by
 as an approved command below; the owner's alone as `loopback` is, and lacked where no `Full` env runs, or on Linux
 where none that leads past the computer alone comes up, tried as the halo starts from a copy of its own program in
 `<home>/command-check`),
+`counts` (what every program placed here did, by `halo.counted` below. The halo counts for itself and does nothing
+on the computer for it, so a computer whose operator's settings name any grant can do it, named there or not),
 `secrets` (files of the placement's own, values
 sealed to this node for the program or a name a rename moved it from, each an age file to the
 node's key of borsh (the program's id, the value), where a program that takes a value for one
@@ -2617,7 +2619,11 @@ or an install operation), read what its node says of the chain (`health`, a bors
 `halo::HealthAsk`, answered as the node's own HTTP answer to `/v1/health`, which a
 network that answers its own accounts and computers alone gives nobody else; `health.counted`, a
 borsh `halo::HealthCounted`, asks the same with the lists of `/v1/health?counted=`), read what its halo
-did since it started (`halo.counted`, answered as an `Open<halo::HaloCounted>`: the runs of each
+did since it started (`halo.counted`, answered as an `Open<halo::HaloCounted>`. What a program did is its own:
+one is told its own runs, asks and landed ops alone, and one granted `counts` those of every program placed here,
+with what the lanes carried, which no program is told by itself. A halo program from before that grant names it for
+none, so while it has no row at `COUNTS_BY_NAME` every program is told as if it had it, and what reads the counts of
+such a network goes on reading them. It tells: the runs of each
 program placed on it that ended and those that ended refused, a stream that went first being no refusal;
 the ops they waited to see in a block (`land`) and how long; the keys it is linked with, those it reaches through
 a relay alone and the links that ended, of them those neither side let go; what it may still write to the disk

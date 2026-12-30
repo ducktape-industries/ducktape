@@ -970,11 +970,14 @@ pub mod role {
                 /// (`ProcessAsk::StartApproved`, `WriteApproved`, `ReadApproved`, `HearApproved`,
                 /// `AnswerApproved`).
                 Command = 11,
+                /// Is told what every program placed on the computer did there, not its own doings alone
+                /// (`HALO_COUNTED`), on a network whose halo program gives that by name (`COUNTS_BY_NAME`).
+                Counts = 12,
             }
         }
 
         impl Capability {
-            pub const ALL: [Capability; 11] = [
+            pub const ALL: [Capability; 12] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -986,10 +989,11 @@ pub mod role {
                 Capability::Input,
                 Capability::Loopback,
                 Capability::Command,
+                Capability::Counts,
             ];
 
             /// What a computer can do where its operator's settings name nothing.
-            pub const BY_DEFAULT: [Capability; 9] = [
+            pub const BY_DEFAULT: [Capability; 10] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -999,6 +1003,7 @@ pub mod role {
                 Capability::Shell,
                 Capability::Loopback,
                 Capability::Command,
+                Capability::Counts,
             ];
 
             /// Whether nobody but the computer's owner gives it: a computer whose owner said nothing
@@ -1020,6 +1025,7 @@ pub mod role {
                     Capability::Input => "input",
                     Capability::Loopback => "loopback",
                     Capability::Command => "command",
+                    Capability::Counts => "counts",
                     Capability::Other(_) => "a grant this build has no name for",
                 }
             }
@@ -1181,7 +1187,9 @@ pub mod role {
         pub const HALO_COUNTED: &str = "halo.counted";
 
         /// What a halo did since it started (`began_ms`, by its own clock), its links and what it may still
-        /// write, answered in an `Open`.
+        /// write, answered in an `Open`. Of what programs placed there did, a program without
+        /// `Capability::Counts` is told its own: `runs`, `asks` and the landings are its alone, and what the
+        /// lanes carried, which nobody counts by program, is none.
         #[derive(Clone, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
         pub struct HaloCounted {
             pub runs: Vec<PlacedRuns>,
@@ -1380,6 +1388,10 @@ pub mod role {
         pub const OPTIONAL: &str = "x/";
         pub const GRANTS: &str = "r/";
         pub const OWNER_GRANTS: &str = "w/";
+        /// The state key by which the halo program says that it gives `Capability::Counts` by name. While no row
+        /// stands there, the program is from before that grant and names it nowhere, so every placed program is
+        /// told what all of them did.
+        pub const COUNTS_BY_NAME: &str = "counts-by-name";
         /// The state prefix of the height each listed node was last asked to start again at, followed by the
         /// halo it lists.
         pub const STARTS_AGAIN: &str = "again/";
@@ -2610,7 +2622,7 @@ mod tests {
             .iter()
             .map(|grant| borsh::to_vec(grant).unwrap()[0])
             .collect();
-        assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11]);
+        assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12]);
         let retired = borsh::from_slice::<Capability>(&[7]).unwrap();
         assert_eq!(retired, Capability::Other(7));
     }

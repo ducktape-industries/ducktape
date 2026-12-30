@@ -274,6 +274,7 @@ fn the_halo_follows_every_row_its_placements_and_what_it_lends_are_read_from() {
         super::super::approved::rows_of(&me),
         super::super::grants_key("workspace"),
         super::super::optional_key("workspace"),
+        abi::role::halo::COUNTS_BY_NAME.as_bytes().to_vec(),
     ];
     for row in rows {
         assert!(followed.iter().any(|prefix| row.starts_with(prefix)));

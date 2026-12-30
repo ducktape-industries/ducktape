@@ -82,6 +82,8 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The grants this computer can do, by its operator's settings. A list that names any has `Counts` too, named
+/// there or not: the halo counts for itself, so what the list keeps of the computer is no part of it.
 fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
     let Some(named) = named else {
         return Ok(Capability::BY_DEFAULT.to_vec());
@@ -96,7 +98,14 @@ fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
             ))
         })
     };
-    named.iter().map(grant).collect()
+    let mut accepts = named.iter().map(grant).collect::<Result<Vec<_>>>()?;
+    let runs_programs = !accepts.is_empty();
+    let left_out = !accepts.contains(&Capability::Counts);
+    let is_added = runs_programs && left_out;
+    if is_added {
+        accepts.push(Capability::Counts);
+    }
+    Ok(accepts)
 }
 
 fn opened(named: &[String]) -> Result<Vec<std::path::PathBuf>> {

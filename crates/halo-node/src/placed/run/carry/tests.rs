@@ -8,7 +8,7 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 
 use super::*;
-use crate::placed::counting::Counting;
+use crate::placed::counting::{Counting, Whose};
 
 fn taken(anchored: u64) -> Carried {
     let anchor = Tip {
@@ -125,7 +125,7 @@ fn a_run_whose_frame_a_block_holds_is_told_it_landed_even_when_it_was_signed_aga
 fn an_op_waits_for_a_block_until_it_is_told_its_fate_whether_its_run_still_goes_or_not() {
     let (carrying, counting) = (Carrying::default(), Counting::default());
     let landings = || {
-        let asked = counting.asked().remove(0);
+        let asked = counting.asked(Whose::Everyones).remove(0);
         assert_eq!(asked.ask, SUBMIT_LANDED);
         (asked.waiting, asked.answered, asked.refused)
     };

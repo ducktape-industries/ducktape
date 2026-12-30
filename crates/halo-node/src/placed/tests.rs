@@ -126,6 +126,7 @@ fn a_slots_commands_are_told_of_what_moves_in_its_own_folder_until_it_is_listed_
     let told = |known: &mut BTreeSet<PathBuf>, programs: &[&str], proven| {
         let slotted = |program: &&str| Slotted {
             placement: placed(1, program, b"code"),
+            allowed: Vec::new(),
             targets: Vec::new(),
             earlier: Vec::new(),
         };

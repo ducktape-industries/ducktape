@@ -5,10 +5,26 @@ use std::path::PathBuf;
 use axum::extract::State;
 use axum::http::StatusCode;
 
+use abi::role::halo::Capability;
+
 use crate::{
-    HOSTS_NOTHING, Listing, Registration, TAKEN_OFF, answered_listed, answered_stands, opened,
-    reachable_base,
+    HOSTS_NOTHING, Listing, Registration, TAKEN_OFF, accepted, answered_listed, answered_stands,
+    opened, reachable_base,
 };
+
+#[test]
+fn a_computer_whose_settings_name_any_grant_can_tell_its_counts_too() {
+    let accepts = |named: &[&str]| {
+        let named: Vec<String> = named.iter().map(|name| (*name).to_owned()).collect();
+        accepted(Some(&named)).unwrap()
+    };
+    let written_before = accepts(&["submit", "http"]);
+    let and_counts = [Capability::Submit, Capability::Http, Capability::Counts];
+    assert_eq!(written_before, and_counts);
+    assert_eq!(accepts(&["counts"]), [Capability::Counts]);
+    assert_eq!(accepts(&[]), Vec::new());
+    assert_eq!(accepted(None).unwrap(), Capability::BY_DEFAULT);
+}
 
 #[tokio::test]
 async fn listed_names_a_listed_halo_and_says_why_one_that_stands_on_is_not_where_an_ending_run_says_it()
