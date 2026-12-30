@@ -1,10 +1,10 @@
 // Who reads what this node answers, judged here for every read by the network's query policy, the read
 // lists of the access role and the account the reader's key reads as. A network that answers its own
 // alone tells anyone else what its programs let anyone ask, and those programs' code, which says how.
-// Any network tells no more over a link an introducer carried, and not that code: such a link lets a key
-// in and carries nothing else, so one the network knows is told there whose it is besides, which is how
-// it learns that it is in. Nobody outside or over such a link is told where the network's computers are:
-// they are answered here with the keys of those alone.
+// Any network tells no more to whoever an introducer led here, over a link it carried or as a browser it
+// brought, and not that code: such a link lets a key in and carries nothing else, so one the network knows
+// is told there whose it is besides, which is how it learns that it is in. Nobody outside or led here so is
+// told where the network's computers are: they are answered here with the keys of those alone.
 // Under read lists anyone is still told what became of an op, the code of every program that declares
 // something, since a list guards what its program answers and never its code, and the rows a program
 // declares, unless its list keeps the reader from it.
@@ -67,8 +67,8 @@ pub(crate) enum Read<'a> {
     Sections(&'a [BlobId]),
 }
 
-/// Whoever asks for a read: the key it is signed by, empty where it is not, and whether it came over
-/// a link an introducer carried.
+/// Whoever asks for a read: the key it is signed by, empty where it is not, and whether an introducer
+/// led it here.
 #[derive(Clone, Copy)]
 pub(crate) struct Whom<'a> {
     pub(crate) key: &'a [u8],
@@ -193,7 +193,7 @@ pub(crate) enum Judged {
     Outside {
         members: Vec<Vec<u8>>,
     },
-    /// Any key, over a link an introducer carried, on any network. The programs that keep where its
+    /// Any key an introducer led here, on any network. The programs that keep where its
     /// computers are answer it nothing they are asked by name.
     Introduced {
         members: Vec<Vec<u8>>,
@@ -354,7 +354,7 @@ fn names_its_computers(read: &Read<'_>, keep_computers: &[ProgramId]) -> bool {
 pub(crate) fn introduced() -> Refusal {
     Refusal::new(
         reason::UNAUTHORIZED,
-        "over a link an introducer carried, this network answers and takes what a device needs to be let in, and more once it is linked with directly",
+        "this network answers whoever an introducer led here what its programs let anyone ask, takes what a device needs to be let in, and does more for one it let in once they are linked directly",
     )
 }
 
@@ -400,7 +400,7 @@ async fn is_known<E: Context>(
     Ok(members.map(|members| members.iter().any(|member| member == key)))
 }
 
-/// How a key is judged over a link an introducer carried.
+/// How a key an introducer led here is judged.
 async fn introduced_to<E: Context>(
     newest: &Newest<E>,
     key: &[u8],
@@ -595,7 +595,7 @@ fn unread_by<E: Context>(view: &View<E>, judged: Judged) -> host::Result<Vec<Pro
 }
 
 /// Whether `key` is neither an account's nor a member's, on a network that answers its own alone or
-/// over a link an introducer carried. No key is where the network cannot say whom it answers: what a
+/// where an introducer led it here. No key is where the network cannot say whom it answers: what a
 /// frame may do is the programs' to say.
 pub(crate) async fn is_outside<E: Context>(
     asker: &Asker,
@@ -632,7 +632,7 @@ async fn stands_outside<E: Context>(
 }
 
 /// Whether a frame to `target` may let a key in: identity's gives it an account or puts it on one, and
-/// halo's registers a computer. Over a link an introducer carried no other is taken.
+/// halo's registers a computer. Of whoever an introducer led here no other is taken.
 pub(crate) fn lets_a_key_in<E: Context>(view: &View<E>, target: &str) -> bool {
     let source = view.source();
     let target = source.id_now(target);

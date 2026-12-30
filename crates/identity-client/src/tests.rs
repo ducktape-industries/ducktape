@@ -65,6 +65,7 @@ fn identity_takes_what_a_key_says_and_answers_what_it_reads() {
         json!({ "asking": null }),
         json!({ "asking": standing }),
         json!({ "asking_answers": [{ "hello": "01", "sealed": "02" }] }),
+        json!({ "opens": { "program": "maker/pages", "rights": "read", "until": 9 } }),
     ] {
         let bytes = borsh_json::encode(&identity.schema, &identity.reply, "reply", &reply).unwrap();
         assert_eq!(identity.decode_reply(&bytes).unwrap(), reply);

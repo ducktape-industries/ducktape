@@ -187,6 +187,9 @@ asks! {
         Query asking_answer(request, nth) =
             { "asking_answers": { "request": request, "from": nth, "limit": 1 } },
             reads ["asking_answers.0.hello", "asking_answers.0.sealed"], without Fails;
+        /// What a key somebody was handed in a link opens now, by a program that has such keys.
+        Query opens(key) = { "opens": { "key": key } },
+            reads ["opens.program"], without GoesOn;
         Query node_invite(key) = { "node_invite": { "key": key } },
             reads ["node_invite.owner"], without Fails;
         /// Whose an invite is, of a program from before invites were made for a computer.

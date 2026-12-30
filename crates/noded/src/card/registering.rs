@@ -240,7 +240,7 @@ async fn forgets(
             Answer::Forgotten => return Ok(()),
             Answer::Behind { set } => set,
             Answer::Not(turned) => return Err(turned.into()),
-            Answer::Registered | Answer::Found(_) | Answer::Carrying => {
+            Answer::Registered | Answer::Found(_) | Answer::Carrying | Answer::Met(_) => {
                 return Err(Unasked::Older);
             }
         };
@@ -268,7 +268,9 @@ async fn registered(
             Answer::Registered => return Ok(Ok(())),
             Answer::Behind { set } => set,
             Answer::Not(turned) => return Ok(Err(turned)),
-            Answer::Found(_) | Answer::Carrying | Answer::Forgotten => return Err(Unasked::Older),
+            Answer::Found(_) | Answer::Carrying | Answer::Forgotten | Answer::Met(_) => {
+                return Err(Unasked::Older);
+            }
         };
         steps = network.steps_since(held).await;
         if steps.is_empty() {

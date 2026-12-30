@@ -5,6 +5,8 @@
 //! as an introducer finds networks and carries a link to a computer that does not know its key yet.
 
 mod asking;
+#[cfg(feature = "browsers")]
+pub mod browsers;
 pub mod class;
 mod control;
 pub mod door;
@@ -35,10 +37,12 @@ use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use commonware_runtime::Metrics;
 use connections::{Connections, Held};
-use finding::Sought;
+use finding::{Answer, Ask, Offered, Sought, Turned};
 
 pub use abi::role::halo::{Lane, LaneId, UNNUMBERED};
 pub use asking::{Asking, Unasked};
+#[cfg(feature = "browsers")]
+pub use browsers::{Browser, Offering, Unmet as BrowserUnmet};
 pub use class::Class;
 pub use door::Door;
 use introducer::{Budget, Desk};
@@ -271,6 +275,24 @@ impl Halo {
         self.links.names_itself();
     }
 
+    /// What browsers offer this node from now on, as its introducers bring it: each to be met or
+    /// refused by whoever takes it.
+    #[cfg(feature = "browsers")]
+    pub fn offers(&self) -> tokio::sync::mpsc::UnboundedReceiver<Offering> {
+        self.links.offers()
+    }
+
+    /// Answers a browser, signed by this node's own key, and goes toward it. The answer says where this
+    /// node is, so whoever asks has let the browser in.
+    #[cfg(feature = "browsers")]
+    pub async fn meets(
+        &self,
+        offering: Offering,
+        identity: &PrivateKey,
+    ) -> Result<Browser, BrowserUnmet> {
+        offering.met(&self.links, identity).await
+    }
+
     pub fn peering(&self) -> Peering {
         Peering {
             links: self.links.clone(),
@@ -372,6 +394,26 @@ impl Halo {
         self.links
             .introduced_by(introducer, network, computer)
             .await
+    }
+
+    /// Brings what a browser offers to the computer of a network that was looked up, through the
+    /// introducer that named it, and answers with what that computer says back to the browser.
+    pub async fn brings(&self, to: &Located, offered: &Offered) -> Result<String, Unasked> {
+        let mut asking = self.asking(&to.introducer).await?;
+        let meet = Ask::Meet {
+            network: to.known.card.founding.genesis(),
+            computer: to.computer.as_ref().to_vec(),
+            offered: offered.clone(),
+        };
+        match asking.ask(&meet).await? {
+            Answer::Met(met) if met.is_by(&to.computer, &offered.offer) => Ok(met.answer),
+            Answer::Met(_) => {
+                let why = "its answer is not signed by the computer its network names";
+                Err(Turned::Unmet(why.to_owned()).into())
+            }
+            Answer::Not(turned) => Err(turned.into()),
+            _ => Err(Unasked::Older),
+        }
     }
 
     pub async fn introduce(&self, at: &str) -> Result<PublicKey, Unintroduced> {

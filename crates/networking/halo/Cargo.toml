@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [features]
+browsers = ["dep:str0m"]
 http = ["dep:axum", "connections/http"]
 sim = []
 
@@ -26,6 +27,7 @@ reqwest = { workspace = true }
 routes = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 socket2 = "0.6"
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
@@ -35,6 +37,6 @@ x509-parser = { workspace = true }
 [dev-dependencies]
 finding = { workspace = true, features = ["testkit"] }
 header-fixture = { workspace = true }
-halo = { workspace = true, features = ["http", "sim"] }
+halo = { workspace = true, features = ["browsers", "http", "sim"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tracing-subscriber = "0.3"

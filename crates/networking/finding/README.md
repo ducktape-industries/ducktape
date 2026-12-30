@@ -50,6 +50,19 @@ goes on the next (`dawns`), since a network can vanish without a word; only a
 card that stands renews it, so a stranger's cannot. An entered network goes in the
 same two ways, and is entered again.
 
+A browser links to a computer by WebRTC, whose two ends each hand the other a
+description of itself: the offer and its answer. The page signs its offer with the
+key in the link it was opened by, for the one network it names (`Offered`), so that
+a computer can tell for whom it answers. A page speaks to no introducer itself: a
+node that has a web address asks one for it (`Ask::Meet`). The introducer brings the
+offer to the computer (`Ask::Offered`) and its answer back (`Met`), signed over both
+by the computer the card names, so whoever passes them on can put neither in the
+place of another. Over the stream of `Offered` it then tells the computer each
+address the browser calls it from (`Ask::Seen`) until the computer ends the stream.
+Nothing else of the two goes by an introducer: it answers none of those calls and
+passes none on. A computer from before `Offered` ends the stream with no answer,
+which the introducer says as `Unheard`.
+
 `Ask` and `Answer` are what crosses the wire, each in an `abi::open::Open`, so a
 later ask is one an older introducer answers `Unread`. Tag 0 of `Ask` is spent: cores
 before a network could choose to be found registered every one with it by themselves,

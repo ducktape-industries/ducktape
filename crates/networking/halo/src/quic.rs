@@ -25,6 +25,8 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+#[cfg(feature = "browsers")]
+use crate::browsers::{Browsers, Front, Through};
 use crate::members::Members;
 
 pub const NO_ROOM: &[u8] = b"no room";
@@ -580,33 +582,36 @@ impl Coming {
     }
 }
 
+type Asynchronous = Arc<dyn quinn::AsyncUdpSocket>;
+
+fn opened(udp: Udp, home: &Home) -> Result<(Asynchronous, Arc<dyn Routes>), Error> {
+    match udp {
+        Udp::Bound(socket) => {
+            give_room_for_one_links_window(&socket);
+            let socket = quinn::Runtime::wrap_udp_socket(home, socket)?;
+            Ok((socket, Arc::new(System)))
+        }
+        Udp::Abstract(socket, routes) => Ok((socket, routes)),
+    }
+}
+
+/// Every packet of QUIC's keeps its fixed bit set, which tells it from a browser's (RFC 9443).
 fn listening(
-    udp: Udp,
+    socket: Asynchronous,
     server: quinn::ServerConfig,
     room: Room,
     home: &Home,
-) -> Result<(Socket, Arc<dyn Routes>), Error> {
+) -> Result<Socket, Error> {
     let runtime: Arc<dyn quinn::Runtime> = Arc::new(home.clone());
-    let (socket, routes) = match udp {
-        Udp::Bound(socket) => {
-            give_room_for_one_links_window(&socket);
-            let socket = runtime.wrap_udp_socket(socket)?;
-            (socket, Arc::new(System) as Arc<dyn Routes>)
-        }
-        Udp::Abstract(socket, routes) => (socket, routes),
-    };
-    let endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server.clone()),
-        socket,
-        runtime,
-    )?;
-    let taking = Socket {
+    let mut config = quinn::EndpointConfig::default();
+    config.grease_quic_bit(false);
+    let endpoint =
+        quinn::Endpoint::new_with_abstract_socket(config, Some(server.clone()), socket, runtime)?;
+    Ok(Socket {
         endpoint,
         server,
         room,
-    };
-    Ok((taking, routes))
+    })
 }
 
 fn carries(endpoint: &quinn::Endpoint, at: &SocketAddr) -> bool {
@@ -624,6 +629,8 @@ pub struct Quic {
     members: Arc<Members>,
     alpn: &'static [&'static [u8]],
     home: Home,
+    #[cfg(feature = "browsers")]
+    browsers: Arc<Browsers>,
 }
 
 /// Whether the far end of a link to a coordinator finds networks and carries links.
@@ -690,22 +697,30 @@ impl Quic {
         room: Room,
         home: Home,
     ) -> Result<Quic, Error> {
-        let (main, routes) = listening(udp, server, room, &home)?;
+        let (socket, routes) = opened(udp, &home)?;
+        #[cfg(feature = "browsers")]
+        let browsers = Arc::new(Browsers::default());
+        #[cfg(feature = "browsers")]
+        let socket = browsers.share(Through::Main, socket);
         Ok(Quic {
-            main,
+            main: listening(socket, server, room, &home)?,
             door: None,
             routes,
             certified,
             members,
             alpn,
             home,
+            #[cfg(feature = "browsers")]
+            browsers,
         })
     }
 
     pub(crate) fn with_door(mut self, udp: Udp) -> Result<Quic, Error> {
         let server = server(&self.certified, &self.members, Takes::Known, self.alpn)?;
-        let (door, _) = listening(udp, server, Room::OF_A_LINK, &self.home)?;
-        self.door = Some(door);
+        let (socket, _) = opened(udp, &self.home)?;
+        #[cfg(feature = "browsers")]
+        let socket = self.browsers.share(Through::Door, socket);
+        self.door = Some(listening(socket, server, Room::OF_A_LINK, &self.home)?);
         Ok(self)
     }
 
@@ -747,6 +762,8 @@ impl Quic {
     }
 
     pub(crate) fn close(&self, reason: &[u8]) {
+        #[cfg(feature = "browsers")]
+        self.browsers.close();
         for endpoint in self.endpoints() {
             endpoint.close(0u32.into(), reason);
         }
@@ -822,6 +839,31 @@ impl Quic {
         own.filter(|ip| routes::private(*ip))
             .map(|ip| SocketAddr::new(ip, bound.port()))
             .collect()
+    }
+
+    #[cfg(feature = "browsers")]
+    pub(crate) fn browsers(&self) -> &Arc<Browsers> {
+        &self.browsers
+    }
+
+    /// The address of this computer's that packets to `told` come to by one of its sockets.
+    #[cfg(feature = "browsers")]
+    pub(crate) fn front(&self, through: Through, told: SocketAddr) -> Option<Front> {
+        let endpoint = match through {
+            Through::Main => self.endpoint(),
+            Through::Door => self.door()?,
+        };
+        let local = endpoint.local_addr().ok()?;
+        let [four, six] = routes::ELSEWHERE;
+        let there = if told.is_ipv4() { four } else { six };
+        let from = self.routes.leaves(local.ip(), there)?.to_canonical();
+        let base = SocketAddr::new(from, local.port());
+        let reached = carries(endpoint, &told) && base.is_ipv4() == told.is_ipv4();
+        reached.then_some(Front {
+            told,
+            base,
+            through,
+        })
     }
 
     pub fn reaches(&self, at: &SocketAddr) -> bool {

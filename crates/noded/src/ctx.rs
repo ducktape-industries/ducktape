@@ -206,7 +206,7 @@ impl<E: Context> Ctx<E> {
         asker.submit(taking).await?
     }
 
-    /// Whether a frame to `target` goes on: over a link an introducer carried only one that may let a key
+    /// Whether a frame to `target` goes on: of whoever an introducer led here only one that may let a key
     /// in does.
     fn takes(&self, asker: &Asker, target: &str) -> Result<bool> {
         if !asker.introduced() {
@@ -588,6 +588,13 @@ impl<E: Context> Ctx<E> {
     ) -> Result<std::result::Result<finding::Found, Refusal>> {
         self.reading(move |daemon| async move { daemon.found_since(set).await })
             .await
+    }
+
+    pub(crate) async fn brings(
+        &self,
+        offered: &finding::Offered,
+    ) -> std::result::Result<crate::wire::Introduced, Refusal> {
+        self.daemon.brings(offered).await
     }
 
     pub(crate) fn whereabouts(&self) -> crate::wire::Whereabouts {

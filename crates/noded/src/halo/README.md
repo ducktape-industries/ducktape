@@ -29,6 +29,10 @@ link from a key that already knows its address as it takes any unseated key's. W
 node hold is bounded like any connection's (root README, "Connections hold no more than the computer
 has left"), and a request over it counts for the link itself.
 
+A browser that an introducer brought (`browsers.rs`; root README, "A page of a network at home, in a
+browser") is served the same router, each data channel it opens one HTTP connection, and is judged as
+whoever comes over a link an introducer carried.
+
 ## Why the crate is spelled `::halo` here
 
 The networking crate that carries the lane is also named `halo` (`crates/networking/halo`). Inside

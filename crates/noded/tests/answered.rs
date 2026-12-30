@@ -16,6 +16,7 @@ const ANYONE: [(&str, &[&str]); 4] = [
             "route::HEADS",
             "route::ACCESS",
             "route::CARD",
+            "route::MEET",
         ],
     ),
     (

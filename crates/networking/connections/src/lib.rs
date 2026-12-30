@@ -155,7 +155,8 @@ impl Connections {
         self.opened(files, false)
     }
 
-    /// One an introducer carries, whose far end came by a network's link alone, whatever key it shows.
+    /// One whose far end came by a link alone, whatever key it shows: a link an introducer carries, or
+    /// that of a browser one brought here.
     pub fn open_introduced(self: &Arc<Self>) -> Held {
         self.opened(0, true)
     }
@@ -297,7 +298,7 @@ impl Held {
         drop(left);
     }
 
-    /// Whether an introducer carries it ([`Connections::open_introduced`]).
+    /// Whether its far end came by a link alone ([`Connections::open_introduced`]).
     pub fn introduced(&self) -> bool {
         self.0.connection.introduced
     }

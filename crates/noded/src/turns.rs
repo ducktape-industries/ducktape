@@ -319,7 +319,7 @@ impl Asker {
         self.connection.as_ref()
     }
 
-    /// Whether an introducer carries the connection it came over.
+    /// Whether an introducer led whoever asks here ([`Held::introduced`]).
     pub(crate) fn introduced(&self) -> bool {
         self.connection.as_ref().is_some_and(Held::introduced)
     }

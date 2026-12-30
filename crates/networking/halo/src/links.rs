@@ -35,6 +35,8 @@ use tokio::time::Instant;
 use tracing::field::DisplayValue;
 
 use crate::asking::{self, Asking, Unasked};
+#[cfg(feature = "browsers")]
+use crate::browsers::{self, Browser, Browsers, End, Front, Offering, Through};
 use crate::control::{self, Place, Said};
 use crate::door::Door;
 use crate::members::{Addresses, Members};
@@ -1239,6 +1241,8 @@ pub struct Links {
     named: watch::Sender<u64>,
     forget: OnceLock<Forget>,
     connections: Arc<Connections>,
+    #[cfg(feature = "browsers")]
+    offers: Mutex<Option<mpsc::UnboundedSender<Offering>>>,
 }
 
 type Forget = Box<dyn Fn(&PublicKey) + Send + Sync>;
@@ -1380,6 +1384,8 @@ impl Links {
             named: watch::channel(0).0,
             forget: OnceLock::new(),
             connections,
+            #[cfg(feature = "browsers")]
+            offers: Mutex::default(),
         });
         for (socket, way) in links.listening() {
             let accepting = accepting(Arc::downgrade(&links), socket, way);
@@ -2823,6 +2829,61 @@ impl Links {
         self.relearn.notify_one();
     }
 
+    /// Answers what a browser offers. The answer says where this node is, so whoever asks has let the
+    /// browser in.
+    #[cfg(feature = "browsers")]
+    pub(crate) fn answers(&self, offer: &str) -> Result<(String, End, Browser), browsers::Unmet> {
+        let held = self.connections.open_introduced();
+        self.quic.browsers().answers(offer, self.fronts(), held)
+    }
+
+    /// The addresses a browser reaches this node at: those it is seen at, and the one inside its own
+    /// network, for a browser that is there too.
+    #[cfg(feature = "browsers")]
+    fn fronts(&self) -> Vec<Front> {
+        let seeing = self.seen.lock().expect("the seen lock is never poisoned");
+        let (mine, reached) = (seeing.mine(), seeing.reached());
+        drop(seeing);
+        let front = |told: &SocketAddr| {
+            let main = reached.contains(told) && !self.quic.by_door(told);
+            let through = if main { Through::Main } else { Through::Door };
+            self.quic.front(through, *told)
+        };
+        let [there, _] = routes::ELSEWHERE;
+        let inside = self.quic.front(Through::Main, there).map(|front| Front {
+            told: front.base,
+            ..front
+        });
+        mine.iter().filter_map(front).chain(inside).collect()
+    }
+
+    #[cfg(feature = "browsers")]
+    pub fn offers(&self) -> mpsc::UnboundedReceiver<Offering> {
+        let (brings, offers) = mpsc::unbounded_channel();
+        *self
+            .offers
+            .lock()
+            .expect("the offers lock is never poisoned") = Some(brings);
+        offers
+    }
+
+    /// Hands on what an introducer brought. Where nobody takes it, the stream ends with no answer.
+    #[cfg(feature = "browsers")]
+    fn brought(&self, offering: Offering) {
+        let offers = self
+            .offers
+            .lock()
+            .expect("the offers lock is never poisoned");
+        if let Some(offers) = offers.as_ref() {
+            offers.send(offering).ok();
+        }
+    }
+
+    #[cfg(feature = "browsers")]
+    pub(crate) fn browsers(&self) -> &Arc<Browsers> {
+        self.quic.browsers()
+    }
+
     fn outside(&self) -> Vec<IpAddr> {
         self.outside.borrow().clone()
     }
@@ -3567,7 +3628,7 @@ async fn carried(
     }
 }
 
-/// A stream an introducer opened here: a link of somebody it carries.
+/// A stream an introducer opened here: a link of somebody it carries, or what a browser offers.
 async fn introduced(links: Weak<Links>, mut stream: Carried) {
     let ask = async {
         let length = asking::length(&mut stream).await.ok()??;
@@ -3575,12 +3636,19 @@ async fn introduced(links: Weak<Links>, mut stream: Carried) {
             .await
             .ok()?
     };
-    let Some(finding::Ask::Carried) = ask.await else {
-        return;
-    };
+    let ask = ask.await;
     let Some(links) = links.upgrade() else {
         return;
     };
+    match ask {
+        Some(finding::Ask::Carried) => arrives(&links, stream).await,
+        #[cfg(feature = "browsers")]
+        Some(finding::Ask::Offered(offered)) => links.brought(Offering::over(stream, offered)),
+        _ => {}
+    }
+}
+
+async fn arrives(links: &Arc<Links>, stream: Carried) {
     let held = links.connections.open_introduced();
     let arrived = links.arrived_over(asking::pipe(stream), held, Path::Introduced, None);
     if let Err(error) = arrived.await {

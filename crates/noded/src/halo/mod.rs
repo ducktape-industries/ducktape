@@ -3,6 +3,7 @@
 //! stream one HTTP connection, without what `server::router` adds at the node's own address. What it
 //! holds is its link's, and a link an introducer carried is told by its connection
 //! (`Held::introduced`): `server` keeps from it what names this node, and `readers` judges the rest.
+//! `browsers` serves the same API to a browser over its data channels.
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -43,13 +44,17 @@ pub(crate) fn spawn<E: Context>(daemon: Arc<Daemon<E>>, rpc: tokio::runtime::Han
 }
 
 pub(crate) async fn served(lane: Lane, router: axum::Router) {
+    served_at(LaneDoor(lane), router).await;
+}
+
+pub(crate) async fn served_at<D: Door>(door: D, router: axum::Router) {
     let router = router.into_make_service_with_connect_info::<Caller>();
-    if let Err(error) = axum::serve(Listening(LaneDoor(lane)), router).await {
+    if let Err(error) = axum::serve(Listening(door), router).await {
         tracing::error!(
             target: TARGET,
             event = "halo_lane_stopped",
             %error,
-            "this node stopped serving its API on the halo lane"
+            "this node stopped serving its API over halo"
         );
     }
 }

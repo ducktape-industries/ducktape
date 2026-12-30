@@ -2,6 +2,7 @@
 //! to tell it from a look-alike, what an introducer is asked and answers, and the networks it keeps.
 //! README.md says how they fit together.
 mod asks;
+mod browser;
 mod card;
 mod goes_by;
 mod registry;
@@ -9,6 +10,7 @@ mod registry;
 pub mod testkit;
 
 pub use asks::{Answer, Ask, MOST_ASKED, Named, Turned};
+pub use browser::{MOST_OFFERED, Met, OFFERING, Offer, Offered};
 pub use card::{Card, Founding, Signed, Unfit};
 pub use goes_by::{Found, GoesBy, Known, Sought, Strange};
 pub use registry::{Entry, Genesis, Registry, Taken, Telling, Unentered};

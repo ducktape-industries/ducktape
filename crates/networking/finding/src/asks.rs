@@ -1,9 +1,14 @@
 //! What an introducer is asked over a stream of a link to it, one ask after another, and what it
 //! answers to each. A card stands while the stream it was registered over does. After `Carrying` the
 //! stream carries packets of the asker's own link to that computer, and nothing more is asked over it.
+//! A browser that meets a computer sends that computer no packet through the introducer: over the
+//! stream of `Offered`, after the answer, the introducer says where it sees the browser and nothing else.
+use std::net::SocketAddr;
+
 use borsh::{BorshDeserialize, BorshSerialize};
 use light::{Header, SetDigest};
 
+use crate::browser::{Met, Offered};
 use crate::card::Signed;
 use crate::goes_by::Found;
 
@@ -46,6 +51,18 @@ pub enum Ask {
         network: [u8; 32],
         steps: Vec<Header>,
     } = 5,
+    /// From anyone: what a browser offers a computer of a network that is connected here.
+    Meet {
+        network: [u8; 32],
+        computer: Vec<u8>,
+        offered: Offered,
+    } = 6,
+    /// From the introducer to that computer, which answers `Met` or `Not`. The stream stays open until
+    /// the computer needs to hear no more of that browser.
+    Offered(Offered) = 7,
+    /// From the introducer to that computer, over the stream of `Offered` after `Met`: an address the
+    /// browser sent the introducer a check from.
+    Seen { at: SocketAddr } = 8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -60,6 +77,7 @@ pub enum Answer {
     Not(Turned),
     /// Nothing is kept of the network, now or before.
     Forgotten,
+    Met(Met),
 }
 
 /// Why an introducer did not do what it was asked.
@@ -83,6 +101,13 @@ pub enum Turned {
     Unread,
     #[error("the introducer keeps no networks")]
     KeepsNone,
+    #[error("the network's computer does not meet this browser: {0}")]
+    Unmet(String),
+    #[error("the key that signed the offer opens nothing on this network now")]
+    Unopened,
+    /// It ended the stream of `Offered` and said nothing.
+    #[error("the network's computer runs a core from before browsers came through an introducer")]
+    Unheard,
 }
 
 #[cfg(test)]

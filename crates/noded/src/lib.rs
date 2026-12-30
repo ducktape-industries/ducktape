@@ -3,6 +3,7 @@ mod activity;
 mod admission;
 mod behind;
 mod blocks;
+mod browsers;
 mod card;
 mod catalog;
 mod census;

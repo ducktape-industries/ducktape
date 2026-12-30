@@ -307,6 +307,7 @@ fn answered_to_anyone<E: Context>() -> Router<Arc<Daemon<E>>> {
         .route(route::HEADS, get(heads::<E>))
         .route(route::ACCESS, get(access::<E>))
         .route(route::CARD, get(card::<E>))
+        .route(route::MEET, post(meet::<E>))
 }
 
 /// What says how this node stands or keeps a connection for long: for whoever reaches it by itself.
@@ -507,8 +508,8 @@ async fn unrouted(method: axum::http::Method, uri: axum::http::Uri) -> Response 
     (StatusCode::NOT_FOUND, sentence).into_response()
 }
 
-/// Such a link is carried for whoever holds the network's link, a few megabytes and no longer than it
-/// takes to be let in.
+/// Whoever comes so came by a link alone: over one an introducer carries, a few megabytes and no longer
+/// than it takes to be let in, or as a browser that shows what its link opens.
 fn but_over_an_introduced_link<S>(routes: Router<S>) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -862,6 +863,20 @@ async fn card<E: Context>(ctx: Ctx<E>, RawQuery(query): RawQuery) -> Response {
             .map_or_else(Reply::Refused, Reply::Answered)
             .into_response(),
         Err(error) => failed::<()>(error).into_response(),
+    }
+}
+
+async fn meet<E: Context>(
+    ctx: Ctx<E>,
+    Capped(body): Capped<{ finding::MOST_OFFERED }>,
+) -> Reply<abi::open::Open<crate::wire::Introduced>> {
+    let offered = match abi::decode(&body) {
+        Ok(offered) => offered,
+        Err(refusal) => return Reply::Refused(refusal),
+    };
+    match ctx.brings(&offered).await {
+        Ok(introduced) => Reply::Answered(introduced.into()),
+        Err(refusal) => Reply::Refused(refusal),
     }
 }
 

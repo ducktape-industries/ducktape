@@ -1436,6 +1436,11 @@ async fn start<E: Context>(
         };
         move |_| crate::node_halo::running(daemon, kept)
     });
+    let browsers = context.child("browsers").spawn({
+        let daemon = daemon.clone();
+        let node = halo_node::reachable_base(http);
+        move |_| crate::browsers::meeting(daemon, node)
+    });
     let registering = context.child("registering").spawn({
         let daemon = daemon.clone();
         move |_| async move {
@@ -1449,7 +1454,7 @@ async fn start<E: Context>(
         let voted = daemon.voted_page.subscribe();
         move |_| crate::page::following(daemon.web.clone(), voted, daemon)
     });
-    let mut tasks = vec![leading, dialing, node_halo, registering, page];
+    let mut tasks = vec![leading, dialing, node_halo, browsers, registering, page];
     tasks.extend(relayed);
     tasks.extend(preparing);
     if let Some((open, record)) = founding_open {

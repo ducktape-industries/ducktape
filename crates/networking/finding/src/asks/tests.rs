@@ -1,7 +1,21 @@
 use abi::open::Open;
 
 use super::*;
+use crate::browser::Offer;
 use crate::testkit::{FIRST, founded_by, signed};
+
+fn offered() -> Offered {
+    let offer = Offer {
+        network: "home-1234abcd".into(),
+        sdp: "v=0".into(),
+    };
+    Offered {
+        scheme: abi::Scheme::Ed25519,
+        key: vec![7; 32],
+        offer: Open::of(&offer),
+        signature: vec![9; 64],
+    }
+}
 
 #[test]
 fn an_ask_reads_back_and_one_of_a_later_kind_reads_as_none() {
@@ -22,6 +36,15 @@ fn an_ask_reads_back_and_one_of_a_later_kind_reads_as_none() {
         Ask::Forget {
             network: [7; 32],
             steps: Vec::new(),
+        },
+        Ask::Meet {
+            network: [7; 32],
+            computer: vec![1; 32],
+            offered: offered(),
+        },
+        Ask::Offered(offered()),
+        Ask::Seen {
+            at: "203.0.113.7:5000".parse().unwrap(),
         },
     ];
     for ask in asks {

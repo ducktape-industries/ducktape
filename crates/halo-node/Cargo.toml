@@ -20,7 +20,7 @@ halo-lane = { workspace = true }
 futures = { workspace = true }
 clap = { workspace = true }
 git-remote-duck = { workspace = true }
-halo = { workspace = true, features = ["http"] }
+halo = { workspace = true, features = ["browsers", "http"] }
 hex = "0.4"
 host = { workspace = true }
 ignore = "0.4"

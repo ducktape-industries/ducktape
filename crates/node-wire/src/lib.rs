@@ -129,6 +129,9 @@ pub mod route {
     /// Where this computer is ([`super::Whereabouts`]), told only to a computer of the network or a key
     /// that reads as an account of it.
     pub const WHEREABOUTS: &str = "/v1/whereabouts";
+    /// Brings what a browser offers (`finding::Offered`) to a network that has no web address, by an
+    /// introducer this node knows, and answers with [`super::Introduced`].
+    pub const MEET: &str = "/v1/meet";
     pub const SYNC: &str = "/v1/sync";
     pub const SYNC_ZSTD: &str = "/v1/sync?zstd";
     pub const SYNC_HOLD: &str = "/v1/sync/hold";
@@ -976,6 +979,16 @@ pub struct Whereabouts {
     pub inside: Vec<String>,
     /// Reached from anywhere, where its router lets the device through.
     pub outside: Vec<String>,
+}
+
+/// What a computer of a network says back to a browser that an introducer brought.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Introduced {
+    /// Its end of the link by WebRTC, as SDP.
+    pub answer: String,
+    /// Each `address:port` of that introducer. The computer goes toward the browser once a check the
+    /// browser sends there shows where it is, so it is sent after those to the computer itself.
+    pub introducer: Vec<String>,
 }
 
 /// The UDP port of this computer that only keys the node knows come in by, over IPv6 or through a port

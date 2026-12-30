@@ -2413,6 +2413,37 @@ what a stranger needs to be let in, tells a key it knows only whose it is beside
 and takes no frame but one to the programs that fill the identity and halo roles (`readers::judged`,
 `readers::lets_a_key_in`). So no client has an introducer for its way to a network it is in already.
 
+**A page of a network at home, in a browser.** A program can hand somebody with neither the app nor an account a link
+with a key in it, which opens one thing (the identity program's `opens`). The page behind such a link asks a network
+at its web address, and one that runs behind a router at home has none. There the browser links to the home itself by
+plain WebRTC, over the sockets halo holds already (`halo`'s `browsers.rs`), and each data channel is one HTTP/1.1
+connection to the routes of the lane `ducktape/halo` (`noded`'s `browsers.rs`):
+
+1. The page signs an offer, which names the network by its id, with the key in the link, and posts it to any node that
+   has a web address (`POST /v1/meet`, `finding::Offered`), of whatever network.
+2. That node looks the network up at the introducers it knows (`Halo::look_up`) and has the one that names it bring the
+   offer to the computer its card names (`Halo::brings`). The computer asks its identity program, as anyone may ask it,
+   whether that key opens something now, and answers a key that does alone.
+3. The node checks that computer's signature over the offer and the answer, and tells the page the answer and the
+   addresses of the introducer.
+4. The browser calls each address in the answer and then the introducer, as WebRTC does (STUN). The introducer tells the
+   computer where such a call came from (`finding::Ask::Seen`), and the computer calls the browser there. Once the two
+   hear each other the computer has the introducer tell it no more.
+
+So of each such link an introducer sees one offer and one answer, each at most 4 KiB (`finding::MOST_OFFERED`), and the
+browser's calls, about a hundred bytes each. It neither answers those nor passes them on, and drops them unread once the
+two are linked. It never carries what the two say, and where no direct path opens the page opens nothing. A computer
+whose core is older gives no answer, and the page is told that it is so (`finding::Turned::Unheard`).
+
+The computer calls the browser only once that one called here or at the introducer, since some carriers lose whatever a
+phone sends to an address that sent to it first. An address an offer names counts for nothing, since anyone may name
+anyone's: the computer calls only where a call signed with the passwords of the offer and the answer came from, and the
+public addresses the introducer saw a call from, eight in all for one browser, and leaves a call from any other
+unanswered. It hears an address only once that answered a call sent to it. Whoever comes so holds a link and nothing
+else, so it is answered as over a link an introducer carried (`connections::Held::introduced`), though the two are
+linked directly. A link holds a hundred data channels at once, and one more is closed without an answer, so a page with
+more to ask has its requests take turns.
+
 No network needs a coordinator, and nothing here assumes one. A network that lists none is found nowhere by its bare
 link, which opens on a device that knows the network already. Its invitation names the computer it was made on and where that is
 on its own networks, such as a home's Wi-Fi or Tailscale (`ducklink::Computer`), never where it is on the internet, since a link
@@ -4488,6 +4519,11 @@ the program that runs now (`readers::Read::of_what_runs`).
 
 Where the computer that answers is (`/v1/whereabouts`) is told to its network's own alone, by that same meaning of its own,
 whatever the policy: it stands on no chain, and on an open network anyone could otherwise ask where somebody's home is.
+One other learns it, since two computers that link directly see each other's address: a browser opened by a link of the
+network whose key opens something there at that moment ("A page of a network at home, in a browser", above). The answer
+it is met with says where the computer is on the internet and on its own network, so the browser of somebody at home finds
+it too. The introducer and the node that brought the offer pass that answer on and read it. Once the key opens nothing it
+is told nothing, and a network that chose no introducer to be found by meets nobody so.
 
 Anyone else is told only how to come in, on a closed network too: what a node says of
 itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`,
@@ -4501,8 +4537,9 @@ whole key, which is how another network meets this one, under a header that from
 `Version::Headed` on holds none of a block's frames. The code of a program that
 declares something is itself served (`/v1/blobs` and the routes under it that read one) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
-lets its bearer join and read nothing before. Over a link an introducer carried, any network tells any key
-this much and less: neither whose its computers are (a computer's row, what the programs that
+lets its bearer join and read nothing before. A node also brings a browser's offer to another network for whoever asks
+(`/v1/meet`), and tells nothing of its own by it. Whoever an introducer led here, over a link it carried or as a browser
+it brought, any network tells this much and less: neither whose its computers are (a computer's row, what the programs that
 fill the validators, halo and crosspond roles are asked by name) nor a program's whole code, whose custom
 sections still say how it is asked. The routes that say how the node stands, hold a connection for long, step
 a fork or take an upload are for whoever is linked with it directly (`server::but_over_an_introduced_link`).

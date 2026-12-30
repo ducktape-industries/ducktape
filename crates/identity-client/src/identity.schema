@@ -608,6 +608,42 @@
    }
   ],
   [
+   "Open<Opens>",
+   {
+    "sequence": {
+     "elements": "u8",
+     "length_range": {
+      "end": 4294967295,
+      "start": 0
+     },
+     "length_width": 4
+    }
+   }
+  ],
+  [
+   "Opens",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "program",
+        "String"
+       ],
+       [
+        "rights",
+        "Rights"
+       ],
+       [
+        "until",
+        "u64"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Option<Open<Asking>>",
    {
     "enum": {
@@ -642,6 +678,26 @@
        1,
        "Some",
        "Open<NodeInvite>"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Option<Open<Opens>>",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "None",
+       "()"
+      ],
+      [
+       1,
+       "Some",
+       "Open<Opens>"
       ]
      ]
     }
@@ -815,6 +871,11 @@
        64,
        "NodeInvite",
        "Query__NodeInvite"
+      ],
+      [
+       79,
+       "Opens",
+       "Query__Opens"
       ]
      ]
     }
@@ -919,6 +980,21 @@
    }
   ],
   [
+   "Query__Opens",
+   {
+    "struct": {
+     "fields": {
+      "named_fields": [
+       [
+        "key",
+        "Vec<u8>"
+       ]
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Query__Profile",
    {
     "struct": {
@@ -983,6 +1059,11 @@
        49,
        "NodeInvite",
        "Reply__NodeInvite"
+      ],
+      [
+       60,
+       "Opens",
+       "Reply__Opens"
       ]
      ]
     }
@@ -1049,6 +1130,18 @@
    }
   ],
   [
+   "Reply__Opens",
+   {
+    "struct": {
+     "fields": {
+      "unnamed_fields": [
+       "Option<Open<Opens>>"
+      ]
+     }
+    }
+   }
+  ],
+  [
    "Reply__Profile",
    {
     "struct": {
@@ -1084,6 +1177,42 @@
        ]
       ]
      }
+    }
+   }
+  ],
+  [
+   "Rights",
+   {
+    "enum": {
+     "tag_width": 1,
+     "variants": [
+      [
+       0,
+       "Read",
+       "Rights__Read"
+      ],
+      [
+       255,
+       "Other",
+       "Rights__Other"
+      ]
+     ]
+    }
+   }
+  ],
+  [
+   "Rights__Other",
+   {
+    "struct": {
+     "fields": "empty"
+    }
+   }
+  ],
+  [
+   "Rights__Read",
+   {
+    "struct": {
+     "fields": "empty"
     }
    }
   ],

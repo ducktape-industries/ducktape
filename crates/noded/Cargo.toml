@@ -36,7 +36,7 @@ fluent31 = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
 finding = { workspace = true }
-halo = { workspace = true, features = ["http"] }
+halo = { workspace = true, features = ["browsers", "http"] }
 hex = "0.4"
 keyscheme = { workspace = true }
 light = { workspace = true }

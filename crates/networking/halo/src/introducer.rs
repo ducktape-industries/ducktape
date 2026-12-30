@@ -3,6 +3,9 @@
 //! whose card it holds, so many at once and so many bytes each: past that many, the one it carried
 //! longest gives way. Once all of them took a day's bytes no other begins before the next day (UTC),
 //! though the introducer starts again, and everything else goes on. It reads nothing of what it carries.
+//! For a browser it carries nothing: it brings the offer to the computer and the answer back, and tells
+//! the computer where the browser's checks to this introducer come from, which it neither passes on nor
+//! answers.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -13,12 +16,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::ed25519::PublicKey;
 use finding::{Answer, Ask, Genesis, Registry, Signed, Taken, Telling, Turned};
+#[cfg(feature = "browsers")]
+use finding::{MOST_OFFERED, Met, Offered};
 use futures::future::Either;
 use light::Header;
 use tokio::sync::oneshot;
 
 use crate::asking;
+#[cfg(feature = "browsers")]
+use crate::browsers::{ADDRESSES, Calls, name_given};
 use crate::links::{Carried, Links, Older};
+#[cfg(feature = "browsers")]
+use crate::transport::Ends as _;
 use crate::transport::Transport as _;
 
 /// What a stream ends with once its link took as many bytes as one may, or gave way to a later one.
@@ -36,6 +45,10 @@ const PIECE: usize = 16 << 10;
 /// and its computer dials anew.
 const SHORT: usize = 128 << 10;
 const LONG_AT_ONCE: usize = 4;
+/// How many computers that answered a browser are told at once where it is seen. It takes a second each,
+/// and past that many the one that waits longest gives way.
+#[cfg(feature = "browsers")]
+const MEETING_AT_ONCE: usize = 256;
 
 /// Puts what the registry says on the disk, before whoever changed it is answered.
 pub type Keep = Box<dyn Fn(&Taken) -> io::Result<()> + Send + Sync>;
@@ -165,6 +178,8 @@ pub(crate) struct Desk {
     bytes_each: u64,
     day: Budget,
     long: Places,
+    #[cfg(feature = "browsers")]
+    meeting: Places,
     tellings: AtomicU64,
 }
 
@@ -184,6 +199,8 @@ impl Desk {
             bytes_each: carries.bytes_each,
             day,
             long: Places::of(LONG_AT_ONCE),
+            #[cfg(feature = "browsers")]
+            meeting: Places::of(MEETING_AT_ONCE),
             tellings: AtomicU64::new(0),
         }
     }
@@ -233,7 +250,7 @@ impl Desk {
 
     /// Answers one ask after another until the stream ends or carries a link.
     async fn answers(
-        &self,
+        self: &Arc<Self>,
         by: Telling,
         from: &PublicKey,
         stream: &mut Carried,
@@ -261,7 +278,16 @@ impl Desk {
                         Err(turned) => Answer::Not(turned),
                     }
                 }
-                Some(Ask::Carried) | None => Answer::Not(Turned::Unread),
+                #[cfg(feature = "browsers")]
+                Some(Ask::Meet {
+                    network,
+                    computer,
+                    offered,
+                }) => match self.brings(&network, &computer, offered).await {
+                    Ok(met) => Answer::Met(met),
+                    Err(turned) => Answer::Not(turned),
+                },
+                _ => Answer::Not(Turned::Unread),
             };
             asking::tell(stream, &answer).await?;
         }
@@ -305,15 +331,85 @@ impl Desk {
         if !carries {
             return Err(Turned::Uncarried);
         }
+        let mut computer = self.opens(network, computer).await?;
+        let begun = asking::tell(&mut computer, &Ask::Carried).await;
+        begun.map_err(|_| Turned::Away)?;
+        Ok(computer)
+    }
+
+    /// A stream to a computer whose card stands here.
+    async fn opens(&self, network: &[u8; 32], computer: &[u8]) -> Result<Carried, Turned> {
         if !self.registry().holds(network, computer) {
             return Err(Turned::Away);
         }
         let links = self.links.upgrade().ok_or(Turned::Away)?;
         let computer = PublicKey::decode(Copying(computer)).map_err(|_| Turned::Away)?;
-        let mut computer = links.open_if_linked(&computer).await.ok_or(Turned::Away)?;
-        let begun = asking::tell(&mut computer, &Ask::Carried).await;
-        begun.map_err(|_| Turned::Away)?;
-        Ok(computer)
+        links.open_if_linked(&computer).await.ok_or(Turned::Away)
+    }
+}
+
+#[cfg(feature = "browsers")]
+impl Desk {
+    /// Brings a browser's offer to a computer and its answer back, and from then on tells the computer
+    /// where whoever calls the name in that answer is seen.
+    async fn brings(
+        self: &Arc<Self>,
+        network: &[u8; 32],
+        computer: &[u8],
+        offered: Offered,
+    ) -> Result<Met, Turned> {
+        let is_long = abi::encode(&offered).len() > MOST_OFFERED;
+        if is_long {
+            let sentence = format!("the offer is longer than {MOST_OFFERED} bytes");
+            return Err(Turned::Unmet(sentence));
+        }
+        let away = |_| Turned::Away;
+        let mut computer = self.opens(network, computer).await?;
+        let offer = Ask::Offered(offered);
+        asking::tell(&mut computer, &offer).await.map_err(away)?;
+        let length = asking::length(&mut computer).await.map_err(away)?;
+        let length = length.ok_or(Turned::Unheard)?;
+        if length > MOST_OFFERED {
+            let sentence = format!("its answer is longer than {MOST_OFFERED} bytes");
+            return Err(Turned::Unmet(sentence));
+        }
+        let answer = asking::said::<Answer>(&mut computer, length).await;
+        let met = match answer.map_err(away)? {
+            Some(Answer::Met(met)) => met,
+            Some(Answer::Not(turned)) => return Err(turned),
+            _ => return Err(Turned::Unheard),
+        };
+        let links = self.links.upgrade().ok_or(Turned::Away)?;
+        let name = name_given(&met.answer).unwrap_or_default();
+        let calls = links.browsers().called(name);
+        let calls = calls.map_err(|taken| Turned::Unmet(taken.to_string()))?;
+        links.runs(self.clone().tells(calls, computer));
+        Ok(met)
+    }
+
+    /// Tells a computer each address the browser calls from, until it needs to hear no more or this one's
+    /// place goes to a later one.
+    async fn tells(self: Arc<Self>, mut calls: Calls, mut computer: Carried) {
+        let let_go = computer.ended();
+        let telling = async {
+            let mut told = Vec::new();
+            while let Some(at) = calls.seen().await {
+                let is_news = !told.contains(&at) && told.len() < ADDRESSES;
+                if !is_news {
+                    continue;
+                }
+                told.push(at);
+                if asking::tell(&mut computer, &Ask::Seen { at })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        };
+        let mut place = self.meeting.take();
+        futures::pin_mut!(let_go, telling);
+        place.holds(futures::future::select(let_go, telling)).await;
     }
 }
 
