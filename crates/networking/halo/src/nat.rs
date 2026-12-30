@@ -30,8 +30,22 @@ struct Packet {
 pub enum Kind {
     Open,
     Cone,
+    /// Shows a host to each remote at another port, far from the last.
     Symmetric,
+    /// Shows a host to each remote at another port of one block, as a phone's carrier does.
+    Carrier,
     Firewalled,
+}
+
+impl Kind {
+    fn wanted_for_a_remote(self, mapped: usize) -> u16 {
+        match self {
+            Kind::Carrier => 0,
+            Kind::Open | Kind::Cone | Kind::Symmetric | Kind::Firewalled => {
+                u16::try_from(mapped).unwrap_or(0).wrapping_mul(1024)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -165,6 +179,11 @@ impl Router {
 
     pub fn dropped(&self) -> watch::Receiver<u64> {
         self.dropped.subscribe()
+    }
+
+    pub fn ports_in_use(&self) -> usize {
+        let ports = self.internet.ports();
+        ports.keys().filter(|at| at.ip() == self.public()).count()
     }
 
     pub fn free_port(&self) -> io::Result<u16> {
@@ -306,12 +325,13 @@ impl Host {
             _ if router.opened(port) => Filter::Everything,
             Kind::Open => Filter::Everything,
             Kind::Cone => sent.clone(),
-            Kind::Symmetric | Kind::Firewalled => Filter::Nothing,
+            Kind::Symmetric | Kind::Carrier | Kind::Firewalled => Filter::Nothing,
         };
         let six = router.six.map(IpAddr::V6);
+        let for_a_remote = router.kind.wanted_for_a_remote(place.mappings.len());
         let (ip, wanted, filter) = match flow {
             Flow::Every => (router.public(), port, kept),
-            Flow::To(remote) => (router.public(), 0, Filter::Only(remote)),
+            Flow::To(remote) => (router.public(), for_a_remote, Filter::Only(remote)),
             Flow::Six => (six.ok_or(io::ErrorKind::NetworkUnreachable)?, port, sent),
         };
         let inside = match flow {
@@ -334,8 +354,8 @@ impl Host {
         let flow = match (place.router.kind, to) {
             (Kind::Firewalled, _) => return Err(io::ErrorKind::PermissionDenied.into()),
             (_, SocketAddr::V6(_)) => Flow::Six,
-            (Kind::Symmetric, _) if !opened => Flow::To(to),
-            (Kind::Open | Kind::Cone | Kind::Symmetric, _) => Flow::Every,
+            (Kind::Symmetric | Kind::Carrier, _) if !opened => Flow::To(to),
+            (Kind::Open | Kind::Cone | Kind::Symmetric | Kind::Carrier, _) => Flow::Every,
         };
         self.mapping(place, flow)
     }

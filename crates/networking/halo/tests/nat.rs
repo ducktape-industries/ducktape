@@ -710,6 +710,30 @@ async fn links(met: &Met) {
     met.home.halo.direct(&met.phone.key).await;
 }
 
+const FEW_OF_A_CARRIERS_PORTS: usize = 16;
+
+#[test]
+fn a_phone_its_carrier_shows_at_another_port_to_each_address_reaches_home() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let phone = Router::new(Kind::Carrier, BOX, &web.internet);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        links(&met(&context, &phone, &home, None, &web).await).await;
+        assert!(phone.ports_in_use() < FEW_OF_A_CARRIERS_PORTS);
+    });
+}
+
+#[test]
+fn a_home_its_carrier_shows_at_another_port_to_each_address_is_reached() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let phone = Router::new(Kind::Cone, BOX, &web.internet);
+        let home = Router::new(Kind::Carrier, NODE, &web.internet);
+        links(&met(&context, &phone, &home, None, &web).await).await;
+        assert!(home.ports_in_use() < FEW_OF_A_CARRIERS_PORTS);
+    });
+}
+
 #[test]
 fn a_phone_behind_a_symmetric_router_reaches_home_over_ipv6() {
     runtime::Runner::default().start(|context| async move {
@@ -819,6 +843,30 @@ fn a_phone_or_a_home_that_moves_is_linked_to_where_it_is_before_its_old_link_end
             leads_to(far, &mover.key, there).await;
             mover.halo.direct(&far.key).await;
         }
+    });
+}
+
+#[test]
+fn a_phone_that_leaves_its_wifi_for_its_carrier_reaches_home_and_takes_few_of_its_ports() {
+    runtime::Runner::default().start(|context| async move {
+        let web = Web::new();
+        let wifi = Router::new(Kind::Cone, BOX, &web.internet);
+        let home = Router::new(Kind::Cone, NODE, &web.internet);
+        let met = met(&context, &wifi, &home, None, &web).await;
+        links(&met).await;
+        let nowhere = Router::new(Kind::Cone, MEETING, &Internet::default());
+        let carrier = Router::new(Kind::Carrier, OTHER_BOX, &web.internet);
+        for behind in [&nowhere, &carrier] {
+            met.phones_door.moves_behind(behind).unwrap();
+            met.phone.host.moves_behind(behind).unwrap();
+        }
+        let (home, phone) = (&met.home.halo, &met.phone.key);
+        let mut changes = home.link_changes(phone);
+        while home.standing(phone).map(|at| at.ip()) != Some(carrier.public()) {
+            changes.changed().await.unwrap();
+        }
+        met.phone.halo.direct(&met.home.key).await;
+        assert!(carrier.ports_in_use() < FEW_OF_A_CARRIERS_PORTS);
     });
 }
 

@@ -17,6 +17,7 @@ use futures::future::Either;
 use quinn::crypto::rustls::{
     HandshakeData, NoInitialCipherSuite, QuicClientConfig, QuicServerConfig,
 };
+use quinn::udp::Transmit;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -28,6 +29,7 @@ use tokio::sync::watch;
 use crate::members::Members;
 
 pub const NO_ROOM: &[u8] = b"no room";
+const PORTS_A_CARRIER_GIVES_ONE_SUBSCRIBER: u16 = 64;
 pub const COORDINATING: &[u8] = b"ducktape-coordinator";
 /// A coordinator that reads streams too, and so is asked for networks and carries links.
 pub const INTRODUCING: &[u8] = b"ducktape-introducer";
@@ -539,12 +541,17 @@ impl quinn::Runtime for Home {
 /// An endpoint and how it takes who dials it.
 #[derive(Clone)]
 pub(crate) struct Socket {
+    udp: Arc<dyn quinn::AsyncUdpSocket>,
     endpoint: quinn::Endpoint,
     server: quinn::ServerConfig,
     room: Room,
 }
 
 impl Socket {
+    fn bound(&self) -> Option<SocketAddr> {
+        self.endpoint.local_addr().ok()
+    }
+
     pub(crate) async fn accept(&self) -> Option<Coming> {
         let incoming = self.endpoint.accept().await?;
         Some(Coming {
@@ -598,10 +605,11 @@ fn listening(
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(server.clone()),
-        socket,
+        socket.clone(),
         runtime,
     )?;
     let taking = Socket {
+        udp: socket,
         endpoint,
         server,
         room,
@@ -614,6 +622,12 @@ fn carries(endpoint: &quinn::Endpoint, at: &SocketAddr) -> bool {
         let every = local.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED);
         every || local.is_ipv4() == at.is_ipv4()
     })
+}
+
+fn ports_beside(port: u16) -> impl Iterator<Item = u16> {
+    let first = port - port % PORTS_A_CARRIER_GIVES_ONE_SUBSCRIBER;
+    let block = first..=first + (PORTS_A_CARRIER_GIVES_ONE_SUBSCRIBER - 1);
+    block.filter(move |beside| *beside != port && *beside != 0)
 }
 
 pub struct Quic {
@@ -756,24 +770,43 @@ impl Quic {
         self.endpoint().local_addr()
     }
 
-    fn through(&self, at: &SocketAddr) -> Option<&quinn::Endpoint> {
-        let main = Some(self.endpoint());
+    fn through(&self, at: &SocketAddr) -> Option<&Socket> {
+        let main = Some(self.main_socket());
         let by_turn = match at {
-            SocketAddr::V4(_) => [main, self.door()],
-            SocketAddr::V6(_) => [self.door(), main],
+            SocketAddr::V4(_) => [main, self.doors_socket()],
+            SocketAddr::V6(_) => [self.doors_socket(), main],
         };
-        let mut endpoints = by_turn.into_iter().flatten();
-        endpoints.find(|endpoint| carries(endpoint, at))
+        let mut sockets = by_turn.into_iter().flatten();
+        sockets.find(|socket| carries(&socket.endpoint, at))
+    }
+
+    pub(crate) fn sends_a_byte_to_the_ports_beside(&self, at: SocketAddr) {
+        let Some(socket) = self.through(&at) else {
+            return;
+        };
+        let ip: IpAddr = match (socket.bound(), at.ip()) {
+            (Some(SocketAddr::V6(_)), IpAddr::V4(ip)) => ip.to_ipv6_mapped().into(),
+            (_, ip) => ip,
+        };
+        for port in ports_beside(at.port()) {
+            let _ = socket.udp.try_send(&Transmit {
+                destination: SocketAddr::new(ip, port),
+                ecn: None,
+                contents: &[0],
+                segment_size: None,
+                src_ip: None,
+            });
+        }
     }
 
     pub(crate) fn by_door(&self, at: &SocketAddr) -> bool {
-        let through = self.through(at).and_then(|by| by.local_addr().ok());
+        let through = self.through(at).and_then(Socket::bound);
         let door = self.door().and_then(|door| door.local_addr().ok());
         door.is_some() && through == door
     }
 
     pub(crate) fn leaves(&self, toward: SocketAddr) -> Option<IpAddr> {
-        let local = self.through(&toward)?.local_addr().ok()?;
+        let local = self.through(&toward)?.bound()?;
         self.routes.leaves(local.ip(), toward)
     }
 
@@ -800,7 +833,7 @@ impl Quic {
     }
 
     pub fn inside(&self, toward: SocketAddr) -> Option<SocketAddr> {
-        let port = self.through(&toward)?.local_addr().ok()?.port();
+        let port = self.through(&toward)?.bound()?.port();
         let from = self.leaves(toward)?;
         Some(SocketAddr::new(from.to_canonical(), port))
     }
@@ -844,7 +877,7 @@ impl Quic {
 
     async fn connect(&self, expected: Option<PublicKey>, at: SocketAddr) -> Result<Wire, Error> {
         let through = self.through(&at).filter(|_| self.reaches(&at));
-        let Some(endpoint) = through else {
+        let Some(socket) = through else {
             return Err(Error::OtherFamily);
         };
         let alpn = match &expected {
@@ -869,7 +902,8 @@ impl Quic {
         let mut client = quinn::ClientConfig::new(Arc::new(crypto));
         let (transport, silent) = heard(Room::OF_A_LINK);
         client.transport_config(transport);
-        let connection = endpoint.connect_with(client, at, NAME)?.await?;
+        let connecting = socket.endpoint.connect_with(client, at, NAME)?;
+        let connection = connecting.await?;
         Ok(Wire { connection, silent })
     }
 }
@@ -1052,6 +1086,18 @@ mod tests {
             assert_eq!(on("0.0.0.0:0", &rented), ["10.0.0.5"]);
             assert!(on("0.0.0.0:0", &[]).is_empty());
         });
+    }
+
+    #[test]
+    fn the_ports_beside_one_are_the_rest_of_its_block_and_never_port_zero() {
+        let beside = |port| ports_beside(port).collect::<Vec<u16>>();
+        let block: Vec<u16> = (39552..=39615).collect();
+        for port in [39552, 39563, 39615] {
+            let rest: Vec<u16> = block.iter().copied().filter(|at| *at != port).collect();
+            assert_eq!(beside(port), rest);
+        }
+        assert_eq!(beside(1), (2..=63).collect::<Vec<u16>>());
+        assert_eq!(beside(65535), (65472..=65534).collect::<Vec<u16>>());
     }
 
     #[test]

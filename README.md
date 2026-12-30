@@ -3089,7 +3089,7 @@ or `Unreachable { at, reason }`.
 Beside a `--halo` socket bound to every address (`0.0.0.0:<port>`) a node binds a second UDP
 socket, its door, which a phone or another computer comes in by from outside the node's network:
 by IPv6, or by one IPv4 port its router opens onto it. So a phone reaches the node where the
-punch below does not get through, as behind a carrier that maps each remote apart. A node whose
+punch below does not get through, as behind a carrier that maps each remote far apart. A node whose
 `--halo` names one address has no door, since its operator chose where it is reached.
 
 The door takes a key this node keeps a link to, one a coordinator introduced and the node's
@@ -3351,9 +3351,16 @@ forward. The direct link is preferred, and the relayed one closes once it is
 up, its WebSocket with it, even while somebody still holds a stream that link
 carried. Until then a node goes on dialing directly beside it, and once no link to the member
 stands the dial under way takes the relay as well, without waiting for its direct dials to
-fall silent. Behind a router that maps each remote apart (symmetric or carrier-grade
-NAT) the punch fails, and the node is reached at its door where both ends have IPv6 or its router
-opened a port; else halo stays on the relayed link. Two keys with no
+fall silent. A router that maps each remote apart (symmetric or carrier-grade NAT) sends what comes
+from behind it out of another port than the one an introducer saw, and the far end's router lets in
+only the port it sent to. A carrier gives one phone its ports in blocks, so as an end dials where an
+introducer saw the other, it sends a byte to each other port of that block of 64 as well, and its
+router lets in whichever of them the packets come from. It does so only where the direct links that came
+up from the address it sends from now see it at the very port it is bound to, and at no other: the
+router there keeps ports, while behind a carrier, where a phone is as it leaves its Wi-Fi, each byte
+would cost it one of its own. Where the ports lie further apart, or both ends are behind
+such a router, the punch fails, and the node is reached at its door where both ends have IPv6 or its
+router opened a port; else halo stays on the relayed link. Two keys with no
 `ws://` or `wss://` address that keep a link to each other, members or peers of
 a linked network, learn where the other is reached from a key both keep a link
 to. A node tells its address to every key linked to it, seated or not, and

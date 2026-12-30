@@ -273,6 +273,7 @@ struct Link {
     relayed_from: Option<IpAddr>,
     by_door: bool,
     near: Option<IpAddr>,
+    near_as_it_came_up: Option<IpAddr>,
     left: Option<Left>,
     silent: quic::Silence,
     answers: mpsc::Sender<Said>,
@@ -586,6 +587,11 @@ struct Told {
 impl Told {
     fn asked_from(&self, asked: &[SocketAddr]) -> bool {
         self.introduced.values().any(|at| at.udp == asked)
+    }
+
+    fn an_introducer_saw_it_at(&self, at: &SocketAddr) -> bool {
+        let mut introduced = self.introduced.values();
+        introduced.any(|place| place.udp.first() == Some(at))
     }
 }
 
@@ -2110,10 +2116,14 @@ impl Links {
             return dial;
         }
         let (links, to, there) = (self.clone(), to.clone(), at.clone());
+        let told = whereabouts.told.clone();
         let dial = async move {
             let began = Instant::now();
             let dialed = match &there {
-                At::Address(at) => links.dial_directly(&to, *at).await,
+                At::Address(at) => {
+                    links.opens_its_router_to_the_ports_beside(*at, &told);
+                    links.dial_directly(&to, *at).await
+                }
                 At::Web(https) => links.dial_at_web(&to, https).await,
             };
             dialed.map_err(|_| began)
@@ -2125,6 +2135,25 @@ impl Links {
             dial,
         }));
         dial
+    }
+
+    fn opens_its_router_to_the_ports_beside(&self, at: SocketAddr, told: &Told) {
+        let far_end_was_seen_there = public(at.ip()) && told.an_introducer_saw_it_at(&at);
+        let behind_another_router = !self.outside().contains(&at.ip());
+        let a_carrier_may_show_it_beside =
+            at.is_ipv4() && far_end_was_seen_there && behind_another_router;
+        let opens = a_carrier_may_show_it_beside && self.keeps_its_port_on_the_way_to(at);
+        if opens {
+            self.quic.sends_a_byte_to_the_ports_beside(at);
+        }
+    }
+
+    fn keeps_its_port_on_the_way_to(&self, at: SocketAddr) -> bool {
+        let (Ok(bound), Some(near)) = (self.quic.local(), self.quic.leaves(at)) else {
+            return false;
+        };
+        let seeing = self.seen.lock().expect("the seen lock is never poisoned");
+        seeing.is_seen_at_the_port_it_is_bound_to(bound.port(), near)
     }
 
     async fn dial_directly(
@@ -2684,15 +2713,15 @@ impl Links {
             return;
         };
         let held = peer.held();
-        let direct = held.iter().any(|held| {
+        let direct = held.iter().find(|held| {
             let direct = held.open() && held.path == Path::Direct && !held.by_door;
             direct && held.connection.stable_id() == link
         });
-        if !direct {
+        let Some(near) = direct.map(|link| link.near_as_it_came_up) else {
             return;
-        }
+        };
         let moved = self.publish(|seeing| {
-            seeing.saw(link, at);
+            seeing.saw(link, at, near);
         });
         self.sighted.send_replace(());
         drop(held);
@@ -2729,7 +2758,7 @@ impl Links {
         }
         let seeing = self.seen.lock().expect("the seen lock is never poisoned");
         let seen = links.iter().filter_map(|link| seeing.seen.get(link));
-        seen.map(SocketAddr::ip).collect()
+        seen.map(|sight| sight.at.ip()).collect()
     }
 
     fn unlearned(&self) -> bool {
@@ -2795,6 +2824,7 @@ impl Links {
             relayed_from,
             by_door,
             near,
+            near_as_it_came_up: near,
             left: None,
             silent: wire.silent.clone(),
             answers: answers.clone(),
@@ -3544,26 +3574,33 @@ fn where_seen(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     addrs
 }
 
+/// Where the far end of a link saw this end as the link came up, which it says once, and the address this
+/// computer had then: it tells of the router before that address, wherever the link goes on from.
+struct Sight {
+    at: SocketAddr,
+    near: Option<IpAddr>,
+}
+
 #[derive(Default)]
 struct Seeing {
     guessed: Option<SocketAddr>,
     door: Option<u16>,
     opened: Option<SocketAddr>,
     own: Option<SocketAddr>,
-    seen: HashMap<usize, SocketAddr>,
+    seen: HashMap<usize, Sight>,
     ports: BTreeMap<IpAddr, BTreeMap<u16, usize>>,
 }
 
 impl Seeing {
-    fn saw(&mut self, link: usize, at: SocketAddr) {
+    fn saw(&mut self, link: usize, at: SocketAddr, near: Option<IpAddr>) {
         self.closed(link);
-        self.seen.insert(link, at);
+        self.seen.insert(link, Sight { at, near });
         let links = self.ports.entry(at.ip()).or_default().entry(at.port());
         *links.or_default() += 1;
     }
 
     fn closed(&mut self, link: usize) {
-        let Some(at) = self.seen.remove(&link) else {
+        let Some(Sight { at, .. }) = self.seen.remove(&link) else {
             return;
         };
         let Some(ports) = self.ports.get_mut(&at.ip()) else {
@@ -3589,6 +3626,15 @@ impl Seeing {
             only.then(|| SocketAddr::new(*ip, *port))
         };
         self.ports.iter().filter_map(at_one_port).collect()
+    }
+
+    fn is_seen_at_the_port_it_is_bound_to(&self, bound: u16, near: IpAddr) -> bool {
+        let from_there = self.seen.values().filter(|sight| sight.near == Some(near));
+        let seen = from_there.map(|sight| sight.at).filter(SocketAddr::is_ipv4);
+        let (own, others): (Vec<SocketAddr>, Vec<SocketAddr>) =
+            seen.partition(|at| at.port() == bound);
+        own.iter()
+            .any(|own| others.iter().all(|other| other.ip() != own.ip()))
     }
 
     fn by_hand(&self) -> Vec<SocketAddr> {
@@ -4837,6 +4883,32 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_goes_on_from_another_address_says_nothing_of_the_router_there() {
+        runtime::Runner::default().start(|context| async move {
+            let (computer, here, there, far) = on_a_computer(&context).await;
+            let link = dialed(&here, &far, &there).await;
+            let own = SocketAddr::new([203, 0, 113, 7].into(), at(&here).port());
+            let keeps_its_port = || {
+                let home: SocketAddr = "198.51.100.2:9100".parse().unwrap();
+                here.keeps_its_port_on_the_way_to(home)
+            };
+            here.saw(&far, link.stable_id(), own.to_string());
+            assert!(keeps_its_port());
+            computer.sends_from(ANOTHER, false);
+            assert!(!keeps_its_port(), "nobody saw it from there");
+            here.rerouted();
+            followed(Arc::downgrade(&here), far.clone(), link.clone()).await;
+            assert!(here.known(&far).unwrap().direct(), "the link goes on");
+            assert!(!keeps_its_port(), "its far end says it once");
+            here.saw(&far, link.stable_id(), own.to_string());
+            assert!(!keeps_its_port(), "the word was under way as it moved");
+            let newer = dialed(&here, &far, &there).await;
+            here.saw(&far, newer.stable_id(), own.to_string());
+            assert!(keeps_its_port());
+        });
+    }
+
+    #[test]
     fn another_link_ends_only_one_this_computer_has_no_address_left_for() {
         runtime::Runner::default().start(|context| async move {
             for keeps in [true, false] {
@@ -5429,10 +5501,10 @@ mod tests {
             ..Seeing::default()
         };
         assert_eq!(seeing.reached(), [guessed]);
-        seeing.saw(1, seen);
-        seeing.saw(2, seen);
+        seeing.saw(1, seen, None);
+        seeing.saw(2, seen, None);
         assert_eq!(seeing.reached(), [seen]);
-        seeing.saw(3, other);
+        seeing.saw(3, other, None);
         assert!(seeing.reached().is_empty());
         seeing.closed(3);
         assert_eq!(seeing.reached(), [seen]);
@@ -5444,6 +5516,28 @@ mod tests {
         );
         seeing.closed(2);
         assert_eq!(seeing.reached(), [guessed]);
+    }
+
+    #[test]
+    fn a_router_keeps_ports_only_where_a_link_sees_this_end_at_its_own_and_none_at_another() {
+        let own: SocketAddr = "203.0.113.7:9100".parse().unwrap();
+        let another: SocketAddr = "203.0.113.7:39563".parse().unwrap();
+        let [near, elsewhere] = [[192, 168, 0, 7], [10, 0, 0, 7]].map(IpAddr::from);
+        let keeps = |seeing: &Seeing| seeing.is_seen_at_the_port_it_is_bound_to(own.port(), near);
+        let mut seeing = Seeing {
+            guessed: Some(own),
+            ..Seeing::default()
+        };
+        assert!(!keeps(&seeing), "a guess is no sight of it");
+        seeing.saw(1, another, Some(near));
+        assert!(!keeps(&seeing), "a carrier gave it another");
+        seeing.saw(2, own, Some(near));
+        assert!(!keeps(&seeing), "it is seen at both");
+        seeing.closed(1);
+        assert!(keeps(&seeing));
+        seeing.saw(3, another, Some(elsewhere));
+        assert!(keeps(&seeing), "another router gave it another");
+        assert!(!seeing.is_seen_at_the_port_it_is_bound_to(own.port(), elsewhere));
     }
 
     #[test]
@@ -5783,14 +5877,14 @@ mod tests {
             ..Seeing::default()
         };
         assert_eq!(seeing.mine(), [at("[2001:db8::7]:50060")]);
-        seeing.saw(1, at("203.0.113.7:9100"));
+        seeing.saw(1, at("203.0.113.7:9100"), None);
         let by_hand = [
             "203.0.113.7:9100",
             "203.0.113.7:50060",
             "[2001:db8::7]:50060",
         ];
         assert_eq!(seeing.mine(), by_hand.map(at));
-        seeing.saw(2, at("198.51.100.4:9100"));
+        seeing.saw(2, at("198.51.100.4:9100"), None);
         let at_each = [
             "198.51.100.4:9100",
             "203.0.113.7:9100",
@@ -6604,7 +6698,7 @@ mod tests {
             let node = computer.started(&context, 1, Vec::new());
             let port = node.udp().unwrap().port();
             let seen: SocketAddr = "203.0.113.7:4000".parse().unwrap();
-            node.publish(|seeing| seeing.saw(0, seen));
+            node.publish(|seeing| seeing.saw(0, seen, None));
             let here = node.here();
             assert_eq!(here.inside, [SocketAddr::new(at_home, port)]);
             assert_eq!(here.outside, [seen]);
@@ -6685,7 +6779,7 @@ mod tests {
                 let mine: SocketAddr = outside.parse().unwrap();
                 asker.publish(|seeing| {
                     *seeing = Seeing::default();
-                    seeing.saw(0, mine);
+                    seeing.saw(0, mine, None);
                 });
                 let at = ["203.0.113.7:9100", "192.168.0.7:9100"];
                 let at: Vec<SocketAddr> = at.map(|at| at.parse().unwrap()).to_vec();
