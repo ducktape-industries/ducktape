@@ -45,6 +45,13 @@ channel's pack, which `ran` leaves as `programs.commit` (`programs_of_this_relea
 that vote named, or to those the channel names, since a file that came out otherwise is
 one nobody has run (`ops/next.py`).
 
+This channel is a page of files, which a network's owner sees only on the Software page. A
+network that takes its updates over a link is asked for the core by one approval request,
+with the files there already, once the core is on the `stable` channel of the publishing
+network's release program too. So whoever dispatched publishes it there as soon as the run
+has passed (tools `docs/publish-stable.md`, § A core): one left out is a core that a network
+running it is not asked to leave for the next that executes the same rules.
+
 The channel has a second use: a computer that joins any network starts as the file the
 channel offers. One that does not execute the version in force there gets no state, so it
 never reaches the core that network voted for. A version therefore begins, on the network
