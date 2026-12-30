@@ -220,12 +220,6 @@ asks! {
         /// Each name a program went by before the one it has, up to a block.
         Query renames(height) = { "renames": height },
             reads ["renames.0.0", "renames.0.1"], without Fails;
-        Query sources() = "sources",
-            reads [
-                "sources.programs.0.program", "sources.programs.0.code", "sources.programs.0.source.commit.repo",
-                "sources.programs.0.source.commit.commit", "sources.programs.0.source.unstamped",
-                "sources.programs.0.source.unread"
-            ], without Fails;
         Op schedule_over(height, program, code, params, expected) =
             { "schedule_over": {
                 "scheduled": {

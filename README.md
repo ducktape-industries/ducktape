@@ -1977,8 +1977,10 @@ Set of the program to the code and params at that height, refused unless the
 code under its name is the expected one (`--params ""` for none; `--print`
 prints the op's hex, encoded through the node's live programs schema, and sends
 nothing). Before it signs a programs vote that Sets
-or Publishes a program, `ducktape vote` reads live Sources and refuses code whose stamped commit
-does not descend from the one live under that name, as the Compare of the program in the `forge` role tells;
+or Publishes a program, by whichever op and however many at once, `ducktape vote` holds each to the code it
+expects under its name, which is all that programs takes it over, a rename that comes before it counted: it
+refuses code whose stamped commit does not descend from that one's, as the Compare of the program in the
+`forge` role tells;
 `--rollback` (on `vote role`, `vote motion` and `vote programs schedule-over`) also passes code
 built from an ancestor of it, and never divergent code. The commits alone say so, whatever repository
 each code names: a copy of a repository, under a name of its own, continues it. A network

@@ -1,9 +1,10 @@
-//! A programs vote's Set held, before the node signs it, to the source live under its name: the
-//! candidate's commit descends from live Sources (an ancestor only in a rollback vote), whatever
-//! repository each names; a live commit this network's forge doesn't hold leaves it to the vote.
+//! Each Set of a programs vote held, before the node signs it, to the code it expects to replace, over
+//! which alone programs takes it: the candidate's commit descends from that code's (an ancestor only in
+//! a rollback vote), whatever repository each names; one this network's forge doesn't hold leaves it to the vote.
 use abi::section::source::{SECTION, Source};
-use abi::{ProgramId, Roles, role};
+use abi::{BlobId, ProgramId, Roles, role};
 use host::Layer;
+use noded::wire::Status;
 use noded::{Client, Workspace};
 use program_client::{Section, asks};
 use serde_json::Value;
@@ -20,88 +21,58 @@ pub async fn checked(
         return Ok(());
     };
     let status = client.status().await.sentence()?;
-    let key = workspace.identity().sentence()?;
-    let programs_role = status
-        .roles
-        .bound(role::PROGRAMS)
-        .map_err(|refusal| refusal.sentence)?
-        .clone();
     let programs = spoken::of_role(workspace, client, &status, role::PROGRAMS).await?;
     let decoded = programs
         .decode_op(op)
         .map_err(|fault| format!("the vote's op does not read as a programs op: {fault}"))?;
-    let Some(candidate) = set(&decoded)? else {
-        return Ok(());
-    };
-    let sources = programs
-        .encode_query(&asks::programs::sources())
-        .sentence()?;
-    let asked = spoken::ask(
-        client,
-        &key,
-        &status,
-        &programs_role,
-        sources,
-        Layer::Preconfirmed,
-    )
-    .await?;
-    let answered = spoken::reply(&programs, &programs_role, &asked)?;
-    let Some(running) = answered["sources"]["programs"].as_array() else {
-        return Err(format!("programs answered Sources as {answered}"));
-    };
-    let Some(live) = running
-        .iter()
-        .find(|live| live["program"].as_str() == Some(candidate.program.as_str()))
-    else {
-        return Ok(());
-    };
-    if live["code"] == candidate.code {
-        return Ok(());
+    for candidate in sets(&decoded)? {
+        held(workspace, client, &status, &candidate, rollback).await?;
     }
+    Ok(())
+}
+
+async fn held(
+    workspace: &Workspace,
+    client: &Client,
+    status: &Status,
+    candidate: &Candidate,
+    rollback: bool,
+) -> Result<(), String> {
     let refused = |why: &str| format!("Set {} refused: {why}", candidate.program);
-    let live_source = live_source(&candidate.program, &live["source"])?;
-    let code = crate::blob_of(&candidate.code)
-        .ok_or_else(|| refused(&format!("its code {} is no blob id", candidate.code)))?;
-    let stamp = match program_client::section(client, &code, SECTION)
-        .await
-        .sentence()?
-    {
-        Section::Held(stamp) => stamp,
-        Section::NoBlob => {
-            return Err(refused(
-                "the node holds no candidate code; put it with `ducktape blob put <file> --kind program --wait`, then vote",
-            ));
-        }
-        Section::NoSection => {
-            return Err(refused(
-                "candidate has no source commit; pack it from a committed checkout, which stamps one",
-            ));
-        }
-        Section::Failed(refusal) => {
-            return Err(refused(&format!(
-                "the candidate code does not read: {refusal}"
-            )));
-        }
+    let asked = [candidate.replaces, candidate.code].map(|code| (code, SECTION));
+    let read = program_client::sections(client, &asked).await.sentence()?;
+    let [live, stamped] = read.as_slice() else {
+        return Err(refused(
+            "the node does not say what the two codes were built from",
+        ));
     };
-    let stamped: Source = abi::decode(&stamp).map_err(|refusal| refused(&refusal.sentence))?;
-    let Some(live_source) = live_source else {
+    let live =
+        built_from(live, "the code it expects under its name").map_err(|why| refused(&why))?;
+    let stamped = built_from(stamped, "the candidate").map_err(|why| refused(&why))?;
+    let stamped = stamped.ok_or_else(|| {
+        refused(
+            "candidate has no source commit; pack it from a committed checkout, which stamps one",
+        )
+    })?;
+    let Some(live) = live else {
         return Ok(());
     };
+    let key = workspace.identity().sentence()?;
     let ask = async |forge: &ProgramId, query: Value| {
-        let interface = spoken::of_role(workspace, client, &status, role::FORGE)
+        let interface = spoken::of_role(workspace, client, status, role::FORGE)
             .await
             .map_err(Unanswered::Unread)?;
         let request = interface
             .encode_query(&query)
             .map_err(|fault| Unanswered::Unread(fault.to_string()))?;
-        let answer = spoken::asked(client, &key, &status, forge, request, Layer::Preconfirmed)
+        let answer = spoken::asked(client, &key, status, forge, request, Layer::Preconfirmed)
             .await
             .map_err(Unanswered::Asked)?;
         spoken::reply(&interface, forge, &answer).map_err(Unanswered::Unread)
     };
     let set = Set {
         program: &candidate.program,
-        live: &live_source,
+        live: &live,
         stamped: &stamped,
         rollback,
     };
@@ -112,6 +83,21 @@ pub async fn checked(
         );
     }
     Ok(())
+}
+
+/// The commit a code says it was built from; none for one that says nothing.
+fn built_from(read: &Section, which: &str) -> Result<Option<Source>, String> {
+    match read {
+        Section::Held(stamp) => match abi::decode(stamp) {
+            Ok(source) => Ok(Some(source)),
+            Err(refusal) => Err(refusal.sentence),
+        },
+        Section::NoSection => Ok(None),
+        Section::NoBlob => Err(format!(
+            "the node does not hold {which}; put it with `ducktape blob put <file> --kind program --wait`, then vote"
+        )),
+        Section::Failed(refusal) => Err(format!("{which} does not read: {refusal}")),
+    }
 }
 
 struct Set<'a> {
@@ -221,10 +207,12 @@ async fn lineage(
     Ok(Lineage::Held)
 }
 
-#[derive(Debug, PartialEq)]
+/// New code for a name that runs other code when it lands.
+#[derive(Clone, Debug, PartialEq)]
 struct Candidate {
     program: String,
-    code: Value,
+    code: BlobId,
+    replaces: BlobId,
 }
 
 fn programs_op(voted: Option<&(String, Vec<u8>)>) -> Option<&[u8]> {
@@ -234,45 +222,59 @@ fn programs_op(voted: Option<&(String, Vec<u8>)>) -> Option<&[u8]> {
     }
 }
 
-fn live_source(program: &str, provenance: &Value) -> Result<Option<Source>, String> {
-    if provenance == "unstamped" {
-        return Ok(None);
-    }
-    if let Some(why) = provenance.get("unread") {
-        return Err(format!(
-            "Set {program} refused: live Sources does not read its code: {why}"
-        ));
-    }
-    let source = &provenance["commit"];
-    match (source["repo"].as_str(), source["commit"].as_str()) {
-        (Some(repo), Some(commit)) => Ok(Some(Source {
-            repo: repo.to_owned(),
-            commit: commit.to_owned(),
-        })),
-        _ => Err(format!(
-            "Set {program} refused: live Sources reads its code as {provenance}"
-        )),
+/// Every `change` an op holds beside the code it expects under its name, whichever op of the role it is
+/// and however many it makes.
+fn changes<'a>(op: &'a Value, expected: Option<&'a Value>) -> Vec<(&'a Value, Option<&'a Value>)> {
+    match op {
+        Value::Object(fields) => {
+            let expected = fields.get("expected").or(expected);
+            let each = fields.iter().map(|(name, value)| match name.as_str() {
+                "change" => vec![(value, expected)],
+                _ => changes(value, expected),
+            });
+            each.flatten().collect()
+        }
+        Value::Array(items) => {
+            let each = items.iter().map(|item| changes(item, expected));
+            each.flatten().collect()
+        }
+        _ => Vec::new(),
     }
 }
 
-fn set(op: &Value) -> Result<Option<Candidate>, String> {
-    let change = match (op.get("schedule_over"), op.get("schedule_over_in")) {
-        (Some(over), _) => &over["scheduled"]["change"],
-        (_, Some(over_in)) => &over_in["change"],
-        _ => return Ok(None),
-    };
+fn sets(op: &Value) -> Result<Vec<Candidate>, String> {
+    let sets = changes(op, None).into_iter().map(set);
+    sets.filter_map(Result::transpose).collect()
+}
+
+fn set((change, expected): (&Value, Option<&Value>)) -> Result<Option<Candidate>, String> {
     let entry = match (change.get("set"), change.get("publish")) {
         (Some(entry), _) => entry,
         (_, Some(publish)) => &publish["entry"],
         _ => return Ok(None),
     };
     let Some(program) = entry["program"].as_str() else {
-        return Err(format!("the programs op names no program: {op}"));
+        return Err(format!("the programs op names no program: {change}"));
     };
-    Ok(Some(Candidate {
+    let id = |code: &Value| {
+        crate::blob_of(code).ok_or_else(|| format!("Set {program} refused: {code} is no blob id"))
+    };
+    let replaces = match expected {
+        None => {
+            return Err(format!(
+                "Set {program} refused: the op does not say which code it expects under that name"
+            ));
+        }
+        Some(Value::Null) => return Ok(None),
+        Some(expected) => id(expected)?,
+    };
+    let code = id(&entry["code"])?;
+    let replaced = Candidate {
         program: program.to_owned(),
-        code: entry["code"].clone(),
-    }))
+        code,
+        replaces,
+    };
+    Ok((code != replaces).then_some(replaced))
 }
 
 fn verdict(
@@ -290,13 +292,13 @@ fn verdict(
     match (rollback, ancestor) {
         (true, true) => Ok(()),
         (true, false) => Err(format!(
-            "Set {program} refused: rollback candidate {into} is no ancestor of live Sources {from}; a rollback goes to a commit {from} was built on"
+            "Set {program} refused: rollback candidate {into} is no ancestor of the live {from}; a rollback goes to a commit {from} was built on"
         )),
         (false, true) => Err(format!(
-            "Set {program} refused: candidate {into} does not descend from live Sources {from}, which was built on it; to go back to it, vote with --rollback"
+            "Set {program} refused: candidate {into} does not descend from the live {from}, which was built on it; to go back to it, vote with --rollback"
         )),
         (false, false) => Err(format!(
-            "Set {program} refused: candidate {into} does not descend from live Sources {from}; merge {from} into its branch, build that and vote it"
+            "Set {program} refused: candidate {into} does not descend from the live {from}; merge {from} into its branch, build that and vote it"
         )),
     }
 }
@@ -306,64 +308,136 @@ mod tests {
     use std::cell::RefCell;
 
     use abi::section::source::Source;
-    use abi::{ProgramId, Refusal, Roles, reason, role};
+    use abi::{BlobId, ProgramId, Refusal, Roles, reason, role};
     use clap::Parser as _;
+    use program_client::Section;
     use serde_json::{Value, json};
 
     use super::{
-        Candidate, Lineage, Set, Unanswered, lineage, live_source, programs_op, set, verdict,
+        Candidate, Lineage, Set, Unanswered, built_from, lineage, programs_op, sets, verdict,
     };
     use crate::{Cli, Verb};
 
-    fn entry() -> serde_json::Value {
-        json!({"program": "chat", "code": {"sha256": "07".repeat(32)}, "params": ""})
+    fn code(byte: u8) -> Value {
+        json!({"sha256": hex::encode([byte; 32])})
     }
 
-    fn candidate() -> Candidate {
+    fn entry(program: &str, byte: u8) -> Value {
+        json!({"program": program, "code": code(byte), "params": ""})
+    }
+
+    fn candidate(program: &str, byte: u8, replaces: u8) -> Candidate {
         Candidate {
-            program: "chat".into(),
-            code: json!({"sha256": "07".repeat(32)}),
+            program: program.into(),
+            code: BlobId::Sha256([byte; 32]),
+            replaces: BlobId::Sha256([replaces; 32]),
         }
     }
 
     #[test]
-    fn only_a_programs_set_or_publish_voted_through_the_programs_role_is_held_to_live_sources() {
-        let over = json!({"schedule_over": {
-            "scheduled": {"height": 9, "change": {"set": entry()}},
-            "expected": null,
-        }});
-        let over_in = json!({"schedule_over_in": {
-            "blocks": 60, "change": {"set": entry()}, "expected": null,
-        }});
-        let publish = json!({"schedule_over_in": {
-            "blocks": 60, "change": {"publish": {"entry": entry(), "roles": []}}, "expected": null,
-        }});
-        assert_eq!(set(&over).unwrap(), Some(candidate()));
-        assert_eq!(set(&over_in).unwrap(), Some(candidate()));
-        assert_eq!(set(&publish).unwrap(), Some(candidate()));
-        assert_eq!(set(&json!({"cancel": {"program": "chat"}})).unwrap(), None);
-        let remove = json!({"schedule_over_in": {"blocks": 60, "change": {"remove": "chat"}, "expected": null}});
-        assert_eq!(set(&remove).unwrap(), None);
-        assert!(set(&json!({"schedule_over_in": {"change": {"set": {}}}})).is_err());
+    fn every_programs_set_or_publish_voted_is_held_to_the_code_it_expects_to_replace() {
+        let set = json!({"set": entry("chat", 7)});
+        let publish = json!({"publish": {"entry": entry("chat", 7), "roles": []}});
+        for change in [&set, &publish] {
+            let scheduled = json!({"height": 9, "change": change});
+            for op in [
+                json!({"schedule_over": {"scheduled": scheduled, "expected": code(1)}}),
+                json!({"schedule_after": {"scheduled": scheduled, "expected": code(1), "after": ["pages"]}}),
+                json!({"schedule_over_in": {"blocks": 60, "change": change, "expected": code(1)}}),
+            ] {
+                assert_eq!(sets(&op).unwrap(), [candidate("chat", 7, 1)], "{op}");
+            }
+        }
         let programs = ("programs".to_owned(), vec![1]);
         assert_eq!(programs_op(Some(&programs)), Some(&[1][..]));
         assert_eq!(programs_op(Some(&("halo".to_owned(), vec![1]))), None);
         assert_eq!(programs_op(None), None);
     }
 
+    fn several(op: &str, steps: &[(Value, Value)]) -> Value {
+        let each = steps.iter();
+        let changes: Vec<_> = each
+            .map(|(change, expected)| json!({"change": change, "expected": expected, "after": ["chat"]}))
+            .collect();
+        json!({op: {"blocks": 60, "changes": changes}})
+    }
+
     #[test]
-    fn unstamped_live_code_has_no_source_to_hold_a_candidate_to_and_unread_code_refuses() {
-        let stamped = Source {
+    fn each_of_several_changes_is_held_to_the_code_of_its_own() {
+        for op in ["schedule", "schedule_together"] {
+            let op = several(
+                op,
+                &[
+                    (json!({"set": entry("chat", 7)}), code(1)),
+                    (json!({"remove": "arcade"}), code(2)),
+                    (
+                        json!({"publish": {"entry": entry("pages", 8), "roles": []}}),
+                        code(3),
+                    ),
+                    (json!({"set": entry("tally", 9)}), Value::Null),
+                ],
+            );
+            let held = [candidate("chat", 7, 1), candidate("pages", 8, 3)];
+            assert_eq!(sets(&op).unwrap(), held, "{op}");
+        }
+    }
+
+    #[test]
+    fn a_set_over_a_program_that_a_rename_brings_there_is_held_to_that_programs_code() {
+        let op = several(
+            "schedule",
+            &[
+                (json!({"rename": {"from": "chat", "to": "talk"}}), code(1)),
+                (json!({"set": entry("talk", 7)}), code(1)),
+            ],
+        );
+        assert_eq!(sets(&op).unwrap(), [candidate("talk", 7, 1)]);
+    }
+
+    #[test]
+    fn a_change_that_brings_no_other_code_to_a_program_is_held_to_nothing() {
+        let set = |change: Value, expected: Value| json!({"schedule_over_in": {"blocks": 60, "change": change, "expected": expected}});
+        for op in [
+            json!({"cancel": {"program": "chat"}}),
+            set(json!({"remove": "chat"}), code(1)),
+            set(json!({"set": entry("chat", 1)}), code(1)),
+            set(json!({"set": entry("chat", 7)}), Value::Null),
+        ] {
+            assert!(sets(&op).unwrap().is_empty(), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_set_that_does_not_say_what_it_replaces_is_refused() {
+        let change = json!({"set": entry("chat", 7)});
+        let silent = json!({"schedule": {"height": 9, "change": change}});
+        let refused = sets(&silent).unwrap_err();
+        assert!(refused.contains("which code it expects"), "{refused}");
+        for (change, expected) in [
+            (json!({"set": {}}), code(1)),
+            (json!({"set": {"program": "chat"}}), code(1)),
+            (change, json!("chat")),
+        ] {
+            let op = json!({"schedule_over_in": {"change": change, "expected": expected}});
+            assert!(sets(&op).is_err(), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_code_that_says_no_commit_has_none_and_one_that_is_not_there_or_does_not_read_refuses() {
+        let source = Source {
             repo: "programs".into(),
             commit: "a1".into(),
         };
-        let commit = json!({"commit": {"repo": "programs", "commit": "a1"}});
-        assert_eq!(live_source("chat", &commit), Ok(Some(stamped)));
-        assert_eq!(live_source("arcade", &json!("unstamped")), Ok(None));
-        let unread = json!({"unread": "its blob is not held here"});
-        let refused = live_source("chat", &unread).unwrap_err();
-        assert!(refused.contains("its blob is not held here"), "{refused}");
-        assert!(live_source("chat", &json!({"commit": {}})).is_err());
+        let stamp = Section::Held(abi::encode(&source));
+        assert_eq!(built_from(&stamp, "it"), Ok(Some(source)));
+        assert_eq!(built_from(&Section::NoSection, "it"), Ok(None));
+        let absent = built_from(&Section::NoBlob, "the candidate").unwrap_err();
+        assert!(absent.contains("does not hold the candidate"), "{absent}");
+        let broken = Refusal::new(reason::INVALID_INPUT, "it is no module");
+        let unread = built_from(&Section::Failed(broken), "the candidate").unwrap_err();
+        assert!(unread.contains("it is no module"), "{unread}");
+        assert!(built_from(&Section::Held(vec![0xff]), "it").is_err());
     }
 
     fn held_to(
