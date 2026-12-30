@@ -493,7 +493,7 @@ fn a_network_that_is_not_closed_answers_any_key() {
 fn over_an_introducers_link_a_stranger_is_told_how_to_come_in_and_no_address_on_any_network() {
     let policies = [QueryPolicy::Open, QueryPolicy::Signed, QueryPolicy::Closed];
     for policy in policies {
-        founded_on(declared_by_the_probe(policy), |mut founded| async move {
+        founded_on(declared_by_the_probe(policy), |founded| async move {
             let (asks, before) = (Asks::of(&founded), newest(&founded));
             let stranger = public(&PrivateKey::from_seed(9));
             let whom = introduced_by_its_link(&stranger);
@@ -523,18 +523,58 @@ fn over_an_introducers_link_a_stranger_is_told_how_to_come_in_and_no_address_on_
             }
             assert_eq!(told(&before, whom, &asks.for_its_own()).await, [false; 13]);
             assert!(stands_outside(&before, whom, TIME).await.unwrap());
-            let unknown = members_unless_known(&before, &stranger, TIME).await;
-            assert_eq!(unknown.unwrap(), Ok(Some(vec![public(&founded.key)])));
-            for own in [person(), reader(), founded.key.clone()].map(|key| public(&key)) {
-                let known = members_unless_known(&before, &own, TIME).await;
-                assert_eq!(known.unwrap(), Ok(None));
-                let own = told(&before, introduced_by_its_link(&own), &asks.for_its_own()).await;
-                assert_eq!(own, [true; 13]);
-            }
-            let after = foreseeing(&mut founded, &stranger).await;
-            assert_eq!(told(&after, whom, &asks.for_its_own()).await, [true; 13]);
+            let unknown = is_known(&before, &stranger, TIME).await;
+            assert_eq!(unknown.unwrap(), Ok(false));
         });
     }
+}
+
+#[test]
+fn over_an_introducers_link_a_key_the_network_knows_is_told_whose_it_is_and_no_more() {
+    let policies = [QueryPolicy::Open, QueryPolicy::Signed, QueryPolicy::Closed];
+    for policy in policies {
+        founded_on(declared_by_the_probe(policy), |mut founded| async move {
+            let (asks, before) = (Asks::of(&founded), newest(&founded));
+            let asked_of_identity = [Read::Query {
+                program: "identity",
+                request: &asks.undeclared,
+            }];
+            let of_its_own = |read: &Read<'_>| match read {
+                Read::Carried { program, .. } => *program == "identity",
+                _ => false,
+            };
+            let whose_it_is = asks.for_its_own().map(|read| of_its_own(&read));
+            assert_eq!(whose_it_is.iter().filter(|told| **told).count(), 1);
+            for own in [person(), reader(), founded.key.clone()].map(|key| public(&key)) {
+                assert_eq!(is_known(&before, &own, TIME).await.unwrap(), Ok(true));
+                let whom = introduced_by_its_link(&own);
+                assert_eq!(told(&before, whom, &asks.for_its_own()).await, whose_it_is);
+                assert_eq!(told(&before, whom, &asked_of_identity).await, [true]);
+                assert!(!stands_outside(&before, whom, TIME).await.unwrap());
+                let judged = judged(&before, whom, TIME).await.unwrap().unwrap();
+                let says = judged.told(&Read::Carried {
+                    program: "valset",
+                    read: &asks.members,
+                });
+                assert!(matches!(says, Admitted::KeysAlone(_)));
+            }
+            let newcomer = public(&PrivateKey::from_seed(9));
+            let whom = introduced_by_its_link(&newcomer);
+            assert_eq!(told(&before, whom, &asked_of_identity).await, [false]);
+            let after = foreseeing(&mut founded, &newcomer).await;
+            assert_eq!(told(&after, whom, &asked_of_identity).await, [true]);
+            assert_eq!(told(&after, whom, &asks.for_its_own()).await, whose_it_is);
+        });
+    }
+}
+
+#[test]
+fn over_an_introducers_link_a_frame_is_taken_that_may_let_a_key_in_and_no_other() {
+    founded_on(genesis, |founded| async move {
+        let taken = |program: &str| lets_a_key_in(&founded.next, program);
+        assert!(["identity", "halo"].into_iter().all(taken));
+        assert!(!["valset", "access", "probe"].into_iter().any(taken));
+    });
 }
 
 #[test]
@@ -546,6 +586,8 @@ fn a_stranger_is_told_of_each_program_that_answers_anyone_over_an_introducers_li
         let introduced = Judged::Introduced {
             members: members.clone(),
             keep_computers: vec!["probe".to_owned()],
+            itself: None,
+            identity: None,
         };
         for judged in [Judged::Outside { members }, introduced] {
             let unread = unread_by(&newest, judged).unwrap();

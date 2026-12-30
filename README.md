@@ -2402,6 +2402,15 @@ account holds its key, the device says again who it is (`Halo::names_itself`, wh
 down) and keeps the computer; the two tell each other where they are as any two do and link directly
 (`Halo::sought_directly`), and the introduced link gives way.
 
+A coordinator is no relay, and nothing here falls back on one (orthory, lab 1051, and the comments on the short
+link's page). It introduces two computers to each other, and where no direct path opens between them they go by
+another computer of their own network or not at all. The first link of a device its network does not know yet is the
+one thing it carries, so that whoever merely holds a network's link learns no address of somebody's home. An
+introducer cannot tell what it carries, so the computer at the far end keeps to this: over a carried link it answers any key
+what a stranger needs to be let in, tells a key it knows only whose it is besides, by which a device learns that it is in,
+and takes no frame but one to the programs that fill the identity and halo roles (`readers::judged`,
+`readers::lets_a_key_in`). So no client has an introducer for its way to a network it is in already.
+
 No network needs a coordinator, and nothing here assumes one. A network that lists none is found nowhere by its bare
 link, which opens on a device that knows the network already. Its invitation names the computer it was made on and where that is
 on its own networks, such as a home's Wi-Fi or Tailscale (`ducklink::Computer`), never where it is on the internet, since a link
@@ -4490,22 +4499,25 @@ whole key, which is how another network meets this one, under a header that from
 `Version::Headed` on holds none of a block's frames. The code of a program that
 declares something is itself served (`/v1/blobs` and the routes under it that read one) and is the only
 code `/v1/programs` names to them, since its interface is how a client asks. An invite
-lets its bearer join and read nothing before. Over a link an introducer carried, any network tells a key it does not
-know this much and less: neither whose its computers are (a computer's row, what the programs that
+lets its bearer join and read nothing before. Over a link an introducer carried, any network tells any key
+this much and less: neither whose its computers are (a computer's row, what the programs that
 fill the validators, halo and crosspond roles are asked by name) nor a program's whole code, whose custom
 sections still say how it is asked. The routes that say how the node stands, hold a connection for long, step
 a fork or take an upload are for whoever is linked with it directly (`server::but_over_an_introduced_link`).
+A key an account or a member holds is told one thing more there, what the program that fills the identity role answers it, and
+the rest once it is linked with directly.
 
 Neither of the two is told where a computer of the network is, which may be somebody's home. The judge
 itself answers them `Members` with each key and no address, and `HaloCleared` with every key, so a halo of
-any version reads there members with no address of their own, until an account holds its key and it is told
-them whole (`readers::Admitted::KeysAlone`). Only two sorts of address are told to anyone, both on purpose: a
+any version reads there members with no address of their own, until an account holds its key and it asks over a
+link nobody carries, and is told them whole (`readers::Admitted::KeysAlone`). Only two sorts of address are told to anyone, both on purpose: a
 coordinator's, by which a computer joins, and one the holder of the network's links gave crosspond for the
 linked networks to dial (`Halos`). A test asks what anyone may ask and fails on an answer that holds a member's
 address (`query/tests.rs`).
 
 `/v1/submit` takes a frame of any key, since the
-programs judge it, and holds one from outside only once it would apply (Client commands). An
+programs judge it, and holds one from outside only once it would apply (Client commands). Over a link an introducer
+carried it takes only one to the programs that fill the identity and halo roles. An
 upload is taken from whoever may read a blob,
 judged by the key that signed its put before a byte of it is on the disk. A lane this node would
 dial for its caller under its own key (`/v1/lane/call`) it dials for its own alone, and

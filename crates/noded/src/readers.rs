@@ -1,8 +1,10 @@
 // Who reads what this node answers, judged here for every read by the network's query policy, the read
 // lists of the access role and the account the reader's key reads as. A network that answers its own
 // alone tells anyone else what its programs let anyone ask, and those programs' code, which says how.
-// Any network tells no more to whoever came by its link alone, and not that code. Neither of them is
-// told where the network's computers are: they are answered here with the keys of those alone.
+// Any network tells no more over a link an introducer carried, and not that code: such a link lets a key
+// in and carries nothing else, so one the network knows is told there whose it is besides, which is how
+// it learns that it is in. Nobody outside or over such a link is told where the network's computers are:
+// they are answered here with the keys of those alone.
 // Under read lists anyone is still told what became of an op, the code of every program that declares
 // something, since a list guards what its program answers and never its code, and the rows a program
 // declares, unless its list keeps the reader from it.
@@ -81,6 +83,13 @@ enum Of<'a> {
 }
 
 impl<'a> Read<'a> {
+    fn asks(&self, asked: &str) -> bool {
+        match self {
+            Read::Query { program, .. } | Read::Carried { program, .. } => *program == asked,
+            _ => false,
+        }
+    }
+
     pub(crate) fn asked(reached: &'a Reached, request: &'a [u8]) -> Read<'a> {
         match reached {
             Reached::Program(program) => Read::Query { program, request },
@@ -184,11 +193,15 @@ pub(crate) enum Judged {
     Outside {
         members: Vec<Vec<u8>>,
     },
-    /// Neither, over a link an introducer carried, on any network. The programs that keep where its
+    /// Any key, over a link an introducer carried, on any network. The programs that keep where its
     /// computers are answer it nothing they are asked by name.
     Introduced {
         members: Vec<Vec<u8>>,
         keep_computers: Vec<ProgramId>,
+        /// How the key is judged over a link of its own, where it is an account's or a member's: identity
+        /// answers it so, which is how it learns that it was let in.
+        itself: Option<Box<Judged>>,
+        identity: Option<ProgramId>,
     },
 }
 
@@ -231,6 +244,11 @@ impl Judged {
                 (admitted, unlisted(read))
             }
             Judged::Outside { .. } => (for_anyone(read, declared)?, outside()),
+            Judged::Introduced {
+                itself: Some(itself),
+                identity: Some(identity),
+                ..
+            } if read.asks(identity) => return itself.admitted(read, declared),
             Judged::Introduced { keep_computers, .. } => {
                 let told =
                     !names_its_computers(read, keep_computers) && for_anyone(read, declared)?;
@@ -336,7 +354,7 @@ fn names_its_computers(read: &Read<'_>, keep_computers: &[ProgramId]) -> bool {
 pub(crate) fn introduced() -> Refusal {
     Refusal::new(
         reason::UNAUTHORIZED,
-        "over a link an introducer carried, this network answers what a device needs to be let in, and more once it is linked with directly",
+        "over a link an introducer carried, this network answers and takes what a device needs to be let in, and more once it is linked with directly",
     )
 }
 
@@ -369,42 +387,47 @@ fn unlisted(read: &Read<'_>) -> Refusal {
     Refusal::new(reason::UNAUTHORIZED, sentence)
 }
 
-/// The members, where `key` is neither one of them nor reads as an account.
-async fn members_unless_known<E: Context>(
+/// Whether `key` reads as an account or is a member's.
+async fn is_known<E: Context>(
     newest: &Newest<E>,
     key: &[u8],
     time: u64,
-) -> host::Result<Result<Option<Vec<Vec<u8>>>, Refusal>> {
+) -> host::Result<Result<bool, Refusal>> {
     if account(newest, key, time).await?.is_some() {
-        return Ok(Ok(None));
+        return Ok(Ok(true));
     }
     let members = members(&newest.source(), time).await?;
-    Ok(members.map(|members| {
-        let is_one = members.iter().any(|member| member == key);
-        (!is_one).then_some(members)
-    }))
+    Ok(members.map(|members| members.iter().any(|member| member == key)))
 }
 
-/// How a key that came over an introducer's link is judged where it is neither an account's nor a
-/// member's, or none where it is one.
+/// How a key is judged over a link an introducer carried.
 async fn introduced_to<E: Context>(
     newest: &Newest<E>,
     key: &[u8],
     time: u64,
-) -> host::Result<Result<Option<Judged>, Refusal>> {
-    let members = match members_unless_known(newest, key, time).await? {
-        Ok(Some(members)) => members,
-        Ok(None) => return Ok(Ok(None)),
+) -> host::Result<Result<Judged, Refusal>> {
+    let source = newest.source();
+    let members = match members(&source, time).await? {
+        Ok(members) => members,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let source = newest.source();
+    let member = members.iter().any(|member| member == key);
+    let is_known = member || account(newest, key, time).await?.is_some();
+    let itself = match is_known {
+        true => match linked_as(newest, key, time).await? {
+            Ok(itself) => Some(Box::new(itself)),
+            Err(refusal) => return Ok(Err(refusal)),
+        },
+        false => None,
+    };
     let keep = [role::VALIDATORS, role::HALO, role::CROSSPOND];
     let keep = keep.into_iter().filter_map(|role| source.role(role).ok());
-    let keep_computers = keep.cloned().collect();
-    Ok(Ok(Some(Judged::Introduced {
+    Ok(Ok(Judged::Introduced {
         members,
-        keep_computers,
-    })))
+        keep_computers: keep.cloned().collect(),
+        itself,
+        identity: source.role(role::IDENTITY).ok().cloned(),
+    }))
 }
 
 async fn judged<E: Context>(
@@ -412,14 +435,18 @@ async fn judged<E: Context>(
     whom: Whom<'_>,
     time: u64,
 ) -> host::Result<Result<Judged, Refusal>> {
-    let Whom { key, introduced } = whom;
-    if introduced {
-        match introduced_to(newest, key, time).await? {
-            Ok(Some(judged)) => return Ok(Ok(judged)),
-            Ok(None) => {}
-            Err(refusal) => return Ok(Err(refusal)),
-        }
+    match whom.introduced {
+        true => introduced_to(newest, whom.key, time).await,
+        false => linked_as(newest, whom.key, time).await,
     }
+}
+
+/// How a key is judged over a link of its own.
+async fn linked_as<E: Context>(
+    newest: &Newest<E>,
+    key: &[u8],
+    time: u64,
+) -> host::Result<Result<Judged, Refusal>> {
     let readers = match newest.readers(time).await? {
         Ok(readers) => readers,
         Err(refusal) => return Ok(Err(refusal)),
@@ -525,11 +552,11 @@ pub(crate) async fn known<E: Context>(
     time: u64,
 ) -> crate::Result<Result<(), Refusal>> {
     let judging = move || {
-        let judging = members_unless_known(&newest, &key, time);
+        let judging = is_known(&newest, &key, time);
         let judged = tokio::runtime::Handle::current().block_on(judging)?;
-        Ok::<_, host::Error>(judged.and_then(|members| match members {
-            None => Ok(()),
-            Some(_) => Err(unknown()),
+        Ok::<_, host::Error>(judged.and_then(|is_known| match is_known {
+            true => Ok(()),
+            false => Err(unknown()),
         }))
     };
     asker.offload(judging).await?.map_err(crate::Error::from)
@@ -600,8 +627,17 @@ async fn stands_outside<E: Context>(
     let judged = judged(newest, whom, time).await?;
     Ok(matches!(
         judged,
-        Ok(Judged::Outside { .. } | Judged::Introduced { .. })
+        Ok(Judged::Outside { .. } | Judged::Introduced { itself: None, .. })
     ))
+}
+
+/// Whether a frame to `target` may let a key in: identity's gives it an account or puts it on one, and
+/// halo's registers a computer. Over a link an introducer carried no other is taken.
+pub(crate) fn lets_a_key_in<E: Context>(view: &View<E>, target: &str) -> bool {
+    let source = view.source();
+    let target = source.id_now(target);
+    let mut let_in = [role::IDENTITY, role::HALO].into_iter();
+    let_in.any(|role| source.role(role).is_ok_and(|program| program == target))
 }
 
 fn asked_by_nobody<E: Context>(view: &View<E>) -> host::Result<Vec<ProgramId>> {

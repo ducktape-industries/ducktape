@@ -188,6 +188,9 @@ impl<E: Context> Ctx<E> {
             Ok(proven) => proven,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        if !self.takes(&asker, &checked.submission().target)? {
+            return Ok(Err(crate::readers::introduced()));
+        }
         self.daemon
             .current
             .for_anchor(
@@ -201,6 +204,16 @@ impl<E: Context> Ctx<E> {
         let taking =
             move |from| async move { daemon.take(checked, from, source, preconfirm).await };
         asker.submit(taking).await?
+    }
+
+    /// Whether a frame to `target` goes on: over a link an introducer carried only one that may let a key
+    /// in does.
+    fn takes(&self, asker: &Asker, target: &str) -> Result<bool> {
+        if !asker.introduced() {
+            return Ok(true);
+        }
+        let view = self.view()?;
+        Ok(crate::readers::lets_a_key_in(&view, target))
     }
 
     async fn verified(
