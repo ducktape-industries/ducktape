@@ -26,6 +26,8 @@ pub enum Owner {
     Account(u64),
     /// A halo this computer keeps a link to, by its key.
     Node(Vec<u8>),
+    /// The runs here of a program that asks servers outside, each a connection of its own.
+    Program(String),
     /// Everyone who has proved nothing yet, together.
     Stranger,
 }
@@ -87,6 +89,7 @@ struct Owned {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Weight {
     promised: u64,
+    promised_to_streams: u64,
     kept: u64,
     files: u64,
 }
@@ -112,6 +115,12 @@ pub struct Kept {
     held: Held,
     bytes: u64,
     files: u64,
+}
+
+/// What one stream of a connection's may have this computer hold unseen, for as long as this lives.
+pub struct Promised {
+    held: Held,
+    bytes: u64,
 }
 
 struct Counted {
@@ -174,6 +183,7 @@ impl Connections {
             owner: Owner::Stranger,
             weight: Weight {
                 promised: self.sizes.idle,
+                promised_to_streams: 0,
                 kept: 0,
                 files,
             },
@@ -268,6 +278,14 @@ impl Held {
     pub fn promises(&self, bytes: u64) {
         let promised = self.idle() + bytes;
         self.weighs(bytes, |weight| weight.promised = promised);
+    }
+
+    pub fn promises_a_stream(&self, bytes: u64) -> Promised {
+        self.weighs(bytes, |weight| weight.promised_to_streams += bytes);
+        Promised {
+            held: self.clone(),
+            bytes,
+        }
     }
 
     /// Whose it is, proved. The first proof stands: a link that carries what others ask stays its own.
@@ -384,6 +402,14 @@ impl Kept {
 impl Drop for Kept {
     fn drop(&mut self) {
         self.counts(0, 0);
+    }
+}
+
+impl Drop for Promised {
+    fn drop(&mut self) {
+        let bytes = self.bytes;
+        let ended = |weight: &mut Weight| weight.promised_to_streams -= bytes;
+        self.held.weighs(0, ended);
     }
 }
 
@@ -507,17 +533,20 @@ impl Room {
 
 impl Weight {
     fn bytes(&self) -> u64 {
-        self.promised.saturating_add(self.kept)
+        let promised = self.promised.saturating_add(self.promised_to_streams);
+        promised.saturating_add(self.kept)
     }
 
     fn add(&mut self, other: Weight) {
         self.promised += other.promised;
+        self.promised_to_streams += other.promised_to_streams;
         self.kept += other.kept;
         self.files += other.files;
     }
 
     fn sub(&mut self, other: Weight) {
         self.promised -= other.promised;
+        self.promised_to_streams -= other.promised_to_streams;
         self.kept -= other.kept;
         self.files -= other.files;
     }

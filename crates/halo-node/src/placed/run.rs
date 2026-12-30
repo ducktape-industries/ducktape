@@ -39,6 +39,7 @@ use abi::{
 };
 use chain_frame::frame::{Frame, Signing as _};
 use commonware_cryptography::ed25519::PrivateKey;
+use connections::Connections;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
@@ -53,6 +54,7 @@ use super::blobs::Blobs;
 use super::counting::{Asker, Asking, Whose};
 use super::follow::Follow;
 use super::lane::{Arrival, Doors, Held, Lanes, Lived};
+use super::outside::Outside;
 use super::query::Reader;
 use super::tenancy::{Begun, Left, Tenancy, Work};
 use super::workdir::Reach;
@@ -65,6 +67,7 @@ use crate::{LightNode, Seek, Sought};
 pub(crate) struct Served {
     pub(crate) client: Client,
     pub(crate) own_api: OwnApi,
+    pub(crate) connections: Arc<Connections>,
     pub(crate) blobs: Blobs,
     pub(crate) key: PrivateKey,
     pub(crate) network: String,
@@ -363,6 +366,9 @@ struct Acts {
     told: process::Told,
 }
 
+/// A call a run made of its host and waits for: its ticket, its target and what it says.
+pub(super) type Awaited = (Ticket, String, Vec<u8>);
+
 /// The fate still to come of each op a run submitted.
 #[derive(Default)]
 struct Submitted(std::sync::Mutex<Vec<oneshot::Receiver<Fate>>>);
@@ -402,6 +408,7 @@ struct Finished {
 struct Own<'a, 'h> {
     lanes: Option<&'a Held<'h, Arc<Links>>>,
     streams: &'a http::Streams,
+    outside: &'a Outside,
     holding: &'a Holding,
     taken: &'a locks::Taken<'a>,
     proving: &'a Proving<Pinning>,
@@ -420,7 +427,8 @@ struct Lent<'a> {
 struct Hosted<'a> {
     tenancy: &'a Tenancy,
     served: &'a Served,
-    awaited: VecDeque<(Ticket, String, Vec<u8>)>,
+    outside: &'a Outside,
+    awaited: VecDeque<Awaited>,
     tickets: Ticket,
 }
 
@@ -896,6 +904,10 @@ impl Host for Step<'_, '_> {
             other => HostReply::Refused(unserved(&other)),
         }
     }
+
+    fn held(&self, bytes: u64) {
+        self.hosted.outside.holds(bytes);
+    }
 }
 
 pub(crate) fn spawn(served: &Arc<Served>, placed: &Arc<Placed>, work: Work, head: Head) {
@@ -934,7 +946,9 @@ async fn logged(
     };
     started(&placed.placement, &handed, head.height, begun);
     let lifecycle = handed.lifecycle;
-    let ended = run(served, placed, event, head, begun, acts).await;
+    let outside = Outside::new(served.connections.clone(), &placed.placement.program);
+    let running = run(served, placed, event, head, begun, acts, &outside);
+    let ended = outside.ended_for_room(running).await;
     served
         .counting
         .ran(&placed.placement.program, ended.is_err());
@@ -1150,6 +1164,7 @@ async fn run(
     head: Head,
     begun: Begun,
     acts: &Acts,
+    outside: &Outside,
 ) -> Result<(), String> {
     let roles = held_roles(served).await?;
     let placement = &placed.placement;
@@ -1168,6 +1183,7 @@ async fn run(
     let mut hosted = Hosted {
         tenancy: &placed.tenancy,
         served: served.as_ref(),
+        outside,
         awaited: VecDeque::new(),
         tickets: 0,
     };
@@ -1202,6 +1218,7 @@ async fn run(
     let own = Own {
         lanes: held.as_ref(),
         streams: &streams,
+        outside,
         holding: &holding,
         taken: &taken,
         proving: &proving,
@@ -1219,12 +1236,14 @@ async fn run(
             Ok(Ran::Parked(suspended)) => suspended,
             Err(fault) => return Err(fault.to_string()),
         };
-        for (ticket, target, payload) in hosted.awaited.drain(..) {
+        let sending = outside.sends(&hosted.awaited);
+        for ((ticket, target, payload), sending) in hosted.awaited.drain(..).zip(sending) {
             let placing = (target == PROCESS).then(|| reading.again());
             let reads = (!waits_on_other_than_the_node(&target, &payload)).then(|| reading.clone());
             called(placement, begun, &target);
             let asking = placed.asker.asks(&target);
             flying.push(async move {
+                let _sending = sending;
                 let asked = Instant::now();
                 let told = process::Told::default();
                 let lent = Lent {
@@ -1301,8 +1320,14 @@ async fn answered(
         tenancy: &placed.tenancy,
     };
     match target {
-        HTTP => http::fetched(&placed.http, reach(placed), payload).await,
-        HTTP_OPEN => http::opened(&placed.http, reach(placed), payload, own.streams).await,
+        HTTP => {
+            let held = own.outside.asks();
+            http::fetched(&placed.http, reach(placed), payload, &held).await
+        }
+        HTTP_OPEN => {
+            let held = own.outside.asks();
+            http::opened(&placed.http, reach(placed), payload, own.streams, &held).await
+        }
         HTTP_NEXT => http::next_chunk(payload, own.streams).await,
         HTTP_PACE => http::pace(payload, own.streams),
         PROCESS => process_asked(served, placed, payload, lent).await,

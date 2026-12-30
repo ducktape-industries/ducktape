@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use abi::open::Open;
 use abi::role::halo::{Capability, HTTP_CONNECT, http};
 use abi::{Refusal, reason};
+use connections::{Held, Promised};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use node_client::Keepalive;
@@ -24,18 +25,22 @@ use super::counting::Asker;
 
 /// A response read a chunk at a time, and when its request was asked for.
 struct Stream {
+    held: Held,
+    _unread: Promised,
     asked: Instant,
     pace: Mutex<http::Pace>,
     response: tokio::sync::Mutex<reqwest::Response>,
 }
 
 impl Stream {
-    fn of(asked: Instant, response: reqwest::Response) -> Stream {
+    fn of(held: &Held, asked: Instant, response: reqwest::Response) -> Stream {
         let pace = http::Pace {
             head_us: micros_since(asked),
             newest_us: None,
         };
         Stream {
+            held: held.clone(),
+            _unread: held.promises_a_stream(u64::from(MOST_UNREAD)),
             asked,
             pace: Mutex::new(pace),
             response: tokio::sync::Mutex::new(response),
@@ -234,6 +239,7 @@ fn method(method: &http::Method) -> Result<reqwest::Method, Refusal> {
     Ok(known)
 }
 
+const MOST_UNREAD: u32 = 2 << 20;
 const HTTP2_PING_AFTER_SILENCE: Duration = Duration::from_secs(30);
 const HTTP2_PING_ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 
@@ -246,6 +252,7 @@ fn builder(beyond: Beyond, asker: Asker) -> reqwest::ClientBuilder {
         .tcp_keepalive(Keepalive::CHROMIUM.idle)
         .tcp_keepalive_interval(Keepalive::CHROMIUM.interval)
         .tcp_keepalive_retries(None::<u32>)
+        .http2_initial_stream_window_size(MOST_UNREAD)
         .http2_keep_alive_interval(HTTP2_PING_AFTER_SILENCE)
         .http2_keep_alive_timeout(HTTP2_PING_ANSWERED_WITHIN);
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
@@ -277,12 +284,22 @@ fn headers_of(response: &reqwest::Response) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) async fn fetched(pool: &Pool, reach: Reach, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
-    let response = sent(pool, reach, payload).await?;
+pub(crate) async fn fetched(
+    pool: &Pool,
+    reach: Reach,
+    payload: &[u8],
+    held: &Held,
+) -> Result<Vec<u8>, Refusal> {
+    let mut response = sent(pool, reach, payload).await?;
     let status = response.status().as_u16();
     let headers = headers_of(&response);
-    let read = response.bytes().await;
-    let body = read.map_err(|error| refused(&error))?.to_vec();
+    let mut body = Vec::new();
+    let mut kept = held.keeps(0);
+    while let Some(chunk) = response.chunk().await.map_err(|error| refused(&error))? {
+        held.moved();
+        body.extend_from_slice(&chunk);
+        kept.set(body.capacity() as u64);
+    }
     Ok(abi::encode(&http::Response {
         status,
         headers,
@@ -295,6 +312,7 @@ pub(crate) async fn opened(
     reach: Reach,
     payload: &[u8],
     streams: &Streams,
+    held: &Held,
 ) -> Result<Vec<u8>, Refusal> {
     let asked = Instant::now();
     let response = sent(pool, reach, payload).await?;
@@ -303,7 +321,7 @@ pub(crate) async fn opened(
     let stream = streams.opened.fetch_add(1, Ordering::AcqRel);
     streams
         .held()
-        .insert(stream, Arc::new(Stream::of(asked, response)));
+        .insert(stream, Arc::new(Stream::of(held, asked, response)));
     Ok(abi::encode(&http::Opened {
         status,
         headers,
@@ -317,6 +335,7 @@ pub(crate) async fn next_chunk(payload: &[u8], streams: &Streams) -> Result<Vec<
     let chunk = open.response.lock().await.chunk().await;
     match chunk {
         Ok(Some(chunk)) => {
+            open.held.moved();
             open.pace().newest_us = Some(micros_since(open.asked));
             Ok(abi::encode(&Some(chunk.to_vec())))
         }

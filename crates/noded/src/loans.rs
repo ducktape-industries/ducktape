@@ -159,7 +159,7 @@ impl Loans {
 fn halo_of(connection: &Held) -> Option<String> {
     match connection.known().now_or_never()? {
         Owner::Node(key) => Some(hex::encode(key)),
-        Owner::Account(_) | Owner::Stranger => None,
+        Owner::Account(_) | Owner::Program(_) | Owner::Stranger => None,
     }
 }
 

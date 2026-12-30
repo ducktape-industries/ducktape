@@ -3,6 +3,8 @@ use std::net::SocketAddr;
 use super::*;
 use crate::placed::beyond::tests::seen_at;
 use crate::placed::counting::{Counting, Whose};
+use crate::placed::outside::Outside;
+use crate::placed::outside::tests::{MEGABYTE, always_with_left};
 
 const OUTSIDE: Reach = Reach {
     beyond: true,
@@ -15,6 +17,10 @@ const LOOPBACK: Reach = Reach {
 
 fn asker() -> Asker {
     Counting::default().asker("model")
+}
+
+fn unbounded() -> Held {
+    Arc::new(connections::Connections::default()).open(0)
 }
 
 fn unasked() -> Pool {
@@ -113,9 +119,43 @@ async fn a_server_on_loopback_answers_a_placement_granted_it() {
         headers: Vec::new(),
     };
     let ask = abi::encode(&(head, Vec::<u8>::new()));
-    let answered = fetched(&unasked(), LOOPBACK, &ask).await.unwrap();
+    let (pool, held) = (unasked(), unbounded());
+    let answered = fetched(&pool, LOOPBACK, &ask, &held).await.unwrap();
     let answer: http::Response = abi::decode(&answered).unwrap();
     assert_eq!((answer.status, answer.body), (200, b"a model".to_vec()));
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_answer_read_whole_ends_its_run_once_it_is_more_than_this_computer_has_left() {
+    use axum::{Router, body::Body, routing::get};
+
+    const PIECE: &[u8] = &[b'a'; 64 << 10];
+    let sent_in_all = 64 * MEGABYTE as usize;
+    let much = move || async move {
+        let pieces = (0..sent_in_all / PIECE.len()).map(|_| Ok::<_, std::io::Error>(PIECE));
+        Body::from_stream(futures::stream::iter(pieces))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route("/", get(much));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let head = http::Head {
+        method: http::Method::Get,
+        target: format!("http://{address}/"),
+        headers: Vec::new(),
+    };
+    let ask = abi::encode(&(head, Vec::<u8>::new()));
+    let computer = always_with_left(4 * MEGABYTE);
+    let (outside, pool) = (Outside::new(computer.clone(), "egress"), unasked());
+    let run = async {
+        let held = outside.asks();
+        let read = fetched(&pool, LOOPBACK, &ask, &held).await;
+        read.map(drop).map_err(|refusal| refusal.sentence)
+    };
+    let why = outside.ended_for_room(run).await.unwrap_err();
+    assert!(why.contains("no more room"), "{why}");
+    assert_eq!(computer.held().0, 0);
     server.abort();
 }
 
@@ -143,14 +183,16 @@ async fn a_connection_is_counted_as_it_opens_and_not_for_each_request_it_carries
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let counting = Counting::default();
     let pool = Pool::new(seen_at(&[]), counting.asker("model"));
+    let held = unbounded();
     for _ in 0..2 {
-        fetched(&pool, LOOPBACK, &here).await.unwrap();
+        fetched(&pool, LOOPBACK, &here, &held).await.unwrap();
     }
     assert_eq!(connects(&counting), (1, 0, 0));
     let unheard = tokio::net::TcpSocket::new_v4().unwrap();
     unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let nowhere = asking(unheard.local_addr().unwrap());
-    assert!(fetched(&pool, LOOPBACK, &nowhere).await.is_err());
+    let refused = fetched(&pool, LOOPBACK, &nowhere, &held).await;
+    assert!(refused.is_err());
     assert_eq!(connects(&counting), (2, 1, 0));
     server.abort();
 }
@@ -182,6 +224,18 @@ async fn a_stream_tells_when_its_head_and_its_newest_chunk_came_for_as_long_as_i
     assert_eq!(over.reason, reason::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn what_an_open_stream_may_hold_unread_counts_until_it_ends() {
+    let computer = always_with_left(100 * MEGABYTE);
+    let outside = Outside::new(computer.clone(), "egress");
+    let streams = Streams::default();
+    let talking = held_by(&outside.asks(), &streams, 0);
+    assert_eq!(computer.held().0, u64::from(MOST_UNREAD));
+    drop(talking);
+    next_chunk(&abi::encode(&0u64), &streams).await.unwrap();
+    assert_eq!(computer.held().0, 0);
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("error sending request for url (https://api.example.com/v1)")]
 struct Sending(#[source] Closed);
@@ -200,16 +254,19 @@ fn a_refusal_keeps_every_cause_of_the_error_that_made_it() {
     );
 }
 
-fn held(
-    streams: &Streams,
-    stream: u64,
-) -> futures::channel::mpsc::UnboundedSender<std::io::Result<bytes::Bytes>> {
+type Talking = futures::channel::mpsc::UnboundedSender<std::io::Result<bytes::Bytes>>;
+
+fn held(streams: &Streams, stream: u64) -> Talking {
+    held_by(&unbounded(), streams, stream)
+}
+
+fn held_by(held: &Held, streams: &Streams, stream: u64) -> Talking {
     let (send, chunks) = futures::channel::mpsc::unbounded();
     let body = reqwest::Body::wrap_stream(chunks);
     let response = reqwest::Response::from(axum::http::Response::new(body));
     streams
         .held()
-        .insert(stream, Arc::new(Stream::of(Instant::now(), response)));
+        .insert(stream, Arc::new(Stream::of(held, Instant::now(), response)));
     send
 }
 
@@ -231,12 +288,15 @@ async fn a_request_no_connection_opened_for_is_told_apart_from_one_cut_after_it_
         let (mut server, _) = listener.accept().await.unwrap();
         server.read_u8().await.unwrap();
     };
-    let (sent, ()) = tokio::join!(opened(&pool, OUTSIDE, &ask, &streams), cut);
+    let held = unbounded();
+    let (sent, ()) = tokio::join!(opened(&pool, OUTSIDE, &ask, &streams, &held), cut);
     assert_eq!(sent.unwrap_err().reason, reason::WRONG_STATE);
     let unheard = tokio::net::TcpSocket::new_v4().unwrap();
     unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let (pool, ask) = asking(unheard.local_addr().unwrap());
-    let refused = opened(&pool, OUTSIDE, &ask, &streams).await.unwrap_err();
+    let refused = opened(&pool, OUTSIDE, &ask, &streams, &held)
+        .await
+        .unwrap_err();
     assert_eq!(refused.reason, reason::NOT_FOUND, "{}", refused.sentence);
 }
 
@@ -459,10 +519,11 @@ async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_respons
     };
     let ask = abi::encode(&(head, Vec::<u8>::new()));
     let pool = resolving(address);
-    let once = fetched(&pool, OUTSIDE, &ask).await.unwrap();
+    let held = unbounded();
+    let once = fetched(&pool, OUTSIDE, &ask, &held).await.unwrap();
     let first: http::Response = abi::decode(&once).unwrap();
     let run = Streams::default();
-    let again = opened(&pool, OUTSIDE, &ask, &run).await.unwrap();
+    let again = opened(&pool, OUTSIDE, &ask, &run, &held).await.unwrap();
     let second: http::Opened = abi::decode(&again).unwrap();
     let id = abi::encode(&second.stream);
     assert!(next_chunk(&id, &Streams::default()).await.is_err());
@@ -473,7 +534,9 @@ async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_respons
         body.extend(bytes);
     }
     assert_eq!(first.body, body);
-    let apart = fetched(&resolving(address), OUTSIDE, &ask).await.unwrap();
+    let apart = fetched(&resolving(address), OUTSIDE, &ask, &held)
+        .await
+        .unwrap();
     let other: http::Response = abi::decode(&apart).unwrap();
     assert_ne!(first.body, other.body);
     server.abort();
@@ -481,7 +544,7 @@ async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_respons
 
 #[tokio::test]
 async fn both_http_calls_refuse_a_private_target_before_building_a_client() {
-    let pool = unasked();
+    let (pool, held) = (unasked(), unbounded());
     let head = http::Head {
         method: http::Method::Get,
         target: "https://127.0.0.1/".into(),
@@ -489,11 +552,14 @@ async fn both_http_calls_refuse_a_private_target_before_building_a_client() {
     };
     let ask = abi::encode(&(head, Vec::<u8>::new()));
     assert_eq!(
-        fetched(&pool, OUTSIDE, &ask).await.unwrap_err().reason,
+        fetched(&pool, OUTSIDE, &ask, &held)
+            .await
+            .unwrap_err()
+            .reason,
         reason::INVALID_INPUT
     );
     assert_eq!(
-        opened(&pool, OUTSIDE, &ask, &Streams::default())
+        opened(&pool, OUTSIDE, &ask, &Streams::default(), &held)
             .await
             .unwrap_err()
             .reason,

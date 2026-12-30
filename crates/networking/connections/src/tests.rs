@@ -123,6 +123,26 @@ fn what_is_only_promised_makes_no_room_for_more() {
 }
 
 #[test]
+fn what_a_stream_is_promised_makes_no_room_either_and_counts_until_the_stream_ends() {
+    let computer = Computer::with(1_000, None);
+    let mut open: Vec<_> = (0..10)
+        .map(|_| {
+            let held = computer.connections.open(0);
+            let streams = [100, 100].map(|bytes| held.promises_a_stream(bytes));
+            (held, streams)
+        })
+        .collect();
+    let (bytes, _) = computer.connections.held();
+    assert!(bytes <= 500, "{bytes} held");
+    open.retain(|(held, _)| !held.is_over());
+    let (standing, [ended, _goes_on]) = open.pop().unwrap();
+    standing.promises(0);
+    assert_eq!(computer.connections.held().0, bytes);
+    drop(ended);
+    assert_eq!(computer.connections.held().0, bytes - 100);
+}
+
+#[test]
 fn a_computer_that_does_not_say_what_it_has_left_bounds_nothing() {
     let connections = Arc::new(Connections::default());
     let open: Vec<_> = (0..100).map(|_| connections.open(1 << 20)).collect();

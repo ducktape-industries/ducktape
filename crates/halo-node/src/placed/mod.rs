@@ -37,6 +37,7 @@ mod http;
 mod images;
 mod lane;
 mod locks;
+mod outside;
 mod process;
 mod query;
 mod retain;
@@ -341,6 +342,7 @@ impl Host {
         let served = Served {
             client: api.client,
             own_api: api.own,
+            connections: halo.connections().clone(),
             blobs: api.blobs,
             key,
             network,
