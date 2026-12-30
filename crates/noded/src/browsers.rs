@@ -12,13 +12,15 @@ use ::halo::browsers::Stream;
 use ::halo::{Offering, Unasked, Unfound};
 use abi::chain::Layer;
 use abi::{Refusal, reason, role};
-use commonware_cryptography::ed25519::PublicKey;
+use commonware_codec::{Copying, DecodeExt as _};
+use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use connections::http::{Caller, Door};
 use ducklink::ChainId;
 use finding::{Founding, OFFERING, Offered, Sought, Turned};
 use keyscheme::KeyScheme;
 use node_client::Client;
 use program_client::asks::identity as asks;
+use rand_core::CryptoRng;
 use tokio::sync::mpsc;
 
 use crate::wire::Introduced;
@@ -28,16 +30,25 @@ const TARGET: &str = "ducktape::browsers";
 const UNREAD: &str = "the offer does not read";
 
 /// Goes on until the node ends. `node` is where this node answers inside this computer.
-pub(crate) async fn meeting<E: Context>(daemon: Arc<Daemon<E>>, node: String) {
+pub(crate) async fn meeting<E: Context>(mut context: E, daemon: Arc<Daemon<E>>, node: String) {
     let mut offers = daemon.halo.offers();
     let (opened, streams) = mpsc::unbounded_channel();
     let router = crate::server::halo_lane_router(daemon.clone());
     tokio::spawn(crate::halo::served_at(Streams(streams), router));
-    let client = Client::new(node);
+    let client = as_a_stranger(Client::new(node), &mut context);
     while let Some(offering) = offers.recv().await {
         let met = met(daemon.clone(), client.clone(), offering, opened.clone());
         tokio::spawn(met);
     }
+}
+
+/// Asks by a key drawn here, which stands for nobody: a network may answer only what is signed, and
+/// whoever brings many offers waits so in the strangers' turns, never in this node's own.
+fn as_a_stranger(client: Client, drawn: &mut impl CryptoRng) -> Client {
+    let mut seed = [0; 32];
+    drawn.fill_bytes(&mut seed);
+    let key = PrivateKey::decode(Copying(&seed[..])).expect("any 32 bytes are an ed25519 key");
+    client.asking_as(key)
 }
 
 /// Each stream a browser opens is one HTTP connection.
@@ -109,8 +120,7 @@ fn is_for(network: Option<&Founding>, offered: &Offered) -> Result<(), Turned> {
     }
 }
 
-/// Asked as anybody may ask it, so that whoever brings many offers waits in the strangers' turns. With
-/// an identity from before such keys, none opens anything.
+/// With an identity from before such keys, none opens anything.
 async fn opens(dir: &Path, client: &Client, key: &[u8]) -> Result<bool, program_client::Error> {
     let status = client.status().await?;
     let identity = status.roles.bound(role::IDENTITY);

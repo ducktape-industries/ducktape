@@ -1439,7 +1439,7 @@ async fn start<E: Context>(
     let browsers = context.child("browsers").spawn({
         let daemon = daemon.clone();
         let node = halo_node::reachable_base(http);
-        move |_| crate::browsers::meeting(daemon, node)
+        move |context| crate::browsers::meeting(context, daemon, node)
     });
     let registering = context.child("registering").spawn({
         let daemon = daemon.clone();

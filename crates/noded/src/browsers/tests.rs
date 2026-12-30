@@ -1,9 +1,105 @@
+use std::collections::BTreeMap;
+
+use abi::BlobId;
+use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
+use bytes::Bytes;
+use chain_frame::frame::Frame;
 use commonware_cryptography::Signer as _;
-use commonware_cryptography::ed25519::PrivateKey;
 use finding::Offer;
 use finding::testkit::{FIRST, SECOND, founded_by};
+use node_client::wire::{Ask, Query, Served, Status, route};
 
 use super::*;
+
+#[derive(BorshSchema)]
+#[allow(dead_code)]
+enum Op {
+    Leave,
+}
+
+#[derive(BorshDeserialize, BorshSchema)]
+enum Asked {
+    Opens { key: Vec<u8> },
+}
+
+#[derive(BorshSerialize, BorshSchema)]
+struct Shown {
+    program: String,
+}
+
+#[derive(BorshSerialize, BorshSchema)]
+enum Told {
+    Opens(Option<Shown>),
+}
+
+#[derive(BorshSchema)]
+#[allow(dead_code)]
+struct Identity {
+    op: Op,
+    query: Asked,
+    reply: Told,
+}
+
+/// A node whose network answers only what is signed, where `link` alone opens something.
+fn answering_only_what_is_signed(link: Vec<u8>) -> Client {
+    let roles = abi::Roles::declared([(role::IDENTITY, "identity")]).unwrap();
+    let status = Status {
+        network: "pond".to_owned(),
+        time: 0,
+        block_time_ms: 1,
+        epoch_length: 64,
+        height: 5,
+        tip: [5; 32],
+        root: abi::Root([0; 32]),
+        epoch: 0,
+        identity: Vec::new(),
+        contract: 0,
+        genesis: [0; 32],
+        roles,
+    };
+    let programs = BTreeMap::from([("identity".to_owned(), BlobId::Sha256([1; 32]))]);
+    let schema = abi::encode(&borsh::schema_container_of::<Identity>());
+    let schemas = vec![Served::Held(abi::encode(&Some(schema)))];
+    let answers = move |body: Bytes| async move {
+        let query: Query = abi::decode(&body).unwrap();
+        let Ask::Signed(frame) = query.ask else {
+            let refusal = Refusal::new(reason::UNAUTHORIZED, "only signed queries");
+            return (StatusCode::BAD_REQUEST, abi::encode(&refusal));
+        };
+        let asked = Frame::decode(&frame).unwrap().body;
+        let Asked::Opens { key } = abi::decode(&asked.payload).unwrap();
+        let shown = (key == link).then(|| Shown {
+            program: "pages".to_owned(),
+        });
+        let answer = abi::encode(&Told::Opens(shown));
+        (StatusCode::OK, abi::encode(&answer))
+    };
+    let routes = Router::new()
+        .route(route::STATUS, get(|| async move { abi::encode(&status) }))
+        .route(
+            route::PROGRAMS,
+            get(|| async move { abi::encode(&programs) }),
+        )
+        .route(
+            route::BLOBS_SECTIONS,
+            post(|| async move { abi::encode(&schemas) }),
+        )
+        .route(route::QUERY, post(answers));
+    node_client::sim::client(routes)
+}
+
+#[tokio::test]
+async fn a_network_that_answers_only_what_is_signed_says_too_what_a_link_opens() {
+    let [link, another] = [1, 2].map(|seed| PrivateKey::from_seed(seed).public_key());
+    let node = answering_only_what_is_signed(link.as_ref().to_vec());
+    let client = as_a_stranger(node, &mut commonware_utils::test_rng());
+    let dir = tempfile::tempdir().unwrap();
+    assert!(opens(dir.path(), &client, link.as_ref()).await.unwrap());
+    assert!(!opens(dir.path(), &client, another.as_ref()).await.unwrap());
+}
 
 fn offered(network: &str) -> Offered {
     let key = PrivateKey::from_seed(7);
