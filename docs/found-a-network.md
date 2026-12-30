@@ -186,10 +186,9 @@ hand over what the founding had given the server. The network may then place
 programs on this computer. Models, Egress and Workspace may do here what the founding let
 them do there: Workspace runs your agents' commands, and the other two run for
 everyone, as `crosspond` does. This computer also speaks for the network on its
-links to others and answers for the app catalog the agents read. For a program
-you had switched off on the server, leave out its `allow_program` line and what
-places it: its name in the loop or, for Workspace, the `place_for` line.
-The last one takes the server off the list:
+links to others. For a program you had switched off on the server, leave out its
+`allow_program` line and what places it: its name in the loop or, for Workspace,
+the `place_for` line. The last one takes the server off the list:
 
 ```sh
 ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit":20}}'
@@ -204,12 +203,18 @@ for program in ducktape-industries/model ducktape-industries/egress crosspond; d
 done
 ducktape --workspace "$ROOT/account" --node "$URL" encode --raw crosspond "{\"halos\":{\"halos\":[{\"key\":\"$HERE\",\"at\":\"\"}]}}" |
   ducktape --workspace "$ROOT/node" vote role crosspond
-ducktape --workspace "$ROOT/account" --node "$URL" op ducktape-industries/egress "{\"assign\":{\"service\":\"app-catalog\",\"nodes\":[\"$HERE\"]}}" --land
 ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"unlist\":{\"node\":\"$LOST\"}}" --land
 ```
 
 The `crosspond` vote replaces the whole list, so any other computer you had named
 there goes in it too.
+
+On a network whose files hold `/shared/tools/app_catalog.toml`, the agents read
+which apps can be added from the server. Give that to this computer too:
+
+```sh
+ducktape --workspace "$ROOT/account" --node "$URL" op ducktape-industries/egress "{\"assign\":{\"service\":\"app-catalog\",\"nodes\":[\"$HERE\"]}}" --land
+```
 
 Then add your AI account again in the app, under Models. Its sign-in was sealed
 to the lost server, and no other computer can open it. What people keep in
