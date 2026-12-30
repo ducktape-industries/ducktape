@@ -1,8 +1,10 @@
 //! A placement shares one HTTP client across whole and streamed requests. They go to public URLs, none of
 //! them this computer's or its network's, and, by a grant of its own, to servers on this computer's
-//! loopback. Response streams belong to the run that opened them. One not sent is told from one cut, and
-//! each connection opened for them is counted, how long that took being this computer's own way out.
+//! loopback. Response streams belong to the run that opened them, and one opened for a row of the network's
+//! state is let go with that row. One not sent is told from one cut, and each connection opened for them is
+//! counted, how long that took being this computer's own way out.
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -14,14 +16,58 @@ use abi::role::halo::{Capability, HTTP_CONNECT, http};
 use abi::{Refusal, reason};
 use connections::{Held, Promised};
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Shared};
 use node_client::Keepalive;
 use reqwest::redirect;
+use tokio::task::AbortHandle;
 use tower::{Layer, Service};
 use url::Url;
 
 use super::beyond::Beyond;
 use super::counting::Asker;
+
+/// Answers once the row a request was sent for is gone, with a height it is gone at.
+type Gone = Shared<BoxFuture<'static, u64>>;
+
+/// Why a request came to nothing.
+#[derive(Debug)]
+pub(crate) enum Failed {
+    Refused(Refusal),
+    /// The row it was sent for is gone at this height.
+    LetGo(u64),
+}
+
+impl From<Refusal> for Failed {
+    fn from(refusal: Refusal) -> Failed {
+        Failed::Refused(refusal)
+    }
+}
+
+impl Failed {
+    pub(crate) fn refusal(self) -> Refusal {
+        match self {
+            Failed::Refused(refusal) => refusal,
+            Failed::LetGo(height) => Refusal::new(
+                reason::STALE,
+                format!(
+                    "the row this request was sent for is gone at height {height}, so it was let go"
+                ),
+            ),
+        }
+    }
+}
+
+/// The row a stream is open for, and the task that lets the stream go with it.
+struct Until {
+    gone: Gone,
+    letting_go: AbortHandle,
+}
+
+impl Drop for Until {
+    fn drop(&mut self) {
+        self.letting_go.abort();
+    }
+}
 
 /// A response read a chunk at a time, and when its request was asked for.
 struct Stream {
@@ -30,10 +76,16 @@ struct Stream {
     asked: Instant,
     pace: Mutex<http::Pace>,
     response: tokio::sync::Mutex<reqwest::Response>,
+    until: Option<Until>,
 }
 
 impl Stream {
-    fn of(held: &Held, asked: Instant, response: reqwest::Response) -> Stream {
+    fn of(
+        held: &Held,
+        asked: Instant,
+        response: reqwest::Response,
+        until: Option<Until>,
+    ) -> Stream {
         let pace = http::Pace {
             head_us: micros_since(asked),
             newest_us: None,
@@ -44,6 +96,18 @@ impl Stream {
             asked,
             pace: Mutex::new(pace),
             response: tokio::sync::Mutex::new(response),
+            until,
+        }
+    }
+
+    async fn chunk(&self) -> Result<reqwest::Result<Option<Vec<u8>>>, Failed> {
+        let read = async {
+            let chunk = self.response.lock().await.chunk().await;
+            chunk.map(|chunk| chunk.map(|bytes| bytes.to_vec()))
+        };
+        match &self.until {
+            Some(until) => while_it_stands(until.gone.clone(), read).await,
+            None => Ok(read.await),
         }
     }
 
@@ -51,6 +115,14 @@ impl Stream {
         self.pace
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+async fn while_it_stands<T>(gone: Gone, work: impl Future<Output = T>) -> Result<T, Failed> {
+    tokio::select! {
+        biased;
+        height = gone => Err(Failed::LetGo(height)),
+        done = work => Ok(done),
     }
 }
 
@@ -142,27 +214,72 @@ impl Reach {
     }
 }
 
+#[derive(Clone)]
+enum Listed {
+    Open(Arc<Stream>),
+    LetGo(u64),
+}
+
+type List = Mutex<HashMap<u64, Listed>>;
+
+fn locked(list: &List) -> MutexGuard<'_, HashMap<u64, Listed>> {
+    list.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Default)]
 pub(crate) struct Streams {
     opened: AtomicU64,
-    held: Mutex<HashMap<u64, Arc<Stream>>>,
+    list: Arc<List>,
 }
 
 impl Streams {
-    fn held(&self) -> MutexGuard<'_, HashMap<u64, Arc<Stream>>> {
-        self.held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn keep(
+        &self,
+        held: &Held,
+        asked: Instant,
+        response: reqwest::Response,
+        gone: Option<Gone>,
+    ) -> Vec<u8> {
+        let stream = self.opened.fetch_add(1, Ordering::AcqRel);
+        let opened = http::Opened {
+            status: response.status().as_u16(),
+            headers: headers_of(&response),
+            stream,
+        };
+        let mut list = locked(&self.list);
+        let until = gone.map(|gone| Until {
+            letting_go: self.let_go_with(stream, gone.clone()),
+            gone,
+        });
+        let kept = Arc::new(Stream::of(held, asked, response, until));
+        list.insert(stream, Listed::Open(kept));
+        abi::encode(&opened)
     }
 
-    fn open(&self, stream: u64) -> Result<Arc<Stream>, Refusal> {
-        let held = self.held().get(&stream).cloned();
-        held.ok_or_else(|| {
-            Refusal::new(
+    fn let_go_with(&self, stream: u64, gone: Gone) -> AbortHandle {
+        let list = Arc::downgrade(&self.list);
+        let letting_go = async move {
+            let height = gone.await;
+            let Some(list) = list.upgrade() else {
+                return;
+            };
+            if let Some(listed) = locked(&list).get_mut(&stream) {
+                *listed = Listed::LetGo(height);
+            }
+        };
+        tokio::spawn(letting_go).abort_handle()
+    }
+
+    fn open(&self, stream: u64) -> Result<Arc<Stream>, Failed> {
+        let listed = locked(&self.list).get(&stream).cloned();
+        match listed {
+            Some(Listed::Open(open)) => Ok(open),
+            Some(Listed::LetGo(height)) => Err(Failed::LetGo(height)),
+            None => Err(Failed::Refused(Refusal::new(
                 reason::NOT_FOUND,
                 format!("no stream {stream} is open: it ended, or was never opened"),
-            )
-        })
+            ))),
+        }
     }
 }
 
@@ -260,8 +377,13 @@ fn builder(beyond: Beyond, asker: Asker) -> reqwest::ClientBuilder {
     builder
 }
 
-async fn sent(pool: &Pool, reach: Reach, payload: &[u8]) -> Result<reqwest::Response, Refusal> {
-    let (head, body): (http::Head, Vec<u8>) = abi::decode(payload)?;
+type Request = (http::Head, Vec<u8>);
+
+async fn sent(
+    pool: &Pool,
+    reach: Reach,
+    (head, body): Request,
+) -> Result<reqwest::Response, Refusal> {
     head.check()?;
     let url = url_within(reach, &pool.beyond, &head.target)?;
     let client = pool.client().await?;
@@ -290,7 +412,7 @@ pub(crate) async fn fetched(
     payload: &[u8],
     held: &Held,
 ) -> Result<Vec<u8>, Refusal> {
-    let mut response = sent(pool, reach, payload).await?;
+    let mut response = sent(pool, reach, abi::decode(payload)?).await?;
     let status = response.status().as_u16();
     let headers = headers_of(&response);
     let mut body = Vec::new();
@@ -315,44 +437,49 @@ pub(crate) async fn opened(
     held: &Held,
 ) -> Result<Vec<u8>, Refusal> {
     let asked = Instant::now();
-    let response = sent(pool, reach, payload).await?;
-    let status = response.status().as_u16();
-    let headers = headers_of(&response);
-    let stream = streams.opened.fetch_add(1, Ordering::AcqRel);
-    streams
-        .held()
-        .insert(stream, Arc::new(Stream::of(held, asked, response)));
-    Ok(abi::encode(&http::Opened {
-        status,
-        headers,
-        stream,
-    }))
+    let response = sent(pool, reach, abi::decode(payload)?).await?;
+    Ok(streams.keep(held, asked, response, None))
 }
 
-pub(crate) async fn next_chunk(payload: &[u8], streams: &Streams) -> Result<Vec<u8>, Refusal> {
+pub(crate) async fn opened_while(
+    pool: &Pool,
+    reach: Reach,
+    request: Request,
+    streams: &Streams,
+    held: &Held,
+    gone: impl Future<Output = u64> + Send + 'static,
+) -> Result<Vec<u8>, Failed> {
+    let asked = Instant::now();
+    let gone = gone.boxed().shared();
+    let response = while_it_stands(gone.clone(), sent(pool, reach, request)).await??;
+    Ok(streams.keep(held, asked, response, Some(gone)))
+}
+
+pub(crate) async fn next_chunk(payload: &[u8], streams: &Streams) -> Result<Vec<u8>, Failed> {
     let stream: u64 = abi::decode(payload)?;
     let open = streams.open(stream)?;
-    let chunk = open.response.lock().await.chunk().await;
-    match chunk {
+    match open.chunk().await? {
         Ok(Some(chunk)) => {
             open.held.moved();
             open.pace().newest_us = Some(micros_since(open.asked));
-            Ok(abi::encode(&Some(chunk.to_vec())))
+            Ok(abi::encode(&Some(chunk)))
         }
         Ok(None) => {
-            streams.held().remove(&stream);
+            locked(&streams.list).remove(&stream);
             Ok(abi::encode(&None::<Vec<u8>>))
         }
         Err(error) => {
-            streams.held().remove(&stream);
+            locked(&streams.list).remove(&stream);
             let why = format!("stream {stream} broke off: {}", with_causes(&error));
-            Err(Refusal::new(reason::WRONG_STATE, why))
+            Err(Refusal::new(reason::WRONG_STATE, why).into())
         }
     }
 }
 
 pub(crate) fn pace(payload: &[u8], streams: &Streams) -> Result<Vec<u8>, Refusal> {
-    let open = streams.open(abi::decode(payload)?)?;
+    let open = streams
+        .open(abi::decode(payload)?)
+        .map_err(Failed::refusal)?;
     let pace = *open.pace();
     Ok(abi::encode(&Open::of(&pace)))
 }

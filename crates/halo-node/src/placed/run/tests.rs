@@ -78,9 +78,18 @@ fn a_step_reads_past_what_the_answer_that_resumed_it_may_have_landed() {
     for target in [BLOBS_PUT, PROCESS, QUERY, LANE] {
         assert_eq!(since_answered_by(target), Since::Now, "{target}");
     }
-    for target in [HTTP, HTTP_OPEN, HTTP_NEXT, LOCK, SUBMIT] {
+    for target in [HTTP, HTTP_OPEN, LOCK, SUBMIT] {
         assert_eq!(since_answered_by(target), Since::Heard, "{target}");
     }
+}
+
+#[test]
+fn a_step_whose_request_was_let_go_reads_where_the_row_it_was_sent_for_is_gone() {
+    let let_go = Answered::of_a_request(Err(http::Failed::LetGo(7)));
+    assert_eq!(let_go.since, Since::Block(7));
+    assert_eq!(let_go.answer.unwrap_err().reason, reason::STALE);
+    let answered = Answered::of_a_request(Ok(Vec::new()));
+    assert_eq!(answered.since, Since::Heard);
 }
 
 fn entry(key: &[u8]) -> Entry {
@@ -118,7 +127,7 @@ fn a_full_page_names_where_the_next_starts_and_rows_outside_the_range_are_droppe
 
 #[test]
 fn an_http_request_is_asked_under_either_grant_that_lets_it_go_somewhere() {
-    for target in [HTTP, HTTP_OPEN, HTTP_NEXT] {
+    for target in [HTTP, HTTP_OPEN, HTTP_WHILE, HTTP_NEXT] {
         assert_eq!(
             needed(target, &[]).unwrap(),
             Needs::AnyOf(&[Capability::Http, Capability::Loopback])
@@ -855,7 +864,7 @@ fn a_call_on_the_computer_a_server_a_peer_or_another_run_waits_on_other_than_the
         argv: vec!["sh".into()],
         background: true,
     }));
-    let elsewhere = [HTTP, HTTP_OPEN, HTTP_NEXT, LANE, HOLD, WORKDIR];
+    let elsewhere = [HTTP, HTTP_OPEN, HTTP_WHILE, HTTP_NEXT, LANE, HOLD, WORKDIR];
     for target in elsewhere {
         assert!(waits_on_other_than_the_node(target, &[]), "{target}");
     }

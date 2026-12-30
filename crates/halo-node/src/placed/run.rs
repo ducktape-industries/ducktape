@@ -29,9 +29,9 @@ use abi::open::Open;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HALO_COUNTED, HEALTH, HEALTH_COUNTED, HOLD, HTTP, HTTP_NEXT,
-    HTTP_OPEN, HTTP_PACE, Heads, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES,
-    PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY, QUERY_AS, QUERY_AT, QUERY_HERE,
-    Row, Rows, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding, WORKDIR, WorkdirAsk,
+    HTTP_OPEN, HTTP_PACE, HTTP_WHILE, Heads, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS,
+    PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY, QUERY_AS,
+    QUERY_AT, QUERY_HERE, Row, Rows, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -86,6 +86,7 @@ pub(crate) struct Served {
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
     pub(crate) reads: Arc<retain::Reads>,
     pub(crate) pins: Pins<Pinning>,
+    pub(crate) followed: super::gone::Followed,
     pub(crate) session: Standing,
     pub(crate) doors: Doors,
 }
@@ -571,7 +572,7 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
         PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
         | QUERY_HERE | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH | HEALTH_COUNTED
         | HALO_COUNTED => Needs::Every,
-        HTTP | HTTP_OPEN | HTTP_NEXT | HTTP_PACE => {
+        HTTP | HTTP_OPEN | HTTP_WHILE | HTTP_NEXT | HTTP_PACE => {
             Needs::AnyOf(&[Capability::Http, Capability::Loopback])
         }
         SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
@@ -641,7 +642,7 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
 
 fn waits_on_other_than_the_node(target: &str, payload: &[u8]) -> bool {
     match target {
-        HTTP | HTTP_OPEN | HTTP_NEXT | LANE | HOLD | WORKDIR => true,
+        HTTP | HTTP_OPEN | HTTP_WHILE | HTTP_NEXT | LANE | HOLD | WORKDIR => true,
         PROCESS => abi::decode(payload).is_ok_and(|ask| waits_on_a_process(&ask)),
         _ => false,
     }
@@ -688,6 +689,17 @@ struct Answered {
 }
 
 impl Answered {
+    fn of_a_request(asked: Result<Vec<u8>, http::Failed>) -> Answered {
+        let since = match &asked {
+            Err(http::Failed::LetGo(height)) => Since::Block(*height),
+            Ok(_) | Err(http::Failed::Refused(_)) => Since::Heard,
+        };
+        Answered {
+            since,
+            answer: asked.map_err(http::Failed::refusal),
+        }
+    }
+
     fn of_landing(landing: Result<Located, Refusal>) -> Answered {
         match landing {
             Ok(located) => Answered {
@@ -704,10 +716,8 @@ impl Answered {
 
 fn since_answered_by(target: &str) -> Since {
     match target {
-        HTTP | HTTP_OPEN | HTTP_NEXT | HTTP_PACE | PROCESS_TAKES | WORKDIR | SECRETS
-        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE | HALO_COUNTED => {
-            Since::Heard
-        }
+        HTTP | HTTP_OPEN | HTTP_PACE | PROCESS_TAKES | WORKDIR | SECRETS | PLACEMENT | FOLLOW
+        | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE | HALO_COUNTED => Since::Heard,
         _ => Since::Now,
     }
 }
@@ -1252,6 +1262,13 @@ async fn run(
                 };
                 let answered = match target.as_str() {
                     LAND => landed(served, own.node, placed, &payload).await,
+                    HTTP_WHILE => {
+                        let opened = opened_while(served, placed, own, &payload, floor).await;
+                        Answered::of_a_request(opened)
+                    }
+                    HTTP_NEXT => {
+                        Answered::of_a_request(http::next_chunk(&payload, own.streams).await)
+                    }
                     _ => Answered {
                         since: since_answered_by(&target),
                         answer: answered(served, placed, at, own, &target, &payload, lent).await,
@@ -1306,6 +1323,20 @@ fn reach(placed: &Placed) -> http::Reach {
     http::Reach::of(&placed.tenancy.grants())
 }
 
+async fn opened_while(
+    served: &Served,
+    placed: &Placed,
+    own: &Own<'_, '_>,
+    payload: &[u8],
+    read_at: u64,
+) -> Result<Vec<u8>, http::Failed> {
+    let (row, head, body) = abi::decode(payload)?;
+    let gone = (served.followed).gone(&served.client, &served.newest, row, read_at)?;
+    let (reach, held) = (reach(placed), own.outside.asks());
+    let request = (head, body);
+    http::opened_while(&placed.http, reach, request, own.streams, &held, gone).await
+}
+
 async fn answered(
     served: &Arc<Served>,
     placed: &Arc<Placed>,
@@ -1328,7 +1359,6 @@ async fn answered(
             let held = own.outside.asks();
             http::opened(&placed.http, reach(placed), payload, own.streams, &held).await
         }
-        HTTP_NEXT => http::next_chunk(payload, own.streams).await,
         HTTP_PACE => http::pace(payload, own.streams),
         PROCESS => process_asked(served, placed, payload, lent).await,
         WORKDIR => workdir_asked(served, placed, payload).await,

@@ -76,6 +76,16 @@ fn what_a_run_held_already_counts_from_its_first_ask_until_it_ended() {
 }
 
 #[test]
+fn a_run_counts_by_whichever_way_it_first_asks_outside() {
+    for target in [HTTP, HTTP_OPEN, HTTP_WHILE] {
+        let computer = always_with_left(100 * MEGABYTE);
+        let outside = Outside::new(computer.clone(), "egress");
+        let _sending = outside.sends(&calls([target]));
+        assert_eq!(computer.held().0, 2 * MEGABYTE, "{target}");
+    }
+}
+
+#[test]
 fn what_a_run_sends_counts_from_its_first_ask_outside_until_it_is_sent() {
     let computer = always_with_left(100 * MEGABYTE);
     let outside = Outside::new(computer.clone(), "egress");

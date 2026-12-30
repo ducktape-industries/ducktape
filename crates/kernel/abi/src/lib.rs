@@ -1245,12 +1245,17 @@ pub mod role {
         /// Refused as `not_found` or `invalid_input` when no connection to the address opened, so
         /// nothing was sent; as `wrong_state` when it broke off after.
         pub const HTTP_OPEN: &str = "http.open";
+        /// `HTTP_OPEN` for as long as a row stands: takes a borsh `(http::While, http::Head, Vec<u8>)`. Once
+        /// the row is gone the request is let go, whether or not the run waits on it then, and this ask or
+        /// the stream's next `HTTP_NEXT` is refused `stale`, which neither is for anything else, and the run
+        /// reads the row gone from then on. A halo from before this refuses it `unsupported`.
+        pub const HTTP_WHILE: &str = "http.while";
         pub const HTTP_NEXT: &str = "http.next";
         /// Takes a borsh `u64`, a stream the run has open, and answers an `Open<http::Pace>`. A halo from
         /// before this refuses it `unsupported`.
         pub const HTTP_PACE: &str = "http.pace";
-        /// No ask: the name `HaloCounted::asks` has for a connection that `HTTP` or `HTTP_OPEN` needed and
-        /// none was open for, refused where none opened.
+        /// No ask: the name `HaloCounted::asks` has for a connection that `HTTP`, `HTTP_OPEN` or
+        /// `HTTP_WHILE` needed and none was open for, refused where none opened.
         pub const HTTP_CONNECT: &str = "http.connect";
         pub const SECRETS: &str = "secrets";
         pub const PROCESS: &str = "process";
@@ -2203,7 +2208,9 @@ pub mod role {
         }
 
         pub mod http {
-            use crate::{BorshDeserialize, BorshSchema, BorshSerialize, Refusal, reason};
+            use crate::{
+                BorshDeserialize, BorshSchema, BorshSerialize, ProgramId, Refusal, reason,
+            };
 
             pub const FRAMING: [&str; 4] =
                 ["host", "content-length", "transfer-encoding", "connection"];
@@ -2243,6 +2250,15 @@ pub mod role {
                 pub method: Method,
                 pub target: String,
                 pub headers: Vec<(String, String)>,
+            }
+
+            /// The row an `HTTP_WHILE` request is sent for: `key` in `program`'s state, one the run has read.
+            /// The halo follows `under`, a prefix of it, once for every request that names the same.
+            #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+            pub struct While {
+                pub program: ProgramId,
+                pub under: Vec<u8>,
+                pub key: Vec<u8>,
             }
 
             #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]

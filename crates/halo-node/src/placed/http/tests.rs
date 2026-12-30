@@ -264,9 +264,9 @@ fn held_by(held: &Held, streams: &Streams, stream: u64) -> Talking {
     let (send, chunks) = futures::channel::mpsc::unbounded();
     let body = reqwest::Body::wrap_stream(chunks);
     let response = reqwest::Response::from(axum::http::Response::new(body));
-    streams
-        .held()
-        .insert(stream, Arc::new(Stream::of(held, Instant::now(), response)));
+    let kept = streams.keep(held, Instant::now(), response, None);
+    let opened: http::Opened = abi::decode(&kept).unwrap();
+    assert_eq!(opened.stream, stream);
     send
 }
 
@@ -316,6 +316,133 @@ async fn a_stream_waiting_for_its_next_chunk_holds_up_no_other_stream() {
         answered = next_chunk(&talked, &streams) => answered.unwrap(),
     };
     assert_eq!(answered, abi::encode(&Some(b"hi".to_vec())));
+}
+
+const GONE_AT: u64 = 7;
+
+fn to(listener: &tokio::net::TcpListener) -> Request {
+    let head = http::Head {
+        method: http::Method::Get,
+        target: format!("http://{}/", listener.local_addr().unwrap()),
+        headers: Vec::new(),
+    };
+    (head, Vec::new())
+}
+
+async fn asked(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt as _;
+
+    let (mut server, _) = listener.accept().await.unwrap();
+    let mut heard = Vec::new();
+    while !heard.ends_with(b"\r\n\r\n") {
+        heard.push(server.read_u8().await.unwrap());
+    }
+    server
+}
+
+async fn left(mut server: tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+
+    let more = server.read(&mut [0; 1]).await;
+    assert!(!more.is_ok_and(|read| read > 0));
+}
+
+/// A stream open for a row, whose server said "hi" and no more: its end of the connection, the ask for the
+/// stream's next chunk, and what makes the row go.
+struct ForARow {
+    server: tokio::net::TcpStream,
+    next: Vec<u8>,
+    row: tokio::sync::oneshot::Sender<u64>,
+}
+
+async fn open_for_a_row(streams: &Streams) -> ForARow {
+    use tokio::io::AsyncWriteExt as _;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (row, gone) = tokio::sync::oneshot::channel::<u64>();
+    let (pool, held) = (unasked(), unbounded());
+    let opening = opened_while(
+        &pool,
+        LOOPBACK,
+        to(&listener),
+        streams,
+        &held,
+        gone.map(|gone| gone.unwrap()),
+    );
+    let serving = async {
+        let mut server = asked(&listener).await;
+        let head = b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhi";
+        server.write_all(head).await.unwrap();
+        server
+    };
+    let (opened, server) = tokio::join!(opening, serving);
+    let opened: http::Opened = abi::decode(&opened.unwrap()).unwrap();
+    let next = abi::encode(&opened.stream);
+    let hi = next_chunk(&next, streams).await.unwrap();
+    assert_eq!(hi, abi::encode(&Some(b"hi".to_vec())));
+    ForARow { server, next, row }
+}
+
+#[tokio::test]
+async fn a_request_whose_server_never_answers_is_let_go_as_its_row_goes() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (row, gone) = tokio::sync::oneshot::channel::<u64>();
+    let (pool, streams, held) = (unasked(), Streams::default(), unbounded());
+    let opening = opened_while(
+        &pool,
+        LOOPBACK,
+        to(&listener),
+        &streams,
+        &held,
+        gone.map(|gone| gone.unwrap()),
+    );
+    let serving = async {
+        let server = asked(&listener).await;
+        row.send(GONE_AT).unwrap();
+        left(server).await;
+    };
+    let (opened, ()) = tokio::join!(opening, serving);
+    assert!(matches!(opened, Err(Failed::LetGo(GONE_AT))));
+}
+
+#[tokio::test]
+async fn a_stream_is_let_go_as_its_row_goes_and_the_others_of_its_run_go_on() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let streams = Streams::default();
+    let ForARow { server, next, row } = open_for_a_row(&streams).await;
+    let mut standing = open_for_a_row(&streams).await;
+    let going = async {
+        row.send(GONE_AT).unwrap();
+        left(server).await;
+    };
+    let (waited, ()) = tokio::join!(next_chunk(&next, &streams), going);
+    assert!(matches!(waited, Err(Failed::LetGo(GONE_AT))));
+    let after = next_chunk(&next, &streams).await;
+    assert!(matches!(after, Err(Failed::LetGo(GONE_AT))));
+    standing.server.write_all(b"there").await.unwrap();
+    let more = next_chunk(&standing.next, &streams).await.unwrap();
+    assert_eq!(more, abi::encode(&Some(b"there".to_vec())));
+}
+
+#[tokio::test]
+async fn a_stream_no_run_waits_on_is_let_go_as_its_row_goes() {
+    let streams = Streams::default();
+    let open = open_for_a_row(&streams).await;
+    open.row.send(GONE_AT).unwrap();
+    left(open.server).await;
+    let after = next_chunk(&open.next, &streams).await;
+    assert!(matches!(after, Err(Failed::LetGo(GONE_AT))));
+}
+
+#[tokio::test]
+async fn a_stream_whose_row_stands_ends_with_its_run() {
+    let streams = Streams::default();
+    let ForARow {
+        server, row: _row, ..
+    } = open_for_a_row(&streams).await;
+    drop(streams);
+    left(server).await;
 }
 
 #[cfg(target_os = "linux")]

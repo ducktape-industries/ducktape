@@ -10,6 +10,7 @@ mod compute;
 mod core;
 mod counting;
 mod follow;
+mod gone;
 mod halo_op;
 mod heads;
 mod state;
@@ -361,6 +362,7 @@ impl Host {
             roles: tokio::sync::watch::channel(None).0,
             reads: Default::default(),
             pins: Default::default(),
+            followed: Default::default(),
             session: Default::default(),
             doors,
         };

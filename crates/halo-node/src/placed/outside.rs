@@ -7,7 +7,7 @@ pub(crate) mod tests;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use abi::role::halo::{HTTP, HTTP_OPEN, LAND, SUBMIT};
+use abi::role::halo::{HTTP, HTTP_OPEN, HTTP_WHILE, LAND, SUBMIT};
 use connections::{Connections, Held, Kept, Owner};
 use tokio::sync::watch;
 
@@ -63,7 +63,8 @@ impl Outside {
     }
 
     pub(crate) fn sends(&self, calls: &VecDeque<Awaited>) -> Vec<Option<Kept>> {
-        let goes_outside = |(_, target, _): &Awaited| matches!(target.as_str(), HTTP | HTTP_OPEN);
+        let goes_outside =
+            |(_, target, _): &Awaited| matches!(target.as_str(), HTTP | HTTP_OPEN | HTTP_WHILE);
         if calls.iter().any(goes_outside) {
             self.asks();
         }

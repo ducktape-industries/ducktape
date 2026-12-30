@@ -50,7 +50,7 @@ pub(crate) async fn followed(served: Arc<Served>, placed: Arc<Placed>, ask: Foll
     }
 }
 
-async fn opened<T, H, F, G>(
+pub(super) async fn opened<T, H, F, G>(
     heads: &mut watch::Receiver<H>,
     open: impl Fn() -> F,
     refused: impl Fn(String) -> G,

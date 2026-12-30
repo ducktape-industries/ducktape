@@ -2534,10 +2534,14 @@ it, and what no slot here runs any longer is removed,
 one run per event, each served only what its placement
 grants: `http` (a request through this halo, `http.open` and `http.next` for a
 body a chunk at a time, an open refused as `not_found` having sent nothing, and `http.pace`, answered as an
-`Open<halo::http::Pace>`, for how long after its request an open stream's head and its newest chunk came; both
-request forms share the placement's connection
+`Open<halo::http::Pace>`, for how long after its request an open stream's head and its newest chunk came; every
+request form shares the placement's connection
 pool, with HTTP/2 negotiated over TLS, but a response stream belongs to the
-run that opened it; a request may wait on a silent server for as long as that server
+run that opened it; `http.while` is `http.open` for as long as a row stands: it names a row of any program's state,
+which the run has read, and once a block deletes that row the halo lets the request go and closes its stream,
+whether or not the run waits on it then, refusing the ask, or the stream's next `http.next`, as `stale`. So work the
+network ended ends on the computer too, and the other requests of the run go on. The halo follows the rows for this
+itself (`crates/halo-node/src/placed/gone.rs`), and while its node can't tell it of them the request goes on; a request may wait on a silent server for as long as that server
 answers the pings its HTTP/2 connection is sent after 30 s without a frame, and one
 whose connection leaves a ping unanswered for 15 s is refused; it goes to the public internet alone, past this
 computer and its network, so before anything is sent it refuses a target, or a name, that leads only to a private
@@ -5101,7 +5105,7 @@ sent in parts keeps no file open between them.
   has proved nothing has the windows of one stream (`halo::quic::UNPROVED`) and counts as
   though they were full. They widen the moment it proves whose it is. One stream is as fast
   either way.
-- A run of a placed program counts too, from its first `http` or `http.open` on, as a connection of
+- A run of a placed program counts too, from its first `http`, `http.open` or `http.while` on, as a connection of
   that program's: its own memory, what its open streams may hold unread, an answer read whole for it as
   that comes in, and what it sends for as long as that is on its way. A server outside may send without
   end, or much and then nothing, or take nothing of what it is sent, for each request open. Where a
