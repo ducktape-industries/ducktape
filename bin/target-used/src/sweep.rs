@@ -401,7 +401,7 @@ fn is_a_profile_dir(folder: &Path) -> bool {
     folder.join(FINGERPRINTS).is_dir()
 }
 
-fn profile_dirs(target: &Path) -> Result<Vec<ProfileDir>> {
+fn profile_folders(target: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for first in folders_in(target)? {
         let candidates = match is_a_profile_dir(&first) {
@@ -414,7 +414,7 @@ fn profile_dirs(target: &Path) -> Result<Vec<ProfileDir>> {
                 .filter(|folder| is_a_profile_dir(folder)),
         );
     }
-    found.into_iter().map(read_profile_dir).collect()
+    Ok(found)
 }
 
 fn kept_in(record: &Path) -> Result<Vec<Kept>> {
@@ -452,10 +452,42 @@ fn gone(path: &Path) -> Result<()> {
     removed.map_err(at(path))
 }
 
+pub fn holds_units(target: &Path) -> Result<bool> {
+    Ok(!profile_folders(target)?.is_empty())
+}
+
+fn is_a_version_of(crate_name: &str, package: &str) -> bool {
+    (crate_name.strip_prefix(package))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|version| version.starts_with(|first: char| first.is_ascii_digit()))
+}
+
+/// Every unit of the packages whose crates lie in these folders, each named as cargo names it in registry/src, leaves
+/// cargo's knowledge: it builds them again, whatever their version, and after them what was built with them.
+pub fn forgotten(target: &Path, crates: &[PathBuf]) -> Result<()> {
+    if crates.is_empty() {
+        return Ok(());
+    }
+    let crate_names: Vec<&str> = (crates.iter())
+        .filter_map(|at| at.file_name()?.to_str())
+        .collect();
+    for profile in profile_folders(target)? {
+        let fingerprints = Place::Fingerprint.folder(&profile);
+        for unit in names_in(&fingerprints)? {
+            let package = (unit.rsplit_once('-')).map_or(unit.as_str(), |(package, _)| package);
+            let is_of_these = (crate_names.iter()).any(|name| is_a_version_of(name, package));
+            if is_of_these {
+                gone(&fingerprints.join(&unit))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn swept(target: &Path, cargo_home: &Path, record: &Path) -> Result<()> {
     let kept = kept_in(record)?;
-    for dir in profile_dirs(target)? {
-        for path in removed(&dir, &kept) {
+    for profile in profile_folders(target)? {
+        for path in removed(&read_profile_dir(profile)?, &kept) {
             gone(&path)?;
         }
     }

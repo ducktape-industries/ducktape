@@ -1,6 +1,6 @@
 //! target-used: runs one cargo call of a compute run and keeps what it reports using, or sweeps the
 //! run's cargo target dir to exactly the units its kept calls used, each with its last incremental session,
-//! and its cargo home to the git checkouts they built from and the crates its toolchain doesn't hold.
+//! and its cargo home to the git checkouts they built from. Each call finds the crates its toolchain holds linked.
 mod crates;
 mod error;
 mod record;
@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use error::{Error, Result};
+use error::{Error, Result, at};
 
 const SWEEP: &str = "sweep";
 const RECORD_AT: &str = "TARGET_USED";
@@ -23,8 +23,7 @@ const CRATES_AT: &str = "CRATES";
 enum Asked {
     /// Run this cargo call and keep what it reports using.
     Record(Vec<OsString>),
-    /// Sweep the target dir and the cargo home's git checkouts to what the kept calls used, and link the
-    /// crates the toolchain holds.
+    /// Sweep the target dir and the cargo home's git checkouts to what the kept calls used.
     Sweep,
 }
 
@@ -48,15 +47,17 @@ fn set(name: &'static str) -> Result<PathBuf> {
 fn run() -> Result<ExitCode> {
     let record = set(RECORD_AT)?;
     let cargo_home = set(CARGO_HOME_AT)?;
-    let crates = std::env::var_os(CRATES_AT).map(PathBuf::from);
     match asked(std::env::args_os().skip(1).collect())? {
         Asked::Record(call) => {
-            crates::stale_links_gone(&cargo_home, crates.as_deref())?;
-            record::recorded(&call, &record)
+            let asked = record::messages_asked(&call)?;
+            let crates = std::env::var_os(CRATES_AT).map(PathBuf::from);
+            let target = record::target_dir_named(&call).map_or_else(|| set(TARGET_AT), Ok)?;
+            let target = std::path::absolute(&target).map_err(at(&target))?;
+            crates::before_a_call(&cargo_home, &target, crates.as_deref())?;
+            record::recorded(&asked, &record)
         }
         Asked::Sweep => {
             sweep::swept(&set(TARGET_AT)?, &cargo_home, &record)?;
-            crates::linked(&cargo_home, crates.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
     }

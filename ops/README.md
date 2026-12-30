@@ -314,15 +314,17 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   a library whose docs hold no code that there is no documentation test, which rustdoc says only after
   compiling the library through. Docs a macro of another crate writes into one are not looked at, so a
   documentation test does not go there.
-  Of the crates.io crates unpacked in the run's `CARGO_HOME`, the sweep leaves a link to each one the folder holds
-  in `crates` (`CRATES` in its `env`), and the files of any other. A cache line's own copies of them were 57 to 68%
-  of its files, each of which the halo carries into a run and removes after it: a few runs at once reserved all the
-  metadata btrfs had free, and every build on that disk stood still while it committed.
-  `target-used cargo` first drops each link that leads anywhere but to a crate this folder holds, and cargo unpacks
-  that crate again. So a folder at another path answers no link a line got before it, and a plain cargo call beside
-  the line's first `target-used cargo` can then fail once. rustc and a build script run in the folder a link leads
-  to, so a build whose bytes may name no machine maps `$CRATES` to its cargo home's `registry/src`, as
-  `neutral-paths.sh` does.
+  Before its cargo call `target-used` puts into the run's `CARGO_HOME` a link to each crates.io crate the folder
+  holds in `crates` (`CRATES` in its `env`), and cargo unpacks there only those it lacks. A cache line's own copies of
+  them were 57 to 68% of its files, each of which the halo carries into a run and removes after it: a few runs at once
+  reserved all the metadata btrfs had free, and every build on that disk stood still while it committed.
+  A crate stays where it was compiled, since what was built from it may remember its real folder (in a debug build
+  rust-embed does, so app's icons were gone once a sweep had put a link in their crate's place): a link takes the
+  place of a copy only in a cargo home nothing was built from yet, and where the folder holds a crate no longer, or
+  lies at another path, its link leaves with the units built from it, in every target dir `CARGO_HOME/target-dirs`
+  names. It holds cargo's own locks on its home meanwhile, so calls beside each other don't meet.
+  rustc and a build script run in the folder a link leads to, so a build whose bytes may name no machine maps
+  `$CRATES` to its cargo home's `registry/src`, as `neutral-paths.sh` does.
   The installer builds `DEST.new` and swaps it in, keeping the folder it
   replaced as `DEST.old`, so a run already started keeps its own. A run can't install a package, so the host
   holds what release-ducktape's jobs call outside the folder: `brotli` (the web check).
@@ -330,7 +332,7 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   given `Cargo.lock`s name that it doesn't hold, each checked against its lock's sha256. The installer runs it for
   core's lock and carries over what the folder it replaces held. Run it with the other locks that machine builds
   too (app's, programs' and those of their vendored workspaces), and again once many of their crates have moved: a
-  crate it lacks costs a run only that crate's files.
+  crate it lacks costs a run only that crate's files, and a line that built from its own copy keeps it.
 - `toolchain/install-node DEST`, run by that same user, installs a
   Node.js toolchain folder the same way: Node.js v26.13.0 (node, npm, npx)
   from nodejs.org's linux-x64 tarball, checked against its pinned sha256,

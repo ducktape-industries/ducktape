@@ -2,7 +2,8 @@
 //! build again is all fresh, and loses the units only an earlier run's build used. Each unit of the
 //! workspace keeps one incremental session, which its next build takes up, and rustdoc is asked for the
 //! documentation tests of a library whose docs hold code, and of no other. Of a git dependency's checkouts
-//! a sweep leaves the one its build used, and of a registry's crates a link to each the toolchain holds.
+//! a sweep leaves the one its build used. A crate of a registry is built where the toolchain holds it, or else
+//! where cargo unpacked it, and is there whenever what was built from it runs.
 //! Each test has a cargo home of its own.
 use std::collections::BTreeSet;
 use std::fs;
@@ -81,8 +82,16 @@ fn cargo_home(root: &Path) -> PathBuf {
     root.join("home")
 }
 
+fn moved(root: &Path) -> PathBuf {
+    root.join("moved")
+}
+
+/// What the toolchain holds unpacked, in the folder it was made in or the one it has moved to.
 fn crates(root: &Path) -> PathBuf {
-    root.join("crates")
+    match moved(root).is_dir() {
+        true => moved(root),
+        false => root.join("crates"),
+    }
 }
 
 fn target_used(root: &Path, args: &[&str]) -> Output {
@@ -388,6 +397,13 @@ fn ran_in(at: &Path, program: &str, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+const REMEMBERS_ITS_FOLDER: &str = r#"fn main() {
+    let real = std::fs::canonicalize(std::env::var("CARGO_MANIFEST_DIR").unwrap()).unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=WAS_IN={}", real.display());
+}
+"#;
+
 fn registry_with(root: &Path, crates: &[&str]) {
     let registry = root.join("registry");
     for name in crates {
@@ -398,8 +414,13 @@ fn registry_with(root: &Path, crates: &[&str]) {
         put(&registry, &format!("{folder}/Cargo.toml"), &manifest);
         put(
             &registry,
+            &format!("{folder}/build.rs"),
+            REMEMBERS_ITS_FOLDER,
+        );
+        put(
+            &registry,
             &format!("{folder}/src/lib.rs"),
-            &format!("pub fn {name}() {{}}\n"),
+            "pub const WAS_IN: &str = env!(\"WAS_IN\");\n",
         );
         ran_in(&registry, "tar", &["czf", &archive, &folder]);
         fs::remove_dir_all(registry.join(&folder)).unwrap();
@@ -433,49 +454,103 @@ fn unpacked(root: &Path) -> PathBuf {
     only.clone()
 }
 
+/// The toolchain gets a crate as this cargo home unpacked it.
 fn held_by_the_toolchain(root: &Path, folder: &str) -> PathBuf {
     let own = unpacked(root);
-    let held = crates(root).join(own.file_name().unwrap()).join(folder);
-    fs::create_dir_all(held.parent().unwrap()).unwrap();
-    fs::rename(own.join(folder), &held).unwrap();
-    std::os::unix::fs::symlink(&held, own.join(folder)).unwrap();
-    held
+    let held = crates(root).join(own.file_name().unwrap());
+    fs::create_dir_all(&held).unwrap();
+    ran_in(&own, "cp", &["-a", folder, held.to_str().unwrap()]);
+    held.join(folder)
+}
+
+fn with_a_program_that_says_where_its_crates_were() -> tempfile::TempDir {
+    let root = workspace();
+    registry_with(root.path(), &["held", "lacked"]);
+    let says = "fn main() {\n    println!(\"{}\\n{}\", held::WAS_IN, lacked::WAS_IN);\n}\n";
+    put(root.path(), "ws/b/src/main.rs", says);
+    ran(root.path(), &["cargo", "build"]);
+    root
+}
+
+/// The folders the program's crates were in when they were compiled, as it says once it is built again in this
+/// target dir.
+fn remembered(root: &Path, target: &Path) -> Vec<PathBuf> {
+    let into = target.to_str().unwrap();
+    ran(root, &["cargo", "build", "--offline", "--target-dir", into]);
+    let program = target.join("debug/b");
+    let said = ran_in(root, program.to_str().unwrap(), &[]);
+    said.lines().map(PathBuf::from).collect()
+}
+
+fn real(folders: [&Path; 2]) -> Vec<PathBuf> {
+    folders
+        .map(|folder| fs::canonicalize(folder).unwrap())
+        .into()
 }
 
 #[test]
-fn a_sweep_leaves_a_link_to_a_crate_the_toolchain_holds_and_the_folder_of_one_it_lacks() {
-    let root = workspace();
-    registry_with(root.path(), &["held", "lacked"]);
-    ran(root.path(), &["cargo", "build"]);
-    let held = held_by_the_toolchain(root.path(), "held-0.1.0");
+fn a_crate_is_built_where_the_toolchain_holds_it_and_unpacked_where_it_lacks_it() {
+    let root = with_a_program_that_says_where_its_crates_were();
     let own = unpacked(root.path());
-    fs::remove_file(own.join("held-0.1.0")).unwrap();
-    ran(root.path(), &["cargo", "build"]);
-    assert!(fs::read_link(own.join("held-0.1.0")).is_err());
+    let held = held_by_the_toolchain(root.path(), "held-0.1.0");
+    let [here, lacked] = ["held-0.1.0", "lacked-0.1.0"].map(|folder| own.join(folder));
+    fs::remove_dir_all(target(root.path())).unwrap();
+
+    let said = remembered(root.path(), &target(root.path()));
+    assert_eq!(said, real([&held, &lacked]));
+    assert_eq!(fs::read_link(&here).unwrap(), held);
+    assert!(fs::read_link(&lacked).is_err());
+
     ran(root.path(), &["sweep"]);
-    assert_eq!(fs::read_link(own.join("held-0.1.0")).unwrap(), held);
-    assert!(fs::read_link(own.join("lacked-0.1.0")).is_err());
     ran(root.path(), &["cargo", "build"]);
     let unfresh = built_again(root.path());
     assert!(unfresh.is_empty(), "built again after a sweep: {unfresh:?}");
-    fs::remove_dir_all(target(root.path())).unwrap();
-    ran(root.path(), &["cargo", "build", "--offline"]);
-    assert_eq!(fs::read_link(own.join("held-0.1.0")).unwrap(), held);
 }
 
 #[test]
-fn a_crate_the_toolchain_no_longer_holds_is_unpacked_again() {
-    let root = workspace();
-    registry_with(root.path(), &["held"]);
-    ran(root.path(), &["cargo", "build"]);
+fn a_crate_stays_where_it_was_unpacked_and_built_when_the_toolchain_gets_it_too() {
+    let root = with_a_program_that_says_where_its_crates_were();
+    let own = unpacked(root.path());
+    held_by_the_toolchain(root.path(), "held-0.1.0");
+    ran(root.path(), &["sweep"]);
+
+    let there = ["held-0.1.0", "lacked-0.1.0"].map(|folder| own.join(folder));
+    for target in ["target", "another-target"] {
+        let said = remembered(root.path(), &root.path().join(target));
+        assert_eq!(said, real([&there[0], &there[1]]), "{target}");
+    }
+    assert!(fs::read_link(&there[0]).is_err());
+}
+
+#[test]
+fn a_crate_the_toolchain_moved_or_lacks_now_is_built_again_where_it_is_in_every_target_dir() {
+    let root = with_a_program_that_says_where_its_crates_were();
+    let own = unpacked(root.path());
     let held = held_by_the_toolchain(root.path(), "held-0.1.0");
-    ran(root.path(), &["cargo", "build"]);
-    let own = unpacked(root.path()).join("held-0.1.0");
-    assert_eq!(fs::read_link(&own).unwrap(), held);
-    fs::rename(crates(root.path()), root.path().join("another")).unwrap();
-    ran(root.path(), &["cargo", "build", "--offline"]);
-    assert!(own.join("src/lib.rs").is_file());
-    assert!(fs::read_link(&own).is_err());
+    let [here, lacked] = ["held-0.1.0", "lacked-0.1.0"].map(|folder| own.join(folder));
+    fs::remove_dir_all(target(root.path())).unwrap();
+    fs::remove_dir_all(&own).unwrap();
+    let everywhere = |held: &Path| {
+        let targets = ["target", "another-target"].map(|target| root.path().join(target));
+        let said = std::thread::scope(|calls| {
+            let beside = targets
+                .each_ref()
+                .map(|target| calls.spawn(|| remembered(root.path(), target)));
+            beside.map(|call| call.join().unwrap())
+        });
+        assert_eq!(said, [real([held, &lacked]), real([held, &lacked])]);
+    };
+    everywhere(&held);
+
+    fs::rename(crates(root.path()), moved(root.path())).unwrap();
+    let held = moved(root.path())
+        .join(own.file_name().unwrap())
+        .join("held-0.1.0");
+    everywhere(&held);
+
+    fs::remove_dir_all(&held).unwrap();
+    everywhere(&here);
+    assert!(fs::read_link(&here).is_err());
 }
 
 #[test]

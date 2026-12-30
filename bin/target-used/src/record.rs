@@ -5,7 +5,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use serde::Deserialize;
@@ -21,6 +21,7 @@ const FILENAMES: &str = "filenames";
 const EXECUTABLE: &str = "executable";
 const MESSAGES_ASKED: &str = "--message-format=json-render-diagnostics";
 const MESSAGE_FORMAT: &str = "--message-format";
+const TARGET_DIR: &str = "--target-dir";
 const END_OF_OPTIONS: &str = "--";
 const STDOUT: &str = "stdout";
 const NO_SESSIONS: &str = "CARGO_INCREMENTAL";
@@ -80,10 +81,31 @@ fn names_a_message_format(arg: &OsStr) -> bool {
     names_its_value_apart || names_it_inline
 }
 
-fn messages_asked(call: &[OsString]) -> Result<Vec<OsString>> {
-    let options_end = (call.iter())
+fn end_of_options(call: &[OsString]) -> usize {
+    (call.iter())
         .position(|arg| arg == END_OF_OPTIONS)
-        .unwrap_or(call.len());
+        .unwrap_or(call.len())
+}
+
+/// The target dir the call names itself, over the one its env sets.
+pub fn target_dir_named(call: &[OsString]) -> Option<PathBuf> {
+    let options = &call[..end_of_options(call)];
+    let inline = |arg: &OsString| {
+        arg.to_str()?
+            .strip_prefix(TARGET_DIR)?
+            .strip_prefix('=')
+            .map(PathBuf::from)
+    };
+    let apart = (options.iter())
+        .position(|arg| arg == TARGET_DIR)
+        .and_then(|at| options.get(at + 1))
+        .map(PathBuf::from);
+    apart.or_else(|| options.iter().find_map(inline))
+}
+
+/// The call as `recorded` runs it, its messages asked for: refused where it names a format of its own.
+pub fn messages_asked(call: &[OsString]) -> Result<Vec<OsString>> {
+    let options_end = end_of_options(call);
     let names_a_format = call[..options_end]
         .iter()
         .any(|arg| names_a_message_format(arg));
@@ -118,8 +140,7 @@ fn with_its_unit_files(line: &[u8]) -> Result<Vec<u8>> {
     Ok(kept)
 }
 
-pub fn recorded(call: &[OsString], record: &Path) -> Result<ExitCode> {
-    let asked = messages_asked(call)?;
+pub fn recorded(asked: &[OsString], record: &Path) -> Result<ExitCode> {
     let Some((program, args)) = asked.split_first() else {
         return Err(Error::Usage);
     };
