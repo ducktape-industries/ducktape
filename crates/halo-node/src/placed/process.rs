@@ -850,9 +850,9 @@ impl Processes {
                 let run = used::of_the_one_in(&folder, group.as_deref());
                 Open::of(&run_in_use(name, run))
             });
-            let kept = allowance.kept()?;
-            let room = cache.map(|cache| cache.room()).transpose()?;
             let space = disk::space(&dir).map_err(|error| error.to_string())?;
+            let kept = allowance.kept(space.map_or(u64::MAX, |space| space.taken()))?;
+            let room = cache.map(|cache| cache.room()).transpose()?;
             Ok(InUse {
                 cpu_us: all.cpu_us,
                 memory: all.memory,

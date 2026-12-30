@@ -32,6 +32,14 @@ pub struct Space {
     pub available: u64,
 }
 
+impl Space {
+    /// The most that any files on it can hold, whatever size they say: a disk that compresses, as btrfs may,
+    /// keeps a file in less.
+    pub fn taken(&self) -> u64 {
+        self.total.saturating_sub(self.free)
+    }
+}
+
 /// None where the system does not say.
 #[cfg(unix)]
 pub fn space(path: &Path) -> io::Result<Option<Space>> {
@@ -94,6 +102,7 @@ mod tests {
         assert!(space.total > 0);
         assert!(space.free <= space.total);
         assert!(space.available <= space.free);
+        assert_eq!(space.taken(), space.total - space.free);
         assert!(super::space(&dir.path().join("gone")).is_err());
     }
 }

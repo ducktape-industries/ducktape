@@ -1970,7 +1970,7 @@ pub mod role {
             pub memory: Option<u64>,
             /// The bytes of memory that hold files a command read, given back once something needs them.
             pub files_read: Option<u64>,
-            /// The bytes build caches keep.
+            /// The bytes build caches keep, as their files say, and never more than is taken on the disk.
             pub disk: Option<u64>,
             /// The bytes a run could still write: what is free and what the caches would give up, within
             /// what the computer's owner lends.

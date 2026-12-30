@@ -3799,7 +3799,8 @@ A placed program with `process`, `shell` or `command` may ask what is in use (`U
 `Open<halo::InUse>`): the CPU time all that this halo started has taken, the memory it holds with the files
 it read told apart, what the caches keep and what a run could still write; and, of each run and
 named command of the program that asks, the CPU time, the memory and the most memory it held. Each is read
-from the kernel's own counts as it is asked, and nothing is read while nobody asks. A run's keeper leaves
+from the kernel's own counts as it is asked, and nothing is read while nobody asks. The caches keep as many
+bytes as their files say, and never more than is taken on the disk: one that compresses holds a file in less. A run's keeper leaves
 what it used in its folder as it ends (`used`), which stays beside its end. What a computer doesn't
 count is none, never 0: without a cgroup that is all but the CPU time of a run that ended.
 

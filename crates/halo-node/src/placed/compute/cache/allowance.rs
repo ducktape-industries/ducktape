@@ -48,11 +48,11 @@ impl Allowance {
         caches.iter().map(|lines| layered(lines, counts)).sum()
     }
 
-    /// The bytes their lines keep, none before there is a cache.
-    pub fn kept(&self) -> Result<Option<u64>, String> {
+    /// The bytes their lines keep on a disk with so much `taken`, none before there is a cache.
+    pub fn kept(&self, taken: u64) -> Result<Option<u64>, String> {
         match self.caches()?.is_empty() {
             true => Ok(None),
-            false => self.layered(|_| true).map(Some),
+            false => self.layered(|_| true).map(|kept| Some(kept.min(taken))),
         }
     }
 

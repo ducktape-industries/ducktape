@@ -568,11 +568,14 @@ impl Cache {
     /// The bytes a run could still write: what is free and what the lines no run holds would leave for
     /// it, or what is left of what the owner lends once every such line gave way, where that is less.
     pub fn room(&self) -> Result<u64, String> {
-        self.room_within(free_on_disk(&self.root)?)
+        self.room_within(disk::space(&self.root).map_err(said(&self.root))?)
     }
 
-    fn room_within(&self, free: u64) -> Result<u64, String> {
-        let on_the_disk = free.saturating_add(layered(&self.lines, |line| line.leases == 0)?);
+    fn room_within(&self, space: Option<disk::Space>) -> Result<u64, String> {
+        let unheld = layered(&self.lines, |line| line.leases == 0)?;
+        let on_the_disk = space.map_or(u64::MAX, |space| {
+            space.available.saturating_add(unheld.min(space.taken()))
+        });
         let lent = self.allowance.room()?;
         Ok(lent.map_or(on_the_disk, |lent| lent.min(on_the_disk)))
     }

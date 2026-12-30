@@ -1060,8 +1060,13 @@ fn what_an_idle_programs_cache_keeps_gives_way_to_the_cache_of_the_one_that_work
     assert_eq!((took("a", 4), took("b", 5)), (1, 1));
     let left = ["a", "b", "c"].map(|name| layers_of(&idle, name));
     assert_eq!((left, kept_by(&working)), ([0, 0, 1], 2 * one));
-    assert_eq!(working.room_within(u64::MAX), Ok(3 * one));
-    assert_eq!(allowance.kept(), Ok(Some(3 * one)));
+    assert_eq!(working.room_within(None), Ok(3 * one));
+    assert_eq!(allowance.kept(u64::MAX), Ok(Some(3 * one)));
+    assert_eq!(
+        allowance.kept(one),
+        Ok(Some(one)),
+        "a disk that compresses holds them in less than they say"
+    );
 }
 
 #[test]
@@ -1098,14 +1103,26 @@ fn the_room_a_run_has_is_what_is_free_and_what_lines_no_run_holds_would_leave_it
     written(&cache, "a", 1, TOOK, u64::MAX);
     written(&cache, "b", 2, TOOK, u64::MAX);
     let one = kept_by(&cache) / 2;
-    assert_eq!(cache.room_within(10), Ok(10 + 2 * one));
+    let room = |available: u64, taken: u64| {
+        cache.room_within(Some(disk::Space {
+            total: available.saturating_add(taken),
+            free: available,
+            available,
+        }))
+    };
+    assert_eq!(room(10, 9 * one), Ok(10 + 2 * one));
+    assert_eq!(
+        room(10, one),
+        Ok(10 + one),
+        "a disk that compresses gives back no more than was taken on it"
+    );
     let going = cache.leased_with(&writing("a"), || Ok(u64::MAX)).unwrap();
-    assert_eq!(cache.room_within(10), Ok(10 + one));
+    assert_eq!(room(10, 9 * one), Ok(10 + one));
     allowance.is(Some(3 * one));
-    assert_eq!(cache.room_within(u64::MAX), Ok(2 * one));
-    assert_eq!(cache.room_within(10), Ok(10 + one));
+    assert_eq!(cache.room_within(None), Ok(2 * one));
+    assert_eq!(room(10, 9 * one), Ok(10 + one));
     allowance.is(Some(0));
-    assert_eq!(cache.room_within(u64::MAX), Ok(0));
+    assert_eq!(cache.room_within(None), Ok(0));
     ended_in(&cache, going, false, u64::MAX);
 }
 
