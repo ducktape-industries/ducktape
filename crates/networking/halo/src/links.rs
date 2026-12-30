@@ -666,6 +666,29 @@ impl Dialing {
     }
 }
 
+/// That a round of dials to a peer brought no direct link: by what whereabouts it went, and whether a link
+/// stands beside it all the same. Such a round leaves the web address alone, so that link's end begins another.
+struct Ended {
+    whereabouts: Whereabouts,
+    beside_a_link: bool,
+}
+
+/// What a peer is sought for: any link that stands, or one with nobody between the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seeking {
+    AnyLink,
+    ADirectOne,
+}
+
+impl Seeking {
+    fn met(self, peer: &Peer) -> bool {
+        match self {
+            Seeking::AnyLink => peer.stands(),
+            Seeking::ADirectOne => peer.direct(),
+        }
+    }
+}
+
 struct Peer {
     dialing: Mutex<Vec<Dialing>>,
     links: Mutex<Vec<Link>>,
@@ -677,7 +700,7 @@ struct Peer {
     let_in: Mutex<Option<LetIn>>,
     proven: watch::Sender<Option<Vec<u8>>>,
     told: watch::Sender<Told>,
-    ended: watch::Sender<Option<Whereabouts>>,
+    ended: watch::Sender<Option<Ended>>,
     outbox: Mutex<Outbox>,
     asks: Mutex<Asked>,
     posted: watch::Sender<()>,
@@ -1020,8 +1043,12 @@ impl Peer {
         asks.insert(by.clone(), asked.clone()) != Some(asked)
     }
 
-    fn undialed(&self, whereabouts: &Whereabouts) -> bool {
-        self.ended.borrow().as_ref() == Some(whereabouts)
+    /// Whether the dials by `whereabouts` are over and left nothing that could still bring what is sought.
+    fn undialed(&self, seeking: Seeking, whereabouts: &Whereabouts) -> bool {
+        self.ended.borrow().as_ref().is_some_and(|ended| {
+            let was_the_last = seeking == Seeking::ADirectOne || !ended.beside_a_link;
+            was_the_last && ended.whereabouts == *whereabouts
+        })
     }
 
     fn unmet(&self, by: &PublicKey, step: Unmet) -> bool {
@@ -1109,7 +1136,11 @@ fn changes<T: Send + Sync + 'static>(
 enum Attempt {
     Linked,
     Outdated,
-    Unlinked { began: Instant },
+    /// `web_left`: a link stood, so the web address was not dialed.
+    Unlinked {
+        began: Instant,
+        web_left: bool,
+    },
 }
 
 impl Attempt {
@@ -1117,7 +1148,7 @@ impl Attempt {
         match self {
             Attempt::Linked => Next::Wait,
             Attempt::Outdated => Next::Again,
-            Attempt::Unlinked { began } => Next::Until(began + quic::IDLE),
+            Attempt::Unlinked { began, .. } => Next::Until(began + quic::IDLE),
         }
     }
 }
@@ -1553,7 +1584,7 @@ impl Links {
     /// over the next. It names none once this node's own socket is gone, which is `endpoint_lost`'s to
     /// tell.
     pub async fn sought(self: &Arc<Self>, key: &PublicKey) -> Result<(), Vec<(PublicKey, Unmet)>> {
-        self.sought_until(key, Peer::stands).await
+        self.sought_until(key, Seeking::AnyLink).await
     }
 
     /// As [`Links::sought`], once `key` is linked with nobody between the two.
@@ -1561,7 +1592,7 @@ impl Links {
         self: &Arc<Self>,
         key: &PublicKey,
     ) -> Result<(), Vec<(PublicKey, Unmet)>> {
-        self.sought_until(key, Peer::direct).await
+        self.sought_until(key, Seeking::ADirectOne).await
     }
 
     /// Whether `key` is away, as far as is known now: of the coordinators that told of it over the link
@@ -1585,7 +1616,7 @@ impl Links {
     async fn sought_until(
         self: &Arc<Self>,
         key: &PublicKey,
-        met: impl Fn(&Peer) -> bool,
+        seeking: Seeking,
     ) -> Result<(), Vec<(PublicKey, Unmet)>> {
         loop {
             let Some(peer) = self.known(key) else {
@@ -1595,7 +1626,7 @@ impl Links {
                 changes(peer.changed.subscribe()),
                 changes(peer.ended.subscribe()),
             ];
-            if met(&peer) {
+            if seeking.met(&peer) {
                 return Ok(());
             }
             if !self.members.dialable(key) {
@@ -1615,7 +1646,7 @@ impl Links {
             let mut unmet = Vec::new();
             let mut asking = false;
             if whereabouts.is_kept_somewhere() {
-                match peer.undialed(&whereabouts) {
+                match peer.undialed(seeking, &whereabouts) {
                     true => unmet.push((key.clone(), Unmet::Unreached)),
                     false => asking = true,
                 }
@@ -1624,14 +1655,14 @@ impl Links {
                 let said_since = told.unmet.get(&coordinator).copied();
                 let step = match (has_told, told.introduced.get(&coordinator)) {
                     (None, _) => carrier
-                        .undialed(&self.whereabouts(&coordinator, &carrier))
+                        .undialed(Seeking::AnyLink, &self.whereabouts(&coordinator, &carrier))
                         .then_some(Unmet::Unreached),
                     (Some(false), _) => None,
-                    (Some(true), Some(at)) if said_since.is_none() => {
-                        peer.undialed(&whereabouts).then(|| Unmet::Undialed {
+                    (Some(true), Some(at)) if said_since.is_none() => peer
+                        .undialed(seeking, &whereabouts)
+                        .then(|| Unmet::Undialed {
                             inside: self.dials_inside(&at.udp),
-                        })
-                    }
+                        }),
                     (Some(true), _) => said_since,
                 };
                 match step {
@@ -2087,7 +2118,10 @@ impl Links {
             let moved = changed.changed();
             futures::pin_mut!(moved);
             match futures::future::select(dials.next(), moved).await {
-                Either::Left((None, _)) => return Attempt::Unlinked { began },
+                Either::Left((None, _)) => {
+                    let web_left = https.is_some();
+                    return Attempt::Unlinked { began, web_left };
+                }
                 Either::Left((Some(Ok(())), _)) => return Attempt::Linked,
                 Either::Left((Some(Err(this_began)), _)) => began = began.min(this_began),
                 Either::Right(_) => {}
@@ -3009,6 +3043,22 @@ impl Links {
         }
     }
 
+    /// What a round of dials by `whereabouts` came to. The links are looked at last, since one may have come
+    /// up while the round went on, or stands again now that it is over.
+    fn ends(&self, key: &PublicKey, peer: &Peer, whereabouts: Whereabouts, attempt: Attempt) {
+        let ended = match attempt {
+            Attempt::Linked | Attempt::Outdated => None,
+            Attempt::Unlinked { web_left, .. } => {
+                self.unmet_where_asked(key, peer, &whereabouts.told);
+                (!peer.direct()).then(|| Ended {
+                    whereabouts,
+                    beside_a_link: web_left || peer.stands(),
+                })
+            }
+        };
+        peer.ended.send_replace(ended);
+    }
+
     /// The last link this end holds to a peer may go while another is dialed, and only from then on is it
     /// asked for.
     async fn asked_for_until_linked(
@@ -3037,6 +3087,7 @@ impl Links {
         };
         if peer.direct() {
             *tries = 0;
+            peer.ended.send_replace(None);
             return Next::Wait;
         }
         if !self.shows_itself(self.members.kept(key), &peer) {
@@ -3049,11 +3100,14 @@ impl Links {
         let targets = self.targets(&peer, &whereabouts).await;
         let unaddressed = targets.is_empty() && whereabouts.web_if_kept().is_none();
         if unaddressed {
-            self.unmet_where_asked(key, &peer, &whereabouts.told);
-            peer.ended.send_replace(Some(whereabouts));
+            let attempt = Attempt::Unlinked {
+                began,
+                web_left: false,
+            };
+            self.ends(key, &peer, whereabouts, attempt);
             return match halo.is_empty() {
                 true => Next::Wait,
-                false => Attempt::Unlinked { began }.next(),
+                false => attempt.next(),
             };
         }
         let attempt = {
@@ -3065,11 +3119,7 @@ impl Links {
                 Either::Right(((), _)) => Attempt::Linked,
             }
         };
-        let ended = matches!(attempt, Attempt::Unlinked { .. });
-        if ended {
-            self.unmet_where_asked(key, &peer, &whereabouts.told);
-        }
-        peer.ended.send_replace(ended.then_some(whereabouts));
+        self.ends(key, &peer, whereabouts, attempt);
         match attempt {
             Attempt::Linked => *tries = 0,
             Attempt::Outdated => {}
@@ -3983,6 +4033,13 @@ mod tests {
         node.whereabouts(key, &node.peer(key))
     }
 
+    fn ended_in_vain(node: &Arc<Links>, key: &PublicKey) -> Ended {
+        Ended {
+            whereabouts: whereabouts(node, key),
+            beside_a_link: false,
+        }
+    }
+
     async fn targets(node: &Arc<Links>, key: &PublicKey) -> Vec<SocketAddr> {
         node.targets(&node.peer(key), &whereabouts(node, key)).await
     }
@@ -4376,6 +4433,9 @@ mod tests {
             drop(stranger);
             node.unlinked(&stranger_key).await;
             assert!(node.connected().is_empty(), "an ended link is not listed");
+            while node.links_ended() == 0 {
+                tokio::task::yield_now().await;
+            }
             assert_eq!((node.links_ended(), node.links_broken()), (1, 0));
         });
     }
@@ -6659,9 +6719,65 @@ mod tests {
             let sought = asker.sought(&asked);
             futures::pin_mut!(sought);
             assert!(futures::poll!(sought.as_mut()).is_pending());
-            let ended = Some(whereabouts(&asker, &asked));
-            asker.peer(&asked).ended.send_replace(ended);
+            let ended = ended_in_vain(&asker, &asked);
+            asker.peer(&asked).ended.send_replace(Some(ended));
             assert_eq!(sought.await, Err(vec![(asked.clone(), Unmet::Unreached)]));
+        });
+    }
+
+    #[test]
+    fn a_direct_link_forgets_how_the_dials_before_it_ended() {
+        runtime::Runner::default().start(|context| async move {
+            let [near, far] = [1, 2].map(|seed| PrivateKey::from_seed(seed).public_key());
+            let there = started(&context.child("there"), 2, vec![seat(near, 1)]);
+            let seats = vec![seat(far.clone(), there.udp().unwrap().port())];
+            let here = started(&context.child("here"), 1, seats);
+            let peer = here.peer(&far);
+            let mut changed = peer.changed.subscribe();
+            here.keep(&far, &mut 0, &mut changed).await;
+            assert!(peer.direct());
+            let before = ended_in_vain(&here, &far);
+            peer.ended.send_replace(Some(before));
+            here.keep(&far, &mut 0, &mut changed).await;
+            assert!(peer.ended.borrow().is_none());
+        });
+    }
+
+    #[test]
+    fn a_round_of_dials_beside_a_link_over_the_relay_is_the_last_for_a_direct_link_alone() {
+        runtime::Runner::default().start(|context| async move {
+            let asking = PrivateKey::from_seed(1).public_key();
+            let asked = PrivateKey::from_seed(2).public_key();
+            let there = started(&context.child("asked"), 2, vec![unaddressed(&asking)]);
+            let (passing, passes) = watch::channel(true);
+            let reach = Arc::new(Waiting {
+                there: there.clone(),
+                passes,
+                open: Mutex::default(),
+            });
+            let asker = reaching(&context.child("asker"), 1, Vec::new(), reach);
+            let at_the_web = Seat {
+                https: Some("wss://asked.example".to_owned()),
+                ..unaddressed(&asked)
+            };
+            let holder = asker.members.holder();
+            asker.peered(asker.members.peer(holder, [at_the_web]));
+            asker.linked(&asked).await;
+            let peer = asker.peer(&asked);
+            let mut ended = peer.ended.subscribe();
+            ended.wait_for(Option::is_some).await.unwrap();
+            let by = whereabouts(&asker, &asked);
+            assert!(!peer.undialed(Seeking::AnyLink, &by));
+            assert!(peer.undialed(Seeking::ADirectOne, &by));
+            passing.send_replace(false);
+            peer.live().unwrap().close(0u32.into(), b"relay ended");
+            asker.unlinked(&asked).await;
+            let sought = asker.sought(&asked);
+            futures::pin_mut!(sought);
+            assert!(
+                futures::poll!(sought.as_mut()).is_pending(),
+                "the web address is dialed anew once the link over it went"
+            );
         });
     }
 
@@ -6789,7 +6905,8 @@ mod tests {
                     reply: false,
                 };
                 say(asker, &key, introduced);
-                peer.ended.send_replace(Some(whereabouts(asker, &asked)));
+                let ended = ended_in_vain(asker, &asked);
+                peer.ended.send_replace(Some(ended));
                 asker.sought(&asked).await.unwrap_err()
             };
             assert_eq!(
@@ -7409,7 +7526,10 @@ mod tests {
             let reach = Arc::new(Relay(relay));
             let here = reaching(&context.child("here"), 1, vec![], reach);
             assert!(here.members.link(&far));
-            let link = here.quic.dial(&far, at(&there)).await.unwrap();
+            let link = quic::Wire {
+                silent: watch::channel(false).1,
+                ..here.quic.dial(&far, at(&there)).await.unwrap()
+            };
             let pipe = Way::Piped(Piped {
                 endpoint: here.quic.endpoint().clone(),
                 session: piped(Box::pin(futures::stream::pending())),
@@ -8035,6 +8155,8 @@ mod tests {
                 sighted.has_changed().unwrap(),
                 "who says it anew counts, though the address stays"
             );
+            let holder = node.members.holder();
+            node.peered(node.members.peer(holder, [unaddressed(&key)]));
             sighted.borrow_and_update();
             node.coordinated(node.members.coordinate([]));
             assert!(sighted.has_changed().unwrap());
