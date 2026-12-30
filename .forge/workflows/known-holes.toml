@@ -1,0 +1,16 @@
+# Red while a library of others that we lock has a known hole which deny.toml gives no reason for. It starts when an
+# advisory list that Feeds follows brings something new, and on each push (tools `docs/known-holes.md`).
+name = "known holes"
+
+[on]
+push = ["main"]
+supersede = "waiting"
+trigger = false
+announced = ["@ducktape-industries/feeds/library-holes/rust"]
+
+[[jobs]]
+id = "libraries"
+runs-on = ["check"]
+image = "rust-1.96.1"
+inputs = [{ path = "tools", forge = { repo = "tools", rev = "main" } }]
+steps = ["git config --global --add safe.directory '*'", "python3 \"$WORK/tools/known-holes.py\" ."]

@@ -348,8 +348,9 @@ under `ops/`.
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes), where what `lint.toml` says on the change's
   head, passed or failed, stands for the squash; that squash is the
-  commit `main` then holds, so a push to `main` runs only `lint.toml`, for what the merge alone broke, and
-  `compile.toml`, which checks that every
+  commit `main` then holds, so a push to `main` runs only `lint.toml`, for what the merge alone broke,
+  `known-holes.toml`, which looks for known holes in the libraries we lock and also starts when the advisory list
+  has a new entry, and `compile.toml`, which checks that every
   target compiles and passes clippy, tests included, and publishes nothing: the one release is the stable
   dispatch (`release-ducktape-stable.toml`), of a core that the network publishing it runs already. `lint.toml` and `compile.toml`, which asks for rustfmt too, also run on each
   change opened or given a new head, so a macOS-only break or a test that does not
