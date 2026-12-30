@@ -6245,8 +6245,9 @@ Its test programs have their `fsync` and `fdatasync` answered at once by `ops/un
 confirm fewer than a hundred writes a second, the stores the tests open wait for thousands, and every file
 they write is deleted with the run. cargo and rustc, which write the cache line, wait for the disk as ever,
 and so does a test you run yourself. Each program runs as soon as it is built, eight at once beside the
-build (`ops/beside.py`), each one's words whole but for a test that goes on for long, which is named while
-it does, so a test shares its machine with other programs' tests as well as with its own program's. The own
+build (`ops/beside.py`), but for one that passed before with all it looks at as it is now, which could only
+pass again (`ops/looks.c`). Each one's words come out whole but for a test that goes on for long, which is named while
+it does. So a test shares its machine with other programs' tests as well as with its own program's. The own
 tests of the crates patched in `vendor/` follow in the same job where a landing itself touches one, those of the
 crates it touches and of every one built on them (`ops/vendored.py`): what a change tested ahead of it did to
 them, that one's own run answers for.

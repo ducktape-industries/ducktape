@@ -402,8 +402,8 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 
 ## The tests' disk
 
-- `unsynced.c`, built and preloaded by `.forge/workflows/gates.toml`'s `tests` into the test programs
-  alone, and by the toolchain folder's `beside` into those of every repository that calls it, answers their
+- `unsynced.c`, built with `looks.c` (below) into one library, which `.forge/workflows/gates.toml`'s `tests` preloads
+  into the test programs alone, and the toolchain folder's `beside` into those of every repository that calls it, answers their
   `fsync` and `fdatasync` at once. A test that kills a process and opens its store again finds what it would
   with them, since it reads the kernel's page cache, which outlives the process. One that reads a file while
   its write is still on the way may have passed by how slow a disk is, and fails here: it waits for the write.
@@ -411,7 +411,7 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 ## The tests' runner
 
 - `beside.py [--preload LIBRARY] AT_ONCE cargo test OPTIONS [-- ARGS]`, called by
-  `.forge/workflows/gates.toml`'s `tests` and, as the toolchain folder's `beside` with `unsynced.c` for its
+  `.forge/workflows/gates.toml`'s `tests` and, as the toolchain folder's `beside` with `unsynced.c` and `looks.c` for its
   `LIBRARY`, by any repository's job, runs each test program as soon as cargo says it is built, `AT_ONCE` at
   a time beside the build, each with `LIBRARY` loaded.
   cargo builds them all first and then runs them one after another, so a red among the first
@@ -438,6 +438,21 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   compiled, with the five crates that were done last and when, and how much processor time the programs took,
   with the ten that took the most. A job calls it as `target-used beside ...`, whose own messages from cargo
   it passes on. `beside-test.py` drives it with a stand-in for cargo.
+- **A program that could only pass again is not run.** As one passes, `beside.py` notes beside it
+  (`deps/<name>-<hash>.passed`) all it saw: itself, each path of the workspace and of cargo's target folder that it
+  opened, listed or asked after, one that was not there among them, each variable it asked its environment for, and
+  the arguments it was called with. `looks.c`, loaded into the program, writes those down as it asks libc for them.
+  The next call leaves the program out, and names it `Unchanged`, if each of them is as it was: a file by its bytes, a
+  folder by its names, and a file cargo built, too large to read each time, by when it was written and how long it is.
+  So a program runs whenever cargo built it again, which a change to any crate it is made of does, and whenever a
+  fixture it reads is another. A note is always of a test that passed: a cache line keeps only what a run that
+  passed leaves, and `target-used sweep` keeps the note as long as the unit whose hash it carries.
+  What nobody knows is run: a program that starts another, whose looks nothing writes down, and one the library
+  is not loaded into. Three things are not seen, so a test may not
+  rest on them: a file of the workspace read by a call to the kernel that passes libc by, the whole environment read
+  at once (`env::vars`), and what the machine is, its clock and its processors among it. `cargo test` runs every
+  program whatever has passed. `looks-test.py` loads `looks.c` into a program that asks by each way Rust's std has,
+  so a std that asks otherwise is told there.
 
 - `vendored.py BEFORE AFTER`, asked by `.forge/workflows/gates.toml`'s `tests` of a landing's parent and the
   landing, prints the arguments with which cargo tests the crates of `vendor/` that differ between the two

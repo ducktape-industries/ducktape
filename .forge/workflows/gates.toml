@@ -10,7 +10,8 @@
 # of the workspace on a slot whose sandbox gives a run UDP and Unix sockets of its own (udp) and whose machine is fast
 # (merge), since the whole line waits for it. tests builds through the rust toolchain's target-used and ends with its
 # sweep, so its cache line keeps only the units that build used (ops/README.md), and its test programs wait for no
-# disk to confirm a write (ops/unsynced.c) and run as each is built, eight at once, until one fails (ops/beside.py).
+# disk to confirm a write (ops/unsynced.c) and run as each is built, eight at once, until one fails, but for one that
+# passed before with all it looks at as it is now (ops/beside.py, ops/looks.c).
 # Where a landing itself touches one, and not where one tested ahead of it does, it runs the own tests of the
 # commonware crates and of quinn-proto as core patches them too: they are in vendor/, a workspace of its own whose
 # crates no test of this one's reaches. It runs those of the crates the landing touches and of every one built on
@@ -54,8 +55,8 @@ exit $red
 id = "tests"
 runs-on = ["udp", "merge"]
 image = "rust-1.96.1"
-steps = ["cc -shared -fPIC -o \"$TMPDIR/unsynced.so\" ops/unsynced.c", """
-target-used python3 ops/beside.py --preload "$TMPDIR/unsynced.so" 8 cargo test --workspace --locked --no-fail-fast
+steps = ["cc -shared -fPIC -o \"$TMPDIR/tests.so\" ops/unsynced.c ops/looks.c", """
+target-used python3 ops/beside.py --preload "$TMPDIR/tests.so" 8 cargo test --workspace --locked --no-fail-fast
 """, """
 git config --global --add safe.directory '*'
 reached=$(python3 ops/vendored.py HEAD^ HEAD) || exit 1

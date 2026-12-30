@@ -74,6 +74,8 @@ fn a_unit_no_kept_call_names_leaves_with_its_fingerprint_and_a_used_one_stays() 
             entry(Place::Deps, &format!("liba-{LIB_STALE}.rmeta"), 4),
             entry(Place::Deps, &format!("liba-{LIB_STALE}.rlib"), 5),
             entry(Place::Deps, &format!("a-{LIB_STALE}.d"), 6),
+            entry(Place::Deps, &format!("a-{LIB_USED}.passed"), 9),
+            entry(Place::Deps, &format!("a-{LIB_STALE}.passed"), 10),
             fingerprint(
                 &format!("a-{LIB_USED}"),
                 7,
@@ -94,6 +96,7 @@ fn a_unit_no_kept_call_names_leaves_with_its_fingerprint_and_a_used_one_stays() 
         format!("deps/liba-{LIB_STALE}.rmeta"),
         format!("deps/liba-{LIB_STALE}.rlib"),
         format!("deps/a-{LIB_STALE}.d"),
+        format!("deps/a-{LIB_STALE}.passed"),
         format!(".fingerprint/a-{LIB_STALE}"),
     ]);
     assert_eq!(leaving(&dir, &kept), expected);

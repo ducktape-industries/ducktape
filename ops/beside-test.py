@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 BESIDE = pathlib.Path(__file__).with_name("beside.py").resolve()
+LOOKS = BESIDE.with_name("looks.c")
 MESSAGES = "--message-format=json-render-diagnostics"
 CARGO = """#!/bin/sh
 case "$*" in
@@ -48,6 +49,12 @@ def links(*paths):
     return f"echo '{json.dumps({'reason': 'build-script-executed', 'linked_paths': paths})}'\n"
 
 
+def describes(root, packages=()):
+    """What cargo says of the workspace: where it lies, where cargo builds it and what its packages hold."""
+    about = {"packages": packages, "workspace_root": str(root), "target_directory": str(root / "target")}
+    (root / "packages").write_text(json.dumps(about))
+
+
 def started(root, at_once, builds, documents="", options=(), preload=(), inherits=""):
     for name, script in (("cargo", CARGO), ("builds", builds), ("documents", documents)):
         (root / name).write_text(script)
@@ -68,6 +75,7 @@ with tempfile.TemporaryDirectory() as temp:
     root = pathlib.Path(temp).resolve()
     for name in ("meet", "never", "end"):
         os.mkfifo(root / name)
+    describes(root)
     waits = 'read met < "$ROOT/meet"; echo "waited for $met"\n'
     falls = program(root, "falls/deps/falls", "echo why it fell; exit 3\n")
     stands = program(root, "stands/deps/stands", "echo stood\n")
@@ -140,7 +148,7 @@ with tempfile.TemporaryDirectory() as temp:
 
     tool = {"name": "tool", "kind": ["bin"]}
     packages = [{"manifest_path": f"{root}/{crate}/Cargo.toml", "targets": targets} for crate, targets in (("a", [tool]), ("b", []))]
-    (root / "packages").write_text(json.dumps({"packages": packages}))
+    describes(root, packages)
     drives = program(root, "a/deps/drives", 'echo "driving $(cat "$ROOT/tool")"\n', kind="test")
     others = program(root, "a/deps/a", "echo stood\n") + program(root, "b/deps/other", 'echo "another" > "$ROOT/meet"\n', kind="test")
     (root / "tool").write_text("what an earlier build left")
@@ -212,3 +220,61 @@ with tempfile.TemporaryDirectory() as temp:
     assert going.wait() == 0 and "stood" in said, said
     os.kill(left, signal.SIGTERM)
     print("a test that goes on is named while it does, and a program whose child holds its output still ends")
+
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", root / "looks.so", LOOKS], check=True)
+    watched = {"preload": ["--preload", f"{root}/looks.so"]}
+    held, came = root / "a/held", root / "a/came"
+    held.mkdir()
+    (held / "file").write_text("first\n")
+    reads = program(root, "target/debug/deps/reads", 'echo ran; read met < held/file; for one in held/*; do :; done; [ -e came ] || true\n')
+    reads = reads.replace(f"{root}/target/Cargo.toml", f"{root}/a/Cargo.toml")
+
+    def runs(*case, **more):
+        """Whether the program ran, and did not only stand as it passed."""
+        code, said = tested(root, 1, *(case or (reads,)), **watched | more)
+        ran, stood = "ran\n" in said, "Unchanged" in said
+        assert code == 0 and ran != stood and f"{int(stood)} test programs passed before" in said, said
+        return ran
+
+    assert runs() and not runs() and not runs()
+    print("a program that passed does not run again")
+
+    (held / "file").write_text("other\n")
+    assert runs() and not runs()
+    (held / "one more").write_text("")
+    assert runs() and not runs()
+    came.write_text("")
+    assert runs() and not runs()
+    print("it runs again where a file it read, a folder it listed or a path it found empty is another now")
+
+    os.utime(root / "target/debug/deps/reads", ns=(1, 1))
+    assert runs() and not runs()
+    print("it runs again where cargo built it again")
+
+    assert runs(options=["--", "--quiet"]) and not runs(options=["--", "--quiet"])
+    print("it runs again where it is called with other arguments")
+
+    asks = program(root, "a/deps/asks", "")
+    (root / "asks.c").write_text('#include <stdio.h>\n#include <stdlib.h>\nint main(void) { getenv("ASKED"); puts("ran"); }\n')
+    subprocess.run(["cc", "-o", root / "a/deps/asks", root / "asks.c"], check=True)
+    assert runs(asks) and not runs(asks)
+    os.environ["NOBODY_ASKS"] = "one run's own"
+    assert not runs(asks)
+    os.environ["ASKED"] = "of this run"
+    assert runs(asks) and not runs(asks)
+    print("it runs again where a variable it asks for is another now, and not where one it does not ask for is")
+
+    (held / "file").write_text("its last\n")
+    falls = program(root, "a/deps/falls", "read met < ../a/held/file; [ \"$met\" != 'its last' ]\n")
+    for _ in range(2):
+        code, said = tested(root, 1, falls, **watched)
+        assert code == 1 and "falls: exit 1" in said, said
+    print("a program that failed runs again")
+
+    starts = program(root, "a/deps/starts", "echo ran; cat held/file\n")
+    assert runs(starts) and runs(starts)
+    print("a program that starts another runs again, since nobody knows what that one looked at")
+
+    alone = program(root, "a/deps/alone", "echo ran\n")
+    assert runs(alone, preload=()) and runs(alone, preload=())
+    print("without the library every program runs")
