@@ -3732,8 +3732,18 @@ and `lead`, whose line is the halo's own program with `anchor`: a process that s
 is in and waits in the scope's `halo` leaf until its stdin closes, as it does when the process that
 asked ends. The halo makes `keepers` beside that leaf, and every run enters it as it would beside the
 halo's own. All halos of one process share one such scope, each with its own group in `keepers`, so
-their runs together weigh as much as the app beside them, and a halo that starts after its anchor has ended asks for another. Each halo
-sends one process through `halo enter` as it starts. Where the user's systemd lends no scope, or that
+their runs together weigh as much as the app beside them, and a halo that starts after its anchor has ended asks for another.
+
+A new scope at each start would part what one halo runs: a run or a command that went on through the
+restart stays in the scope it was started in. So a halo whose process is in a scope, or has one for its runs,
+looks for its group in the scopes beside that one as it starts, and where runs of it go on in another and none
+in its own, it goes on in that other: an anchor of its own keeps that scope's `halo` leaf, and all that this
+halo starts enters the group there, which is counted whole and held to one limit. The other halos of the process
+stay where they are. Where it can't have that scope, or runs of it go on in more than one, those left apart have
+the whole limit once more until they end, and the halo says so (`runs_held_apart`). A service keeps its one cgroup
+through every start, and joins no scope.
+
+Each halo sends one process through `halo enter` as it starts. Where the user's systemd lends no scope, or that
 process may not move into it, as from the session's scope a login over ssh is in, the halo runs no
 confined work, and says so.
 

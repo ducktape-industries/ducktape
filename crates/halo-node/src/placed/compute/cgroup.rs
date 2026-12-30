@@ -3,7 +3,9 @@
 //! an equal share of the CPU and goes first when memory runs out; and a run's `run_cpus`. All that one
 //! halo starts lies in one group, which is held to what its computer's owner lends its network. A halo
 //! in a process that is another program's leaves it where it is: its runs get a scope of their own,
-//! whose `halo` leaf an anchor keeps.
+//! whose `halo` leaf an anchor keeps. Every start brings a new scope, so a halo whose runs go on in an
+//! earlier start's goes on there, or each of the two would hold as much as the owner lends.
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -28,9 +30,12 @@ const OWN: &str = "/proc/self/cgroup";
 pub(crate) const OOM_SCORE_ADJ: &str = "/proc/self/oom_score_adj";
 const OOM_SCORE_ADJ_MAX: &str = "1000";
 const HALO: &str = "halo";
+const SCOPE: &str = "scope";
 const KEEPERS: &str = "keepers";
 const CONTROL: &str = ".control";
 const PROCS: &str = "cgroup.procs";
+const EVENTS: &str = "cgroup.events";
+const GOES_ON: &str = "populated 1";
 const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
 const CPU: &str = "+cpu";
 const MEMORY: &str = "+memory";
@@ -212,16 +217,72 @@ fn own_here() -> Result<PathBuf, String> {
     own(&listed)
 }
 
-/// A scope for the runs of a process that leads none. Its anchor sits in the `halo` leaf until this
-/// process drops it or ends, whatever cgroup this process is in or is moved to.
+/// The scope beside the one of `leaf` that the runs of this halo go on in, unless some do in its own, and
+/// every further one that holds runs of it.
+fn earlier(mount: &Path, leaf: &Path, halo: &str) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let is_a_scope = |path: &Path| path.extension().is_some_and(|kind| kind == SCOPE);
+    let goes_on = |scope: &Path| {
+        let events = at(mount, scope).join(KEEPERS).join(halo).join(EVENTS);
+        std::fs::read_to_string(events)
+            .is_ok_and(|events| events.lines().any(|line| line == GOES_ON))
+    };
+    let Some((own, slice)) =
+        (leaf.parent().filter(|own| is_a_scope(own))).and_then(|own| Some((own, own.parent()?)))
+    else {
+        return (None, Vec::new());
+    };
+    let beside = std::fs::read_dir(at(mount, slice)).into_iter().flatten();
+    let mut going: Vec<PathBuf> = (beside.flatten())
+        .map(|entry| slice.join(entry.file_name()))
+        .filter(|scope| scope != own && is_a_scope(scope) && goes_on(scope))
+        .collect();
+    going.sort();
+    let joins = !going.is_empty() && !goes_on(own);
+    let joined = joins.then(|| going.remove(0));
+    (joined, going)
+}
+
+fn held_apart(why: &str) {
+    tracing::warn!(
+        target: super::TARGET,
+        event = "runs_held_apart",
+        %why,
+        "runs an earlier start left go on in a cgroup of their own until they end, and are not held to one limit with the others"
+    );
+}
+
+/// A scope that no halo's process sits in. Its anchor does, in the `halo` leaf, until this process drops it
+/// or ends, whatever cgroup this process is in or is moved to.
 struct Lent {
-    keepers: PathBuf,
+    leaf: PathBuf,
     anchor: Child,
 }
 
-static LENT: Mutex<Option<Lent>> = Mutex::const_new(None);
+impl Lent {
+    fn stands(&mut self) -> bool {
+        matches!(self.anchor.try_wait(), Ok(None))
+    }
+}
 
-async fn lend(mount: &Path, mut anchor: Spawned) -> Result<Lent, String> {
+/// The scopes lent to the runs of this process's halos: one that they share where the process leads none,
+/// and, for a halo whose runs go on in an earlier start's, that one.
+struct Scopes {
+    shared: Option<Lent>,
+    earlier: BTreeMap<String, Lent>,
+}
+
+impl Scopes {
+    const fn none() -> Scopes {
+        Scopes {
+            shared: None,
+            earlier: BTreeMap::new(),
+        }
+    }
+}
+
+static LENT: Mutex<Scopes> = Mutex::const_new(Scopes::none());
+
+async fn lend(mut anchor: Spawned) -> Result<Lent, String> {
     let unlent = |why: String| format!("no scope is lent to the halo's runs: {why}; {DELEGATE}");
     let mut anchor = anchor
         .stdin(Stdio::piped())
@@ -239,25 +300,62 @@ async fn lend(mount: &Path, mut anchor: Spawned) -> Result<Lent, String> {
         let ended = ended.map_err(|error| unlent(error.to_string()))?;
         return Err(unlent(super::ready::last_said(&ended)));
     }
-    let keepers = split(mount, Path::new(leaf.trim()))?;
-    Ok(Lent { keepers, anchor })
+    let leaf = PathBuf::from(leaf.trim());
+    Ok(Lent { leaf, anchor })
+}
+
+/// Moves an anchor out of the scope it was started in, which ends with that, into another.
+async fn lend_again(mount: &Path, scope: &Path, anchor: Spawned) -> Result<Lent, String> {
+    let Lent { anchor, .. } = lend(anchor).await?;
+    let pid = anchor.id().ok_or("its anchor has ended")?;
+    let leaf = scope.join(HALO);
+    taken(&at(mount, &leaf).join(PROCS), &pid.to_string())?;
+    Ok(Lent { leaf, anchor })
+}
+
+async fn leaf_shared(shared: &mut Option<Lent>, anchor: Spawned) -> Result<PathBuf, String> {
+    if let Some(lent) = shared
+        && lent.stands()
+    {
+        return Ok(lent.leaf.clone());
+    }
+    Ok(shared.insert(lend(anchor).await?).leaf.clone())
 }
 
 async fn keepers_beside(
     mount: &Path,
     own: &Path,
-    lent: &mut Option<Lent>,
-    anchor: Spawned,
+    halo: &str,
+    lent: &mut Scopes,
+    anchor: impl Fn() -> Spawned,
 ) -> Result<PathBuf, String> {
-    if in_halo_leaf(own) {
-        return split(mount, own);
-    }
-    if let Some(Lent { keepers, anchor }) = lent
-        && let Ok(None) = anchor.try_wait()
+    if let Some(earlier) = lent.earlier.get_mut(halo)
+        && earlier.stands()
     {
-        return Ok(keepers.clone());
+        return split(mount, &earlier.leaf);
     }
-    Ok(lent.insert(lend(mount, anchor).await?).keepers.clone())
+    let leaf = match in_halo_leaf(own) {
+        true => own.to_path_buf(),
+        false => leaf_shared(&mut lent.shared, anchor()).await?,
+    };
+    let (scope, apart) = earlier(mount, &leaf, halo);
+    for scope in apart {
+        held_apart(&format!("another holds some too: {}", scope.display()));
+    }
+    let Some(scope) = scope else {
+        return split(mount, &leaf);
+    };
+    let again = lend_again(mount, &scope, anchor()).await;
+    match again.and_then(|again| Ok((split(mount, &again.leaf)?, again))) {
+        Ok((keepers, again)) => {
+            lent.earlier.insert(halo.to_owned(), again);
+            Ok(keepers)
+        }
+        Err(why) => {
+            held_apart(&why);
+            split(mount, &leaf)
+        }
+    }
 }
 
 async fn takes_a_run(image: &Path, group: &Path) -> Result<(), String> {
@@ -279,10 +377,14 @@ async fn takes_a_run(image: &Path, group: &Path) -> Result<(), String> {
 pub(crate) async fn group_here(halo: &str) -> Result<PathBuf, String> {
     let image = own_image()
         .map_err(|error| format!("this program does not find its own image: {error}"))?;
-    let mut anchor = Spawned::new(SYSTEMD_RUN);
-    anchor.args(delegated_scope(&image, [ANCHOR.into()]));
+    let anchor = || {
+        let mut anchor = Spawned::new(SYSTEMD_RUN);
+        anchor.args(delegated_scope(&image, [ANCHOR.into()]));
+        anchor
+    };
     let mut lent = LENT.lock().await;
-    let keepers = keepers_beside(Path::new(MOUNT), &own_here()?, &mut lent, anchor).await?;
+    let mount = Path::new(MOUNT);
+    let keepers = keepers_beside(mount, &own_here()?, halo, &mut lent, anchor).await?;
     let group = group_of(&keepers, halo)?;
     takes_a_run(&image, &group).await?;
     Ok(group)
@@ -746,40 +848,126 @@ mod tests {
         anchor
     }
 
+    const SLICE: &str = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+    const APP: &str = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.chromium.Chromium-7684.scope";
+
+    fn anchor_in(scope: &str) -> impl Fn() -> Spawned {
+        let leaf = format!("{SLICE}/{scope}/{HALO}");
+        move || says(format!("echo {leaf}; read _"))
+    }
+
+    fn refuses() -> Spawned {
+        says("exit 1".to_owned())
+    }
+
     #[tokio::test]
     async fn runs_beside_another_programs_process_get_a_scope_an_anchor_keeps_while_it_lives() {
         let mount = tempfile::tempdir().unwrap();
-        let slice = "/user.slice/user-1000.slice/user@1000.service/app.slice";
-        let app = format!("{slice}/app-org.chromium.Chromium-7684.scope");
-        let app = Path::new(&app);
-        let mut lent = None;
+        let mount = mount.path();
+        let app = Path::new(APP);
+        let mut lent = Scopes::none();
         for scope in ["run-u7.scope", "run-u9.scope"] {
-            let leaf = format!("{slice}/{scope}/{HALO}");
-            std::fs::create_dir_all(at(mount.path(), Path::new(&leaf))).unwrap();
-            let runs = at(mount.path(), Path::new(slice)).join(scope).join(KEEPERS);
-            let anchor = says(format!("echo {leaf}; read _"));
-            let keepers = keepers_beside(mount.path(), app, &mut lent, anchor).await;
+            let runs = at(mount, Path::new(SLICE)).join(scope).join(KEEPERS);
+            std::fs::create_dir_all(runs.with_file_name(HALO)).unwrap();
+            let keepers = keepers_beside(mount, app, HALO_KEY, &mut lent, anchor_in(scope)).await;
             assert_eq!(keepers.unwrap(), runs);
-            let unasked = says("exit 1".to_owned());
-            let again = keepers_beside(mount.path(), app, &mut lent, unasked).await;
+            let again = keepers_beside(mount, app, "77aa", &mut lent, refuses).await;
             assert_eq!(
                 again.unwrap(),
                 runs,
                 "one scope for every halo of a process"
             );
-            let anchor = &mut lent.as_mut().unwrap().anchor;
+            let anchor = &mut lent.shared.as_mut().unwrap().anchor;
             drop(anchor.stdin.take());
             anchor.wait().await.unwrap();
         }
-        assert!(!at(mount.path(), app).exists(), "the app stays as it is");
+        assert!(!at(mount, app).exists(), "the app stays as it is");
+    }
+
+    /// The scope of an earlier start of a halo, with runs of it that go on or none.
+    fn started_before(mount: &Path, scope: &str, halo: &str, goes_on: bool) -> PathBuf {
+        let scope = at(mount, Path::new(SLICE)).join(scope);
+        let group = scope.join(KEEPERS).join(halo);
+        std::fs::create_dir_all(&group).unwrap();
+        std::fs::create_dir_all(scope.join(HALO)).unwrap();
+        let events = format!("populated {}\nfrozen 0\n", u8::from(goes_on));
+        std::fs::write(group.join(EVENTS), events).unwrap();
+        scope
+    }
+
+    #[tokio::test]
+    async fn each_halo_of_a_process_goes_on_in_the_scope_where_its_own_runs_do() {
+        let mount = tempfile::tempdir().unwrap();
+        let mount = mount.path();
+        started_before(mount, "run-u3.scope", HALO_KEY, false);
+        let of_one = started_before(mount, "run-u4.scope", HALO_KEY, true);
+        let of_another = started_before(mount, "run-u5.scope", "77aa", true);
+        let now = at(mount, Path::new(SLICE)).join("run-u9.scope");
+        std::fs::create_dir_all(now.join(HALO)).unwrap();
+        let leading = format!("{SLICE}/run-u9.scope/{HALO}");
+        for own in [Path::new(&leading), Path::new(APP)] {
+            let mut lent = Scopes::none();
+            for (halo, scope) in [("0001", &now), (HALO_KEY, &of_one), ("77aa", &of_another)] {
+                let anchor = anchor_in("run-u9.scope");
+                let keepers = keepers_beside(mount, own, halo, &mut lent, anchor).await;
+                assert_eq!(keepers.unwrap(), scope.join(KEEPERS), "{halo}");
+                let Some(again) = lent.earlier.get(halo) else {
+                    assert_eq!(halo, "0001");
+                    continue;
+                };
+                let anchor = again.anchor.id().unwrap().to_string();
+                assert_eq!(read(&scope.join(HALO).join(PROCS)), anchor);
+                let kept = keepers_beside(mount, own, halo, &mut lent, refuses).await;
+                assert_eq!(kept.unwrap(), scope.join(KEEPERS), "it stays there");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_halo_that_reaches_its_earlier_scope_no_more_goes_on_in_its_own() {
+        let mount = tempfile::tempdir().unwrap();
+        let going = started_before(mount.path(), "run-u4.scope", HALO_KEY, true);
+        std::fs::remove_dir(going.join(HALO)).unwrap();
+        let leaf = format!("{SLICE}/run-u9.scope/{HALO}");
+        let own = Path::new(&leaf);
+        let now = at(mount.path(), own);
+        std::fs::create_dir_all(&now).unwrap();
+        let mut lent = Scopes::none();
+        let anchor = anchor_in("run-u9.scope");
+        let keepers = keepers_beside(mount.path(), own, HALO_KEY, &mut lent, anchor).await;
+        assert_eq!(keepers.unwrap(), now.with_file_name(KEEPERS));
+        assert!(lent.earlier.is_empty());
+    }
+
+    #[test]
+    fn every_scope_a_halos_runs_are_left_apart_in_is_named_and_a_service_joins_none() {
+        let mount = tempfile::tempdir().unwrap();
+        let mount = mount.path();
+        for scope in ["run-u5.scope", "run-u4.scope"] {
+            started_before(mount, scope, HALO_KEY, true);
+        }
+        let of = |scope: &str| Path::new(SLICE).join(scope);
+        let from = |unit: &str| earlier(mount, &of(unit).join(HALO), HALO_KEY);
+        let (first, second) = (of("run-u4.scope"), of("run-u5.scope"));
+        assert_eq!(
+            from("run-u9.scope"),
+            (Some(first.clone()), vec![second.clone()])
+        );
+        assert_eq!(
+            from("run-u5.scope"),
+            (None, vec![first]),
+            "its own runs keep it"
+        );
+        assert_eq!(from("compute-halo.service"), (None, Vec::new()));
     }
 
     #[tokio::test]
     async fn a_computer_whose_systemd_lends_no_scope_says_what_it_answered() {
         let mount = tempfile::tempdir().unwrap();
         let app = Path::new("/user.slice/user-1000.slice/session-3.scope");
-        let refuses = says("echo Failed to connect to user scope bus >&2; exit 1".to_owned());
-        let refused = keepers_beside(mount.path(), app, &mut None, refuses).await;
+        let refuses = || says("echo Failed to connect to user scope bus >&2; exit 1".to_owned());
+        let lent = &mut Scopes::none();
+        let refused = keepers_beside(mount.path(), app, HALO_KEY, lent, refuses).await;
         let refused = refused.unwrap_err();
         assert!(refused.contains("connect to user scope bus"), "{refused}");
         assert!(refused.contains(DELEGATE), "{refused}");
