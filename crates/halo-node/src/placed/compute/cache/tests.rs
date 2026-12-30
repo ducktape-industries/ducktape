@@ -516,6 +516,80 @@ fn what_an_ended_run_leaves_stays_until_the_cache_settles_or_a_build_is_short_of
 }
 
 #[test]
+fn a_run_that_starts_from_a_layer_waits_for_ended_runs_folders_only_while_the_disk_is_short() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "idle", 1, TOOK, u64::MAX);
+    written(&cache, "a", 2, TOOK, u64::MAX);
+    let ended = || {
+        let run = cache.leased_with(&reading("a"), || Ok(u64::MAX)).unwrap();
+        let folder = run.run.clone();
+        cache.release(run, true).unwrap();
+        folder
+    };
+    let left = [ended(), ended(), ended(), ended()];
+    let gone = || left.iter().filter(|folder| !folder.exists()).count();
+    let begun = |free: &dyn Fn() -> u64| cache.leased_with(&reading("a"), || Ok(free())).unwrap();
+    let one = begun(&|| TOOK);
+    assert_eq!(gone(), 0, "the disk holds all that this run may write");
+    let two = begun(&|| TOOK * gone() as u64);
+    assert_eq!(
+        gone(),
+        2,
+        "two runs may write the build twice, and wait no longer"
+    );
+    let three = begun(&|| 0);
+    assert_eq!(
+        gone(),
+        4,
+        "a disk that stays short holds no run once nothing is left to go"
+    );
+    for run in [one, two, three] {
+        assert_eq!(run.emptied, 0);
+        cache.release(run, false).unwrap();
+    }
+    assert_eq!(layers_of(&cache, "idle"), 1);
+}
+
+#[test]
+fn a_found_run_that_started_from_a_layer_counts_in_the_room_the_next_one_waits_for() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = cache_of(root.path(), Lending::Bound);
+    written(&cache, "a", 1, TOOK, u64::MAX);
+    let held = cache.lease(&reading("a")).unwrap();
+    drop(cache);
+    let one = std::slice::from_ref(&held);
+    let cache = Cache::opened(root.path(), Lending::Bound, copied, one).unwrap();
+    let ended = cache.leased_with(&reading("a"), || Ok(u64::MAX)).unwrap();
+    let left = ended.run.clone();
+    cache.release(ended, true).unwrap();
+    let next = cache.leased_with(&reading("a"), || Ok(TOOK)).unwrap();
+    assert!(!left.exists(), "the found run may write as much again");
+    cache.release(next, false).unwrap();
+    cache.release(held, false).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_a_run_writes_lies_uncompressed_wherever_the_disk_takes_the_mark() {
+    let marked = |path: &Path| {
+        let marks = rustix::fs::ioctl_getflags(fs::File::open(path).unwrap());
+        marks.is_ok_and(|marks| marks.contains(UNCOMPRESSED))
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (tried, kept) = (root.path().join("tried"), root.path().join("cache"));
+    fs::create_dir_all(&tried).unwrap();
+    fs::create_dir_all(kept.join(RUNS)).unwrap();
+    let _ = kept_whole(&tried);
+    let cache = cache_of(&kept, Lending::Bound);
+    let run = cache.lease(&writing("a")).unwrap();
+    let built = run.cache.join("target/a");
+    put(&built, "built");
+    assert_eq!(marked(&built), marked(&tried));
+    cache.release(run, false).unwrap();
+}
+
+#[test]
 fn a_line_leased_again_while_what_its_last_run_left_is_removed_empties_no_other() {
     let root = tempfile::tempdir().unwrap();
     let cache = cache_of(root.path(), Lending::Bound);

@@ -4,7 +4,7 @@
 //! Lines are emptied where the disk lacks the room a run needs, or where they keep more than the
 //! computer's owner lends its caches.
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -45,7 +45,7 @@ pub struct Cache {
     copies: bool,
     lines: Arc<Lines>,
     seats: Arc<Seats>,
-    builds_from_nothing: Mutex<BuildsFromNothing>,
+    building: Mutex<Building>,
     making_room: Mutex<()>,
     leaving: Mutex<Leaving>,
     removing: Mutex<()>,
@@ -55,11 +55,26 @@ pub struct Cache {
 /// What ended runs left for `settle`: folders no line and no run holds any more, and the lines whose run ended.
 #[derive(Default)]
 struct Leaving {
-    folders: Vec<PathBuf>,
+    folders: VecDeque<PathBuf>,
     lines: BTreeSet<LineKey>,
 }
 
-type BuildsFromNothing = BTreeMap<PathBuf, LineKey>;
+/// The runs that build now, each by the folder it builds in.
+type Building = BTreeMap<PathBuf, Build>;
+
+#[derive(Clone)]
+struct Build {
+    line: LineKey,
+    from_nothing: bool,
+}
+
+impl Build {
+    fn bytes(&self, lines: &[Weighed]) -> u64 {
+        let line = lines.iter().find(|line| line.key == self.line);
+        let record = line.and_then(|line| line.manifest.own_record());
+        record.unwrap_or_else(|| largest_build(lines))
+    }
+}
 
 struct Line {
     dir: PathBuf,
@@ -471,6 +486,15 @@ impl Cache {
         };
         let runs = root.join(RUNS);
         fs::create_dir_all(&runs).map_err(said(root))?;
+        if let Err(why) = kept_whole(&runs) {
+            tracing::info!(
+                target: super::TARGET,
+                event = "cache_compressible",
+                runs = %runs.display(),
+                %why,
+                "this disk takes no mark against compression, so what runs write lies on it as any file does"
+            );
+        }
         for entry in fs::read_dir(&runs).map_err(said(&runs))? {
             let run = entry.map_err(said(&runs))?.path();
             let leased = held.iter().any(|lease| lease.run == run);
@@ -508,9 +532,15 @@ impl Cache {
             });
             line.lock().map_err(poisoned)?.leases += 1;
         }
-        let builds_from_nothing = (held.iter())
-            .filter(|lease| lease.builds && lease.layer.is_none())
-            .map(|lease| (lease.cache.clone(), lease.line.clone()))
+        let building = (held.iter())
+            .filter(|lease| lease.builds)
+            .map(|lease| {
+                let build = Build {
+                    line: lease.line.clone(),
+                    from_nothing: lease.layer.is_none(),
+                };
+                (lease.cache.clone(), build)
+            })
             .collect();
         let lines = Arc::new(Mutex::new(lines));
         let allowance = Allowance::default();
@@ -522,7 +552,7 @@ impl Cache {
             copies,
             lines,
             seats: Arc::default(),
-            builds_from_nothing: Mutex::new(builds_from_nothing),
+            building: Mutex::new(building),
             making_room: Mutex::default(),
             leaving: Mutex::default(),
             removing: Mutex::default(),
@@ -558,8 +588,8 @@ impl Cache {
         Ok(line.clone())
     }
 
-    fn builds_from_nothing(&self) -> Result<MutexGuard<'_, BuildsFromNothing>, String> {
-        self.builds_from_nothing.lock().map_err(poisoned)
+    fn building(&self) -> Result<MutexGuard<'_, Building>, String> {
+        self.building.lock().map_err(poisoned)
     }
 
     fn run_dir(&self, number: u64) -> PathBuf {
@@ -638,18 +668,22 @@ impl Cache {
             Err(error) => return given_up(&line, &run, None, error),
         };
         let seat = (lent == Lent::Line).then_some(seat);
+        if builds {
+            let build = Build {
+                line: key.clone(),
+                from_nothing: layer.is_none(),
+            };
+            self.building()?.insert(cache.clone(), build);
+        }
         let room = match (layer, builds) {
-            (None, true) => {
-                let build = (cache.clone(), key.clone());
-                self.builds_from_nothing()?.extend([build]);
-                self.room_made(|| self.left_to_build(), free)
-            }
-            (Some(_), _) | (None, false) => Ok(0),
+            (None, true) => self.room_made(|| self.left_to_build(), free),
+            (Some(_), true) => self.room_awaited(free).map(|()| 0),
+            (_, false) => Ok(0),
         };
         let emptied = match room {
             Ok(emptied) => to_copy.emptied + emptied,
             Err(error) => {
-                self.builds_from_nothing()?.remove(&cache);
+                self.building()?.remove(&cache);
                 return given_up(&line, &run, seat.as_deref(), error);
             }
         };
@@ -669,7 +703,7 @@ impl Cache {
     pub fn release(&self, lease: Lease, passed: bool) -> Result<Released, String> {
         let line = self.line(&lease.line)?;
         let cache = &lease.cache;
-        self.builds_from_nothing()?.remove(cache);
+        self.building()?.remove(cache);
         let take = match (passed, lease.lent, lease.writes) {
             (false, _, _) => Ok(Take::Skip(Unadded::Failed)),
             (true, Lent::Beside, _) => Ok(Take::Skip(Unadded::Beside)),
@@ -746,28 +780,45 @@ impl Cache {
     }
 
     fn left_removed(&self) -> Result<(), String> {
-        let _one_at_a_time = self.removing.lock().map_err(poisoned)?;
-        let left = std::mem::take(&mut self.leaving()?.folders);
-        for error in left.iter().filter_map(|folder| removed(folder).err()) {
-            tracing::warn!(
-                target: super::TARGET,
-                event = "cache_folder_unremoved",
-                %error,
-                "what an ended run left stays on the disk until this halo starts again"
-            );
+        self.left_removed_until(|| Ok(false))
+    }
+
+    fn left_removed_until(&self, enough: impl Fn() -> Result<bool, String>) -> Result<(), String> {
+        while !enough()? {
+            let _one_at_a_time = self.removing.lock().map_err(poisoned)?;
+            let Some(folder) = self.leaving()?.folders.pop_front() else {
+                return Ok(());
+            };
+            if let Err(error) = removed(&folder) {
+                tracing::warn!(
+                    target: super::TARGET,
+                    event = "cache_folder_unremoved",
+                    %error,
+                    "what an ended run left stays on the disk until this halo starts again"
+                );
+            }
         }
         Ok(())
     }
 
+    /// Holds a run that starts from a layer until the disk has room for every run that builds now to
+    /// write its whole build anew, or nothing is left of the ended ones to go.
+    fn room_awaited(&self, free: impl Fn() -> Result<u64, String>) -> Result<(), String> {
+        self.left_removed_until(|| {
+            let lines = weighed(&self.lines)?;
+            let building = self.building()?;
+            let builds = building.values().map(|build| build.bytes(&lines));
+            Ok(free()? >= builds.fold(0, u64::saturating_add))
+        })
+    }
+
     fn left_to_build(&self) -> Result<u64, String> {
-        let going = self.builds_from_nothing()?.clone();
+        let going = self.building()?.clone();
         let lines = weighed(&self.lines)?;
-        let largest = largest_build(&lines);
-        let left = going.iter().map(|(folder, key)| {
-            let line = lines.iter().find(|line| line.key == *key);
-            let record = line.and_then(|line| line.manifest.own_record());
+        let from_nothing = going.iter().filter(|(_, build)| build.from_nothing);
+        let left = from_nothing.map(|(folder, build)| {
             let written = written_so_far(folder, &mut BTreeSet::new());
-            record.unwrap_or(largest).saturating_sub(written)
+            build.bytes(&lines).saturating_sub(written)
         });
         Ok(left.fold(0, u64::saturating_add))
     }
@@ -918,6 +969,25 @@ fn cloned(cloner: Cloner, top: Option<&Path>, into: &Path) -> io::Result<()> {
         Some(top) => cloner(top, into),
         None => fs::create_dir(into),
     }
+}
+
+#[cfg(target_os = "linux")]
+const UNCOMPRESSED: rustix::fs::IFlags = rustix::fs::IFlags::from_bits_retain(0x0400);
+
+/// Has the disk keep what is written in a folder from now on as it is (FS_NOCOMP_FL). Compressed, btrfs
+/// keeps a file in pieces of 128 KB at most, and each clone and each removal goes through every piece.
+#[cfg(target_os = "linux")]
+fn kept_whole(folder: &Path) -> io::Result<()> {
+    use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+    let folder = fs::File::open(folder)?;
+    let marks = ioctl_getflags(&folder)?;
+    ioctl_setflags(&folder, (marks - IFlags::COMPRESSED) | UNCOMPRESSED)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kept_whole(_: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn clones(root: &Path, cloner: Cloner) -> Result<bool, String> {

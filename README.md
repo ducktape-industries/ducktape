@@ -3971,7 +3971,14 @@ with reflinks such as btrfs or XFS; APFS `clonefile` on macOS), or from a plain
 copy of it where the filesystem makes no such clone, such as ext4, which costs
 each run the time and room of the whole layer; opening the cache tries a clone
 and settles which. Its files go eight at once, since on a busy btrfs disk a clone
-is a wait and hardly any work. Either is a plain folder, in which a build renames, links and records absolute
+is a wait and hardly any work. The folder these clones lie in is marked
+(`FS_NOCOMP_FL`, which files and folders made in it inherit), so a disk that
+compresses what it holds, as btrfs can, keeps what a run writes there as it is:
+compressed, a file lies in pieces of 128 KB at most, and each clone and each
+removal goes through every piece. A layer then takes the room its files say, and
+is cloned and removed about three times as fast (task 2968). What was laid before
+the mark stays compressed until a run writes it anew. Either is
+a plain folder, in which a build renames, links and records absolute
 paths as anywhere. Every writer sees the same path, and so does the rest of the
 run's tree, so a path a build records into the cache that names its `work`, its
 `out` or its `tmp` names the same place in the line's next run. On Linux each
@@ -4002,7 +4009,12 @@ carry (a socket, FIFO or device, or a file or folder its owner cannot read),
 which the run's log says. The run's end is told before any of these folders is removed,
 since that takes minutes on a busy disk and nobody waits for it: they go right after,
 and a halo that starts again clears what was left. Only a run short of room waits for
-them to go, before any line empties for it. Each line's
+them to go. One that builds from nothing does before any line empties for it. One
+that starts from a layer does while the free space covers less than the runs now
+building, itself included, would write if each built its line anew: otherwise runs
+that end faster than their folders go would fill the disk. It waits until there is
+that room or nothing is left to go, and empties no line, since it seldom writes
+that much. Each line's
 manifest records the bytes its last build from nothing left, counted in the
 run's own folder and never by the disk's free space, which every other run moves
 too. A run builds in its first line; what it names beside it, such as a store of
