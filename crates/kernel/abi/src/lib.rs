@@ -1975,6 +1975,7 @@ pub mod role {
             /// The bytes a run could still write: what is free and what the caches would give up, within
             /// what the computer's owner lends.
             pub disk_room: Option<u64>,
+            /// The bytes free on the disk the caches of the program that asks lie on.
             pub disk_free: Option<u64>,
             pub runs: Vec<Open<RunInUse>>,
         }

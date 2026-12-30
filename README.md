@@ -3832,9 +3832,11 @@ What the halo does itself, such as running placed code, model calls and requests
 it. A run reserves nothing of it either: runs beside each other share it as they would a whole computer.
 A limit the kernel doesn't take is said in the halo's log (`share_unkept`). The halo tells the network the
 most it can hold to of each kind (`lends`, in the op the halo program's interface names): the CPUs its runs
-may take and the memory of the computer, or less where a cgroup above limits it, and the size of its disk;
-none of a kind it can't hold to. It tells it once it is listed and after each time it told which grants
-its computer accepts. A halo program that has no such op, or refuses it, is told again as its code moves,
+may take and the memory of the computer, or less where a cgroup above limits it, and the size of the disk
+its caches lie on, which is the halo's own unless the owner mounted another at `compute/cache` in a placed
+program's folder; none of a kind it can't hold to. It tells it once it is listed, after each time it told
+which grants its computer accepts, and as another program is placed on it or taken off, whose caches may
+lie on another disk. A halo program that has no such op, or refuses it, is told again as its code moves,
 with no restart of the halo. On macOS there is no cgroup, so only the disk is held to a limit there, and a computer that runs no
 confined work holds to none.
 
@@ -3843,7 +3845,8 @@ A placed program with `process`, `shell` or `command` may ask what is in use (`U
 it read told apart, what the caches keep and what a run could still write; and, of each run and
 named command of the program that asks, the CPU time, the memory and the most memory it held. Each is read
 from the kernel's own counts as it is asked, and nothing is read while nobody asks. The caches keep as many
-bytes as their files say, and never more than is taken on the disk: one that compresses holds a file in less. A run's keeper leaves
+bytes as their files say, and of no disk more than is taken there: one that compresses, or lets files share
+what is the same in them, holds a file in less. What is free is told of the disk they lie on too. A run's keeper leaves
 what it used in its folder as it ends (`used`), which stays beside its end. What a computer doesn't
 count is none, never 0: without a cgroup that is all but the CPU time of a run that ended.
 

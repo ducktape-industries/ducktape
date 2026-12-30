@@ -20,6 +20,7 @@ use super::seats::{Place, Seats, Turn};
 mod allowance;
 
 pub use allowance::Allowance;
+use allowance::Under;
 
 const RUNS: &str = "runs";
 const LINES: &str = "lines";
@@ -336,6 +337,14 @@ fn free_on_disk(root: &Path) -> Result<u64, String> {
     Ok(space.map_or(u64::MAX, |space| space.available))
 }
 
+fn under(root: &Path) -> Result<Under, String> {
+    let space = disk::space(root).map_err(said(root))?;
+    Ok(Under {
+        disk: fs::metadata(root).map_err(said(root))?.dev(),
+        taken: space.map_or(u64::MAX, |space| space.taken()),
+    })
+}
+
 fn emptied(held: &mut Line, to_remove: &mut Vec<PathBuf>) -> Result<(), String> {
     let layer = held.manifest.layer.take();
     held.manifest.generation += 1;
@@ -544,7 +553,7 @@ impl Cache {
             .collect();
         let lines = Arc::new(Mutex::new(lines));
         let allowance = Allowance::default();
-        allowance.joined(&lines, leased_before)?;
+        allowance.joined(root, &lines, leased_before)?;
         Ok(Cache {
             root: root.to_path_buf(),
             lending,
@@ -561,7 +570,7 @@ impl Cache {
     }
 
     pub fn within(self, allowance: Arc<Allowance>) -> Result<Self, String> {
-        allowance.joined(&self.lines, self.allowance.leased_so_far())?;
+        allowance.joined(&self.root, &self.lines, self.allowance.leased_so_far())?;
         Ok(Cache { allowance, ..self })
     }
 

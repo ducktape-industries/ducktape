@@ -547,13 +547,13 @@ impl Host {
         if tells {
             self.says_what_it_runs(head.height).await;
         }
+        if self.reconciled == Reconciled::Owed {
+            self.reconciliation(&head).await;
+        }
         let lends =
             *self.registration.borrow() == Registration::Held && self.lending.due(head.height);
         if lends {
             self.says_what_it_can_lend(head.height).await;
-        }
-        if self.reconciled == Reconciled::Owed {
-            self.reconciliation(&head).await;
         }
     }
 
@@ -810,7 +810,8 @@ impl Host {
     }
 
     async fn says_what_it_can_lend(&mut self, height: u64) {
-        let most = self.served.processes.most(&self.home).await;
+        let placed = self.slots.borrow().clone();
+        let most = self.served.processes.most(&self.home, &placed).await;
         let node = self.served.node();
         let said = halo_op::said(&self.served, &node, &halo_op::lends(&most)).await;
         let why = self.lending.answered(height, said.map_err(Untaken::from));
@@ -870,7 +871,10 @@ impl Host {
             self.served.processes.lend(self.share().await?).await;
         }
         let slots = judged(&self.home, &listed)?;
-        (self.slots).send_if_modified(|known| listed_since(known, &slots, proven));
+        let moved = (self.slots).send_if_modified(|known| listed_since(known, &slots, proven));
+        if moved {
+            self.lending.forgotten();
+        }
         if proven == Reconciled::Current
             && let Err(why) = self.unapproved_stopped(&slots).await
         {

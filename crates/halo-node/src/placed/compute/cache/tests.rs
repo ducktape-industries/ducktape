@@ -1061,12 +1061,32 @@ fn what_an_idle_programs_cache_keeps_gives_way_to_the_cache_of_the_one_that_work
     let left = ["a", "b", "c"].map(|name| layers_of(&idle, name));
     assert_eq!((left, kept_by(&working)), ([0, 0, 1], 2 * one));
     assert_eq!(working.room_within(None), Ok(3 * one));
-    assert_eq!(allowance.kept(u64::MAX), Ok(Some(3 * one)));
+    assert_eq!(allowance.kept(), Ok(Some(3 * one)));
+    let kept_on = |disk_of_the_working: u64, taken_there: u64| {
+        allowance.kept_on(|root| {
+            Ok(match root == works.path() {
+                true => Under {
+                    disk: disk_of_the_working,
+                    taken: taken_there,
+                },
+                false => Under {
+                    disk: 1,
+                    taken: one,
+                },
+            })
+        })
+    };
     assert_eq!(
-        allowance.kept(one),
+        kept_on(1, one),
         Ok(Some(one)),
         "a disk that compresses holds them in less than they say"
     );
+    assert_eq!(
+        kept_on(2, u64::MAX),
+        Ok(Some(3 * one)),
+        "what is taken on one disk says nothing of a cache on another"
+    );
+    assert_eq!(kept_on(2, one), Ok(Some(2 * one)));
 }
 
 #[test]

@@ -906,7 +906,7 @@ async fn all_a_halo_starts_is_held_to_what_the_owner_lends_and_no_more_than_that
     std::fs::write(&limit, "max 100000\n").unwrap();
     let run_cpus = CpuList::parse("0-1").unwrap();
     let processes = Processes::new(grouped(&group), Some(run_cpus));
-    let most = processes.most(dir.path()).await;
+    let most = processes.most(dir.path(), &BTreeSet::new()).await;
     assert_eq!((most.cpu, most.memory), (Some(200), None));
     assert!(most.disk.is_some());
     let half = Share {
@@ -921,8 +921,27 @@ async fn all_a_halo_starts_is_held_to_what_the_owner_lends_and_no_more_than_that
         runs: Err("this system confines nothing".to_owned()),
         shells: Ok(()),
     };
-    let most = Processes::new(unconfined, None).most(dir.path()).await;
+    let most = Processes::new(unconfined, None)
+        .most(dir.path(), &BTreeSet::new())
+        .await;
     assert_eq!(most, Share::default());
+}
+
+#[test]
+fn the_disk_for_builds_is_the_one_their_caches_lie_on_and_counts_once() {
+    let home = tempfile::tempdir().unwrap();
+    let placed = ["compute", "transcripts"].map(|name| home.path().join(name));
+    let dirs = BTreeSet::from(placed.clone());
+    let whole = disk::space(home.path()).unwrap().unwrap().total;
+    assert_eq!(cache_in(&placed[0]), None);
+    assert_eq!(disk_for_builds(home.path(), &dirs), Some(whole));
+    let caches = placed.each_ref().map(|dir| dir.join(COMPUTE).join(CACHE));
+    for cache in &caches {
+        std::fs::create_dir_all(cache).unwrap();
+    }
+    assert_eq!(cache_in(&placed[0]).as_ref(), Some(&caches[0]));
+    let gone = home.path().join("gone");
+    assert_eq!(disk_for_builds(&gone, &dirs), Some(whole));
 }
 
 #[tokio::test]

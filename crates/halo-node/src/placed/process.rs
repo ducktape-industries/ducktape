@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
@@ -44,6 +45,7 @@ const SEEN: &str = "seen";
 const KEPT: &str = "kept";
 const RECORD: &str = "command";
 const COMPUTE: &str = "compute";
+const CACHE: &str = "cache";
 pub(super) const TAKES: [u8; 29] = [
     0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
     31, 32, 33, 34,
@@ -642,6 +644,25 @@ fn component(name: &str) -> Result<&str, Refusal> {
     }
 }
 
+/// The folder a placed program's builds fill, none before its first. The computer's owner may have made it
+/// a disk of its own.
+fn cache_in(placed: &Path) -> Option<PathBuf> {
+    Some(placed.join(COMPUTE).join(CACHE)).filter(|at| at.is_dir())
+}
+
+/// The bytes of the disks the builds of these programs fill, or of the halo's own disk before there are any.
+fn disk_for_builds(home: &Path, placed: &BTreeSet<PathBuf>) -> Option<u64> {
+    let bytes_of = |at: &Path| disk::space(at).ok().flatten().map(|space| space.total);
+    let mut disks = BTreeMap::new();
+    for cache in placed.iter().filter_map(|dir| cache_in(dir)) {
+        disks.insert(std::fs::metadata(&cache).ok()?.dev(), bytes_of(&cache)?);
+    }
+    match disks.is_empty() {
+        true => bytes_of(home),
+        false => Some(disks.values().sum()),
+    }
+}
+
 fn made_fresh(folder: &Path) -> Result<(), Refusal> {
     let unmade =
         |error: std::io::Error| failed(format!("the command's folder was not made: {error}"));
@@ -812,12 +833,12 @@ impl Processes {
     }
 
     /// The most this halo can hold what it starts to, none of a kind it can hold to nothing.
-    pub(crate) async fn most(&self, home: &Path) -> Share {
+    pub(crate) async fn most(&self, home: &Path, placed: &BTreeSet<PathBuf>) -> Share {
         if self.0.ready.runs.is_err() {
             return Share::default();
         }
         let Runs { keepers, cpus } = self.runs();
-        let home = home.to_owned();
+        let (home, placed) = (home.to_owned(), placed.clone());
         let most = blocking(move || {
             let cpus = match &cpus {
                 Some(cpus) => cpus.cpus().len(),
@@ -826,7 +847,7 @@ impl Processes {
             let kept_by =
                 (keepers.as_deref()).map(|group| cgroup::most_of(group, cpus, used::memory_here()));
             Ok(Share {
-                disk: disk::space(&home).ok().flatten().map(|space| space.total),
+                disk: disk_for_builds(&home, &placed),
                 ..kept_by.unwrap_or_default()
             })
         });
@@ -850,8 +871,9 @@ impl Processes {
                 let run = used::of_the_one_in(&folder, group.as_deref());
                 Open::of(&run_in_use(name, run))
             });
-            let space = disk::space(&dir).map_err(|error| error.to_string())?;
-            let kept = allowance.kept(space.map_or(u64::MAX, |space| space.taken()))?;
+            let builds_in = cache_in(&dir).unwrap_or(dir);
+            let space = disk::space(&builds_in).map_err(|error| error.to_string())?;
+            let kept = allowance.kept()?;
             let room = cache.map(|cache| cache.room()).transpose()?;
             Ok(InUse {
                 cpu_us: all.cpu_us,
@@ -1926,7 +1948,7 @@ fn runs_kept_and_opened(
         .into_iter()
         .flatten()
         .collect();
-    let at = root.join("cache");
+    let at = root.join(CACHE);
     let unopened = |why: String| format!("the runs' cache did not open: {why}");
     std::fs::create_dir_all(&at).map_err(|error| unopened(error.to_string()))?;
     open(&at, &held).map_err(unopened)
