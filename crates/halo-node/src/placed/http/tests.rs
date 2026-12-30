@@ -52,6 +52,7 @@ fn a_private_literal_is_refused_before_anything_is_sent() {
         "http://127.0.0.1:8200/v1/secret",
         "http://[::1]/",
         "https://10.0.0.5/",
+        "http://168.63.129.16/machine?comp=goalstate",
     ] {
         let refusal = url_within(OUTSIDE, &beyond, target).unwrap_err();
         assert_eq!(refusal.reason, reason::INVALID_INPUT, "{target}");

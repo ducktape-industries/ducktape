@@ -2541,9 +2541,10 @@ run that opened it; a request may wait on a silent server for as long as that se
 answers the pings its HTTP/2 connection is sent after 30 s without a frame, and one
 whose connection leaves a ping unanswered for 15 s is refused; it goes to the public internet alone, past this
 computer and its network, so before anything is sent it refuses a target, or a name, that leads only to a private
-address, to one this computer holds, to one in the `/64` of its own IPv6 address or to one the coordinators the
-network lists see it at, its router's where one stands before it, and an IPv6 address that carries such an IPv4 one,
-as NAT64, 6to4 and Teredo write them. The router's is known only while a coordinator holds a direct link to this
+address, to one where a cloud serves its own machines alone (Azure's `168.63.129.16`, IBM Cloud's `161.26.0.0/16`
+and `166.8.0.0/14`), to one this computer holds, to one in the `/64` of its own IPv6 address or to one the
+coordinators the network lists see it at, its router's where one stands before it, and an IPv6 address that carries
+such an IPv4 one, as NAT64, 6to4 and Teredo write them. The router's is known only while a coordinator holds a direct link to this
 halo, and nothing tells apart another computer beside this one at a public IPv4 address of its own),
 `loopback` (the same requests, sent to a server that listens on this computer and is named by its loopback IP
 address, `http://127.0.0.1:8080/` say: no name leads there, and it opens neither the rest of this computer's network
@@ -4276,8 +4277,9 @@ own parts: what else runs on the computer reaches what it serves there, and it r
 It reaches the internet that `http` reaches, over IPv4 on the ports named, and nothing of this computer or its network. On
 Linux pasta makes the command's network, and before bubblewrap starts there `halo beyond` sets its rules
 (`crates/networking/routes/src/closing.rs`), which the command can't take back. The first lets TCP port 53 of the
-computer's name servers through, the next closes every range no public address lies in and the public addresses the
-computer holds or is seen at (`crates/halo-node/src/placed/beyond.rs`), and the last lead out on the ports named alone.
+computer's name servers through, the next closes every range no public address lies in, those where a cloud serves
+its own machines alone and the public addresses the computer holds or is seen at
+(`crates/halo-node/src/placed/beyond.rs`), and the last lead out on the ports named alone.
 `halo beyond` stays while the command runs, and closes each further address the computer comes to hold or be seen at,
 which the halo writes to `further`, a FIFO in the command's folder: to each command in the folders of the slots listed
 here, whichever halo started it. A command that can't be told is stopped, and one whose

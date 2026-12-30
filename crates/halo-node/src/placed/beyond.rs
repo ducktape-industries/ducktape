@@ -104,8 +104,11 @@ impl Resolve for Beyond {
 const DISCARD: u16 = 9;
 #[cfg(target_os = "linux")]
 const NAMES: u16 = 53;
+const AZURE_HOST: routes::Range = (Ipv4Addr::new(168, 63, 129, 16), 32);
+const IBM_CLOUD_SERVICES: routes::Range = (Ipv4Addr::new(161, 26, 0, 0), 16);
+const IBM_CLOUD_PRIVATE_ENDPOINTS: routes::Range = (Ipv4Addr::new(166, 8, 0, 0), 14);
 /// The IPv4 addresses the internet leads nowhere with, or that each network gives out itself.
-const UNROUTED: [routes::Range; 14] = [
+const UNROUTED: [routes::Range; 17] = [
     (Ipv4Addr::new(0, 0, 0, 0), 8),
     (Ipv4Addr::new(10, 0, 0, 0), 8),
     (Ipv4Addr::new(100, 64, 0, 0), 10),
@@ -120,6 +123,9 @@ const UNROUTED: [routes::Range; 14] = [
     (Ipv4Addr::new(203, 0, 113, 0), 24),
     (Ipv4Addr::new(224, 0, 0, 0), 4),
     (Ipv4Addr::new(240, 0, 0, 0), 4),
+    AZURE_HOST,
+    IBM_CLOUD_SERVICES,
+    IBM_CLOUD_PRIVATE_ENDPOINTS,
 ];
 const SIX_TO_FOUR: u16 = 0x2002;
 const TEREDO: [u16; 2] = [0x2001, 0];
@@ -212,6 +218,16 @@ pub struct Leading {
     pub further: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
+fn ways(here: Vec<Ipv4Addr>, names: Vec<Ipv4Addr>, ports: Vec<u16>) -> routes::Ways {
+    let here = here.into_iter().map(|ip| (ip, Ipv4Addr::BITS as u8));
+    routes::Ways {
+        closed: UNROUTED.into_iter().chain(here).collect(),
+        let_through: names.into_iter().map(|ip| (ip, NAMES)).collect(),
+        ports: ports.into_iter().collect(),
+    }
+}
+
 /// Leads the network this process is in to the internet past its computer alone and runs `command` there,
 /// answering its exit code. It stays its parent, for the command itself may set nothing of that network,
 /// and both end once a further address can no longer be closed or, its keeper gone, heard of.
@@ -227,13 +243,7 @@ pub fn led_beyond(leading: Leading, command: &[OsString]) -> Result<ExitCode, St
     } = leading;
     let unled = |error: io::Error| format!("this network is not led past its computer: {error}");
     set_parent_process_death_signal(Some(Signal::KILL)).map_err(|errno| unled(errno.into()))?;
-    let here = here.into_iter().map(|ip| (ip, Ipv4Addr::BITS as u8));
-    let ways = routes::Ways {
-        closed: UNROUTED.into_iter().chain(here).collect(),
-        let_through: names.into_iter().map(|ip| (ip, NAMES)).collect(),
-        ports: ports.into_iter().collect(),
-    };
-    routes::lead(&ways).map_err(unled)?;
+    routes::lead(&ways(here, names, ports)).map_err(unled)?;
     if let Some(further) = further {
         let further = File::open(further).map_err(unled)?;
         std::thread::spawn(move || {

@@ -42,6 +42,47 @@ fn only_routed_public_addresses_are_beyond_this_computer() {
 }
 
 #[test]
+fn where_a_cloud_serves_its_own_machines_alone_is_not_beyond_this_computer() {
+    let beyond = seen_at(&[]);
+    for closed in [
+        "168.63.129.16",
+        "161.26.0.6",
+        "161.26.255.255",
+        "166.8.0.0",
+        "166.11.255.255",
+    ] {
+        assert!(!beyond.holds(closed.parse().unwrap()), "{closed}");
+    }
+    for beside in [
+        "168.63.129.15",
+        "168.63.129.17",
+        "161.25.255.255",
+        "161.27.0.0",
+        "166.7.255.255",
+        "166.12.0.0",
+    ] {
+        assert!(beyond.holds(beside.parse().unwrap()), "{beside}");
+    }
+}
+
+#[test]
+fn google_apis_are_beyond_this_computer_at_the_unrouted_addresses_they_answer_at_too() {
+    let beyond = seen_at(&[]);
+    for googleapis in ["199.36.153.4", "199.36.153.8"] {
+        assert!(beyond.holds(googleapis.parse().unwrap()), "{googleapis}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_server_at_a_closed_address_is_let_through_for_names_alone() {
+    let (server, _) = AZURE_HOST;
+    let ways = ways(Vec::new(), vec![server], vec![443]);
+    assert!(ways.closed.contains(&AZURE_HOST));
+    assert_eq!(ways.let_through, [(server, NAMES)].into());
+}
+
+#[test]
 fn an_address_that_carries_an_ipv4_one_is_judged_by_where_it_ends() {
     let beyond = seen_at(&["8.8.4.4"]);
     let carrying = |ip: &str| {
@@ -55,7 +96,13 @@ fn an_address_that_carries_an_ipv4_one_is_judged_by_where_it_ends() {
             format!("2001:0:808:808:0:0:{not_a:x}:{not_b:x}"),
         ]
     };
-    for closed in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "8.8.4.4"] {
+    for closed in [
+        "127.0.0.1",
+        "10.0.0.5",
+        "169.254.169.254",
+        "168.63.129.16",
+        "8.8.4.4",
+    ] {
         for ip in carrying(closed) {
             assert!(!beyond.holds(ip.parse().unwrap()), "{ip} ends at {closed}");
         }
@@ -131,12 +178,12 @@ fn a_name_with_no_public_address_does_not_resolve() {
         .enable_all()
         .build()
         .unwrap();
-    let resolved = runtime.block_on(seen_at(&[]).resolve("localhost".parse().unwrap()));
-    let error = resolved
-        .err()
-        .expect("localhost has only loopback addresses");
-    assert_eq!(
-        error.to_string(),
-        "localhost has no public address outside this computer's own network"
-    );
+    for name in ["localhost", "168.63.129.16"] {
+        let resolved = runtime.block_on(seen_at(&[]).resolve(name.parse().unwrap()));
+        let error = resolved.err().expect(name);
+        assert_eq!(
+            error.to_string(),
+            format!("{name} has no public address outside this computer's own network")
+        );
+    }
 }
