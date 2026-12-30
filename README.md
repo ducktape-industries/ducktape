@@ -582,8 +582,10 @@ its submissions and hooks and before the epoch step, the host asks the
 scheduler `Due { height }` page by page and runs each entry still due: a
 frame from `Origin::Program(owner)`, acting as the owner's account, with
 `Cause::Scheduled { entry }`, executing `payload` on `target` under the
-network's per-frame limits, if it has any, while the block has room; the rest run first in the
-next one, each once. A refused run undoes only its own writes. The
+network's per-frame limits, if it has any. A network with limits asks for one entry at a
+time while the block has room and goes on in the next one, so there the scheduler decides
+by the order it answers in who waits; each entry runs once. A refused run undoes only its
+own writes. The
 host then sends the scheduler `Ran { entry, receipt }` from the `System`
 origin, and the scheduler keeps the receipt on the entry; the block does not
 carry the receipts of scheduled runs. From `Version::Told` a scheduler that
