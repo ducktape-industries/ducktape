@@ -40,9 +40,8 @@ pub const GONE: &str = "the network took this computer off its list, so nothing 
 /// The newest protocol version this halo's light node executes.
 pub const EXECUTES: u64 = host::protocol::CURRENT;
 pub use placed::{
-    Captured, Desktop, Doors, FILE_CHILD, KEEP, Namespaces, Registration, adopted_last, anchor,
-    answer_confined, confine, delegated, door_routes, enter, keep, lead, sealed_for, unsplit_here,
-    value_given,
+    Doors, FILE_CHILD, KEEP, Namespaces, Registration, adopted_last, anchor, answer_confined,
+    confine, delegated, door_routes, enter, keep, lead, sealed_for, unsplit_here, value_given,
 };
 pub use tunnel::{Tunnel, Unopened, Way};
 pub use verb::{CHILD_VERBS, child_verb};
@@ -177,7 +176,6 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     udp: std::net::UdpSocket,
     registration: tokio::sync::watch::Sender<Registration>,
     _hold: &node_home::Hold,
-    desktop: Option<Arc<dyn Desktop>>,
     web: node_home::Web,
     reach: Reaching,
     doors: Doors,
@@ -308,7 +306,6 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             run_cpus,
             registration,
             accepts,
-            desktop,
             way_moves,
             doors,
             moves,

@@ -23,14 +23,12 @@ pub use compute::cgroup::{anchor, delegated, enter, lead, unsplit_here};
 pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::{Namespaces, confine};
-pub use desktop::{Captured, Desktop};
 pub use door::routes as door_routes;
 pub(crate) use halo_op::register_invited;
 pub use lane::Doors;
 pub use sealing::{sealed_for, value_given};
 pub(crate) use state::untold;
 pub use workdir::{FILE_CHILD, answer_confined};
-mod desktop;
 mod dialogue;
 mod door;
 mod env;
@@ -94,7 +92,7 @@ const FOLDERS: &str = node_home::names::PLACED;
 /// none of `node_home::names` and stays where the halo is taken off its computer.
 const OUTSIDE: &str = "outside";
 const LOGS: &str = node_home::names::PROCESS_LOGS;
-const UNDISPLAYED: &str = "this computer's halo was handed no display";
+const UNSEEN: &str = "no halo shows its computer's screen or moves its mouse and keyboard";
 
 /// How long a word to the member the halo goes through and back takes, while it goes through one.
 pub(crate) type RoundTrip = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
@@ -332,7 +330,6 @@ impl Host {
         run_cpus: Option<node_home::CpuList>,
         registration: watch::Sender<Registration>,
         accepts: Vec<Capability>,
-        desktop: desktop::Shown,
         way_moves: watch::Receiver<u64>,
         doors: Doors,
         moves: bool,
@@ -340,7 +337,7 @@ impl Host {
         again: again::Again,
     ) -> Host {
         let me = key.public_key().as_ref().to_vec();
-        let (accepts, lacked) = grants_served(accepts, &ready, &desktop);
+        let (accepts, lacked) = grants_served(accepts, &ready);
         let served = Served {
             client: api.client,
             own_api: api.own,
@@ -360,7 +357,6 @@ impl Host {
             carrying: Default::default(),
             counting: Default::default(),
             roles: tokio::sync::watch::channel(None).0,
-            desktop,
             reads: Default::default(),
             pins: Default::default(),
             session: Default::default(),
@@ -1358,13 +1354,11 @@ async fn closed_as_it_moves(served: &Served, mut slots: watch::Receiver<BTreeSet
 fn grants_served(
     accepts: Vec<Capability>,
     ready: &compute::ready::Readiness,
-    desktop: &desktop::Shown,
 ) -> (Vec<Capability>, halo_op::Lacked) {
-    let displayed = desktop.is_some();
     let none_of = |grant: &Capability| match grant {
         Capability::Process => ready.runs_none(),
         Capability::Command => ready.starts_none_approved(),
-        Capability::Screen | Capability::Input if !displayed => Some(UNDISPLAYED),
+        Capability::Screen | Capability::Input => Some(UNSEEN),
         _ => None,
     };
     let in_part = |grant: &Capability| match grant {
@@ -2031,7 +2025,7 @@ mod current_tests {
             shells: Ok(()),
         };
         assert_eq!(
-            grants_served(all.clone(), &refused, &None),
+            grants_served(all.clone(), &refused),
             (
                 vec![Capability::Shell, Capability::Submit],
                 vec![(Capability::Process, "no bwrap here".to_owned())]
@@ -2043,7 +2037,7 @@ mod current_tests {
         };
         let why = |grant| (grant, "an old kernel".to_owned());
         assert_eq!(
-            grants_served(all.clone(), &unconfining, &None),
+            grants_served(all.clone(), &unconfining),
             (
                 vec![Capability::Shell, Capability::Submit],
                 vec![why(Capability::Process), why(Capability::Shell)]
@@ -2055,48 +2049,34 @@ mod current_tests {
             shells: Err("an old kernel".to_owned()),
         };
         assert_eq!(
-            grants_served(all.clone(), &runs_alone, &None),
+            grants_served(all.clone(), &runs_alone),
             (all.clone(), vec![why(Capability::Shell)]),
             "a run its namespaces keep apart needs less of the kernel than a shell"
         );
-        assert_eq!(
-            grants_served(all.clone(), &ready(), &None),
-            (all, Vec::new())
-        );
+        assert_eq!(grants_served(all.clone(), &ready()), (all, Vec::new()));
         let command = vec![Capability::Command];
         assert_eq!(
-            grants_served(command.clone(), &runs_alone, &None),
+            grants_served(command.clone(), &runs_alone),
             (Vec::new(), vec![why(Capability::Command)])
         );
         assert_eq!(
-            grants_served(command.clone(), &ready(), &None),
+            grants_served(command.clone(), &ready()),
             (command, Vec::new())
         );
     }
 
-    struct Dark;
-
-    impl Desktop for Dark {
-        fn shot(&self, _: Option<u32>) -> std::result::Result<Captured, String> {
-            Err("dark".to_owned())
-        }
-
-        fn input(&self, _: abi::role::halo::InputAsk) -> std::result::Result<(), String> {
-            Err("dark".to_owned())
-        }
-    }
-
     #[test]
-    fn a_halo_handed_no_desktop_accepts_every_grant_but_screen_and_input() {
-        let all = vec![Capability::Screen, Capability::Input, Capability::Shell];
+    fn a_screen_and_an_input_are_accepted_nowhere_whatever_the_operator_names() {
+        let named = vec![Capability::Screen, Capability::Input, Capability::Shell];
         assert_eq!(
-            grants_served(all.clone(), &ready(), &None).0,
-            [Capability::Shell]
-        );
-        let shown: desktop::Shown = Some(Arc::new(Dark));
-        assert_eq!(
-            grants_served(all.clone(), &ready(), &shown),
-            (all, Vec::new())
+            grants_served(named, &ready()),
+            (
+                vec![Capability::Shell],
+                vec![
+                    (Capability::Screen, UNSEEN.to_owned()),
+                    (Capability::Input, UNSEEN.to_owned()),
+                ]
+            )
         );
     }
 }

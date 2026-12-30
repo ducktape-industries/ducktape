@@ -957,7 +957,10 @@ pub mod role {
                 /// Workdir reach past the placement's folder: anywhere, or as far as a `Scope`
                 /// (`ReadWithin`, `WriteWithin`, `WalkWithin`).
                 Shell = 6,
+                /// The computer's screen, which no halo shows: named still, since networks hold rows
+                /// that name it and programs of earlier builds ask for it.
                 Screen = 8,
+                /// The computer's mouse and keyboard, which no halo moves: named still, as `Screen` is.
                 Input = 9,
                 /// Sends HTTP requests to servers that listen on this computer's loopback, named by
                 /// its IP address.
@@ -1299,105 +1302,6 @@ pub mod role {
         pub enum Heads {
             None = 0,
             Each = 1,
-        }
-        pub const SCREEN: &str = "screen";
-        pub const INPUT: &str = "input";
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct ScreenAsk {
-            pub longest: Option<u32>,
-            pub to: Vec<[u8; 32]>,
-            pub opener: crate::ProgramId,
-            pub bound: Vec<u8>,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub struct Shot {
-            pub sealed: Vec<u8>,
-            pub width: u32,
-            pub height: u32,
-            pub display: String,
-        }
-
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub struct Pixel {
-            pub x: u32,
-            pub y: u32,
-        }
-
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub struct Seen {
-            pub width: u32,
-            pub height: u32,
-        }
-
-        #[derive(
-            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
-        )]
-        pub enum Button {
-            Left,
-            Right,
-            Middle,
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum InputAsk {
-            Move {
-                at: Pixel,
-                seen: Seen,
-            },
-            Click {
-                at: Pixel,
-                seen: Seen,
-                button: Button,
-                count: u8,
-            },
-            Drag {
-                from: Pixel,
-                to: Pixel,
-                seen: Seen,
-                button: Button,
-            },
-            Scroll {
-                at: Pixel,
-                seen: Seen,
-                dx: i32,
-                dy: i32,
-            },
-            Type {
-                text: String,
-            },
-            Key {
-                keys: Vec<Key>,
-            },
-        }
-
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
-        pub enum Key {
-            Char(String),
-            Enter,
-            Tab,
-            Escape,
-            Backspace,
-            Delete,
-            Space,
-            Up,
-            Down,
-            Left,
-            Right,
-            Home,
-            End,
-            PageUp,
-            PageDown,
-            Function(u8),
-            Shift,
-            Control,
-            Alt,
-            Meta,
         }
 
         /// A `QUERY` ask, answered with `program`'s reply bytes at the run's head or one past it: as the

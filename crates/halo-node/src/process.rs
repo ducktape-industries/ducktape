@@ -433,7 +433,6 @@ pub fn run(
     bootstrap: &Bootstrap,
     http: Option<TcpListener>,
     relay: Option<SocketAddr>,
-    desktop: Option<Arc<dyn crate::Desktop>>,
     mut runner: RunBy,
     hold: &Hold,
 ) -> Result<(), Ended> {
@@ -447,9 +446,7 @@ pub fn run(
         None => runner.joining(workspace, bootstrap, hold),
     };
     let ran = match joined {
-        Ok(Joining::Joined) => served(
-            workspace, page, flags, bootstrap, http, relay, desktop, runner, hold,
-        ),
+        Ok(Joining::Joined) => served(workspace, page, flags, bootstrap, http, relay, runner, hold),
         Ok(Joining::Stopped) => Ok(()),
         Err(ended) => Err(ended),
     };
@@ -473,7 +470,6 @@ fn served(
     bootstrap: &Bootstrap,
     http: Option<TcpListener>,
     relay: Option<SocketAddr>,
-    desktop: Option<Arc<dyn crate::Desktop>>,
     runner: RunBy,
     hold: &Hold,
 ) -> Result<(), Ended> {
@@ -526,7 +522,6 @@ fn served(
             udp,
             tokio::sync::watch::Sender::new(crate::Registration::Unasked),
             hold,
-            desktop,
             web,
             reach,
             crate::Doors::default(),
@@ -728,7 +723,7 @@ mod tests {
                 let settings = node_home::Settings::default();
                 let hold = workspace.hold(node_home::Holder::Run).unwrap();
                 super::run(
-                    &workspace, None, &settings, &bootstrap, None, None, None, runner, &hold,
+                    &workspace, None, &settings, &bootstrap, None, None, runner, &hold,
                 )
             };
             let stays_out = Err(Ended::Unlisted(crate::GONE.to_owned()));

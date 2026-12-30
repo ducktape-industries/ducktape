@@ -221,7 +221,7 @@ mod tests {
     fn a_computer_that_can_run_anything_and_still_asks_is_told_who_takes_it_and_by_what_key() {
         let asking = HaloStands {
             owned: false,
-            lacks: vec![lack("screen", "it was handed no display")],
+            lacks: vec![lack(Capability::Command.as_str(), "this kernel is old")],
             ..owned()
         };
         assert_eq!(

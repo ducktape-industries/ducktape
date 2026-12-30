@@ -396,7 +396,6 @@ async fn served<E: Context>(daemon: Arc<Daemon<E>>, node: String, ready: Ready) 
         udp,
         registers,
         &hold,
-        None,
         node_home::Web::unnamed(),
         Arc::new(|_| {}),
         daemon.doors.clone(),

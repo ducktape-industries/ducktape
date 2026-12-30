@@ -316,7 +316,6 @@ fn execute(cli: Cli) -> Result<(), Ended> {
                 &bootstrap,
                 handed.http,
                 cli.relay,
-                None,
                 RunBy::Process,
                 &hold,
             )

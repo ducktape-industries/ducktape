@@ -29,10 +29,9 @@ use abi::open::Open;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HALO_COUNTED, HEALTH, HEALTH_COUNTED, HOLD, HTTP, HTTP_NEXT,
-    HTTP_OPEN, HTTP_PACE, Heads, INPUT, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS,
-    PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY, QUERY_AS,
-    QUERY_AT, QUERY_HERE, Row, Rows, SCREEN, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding, WORKDIR,
-    WorkdirAsk,
+    HTTP_OPEN, HTTP_PACE, Heads, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS, PROCESS_TAKES,
+    PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY, QUERY_AS, QUERY_AT, QUERY_HERE,
+    Row, Rows, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding, WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -82,7 +81,6 @@ pub(crate) struct Served {
     pub(crate) carrying: carry::Carrying,
     pub(crate) counting: super::counting::Counting,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
-    pub(crate) desktop: super::desktop::Shown,
     pub(crate) reads: Arc<retain::Reads>,
     pub(crate) pins: Pins<Pinning>,
     pub(crate) session: Standing,
@@ -572,8 +570,6 @@ fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
         WORKDIR => workdir_needs(&abi::decode(payload)?),
         SUBMIT | LAND | BLOBS | BLOBS_PUT => Needs::AnyOf(&[Capability::Submit]),
         LANE => Needs::AnyOf(&[Capability::Lane]),
-        SCREEN => Needs::AnyOf(&[Capability::Screen]),
-        INPUT => Needs::AnyOf(&[Capability::Input]),
         other => {
             return Err(Refusal::new(
                 reason::UNSUPPORTED,
@@ -636,7 +632,7 @@ fn process_needs(ask: &ProcessAsk) -> Needs {
 
 fn waits_on_other_than_the_node(target: &str, payload: &[u8]) -> bool {
     match target {
-        HTTP | HTTP_OPEN | HTTP_NEXT | LANE | HOLD | WORKDIR | SCREEN | INPUT => true,
+        HTTP | HTTP_OPEN | HTTP_NEXT | LANE | HOLD | WORKDIR => true,
         PROCESS => abi::decode(payload).is_ok_and(|ask| waits_on_a_process(&ask)),
         _ => false,
     }
@@ -699,9 +695,10 @@ impl Answered {
 
 fn since_answered_by(target: &str) -> Since {
     match target {
-        HTTP | HTTP_OPEN | HTTP_NEXT | HTTP_PACE | PROCESS_TAKES | WORKDIR | SCREEN | INPUT
-        | SECRETS | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE
-        | HALO_COUNTED => Since::Heard,
+        HTTP | HTTP_OPEN | HTTP_NEXT | HTTP_PACE | PROCESS_TAKES | WORKDIR | SECRETS
+        | PLACEMENT | FOLLOW | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE | HALO_COUNTED => {
+            Since::Heard
+        }
         _ => Since::Now,
     }
 }
@@ -1328,8 +1325,6 @@ async fn answered(
         PROVE_FROM => proves_from(served, own, payload).await,
         PROVE_CHANGES => changes::asked(served, own.node, payload).await,
         BLOBS_READ => blobs_read(served, own, at.height, payload).await,
-        SCREEN => super::desktop::shot(&served.desktop, payload).await,
-        INPUT => super::desktop::input(&served.desktop, payload).await,
         PLACEMENT => Ok(abi::encode(&placed.placement)),
         PROCESS_TAKES => Ok(abi::encode(&super::process::TAKES.to_vec())),
         FOLLOW => {

@@ -288,8 +288,10 @@ async fn a_second_run_holds_once_the_first_ended() {
 
 #[test]
 fn a_target_no_host_serves_is_refused_and_an_unread_ask_too() {
-    let refused = needed("store", &[]).unwrap_err();
-    assert_eq!(refused.reason, reason::UNSUPPORTED);
+    for target in ["store", "screen", "input"] {
+        let refused = needed(target, &[]).unwrap_err();
+        assert_eq!(refused.reason, reason::UNSUPPORTED, "{target}");
+    }
     assert!(needed(PROCESS, &[0xFF]).is_err());
 }
 
@@ -853,9 +855,7 @@ fn a_call_on_the_computer_a_server_a_peer_or_another_run_waits_on_other_than_the
         argv: vec!["sh".into()],
         background: true,
     }));
-    let elsewhere = [
-        HTTP, HTTP_OPEN, HTTP_NEXT, LANE, HOLD, WORKDIR, SCREEN, INPUT,
-    ];
+    let elsewhere = [HTTP, HTTP_OPEN, HTTP_NEXT, LANE, HOLD, WORKDIR];
     for target in elsewhere {
         assert!(waits_on_other_than_the_node(target, &[]), "{target}");
     }
