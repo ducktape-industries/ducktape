@@ -103,8 +103,9 @@ at, since a new core goes out beside those. Each platform
 step sources `ops/neutral-paths.sh` and maps the app and programs checkouts too, so
 the compilers write the cargo home, the core, app and programs checkouts, the
 target dir and `$HOME` as `/cargo`, `/core`, `/app`, `/programs`, `/target` and
-`/home`, and it fails when any of its five binaries still holds one of the build
-machine's own paths.
+`/home`, and the crates the toolchain holds (`CRATES`, § Build hosts' tools) as
+`/cargo/registry/src`, and it fails when any of its five binaries still holds one
+of the build machine's own paths.
 cargo's git sources and registry stay in `CARGO_HOME`, which the compute
 toolchain points at that cache: they are kept by commit and checksum, so a warm
 one saves the fetch (about 6 minutes of a `founding` check, task 1242) without
@@ -284,7 +285,7 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   `RUSTUP_HOME` in the folder, `CARGO_HOME` and `CARGO_TARGET_DIR` and `ZIG_GLOBAL_CACHE_DIR` in
   the run's `$CACHE`, `CARGO_INCREMENTAL=0`, since a cache line would only gather incremental
   sessions no sweep can tell apart (`target-used cargo` takes it away again, for its sessions),
-  `TARGET_USED` in the run's `$TMPDIR`, and the compilers below. Every C and C++
+  `TARGET_USED` in the run's `$TMPDIR`, `CRATES` in the folder, and the compilers below. Every C and C++
   compile, archive and link a run makes goes through the folder, and no build reads a
   compiler, linker, header or library from the host's /usr. The installer builds the folder's
   own tools with them too: only a first cargo-zigbuild, which the compilers call, is built with
@@ -312,9 +313,24 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   keeps the last session of each unit used. rustdoc runs through `doc-tests`, built there too: it answers for
   a library whose docs hold no code that there is no documentation test, which rustdoc says only after
   compiling the library through. Docs a macro of another crate writes into one are not looked at, so a
-  documentation test does not go there. The installer builds `DEST.new` and swaps it in, keeping the folder it
+  documentation test does not go there.
+  Of the crates.io crates unpacked in the run's `CARGO_HOME`, the sweep leaves a link to each one the folder holds
+  in `crates` (`CRATES` in its `env`), and the files of any other. A cache line's own copies of them were 57 to 68%
+  of its files, each of which the halo carries into a run and removes after it: a few runs at once reserved all the
+  metadata btrfs had free, and every build on that disk stood still while it committed.
+  `target-used cargo` first drops each link that leads anywhere but to a crate this folder holds, and cargo unpacks
+  that crate again. So a folder at another path answers no link a line got before it, and a plain cargo call beside
+  the line's first `target-used cargo` can then fail once. rustc and a build script run in the folder a link leads
+  to, so a build whose bytes may name no machine maps `$CRATES` to its cargo home's `registry/src`, as
+  `neutral-paths.sh` does.
+  The installer builds `DEST.new` and swaps it in, keeping the folder it
   replaced as `DEST.old`, so a run already started keeps its own. A run can't install a package, so the host
   holds what release-ducktape's jobs call outside the folder: `brotli` (the web check).
+- `toolchain/crates DEST LOCK...`, run by that same user, adds to the folder's `crates` every crates.io crate the
+  given `Cargo.lock`s name that it doesn't hold, each checked against its lock's sha256. The installer runs it for
+  core's lock and carries over what the folder it replaces held. Run it with the other locks that machine builds
+  too (app's, programs' and those of their vendored workspaces), and again once many of their crates have moved: a
+  crate it lacks costs a run only that crate's files.
 - `toolchain/install-node DEST`, run by that same user, installs a
   Node.js toolchain folder the same way: Node.js v26.13.0 (node, npm, npx)
   from nodejs.org's linux-x64 tarball, checked against its pinned sha256,

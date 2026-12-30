@@ -329,7 +329,7 @@ fn listed_if_there(folder: &Path) -> Result<Option<fs::ReadDir>> {
     }
 }
 
-fn names_in(folder: &Path) -> Result<Vec<String>> {
+pub fn names_in(folder: &Path) -> Result<Vec<String>> {
     let Some(listed) = listed_if_there(folder)? else {
         return Ok(Vec::new());
     };
@@ -385,7 +385,7 @@ fn read_profile_dir(at_dir: PathBuf) -> Result<ProfileDir> {
     })
 }
 
-fn folders_in(folder: &Path) -> Result<Vec<PathBuf>> {
+pub fn folders_in(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut folders = Vec::new();
     for name in names_in(folder)? {
         let path = folder.join(name);

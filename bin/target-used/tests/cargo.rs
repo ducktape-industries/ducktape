@@ -2,7 +2,8 @@
 //! build again is all fresh, and loses the units only an earlier run's build used. Each unit of the
 //! workspace keeps one incremental session, which its next build takes up, and rustdoc is asked for the
 //! documentation tests of a library whose docs hold code, and of no other. Of a git dependency's checkouts
-//! a sweep leaves the one its build used. Each test has a cargo home of its own.
+//! a sweep leaves the one its build used, and of a registry's crates a link to each the toolchain holds.
+//! Each test has a cargo home of its own.
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
@@ -80,6 +81,10 @@ fn cargo_home(root: &Path) -> PathBuf {
     root.join("home")
 }
 
+fn crates(root: &Path) -> PathBuf {
+    root.join("crates")
+}
+
 fn target_used(root: &Path, args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_target-used"))
         .args(args)
@@ -87,6 +92,7 @@ fn target_used(root: &Path, args: &[&str]) -> Output {
         .env("CARGO_TARGET_DIR", target(root))
         .env("CARGO_HOME", cargo_home(root))
         .env("TARGET_USED", record(root))
+        .env("CRATES", crates(root))
         .env_remove("RUSTFLAGS")
         .output()
         .unwrap()
@@ -371,6 +377,105 @@ fn a_sweep_leaves_the_checkout_its_build_used_and_none_of_an_earlier_pin() {
     assert!(unfresh.is_empty(), "built again after a sweep: {unfresh:?}");
     pinned(root.path(), &dep, &earlier);
     ran(root.path(), &["cargo", "build", "--offline"]);
+}
+
+fn ran_in(at: &Path, program: &str, args: &[&str]) -> String {
+    let output = (std::process::Command::new(program).args(args))
+        .current_dir(at)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{program} {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn registry_with(root: &Path, crates: &[&str]) {
+    let registry = root.join("registry");
+    for name in crates {
+        let folder = format!("{name}-0.1.0");
+        let archive = format!("{folder}.crate");
+        let manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        put(&registry, &format!("{folder}/Cargo.toml"), &manifest);
+        put(
+            &registry,
+            &format!("{folder}/src/lib.rs"),
+            &format!("pub fn {name}() {{}}\n"),
+        );
+        ran_in(&registry, "tar", &["czf", &archive, &folder]);
+        fs::remove_dir_all(registry.join(&folder)).unwrap();
+        let said = ran_in(&registry, "sha256sum", &[&archive]);
+        let sum = said.split_whitespace().next().unwrap();
+        let line = format!(
+            "{{\"name\":\"{name}\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{sum}\",\"features\":{{}},\"yanked\":false}}\n"
+        );
+        let index = format!("index/{}/{}/{name}", &name[..2], &name[2..4]);
+        put(&registry, &index, &line);
+    }
+    let config = format!(
+        "[source.crates-io]\nreplace-with = \"here\"\n\n[source.here]\nlocal-registry = \"{}\"\n",
+        registry.display()
+    );
+    put(root, "ws/.cargo/config.toml", &config);
+    let needs: String = (crates.iter())
+        .map(|name| format!("{name} = \"0.1\"\n"))
+        .collect();
+    let manifest = format!(
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = {{ path = \"../a\" }}\n{needs}"
+    );
+    put(root, "ws/b/Cargo.toml", &manifest);
+}
+
+fn unpacked(root: &Path) -> PathBuf {
+    let registries = folders_in(&cargo_home(root).join("registry/src"));
+    let [only] = registries.as_slice() else {
+        panic!("one registry, not {registries:?}");
+    };
+    only.clone()
+}
+
+fn held_by_the_toolchain(root: &Path, folder: &str) -> PathBuf {
+    let own = unpacked(root);
+    let held = crates(root).join(own.file_name().unwrap()).join(folder);
+    fs::create_dir_all(held.parent().unwrap()).unwrap();
+    fs::rename(own.join(folder), &held).unwrap();
+    std::os::unix::fs::symlink(&held, own.join(folder)).unwrap();
+    held
+}
+
+#[test]
+fn a_sweep_leaves_a_link_to_a_crate_the_toolchain_holds_and_the_folder_of_one_it_lacks() {
+    let root = workspace();
+    registry_with(root.path(), &["held", "lacked"]);
+    ran(root.path(), &["cargo", "build"]);
+    let held = held_by_the_toolchain(root.path(), "held-0.1.0");
+    let own = unpacked(root.path());
+    fs::remove_file(own.join("held-0.1.0")).unwrap();
+    ran(root.path(), &["cargo", "build"]);
+    assert!(fs::read_link(own.join("held-0.1.0")).is_err());
+    ran(root.path(), &["sweep"]);
+    assert_eq!(fs::read_link(own.join("held-0.1.0")).unwrap(), held);
+    assert!(fs::read_link(own.join("lacked-0.1.0")).is_err());
+    ran(root.path(), &["cargo", "build"]);
+    let unfresh = built_again(root.path());
+    assert!(unfresh.is_empty(), "built again after a sweep: {unfresh:?}");
+    fs::remove_dir_all(target(root.path())).unwrap();
+    ran(root.path(), &["cargo", "build", "--offline"]);
+    assert_eq!(fs::read_link(own.join("held-0.1.0")).unwrap(), held);
+}
+
+#[test]
+fn a_crate_the_toolchain_no_longer_holds_is_unpacked_again() {
+    let root = workspace();
+    registry_with(root.path(), &["held"]);
+    ran(root.path(), &["cargo", "build"]);
+    let held = held_by_the_toolchain(root.path(), "held-0.1.0");
+    ran(root.path(), &["cargo", "build"]);
+    let own = unpacked(root.path()).join("held-0.1.0");
+    assert_eq!(fs::read_link(&own).unwrap(), held);
+    fs::rename(crates(root.path()), root.path().join("another")).unwrap();
+    ran(root.path(), &["cargo", "build", "--offline"]);
+    assert!(own.join("src/lib.rs").is_file());
+    assert!(fs::read_link(&own).is_err());
 }
 
 #[test]

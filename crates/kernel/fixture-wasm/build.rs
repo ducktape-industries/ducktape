@@ -148,8 +148,10 @@ fn remapped(fixtures: &Path) -> Result<String, Error> {
         Some(home) => PathBuf::from(home),
         None => PathBuf::from(var("HOME")?).join(".cargo"),
     };
-    let flags = [(tree, "/core"), (home, "/cargo")]
-        .map(|(from, to)| format!("--remap-path-prefix={}={to}", from.display()));
+    let held = env::var_os("CRATES").map(|held| (PathBuf::from(held), "/cargo/registry/src"));
+    let flags: Vec<String> = ([(tree, "/core"), (home, "/cargo")].into_iter().chain(held))
+        .map(|(from, to)| format!("--remap-path-prefix={}={to}", from.display()))
+        .collect();
     Ok(flags.join("\x1f"))
 }
 
