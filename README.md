@@ -2442,7 +2442,9 @@ public addresses the introducer saw a call from, eight in all for one browser, a
 unanswered. It hears an address only once that answered a call sent to it. Whoever comes so holds a link and nothing
 else, so it is answered as over a link an introducer carried (`connections::Held::introduced`), though the two are
 linked directly. A link holds a hundred data channels at once, and one more is closed without an answer, so a page with
-more to ask has its requests take turns.
+more to ask has its requests take turns. It keeps a channel for its next request (`connection: keep-alive`) rather than
+open one for each: a browser gives a new channel the number of one that has closed, and the computer closes a channel
+without an answer whose number it has not finished closing (str0m's `sctp`), which the browser can't know.
 
 No network needs a coordinator, and nothing here assumes one. A network that lists none is found nowhere by its bare
 link, which opens on a device that knows the network already. Its invitation names the computer it was made on and where that is
