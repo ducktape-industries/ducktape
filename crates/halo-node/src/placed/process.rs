@@ -20,6 +20,7 @@ use abi::role::halo::{
     ProcessAsk, RunInUse, Scope, Share, Started, Steps, Stopped, Waited,
 };
 use abi::{Refusal, reason};
+use memory::Memory;
 use node_home::CpuList;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
@@ -845,8 +846,8 @@ impl Processes {
                 Some(cpus) => cpus.cpus().len(),
                 None => node_home::cpus::usable().map_or(0, |cpus| cpus.len()),
             };
-            let kept_by =
-                (keepers.as_deref()).map(|group| cgroup::most_of(group, cpus, used::memory_here()));
+            let kept_by = (keepers.as_deref())
+                .map(|group| cgroup::most_of(group, cpus, Memory::default().whole()));
             Ok(Share {
                 disk: disk_for_builds(&home, &placed),
                 ..kept_by.unwrap_or_default()

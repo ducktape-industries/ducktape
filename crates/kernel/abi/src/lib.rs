@@ -1215,6 +1215,10 @@ pub mod role {
             pub heads_begun: Later<Option<u64>>,
             /// How long each of `landed` took; empty from a halo that keeps their sum alone.
             pub landing_spread: Later<Spread>,
+            /// The memory its process has, a node's in the same process too, and what more that can take below
+            /// the limits it lies under and on its computer. A halo in an app says neither.
+            pub memory_used: Later<Option<u64>>,
+            pub memory_left: Later<Option<u64>>,
         }
 
         /// The runs of one program placed on this halo that ended, and how many of them ended refused.

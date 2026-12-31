@@ -86,6 +86,7 @@ pub(crate) struct Served {
     pub(crate) rejoined: watch::Sender<u64>,
     pub(crate) carrying: carry::Carrying,
     pub(crate) counting: super::counting::Counting,
+    pub(crate) in_app: bool,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
     pub(crate) reads: Arc<retain::Reads>,
     pub(crate) pins: Pins<Pinning>,

@@ -11,7 +11,6 @@ use super::cgroup::leaf_here;
 /// The file a keeper leaves what its command used in, which stays in a run's folder beside its end.
 pub(crate) const USED: &str = "used";
 const CGROUP: &str = "cgroup";
-const GIVEN_BACK: [&str; 3] = ["active_file", "inactive_file", "slab_reclaimable"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,16 +37,12 @@ fn named(text: &str, name: &str) -> Option<u64> {
 /// What `cgroup` and those in it use, and took since they were made.
 pub(crate) fn of(cgroup: &Path) -> Used {
     let text = |file: &str| std::fs::read_to_string(cgroup.join(file)).ok();
-    let held = text("memory.current").and_then(|text| number(&text));
-    let files_read = text("memory.stat").and_then(|stat| {
-        let kinds = GIVEN_BACK.iter().map(|kind| named(&stat, kind));
-        kinds.sum::<Option<u64>>()
-    });
+    let held = memory::held(cgroup).ok();
     let ended = text("memory.events").and_then(|events| named(&events, "oom_kill"));
     Used {
         cpu_us: text("cpu.stat").and_then(|stat| named(&stat, "usage_usec")),
-        memory: (held.zip(files_read)).map(|(held, files)| held.saturating_sub(files)),
-        files_read,
+        memory: held.map(|held| held.kept),
+        files_read: held.map(|held| held.given_back),
         memory_most: text("memory.peak").and_then(|text| number(&text)),
         ran_out_of_memory: ended.is_some_and(|ended| ended > 0),
     }
@@ -102,15 +97,6 @@ pub(crate) fn of_the_one_in(folder: &Path, group: Option<&Path>) -> Used {
         (Ok(leaf), Some(group)) if leaf.parent() == Some(group) => of(&leaf),
         _ => Used::default(),
     }
-}
-
-/// The memory of this computer.
-pub(crate) fn memory_here() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kilobytes = text
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?;
-    number(kilobytes.trim_end_matches("kB")).map(|kilobytes| kilobytes * 1024)
 }
 
 #[cfg(test)]

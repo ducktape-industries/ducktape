@@ -17,6 +17,9 @@
 #   crates/disk/       — how much room the disk has, what a failed read says of
 #                        it, and the database of rows a node lays again when its
 #                        own checks fail
+#   crates/memory/     — how much memory a process uses, how much more it can
+#                        take below the limits it lies under, and what a cgroup
+#                        holds
 #   crates/blob/       — blobs: the content-addressed store, the blobs program's
 #                        contract, and (feature `node`) how a node gathers,
 #                        serves and receipts them over halo
@@ -87,6 +90,7 @@ members = [
     "crates/kernel/session",
     "crates/blob",
     "crates/disk",
+    "crates/memory",
     "crates/borsh-json",
     "crates/device-code",
     "crates/ducklink",
@@ -256,6 +260,7 @@ stated-delivery = { path = "crates/networking/stated-delivery" }
 live-wire = { path = "crates/networking/live-wire" }
 blob = { path = "crates/blob", default-features = false }
 disk = { path = "crates/disk" }
+memory = { path = "crates/memory" }
 # what a reader says to any program: the codec over a code's own interface, the duck:// link, git's
 # objects and wire, and a running node's program asked through its live interface.
 borsh-json = { path = "crates/borsh-json" }

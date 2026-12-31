@@ -138,7 +138,6 @@ pub(crate) struct Host {
     lending: Telling,
     way_moves: watch::Receiver<u64>,
     moves: bool,
-    in_app: bool,
     ends_once_off_the_list: bool,
     again: again::Again,
 }
@@ -366,6 +365,7 @@ impl Host {
             rejoined: tokio::sync::watch::channel(0).0,
             carrying: Default::default(),
             counting: Default::default(),
+            in_app,
             roles: tokio::sync::watch::channel(None).0,
             reads: Default::default(),
             pins: Default::default(),
@@ -398,7 +398,6 @@ impl Host {
             lending: Telling::new(),
             way_moves,
             moves,
-            in_app,
             ends_once_off_the_list,
             again,
         }
@@ -749,7 +748,7 @@ impl Host {
             went_back,
             starts_again: true,
             keeps_logs: true,
-            in_app: self.in_app,
+            in_app: self.served.in_app,
             ..Tells::default()
         };
         let runs = adopted::runs(crate::EXECUTES, tells);

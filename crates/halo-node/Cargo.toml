@@ -27,6 +27,7 @@ ignore = "0.4"
 keyscheme = { workspace = true }
 libc = "0.2"
 light = { workspace = true }
+memory = { workspace = true }
 async-trait = { workspace = true }
 delivery = { path = "../networking/delivery" }
 disk = { workspace = true }

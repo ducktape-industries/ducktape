@@ -435,7 +435,10 @@ fn a_halo_from_before_its_asks_were_counted_is_read_with_none_told() {
     };
     let bytes = abi::encode(&counted);
     assert!(bytes.starts_with(&abi::encode(&earlier)));
-    assert_eq!(read(bytes), Some(counted));
+    assert_eq!(read(bytes.clone()), Some(counted.clone()));
+    let memory = abi::encode(&(None::<u64>, None::<u64>));
+    let before_its_memory = bytes[..bytes.len() - memory.len()].to_vec();
+    assert_eq!(read(before_its_memory), Some(counted));
     let earlier = ("model", "http", 3u64, 1u64, 90u64, 2u64, 40u64);
     let told = PlacedAsk {
         program: "model".to_owned(),

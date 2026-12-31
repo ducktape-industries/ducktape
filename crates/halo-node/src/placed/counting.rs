@@ -12,6 +12,7 @@ use abi::role::halo::{Capability, HaloCounted, PlacedAsk, PlacedRuns};
 use abi::spread::Spread;
 use abi::{ProgramId, Refusal, reason};
 use halo::Linked;
+use memory::Memory;
 
 use super::run::Served;
 
@@ -230,6 +231,7 @@ impl Counting {
             Whose::Everyones => Some(served.plane.traffic(None, 0).total),
             Whose::Its(_) => None,
         };
+        let mut memory = of_its_process(whose, served.in_app);
         let began = self.began.duration_since(UNIX_EPOCH).unwrap_or_default();
         let asks = self.asked(whose).iter().map(Open::of).collect();
         let landings = self.landings(whose);
@@ -249,7 +251,18 @@ impl Counting {
             round_trip_us: Later((served.round_trip)().map(micros)),
             heads_begun: Later(Some(*served.rejoined.borrow())),
             landing_spread: Later(landings.spread),
+            memory_used: Later(memory.as_mut().and_then(Memory::used)),
+            memory_left: Later(memory.as_mut().and_then(Memory::left)),
         })
+    }
+}
+
+/// All that is placed here runs in one process, so its memory is told as the doings of them all are. In
+/// an app it is the app's.
+fn of_its_process(whose: Whose<'_>, in_app: bool) -> Option<Memory> {
+    match whose {
+        Whose::Everyones if !in_app => Some(Memory::default()),
+        Whose::Everyones | Whose::Its(_) => None,
     }
 }
 
@@ -297,6 +310,16 @@ mod tests {
 
         let nothing = (Vec::new(), Vec::new(), (0, 0, Vec::new()));
         assert_eq!(told("compute", &[]), nothing);
+    }
+
+    #[test]
+    fn the_memory_of_a_halo_is_told_with_counts_alone_and_never_that_of_an_app_it_runs_in() {
+        let told = |grants: &[Capability], in_app| {
+            of_its_process(Whose::told_to("metrics", grants), in_app).is_some()
+        };
+        assert!(told(&[Capability::Counts], false));
+        assert!(!told(&[Capability::Counts], true));
+        assert!(!told(&[Capability::Submit], false));
     }
 
     #[test]

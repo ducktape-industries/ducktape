@@ -1,6 +1,6 @@
 //! What this computer has left for connections, as it says itself.
 
-use sysinfo::{MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use memory::Memory;
 
 /// What nobody on this computer uses yet; nothing where the computer does not say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -11,29 +11,11 @@ pub struct Left {
 }
 
 pub(crate) fn measuring() -> impl FnMut() -> Left + Send + 'static {
-    let mut system = System::new();
-    let this = sysinfo::get_current_pid().ok();
+    let mut memory = Memory::default();
     move || Left {
-        bytes: bytes(&mut system, this),
+        bytes: memory.left(),
         files: files(),
     }
-}
-
-fn bytes(system: &mut System, this: Option<Pid>) -> Option<u64> {
-    system.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-    let whole = system.total_memory();
-    let computer = (whole > 0).then(|| whole.saturating_sub(system.used_memory()));
-    let given = this.and_then(|this| given(system, this));
-    [computer, given].into_iter().flatten().min()
-}
-
-/// What is left of the memory whoever started this process gives it.
-fn given(system: &mut System, this: Pid) -> Option<u64> {
-    let read = ProcessRefreshKind::nothing().with_memory();
-    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[this]), false, read);
-    let process = system.process(this)?;
-    let limits = process.cgroup_limits()?;
-    Some(limits.total_memory.saturating_sub(process.memory()))
 }
 
 /// A process that has no file left to list its files with has none left.
