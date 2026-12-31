@@ -1126,22 +1126,35 @@ the signed sha256, and starts it beside itself as `tries`, with its own line, on
 (`core/trial/`) and a port of its own. The release reads all of it and writes each network anew, and a device whose
 key nobody knows asks it for every one by the network's link. It prints the genesis of each it answered for, a line
 each, and the running core refuses a release that leaves out one it reads itself. Then the running core reads that
-copy, since it may have to go on from what a later one wrote. Its log says `core_waits` with the number and the time it moves, or
-`core_untaken` with why it does not, and it looks again the next day.
+copy and finds each network as it was, since it may have to go on from what a later one wrote. It takes no release
+whose own `--version` names another commit than the signed file does, since an earlier build could stand there under
+a later number, and none while a file of its own in `remembered/` does not read, for a network that neither core
+reads would be lost with nobody told: it names that file and stays, until the file is written anew, as that of each
+network with a computer connected is when a day begins, or the operator takes it out. Its log says `core_waits` with
+the number and the time it moves, or `core_untaken` with why it does not, and it looks again the next day.
+
+What the last look came to stands in `updates.json` in its workspace too, for a script of the operator's
+(`renewing/updates.rs`), and a start leaves it as it was: what `runs`, each build by `number` and `commit`;
+when it moves (`moves_at`, UTC); the release that `waits`, null where none does; why the last look took none (`untaken`); and the release it `went_back`
+from with why, until a later one works. `follow_core = false` in `node.toml` holds a coordinator on the core it runs,
+and needs no restart. It goes on looking then, and moves only to the release its operator accepted by its commit
+(`halo accept <COMMIT>`, kept in `core/accepted`), at the next such time after that word: so whoever has to tell the
+networks first can do that in between. `halo accept --none` takes each word back. Both the setting and the word are
+read again at that time.
 
 At that time it keeps which networks stand with it, each by its link (`stood`), closes its links, so that every node links anew at
 once, and becomes the release in its own process as a halo becomes a voted core, with the same line and key, the
 same record (`core/halo.moves`) and the number for the decision. It serves no HTTP and hands on nothing: its hold is
 let go as the next program begins, which takes it anew. The release has worked once most of those networks stand
-again after five minutes, as a device that asks there for each is told; the log says `core_works` and names the
+again after five minutes, as a device that asks there for each is told, and among them each that its operator entered
+(`halo introduce <CARD>`), which could not register itself; the log says `core_works` and names the
 missing ones. No answer within a minute is no work done.
 Else the core before it starts in the same process, on the same workspace, the log says `core_went_back` and why,
 and that number is not tried again; the next release is, on a later day. A release that crashes in those minutes
 comes to the same once the coordinator is started again, so one that updates itself runs under a service manager
 that does so. The programs of releases that neither worked last nor run are removed as the next one is taken.
 
-`follow_core = false` in `node.toml` holds a coordinator on the core it runs, and needs no restart: it is read as the
-hour begins and again as it ends. A file built later than the core that worked last runs at the next start, so a
+A file built later than the core that worked last runs at the next start, so a
 person can still put a newer one in place by hand. Without `--updates-at` the file it is started with runs, whatever
 `core/` holds, which is the way back from a release that proved bad later.
 
@@ -6024,8 +6037,9 @@ know refuses the record by its number.
 
 Four kinds of file and row are outside this. A JSON file is read by its field
 names, so it grows by a field (the peer book but for that table, a kept
-command's record, what it has open (`shown`), a run's leases, its keeper's steps, the cache's manifest). A
-bare height, count, position, blob id or draw (a command's `address`) has no shape to change
+command's record, what it has open (`shown`), a run's leases, its keeper's steps, the cache's manifest, a
+coordinator's `updates.json`). A bare height, count, position, blob id or draw (a command's `address`) has no shape
+to change
 (`core/<version>/node.blob` is one), nor has the digest beside a kept compiled
 module or a file that says in one word how a store was left
 (`<network>-marshal.mark`). What can be made again is: a snapshot that does not

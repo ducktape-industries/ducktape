@@ -114,6 +114,11 @@ impl Entry {
         newest.unwrap_or(&self.earliest)
     }
 
+    /// Whether an operator entered it, on the word of the people who run it.
+    pub fn is_entered(&self) -> bool {
+        self.entered > 0
+    }
+
     /// Among networks of one id, the least is the one the id opens.
     fn standing(&self) -> (Reverse<u64>, u64) {
         (Reverse(self.entered), self.came)
@@ -291,7 +296,7 @@ impl Registry {
         let Some(mut entry) = self.held_or_begun(genesis, &card) else {
             return refused(Turned::Unentered);
         };
-        let has_no_place = self.places == 0 && entry.entered == 0;
+        let has_no_place = self.places == 0 && !entry.is_entered();
         if has_no_place {
             return refused(Turned::KeepsNone);
         }
@@ -459,11 +464,11 @@ impl Registry {
     /// connected or not. So whoever floods the introducer drives out its own, and nobody who came
     /// before. One kept already has its place, and one an operator enters takes nobody's.
     fn gives_way_to(&self, entry: &Entry) -> Vec<Genesis> {
-        let keeps_its_place = entry.entered > 0 || self.networks.contains_key(&entry.genesis);
+        let keeps_its_place = entry.is_entered() || self.networks.contains_key(&entry.genesis);
         if keeps_its_place {
             return Vec::new();
         }
-        let of_their_own = self.networks().filter(|kept| kept.entered == 0);
+        let of_their_own = self.networks().filter(|kept| !kept.is_entered());
         let mut of_their_own: Vec<&Entry> = of_their_own.collect();
         of_their_own.sort_unstable_by_key(|kept| kept.came);
         let stay = self.places.saturating_sub(1);

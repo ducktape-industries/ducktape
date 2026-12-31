@@ -14,7 +14,7 @@ use crate::config::{LightSettings, Settings, cpu_list};
 use crate::names::{
     ANCHOR, CARRIED, COORDINATORS, COORDINATORS_LISTED as LISTED, COORDINATORS_TOLD as TOLD, CORE,
     DESCRIPTOR, FOUNDING, HALO, HALO_NODE, HTTP, IDENTITY, INTRODUCED, KNOWN_NETWORK, NODE,
-    OLDER_WAYS, OWNER, PROGRAMS, REMEMBERED, RUNTIME, SETUP_CODE, SOURCE, STOOD, UNLISTED,
+    OLDER_WAYS, OWNER, PROGRAMS, REMEMBERED, RUNTIME, SETUP_CODE, SOURCE, STOOD, UNLISTED, UPDATES,
 };
 use crate::{CpuList, Error, On as _, Place, Result, whole};
 
@@ -572,8 +572,34 @@ impl Workspace {
         self.write_record(KNOWN_NETWORK, network)
     }
 
-    /// The networks this workspace's coordinator remembers, each a file of its own under its name.
+    /// The networks this workspace's coordinator remembers, each a file of its own under its name, less those that do
+    /// not read.
     pub fn remembered<T: Stored>(&self) -> Result<Vec<T>> {
+        let mut networks = Vec::new();
+        for (name, network) in self.each_remembered()? {
+            match network {
+                Ok(network) => networks.push(network),
+                Err(error) => {
+                    tracing::error!(event = "network_unread", path = %self.dir.join(name).display(), %error, "a network this coordinator knew does not read, so it registers or is entered again");
+                }
+            }
+        }
+        Ok(networks)
+    }
+
+    /// Every network it remembers, or which of them does not read.
+    pub fn all_remembered<T: Stored>(&self) -> Result<Vec<T>> {
+        let each = self.each_remembered()?.into_iter();
+        let read = each.map(|(name, network)| {
+            network.map_err(|unread| Error::Corrupt(format!("{}: {unread}", name.display())))
+        });
+        read.collect()
+    }
+
+    /// Each it remembers, by its file's place in the workspace.
+    fn each_remembered<T: Stored>(
+        &self,
+    ) -> Result<Vec<(PathBuf, std::result::Result<T, stored::Unread>)>> {
         let folder = self.dir.join(REMEMBERED);
         let entries = match std::fs::read_dir(&folder) {
             Ok(entries) => entries,
@@ -582,18 +608,15 @@ impl Workspace {
         };
         let mut networks = Vec::new();
         for entry in entries {
-            let path = entry.on(folder.display())?.path();
+            let entry = entry.on(folder.display())?;
+            let path = entry.path();
             let half_written = path.extension().is_some();
             if half_written {
                 continue;
             }
             let kept = std::fs::read(&path).on(path.display())?;
-            match read(&kept) {
-                Ok(network) => networks.push(network),
-                Err(error) => {
-                    tracing::error!(event = "network_unread", path = %path.display(), %error, "a network this coordinator knew does not read, so it registers or is entered again");
-                }
-            }
+            let name = Path::new(REMEMBERED).join(entry.file_name());
+            networks.push((name, stored::decode(&kept)));
         }
         Ok(networks)
     }
@@ -641,6 +664,20 @@ impl Workspace {
 
     pub fn forget_stood(&self) -> Result<()> {
         removed([self.dir.join(STOOD)].into_iter())
+    }
+
+    /// What a coordinator that updates itself last left for its operator to read.
+    pub fn updates(&self) -> Result<Option<Vec<u8>>> {
+        let path = self.dir.join(UPDATES);
+        match std::fs::read(&path) {
+            Ok(updates) => Ok(Some(updates)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::io(path.display(), error)),
+        }
+    }
+
+    pub fn write_updates(&self, updates: &[u8]) -> Result<()> {
+        whole::replace(&self.dir.join(UPDATES), updates)
     }
 
     /// A copy of what this workspace's coordinator keeps, its key too, for a later core to be tried on.

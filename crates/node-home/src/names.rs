@@ -66,6 +66,7 @@ names! {
     TOOLS = "tools",
     TURN = "turn",
     UNLISTED = "unlisted",
+    UPDATES = "updates.json",
 }
 
 /// The folders the computer's owner set programs' files apart in. They are the owner's own, so they stay as a node is

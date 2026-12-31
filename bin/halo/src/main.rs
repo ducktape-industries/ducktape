@@ -174,12 +174,34 @@ enum Verb {
             value_name = "HH:MM",
             help = "when it moves to a later release by itself, a time of day in UTC [default: \
                     never]. An hour before, it takes the release its publisher signed last, tries it \
-                    beside itself and says in its log which it is. It moves in its own process, \
-                    under the same key and line, and goes back once if most of its networks do not \
+                    beside itself and says which it is in its log and in updates.json in its \
+                    workspace. It moves in its own process, under the same key and line, and goes \
+                    back once if most of its networks, or one that `halo introduce` entered, do not \
                     come back within five minutes. `follow_core = false` in its node.toml holds it \
-                    where it is. Without this it runs the file it is started with"
+                    where it is until `halo accept` names that release. Without this it runs the \
+                    file it is started with"
         )]
         updates_at: Option<Daily>,
+    },
+    #[command(
+        about = "let this workspace's coordinator, which `follow_core = false` in its node.toml holds, \
+                 move to the release that waits there, at the next time its --updates-at names. It \
+                 goes on running meanwhile"
+    )]
+    Accept {
+        #[arg(
+            value_name = "COMMIT",
+            required_unless_present = "none",
+            help = "the commit of that release, whole, as updates.json in the workspace names it \
+                    under `waits`. A later release waits for a word of its own"
+        )]
+        commit: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "commit",
+            help = "take back every release accepted before, up to the moment the coordinator moves"
+        )]
+        none: bool,
     },
     #[command(
         name = renewing::TRIES,
@@ -386,6 +408,15 @@ fn execute(cli: Cli) -> Result<(), Ended> {
                 updates_at,
             };
             halo_node::process::coordinate(&workspace, &flags, lets, &hold)
+        }
+        Some(Verb::Accept { commit: None, .. }) => Ok(renewing::accept_none(&workspace)?),
+        Some(Verb::Accept {
+            commit: Some(commit),
+            ..
+        }) => {
+            let at = renewing::accept(&workspace, &commit)?;
+            println!("the coordinator moves to {commit} at the next {at} (UTC)");
+            Ok(())
         }
         Some(Verb::Introduce { card }) => {
             let _stopped = workspace.hold(Holder::Run).map_err(said)?;

@@ -276,7 +276,7 @@ pub fn accept(workspace: &Path, cores: &[BlobId]) -> Result<()> {
     placed(&folder.join("accepted"), &bytes, READS)
 }
 
-fn accepts_none(workspace: &Path) -> Result<()> {
+pub fn accepts_none(workspace: &Path) -> Result<()> {
     let path = workspace.join(FOLDER).join("accepted");
     match std::fs::remove_file(&path) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(Error::io(path.display(), error)),

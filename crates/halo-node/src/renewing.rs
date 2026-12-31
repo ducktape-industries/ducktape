@@ -1,9 +1,9 @@
 //! How a coordinator comes to a later release by itself, at the time of day its operator set (`halo coordinate
 //! --updates-at`). An hour before, it takes the release its publisher names and has it run the same line beside it, in a
 //! copy of what the workspace keeps. At that time it becomes it in its own process, as a halo becomes the core its network
-//! voted (`node_home::adopted`). The release has worked once most of the networks that stood here stand again, and else
-//! the core before it runs again and that release is not tried once more. Which networks a release has to answer for is
-//! the word of the core before it, never the release's own.
+//! voted (`node_home::adopted`). The release has worked once most of the networks that stood here stand again, each its
+//! operator entered among them, and else the core before it runs again and that release is not tried once more. Which
+//! networks a release has to answer for is the word of the core before it, never the release's own.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -30,6 +30,10 @@ use stored::Stored;
 use tokio::time::Instant;
 
 use crate::{introducing, reach};
+
+mod updates;
+use updates::Looked;
+pub use updates::{accept, accept_none};
 
 /// What a release is run as beside the coordinator that is to become it.
 pub const TRIES: &str = "tries";
@@ -227,17 +231,33 @@ impl Renewing {
         if let Some(Try { decision, step, .. }) = went_back {
             tracing::error!(target: TARGET, event = "core_went_back", number = decision, ?step, "this coordinator went back from that release and does not try it again");
         }
+        updates::starts(&self.workspace, self.at);
         let channel = Channel::of_this_build();
         loop {
             tokio::time::sleep(self.at.notice().away()).await;
-            match self.chooses(&channel).await {
+            match self.a_day(&channel).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
                 Err(why) => {
                     tracing::warn!(target: TARGET, event = "core_untaken", why, "this coordinator stays on the core it runs, and looks for a later one tomorrow");
+                    self.looked(Looked::untaken(&why));
                 }
             }
         }
+    }
+
+    fn looked(&self, looked: Looked) {
+        updates::looked(&self.workspace, self.at, looked);
+    }
+
+    /// The hour before its time and the moment it ends in: true where it chose a release then.
+    async fn a_day(&self, channel: &Channel) -> Result<bool, String> {
+        let moves_at = Instant::now() + self.at.away();
+        let Some(next) = self.looks(channel, moves_at).await? else {
+            return Ok(false);
+        };
+        tokio::time::sleep_until(moves_at).await;
+        self.chooses(&next).await
     }
 
     /// Waits until the networks that stood here had time to come back, and keeps this release where most of them did.
@@ -255,39 +275,48 @@ impl Renewing {
         let stood = self.workspace.stood::<Stood>().map_err(said)?;
         let Stood(stood) = stood.ok_or("nothing says which networks stood here before")?;
         let (back, missing) = self.here.found(&self.context, stood).await?;
+        let known = self.workspace.all_remembered::<Entry>().map_err(said)?;
+        let entered = known.iter().filter(|network| network.is_entered());
+        let entered: Vec<Named> = entered.map(by_its_link).collect();
+        let lost = missing.iter().filter(|network| entered.contains(network));
+        let lost: Vec<String> = lost.map(name).collect();
+        if !lost.is_empty() {
+            let lost = lost.join(", ");
+            return Err(format!(
+                "{lost}, which the operator entered here, did not come back"
+            ));
+        }
         let missing: Vec<String> = missing.iter().map(name).collect();
         came_back(back.len(), &missing)?;
         Ok(missing)
     }
 
-    /// Has the release named now tried here, and chooses it once its time comes. False where none is later, or the operator
-    /// holds this coordinator on the core it runs.
-    async fn chooses(&self, channel: &Channel) -> Result<bool, String> {
-        let moves_at = Instant::now() + self.at.away();
-        if self.is_held()? {
-            return Ok(false);
-        }
+    /// The release named now, tried here before `moves_at`. None where none is later.
+    async fn looks(&self, channel: &Channel, moves_at: Instant) -> Result<Option<Next>, String> {
         let built = node_home::build_time();
         let next = tokio::time::timeout_at(moves_at, next(channel, &self.workspace, built)).await;
         self.workspace.forget_the_trial().map_err(said)?;
         let next =
-            next.map_err(|_| "the hour before its time was too short to try it".to_owned())?;
-        let Some(Next {
-            number,
-            core,
-            commit,
-        }) = next?
-        else {
-            return Ok(false);
+            next.map_err(|_| "the hour before its time was too short to try it".to_owned())??;
+        let Some(next) = next else {
+            self.looked(Looked::default());
+            return Ok(None);
         };
-        let at = self.at;
-        tracing::info!(target: TARGET, event = "core_waits", number, commit, %at, "a later release was tried here, and this coordinator becomes it at that time (UTC)");
-        tokio::time::sleep_until(moves_at).await;
-        if self.is_held()? {
-            tracing::info!(target: TARGET, event = "core_held", number, "node.toml keeps this coordinator on the core it runs");
+        self.looked(Looked::waits(&next));
+        let (Next { number, commit, .. }, at) = (&next, self.at);
+        let follows = adopted::follows(&self.workspace, next.core).map_err(said)?;
+        tracing::info!(target: TARGET, event = "core_waits", number, commit, %at, follows, "a later release was tried here, and this coordinator becomes it at that time (UTC), or only once its operator accepts it where it follows none by itself");
+        Ok(Some(next))
+    }
+
+    /// Chooses the release that was tried. False where `node.toml` holds this coordinator and its operator did not accept
+    /// that release.
+    async fn chooses(&self, &Next { number, core, .. }: &Next) -> Result<bool, String> {
+        if !adopted::follows(&self.workspace, core).map_err(said)? {
+            tracing::info!(target: TARGET, event = "core_held", number, "node.toml holds this coordinator on the core it runs, until its operator accepts that release");
             return Ok(false);
         }
-        let known = self.workspace.remembered::<Entry>().map_err(said)?;
+        let known = self.workspace.all_remembered::<Entry>().map_err(said)?;
         let known = known.iter().map(by_its_link).collect();
         let (stood, _) = self.here.found(&self.context, known).await?;
         tracing::info!(target: TARGET, event = "core_moves", number, stood = stood.len(), "this coordinator becomes that release");
@@ -295,11 +324,6 @@ impl Renewing {
         let dir = self.workspace.dir();
         moves::choose(dir, Role::Halo, core, Some(number), crate::EXECUTES).map_err(said)?;
         Ok(true)
-    }
-
-    fn is_held(&self) -> Result<bool, String> {
-        let settings = self.workspace.settings().map_err(said)?;
-        Ok(!settings.follows_the_core())
     }
 }
 
@@ -331,6 +355,8 @@ async fn next(
     if !is_next {
         return Ok(None);
     }
+    let commit = release.commit();
+    let commit = commit.ok_or("the publisher's file names no commit for its release")?;
     let core = release.halo().map_err(said)?;
     if adopted::taken(dir, Role::Halo, number).map_err(said)? != Some(core) {
         let program = release.halo_fetched().await.map_err(said)?;
@@ -344,12 +370,32 @@ async fn next(
     let taken = adopted::newest(dir, Role::Halo).map_err(said)?;
     let taken = taken.filter(|taken| taken.blob == core);
     let taken = taken.ok_or("the release left this workspace")?;
+    is_built_of(&taken.program, commit).await?;
     tried(workspace, &taken.program).await?;
     Ok(Some(Next {
         number,
         core,
-        commit: release.commit().unwrap_or_default().to_owned(),
+        commit: commit.to_owned(),
     }))
+}
+
+/// Refuses a `program` built from another commit than the one its publisher's file names it under, whose number is then
+/// not its own: an earlier build could stand there as a later one.
+async fn is_built_of(program: &Path, commit: &str) -> Result<(), String> {
+    let mut asked = tokio::process::Command::new(program);
+    asked
+        .arg("--version")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let version = asked.output().await.map_err(said)?.stdout;
+    let version = String::from_utf8_lossy(&version);
+    let version = version.trim();
+    match version.ends_with(&format!("({commit})")) {
+        true => Ok(()),
+        false => Err(format!(
+            "the release is listed as built from {commit}, and its file says {version:?}"
+        )),
+    }
 }
 
 /// Has `program` run this coordinator's line beside it, in a copy of what its workspace keeps, and answer there for every
@@ -371,33 +417,35 @@ async fn tried(workspace: &Workspace, program: &Path) -> Result<(), String> {
     let is_answered_for = |genesis: &Genesis| answered.contains(abi::hex(genesis).as_str());
     let given_networks = given.networks.iter();
     let unanswered = given_networks.filter(|(genesis, _)| !is_answered_for(genesis));
-    let unanswered: Vec<&str> = unanswered.map(|(_, name)| name.as_str()).collect();
+    let unanswered: Vec<&str> = unanswered.map(|(_, (name, _))| name.as_str()).collect();
     if !unanswered.is_empty() {
         let unanswered = unanswered.join(", ");
         return Err(format!(
             "the release does not answer for {unanswered}, which this one keeps"
         ));
     }
-    let left = read(&copy)?;
-    let mut given_networks = given.networks.keys();
-    let is_all_there =
-        left.key == given.key && given_networks.all(|genesis| left.networks.contains_key(genesis));
-    match is_all_there {
+    let unread = |why| format!("this core does not read what the release writes: {why}");
+    let left = read(&copy).map_err(unread)?;
+    match left == given {
         true => Ok(()),
-        false => Err("this core does not read what the release writes".to_owned()),
+        false => Err(unread("it is not what the release was given".to_owned())),
     }
 }
 
 /// What a coordinator's workspace holds, as this core reads it.
+#[derive(PartialEq)]
 struct Read {
     key: PublicKey,
-    /// Each by its first block, with its name.
-    networks: BTreeMap<Genesis, String>,
+    /// Each by its first block, with its name and whether the operator entered it.
+    networks: BTreeMap<Genesis, (String, bool)>,
 }
 
 fn read(workspace: &Workspace) -> Result<Read, String> {
-    let networks = workspace.remembered::<Entry>().map_err(said)?;
-    let named = |network: &Entry| (*network.genesis(), name(&by_its_link(network)));
+    let networks = workspace.all_remembered::<Entry>().map_err(said)?;
+    let named = |network: &Entry| {
+        let held = (name(&by_its_link(network)), network.is_entered());
+        (*network.genesis(), held)
+    };
     Ok(Read {
         key: workspace.identity().map_err(said)?.public_key(),
         networks: networks.iter().map(named).collect(),
