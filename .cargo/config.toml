@@ -2,3 +2,8 @@
 # libgit2: only the CLI runs git-remote-duck for their duck:// URLs.
 [net]
 git-fetch-with-cli = true
+
+# jemalloc asks the computer that builds for its page size, takes 4 KiB where it builds for another, and then ends at
+# its start on a computer with larger pages. arm64 Linux has pages of 4, 16 and 64 KiB; built for 64 it runs on each.
+[env]
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"

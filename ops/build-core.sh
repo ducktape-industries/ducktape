@@ -66,6 +66,11 @@ for platform in "$@"; do
     source "$repo/ops/linux-compilers.sh" "$target"
   fi
   cargo build --locked --release -p node-bin -p halo-bin --target "$target"
+  # A cross build takes jemalloc's page size from .cargo/config.toml alone, and a jemalloc that read it under another name would take 4 KiB without a word.
+  if [[ "$platform" == linux-aarch64 ]]; then
+    grep -qx '#define LG_PAGE 16' "${CARGO_TARGET_DIR:-$repo/target}/$target"/release/build/tikv-jemalloc-sys-*/out/build/include/jemalloc/internal/jemalloc_internal_defs.h ||
+      { echo "jemalloc was not built for 64 KiB pages: ducktape-$platform would end at its start on a computer with larger pages than it was built for" >&2; exit 1; }
+  fi
   for binary in ducktape halo; do
     cp "${CARGO_TARGET_DIR:-$repo/target}/$target/release/$binary" "$out/$binary-$platform"
     neutral_paths_check "$out/$binary-$platform"

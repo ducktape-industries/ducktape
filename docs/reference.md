@@ -56,6 +56,10 @@ that embeds a halo and has more than eight arenas before the halo starts gets
 the second alone, since glibc settles their number once. No preload library or
 allocator tuning is required.
 
+jemalloc runs on pages up to the size it was built for and ends at its start on
+larger ones. A build for arm64 Linux, whose computers have pages of 4, 16 or
+64 KiB, is made for 64 KiB (`.cargo/config.toml`), so one file runs on each.
+
 ## Found a network
 
 A founding file names the network, its cadence, its validators and the
