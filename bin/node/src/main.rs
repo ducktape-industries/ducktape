@@ -502,8 +502,8 @@ enum Verb {
         #[arg(
             long,
             help = "put a new invite in the link, made by the active wallet's account: whoever \
-                    holds it may make one account here, until that account is made or the invite \
-                    is withdrawn"
+                    holds it may make one account here, until that account is made, the invite runs \
+                    out or it is withdrawn"
         )]
         invite: bool,
     },
@@ -523,7 +523,8 @@ enum Verb {
                  terminal, with an invite in it that the active wallet's account makes. A line a \
                  person makes for their own computer makes the first one it runs on theirs with \
                  nothing more to say, so it goes to that computer alone; any other brings in one \
-                 that asks its owner. It stands until a computer uses it or it is withdrawn"
+                 that asks its owner. It stands until a computer uses it, it runs out or it is \
+                 withdrawn"
     )]
     InviteComputer {
         #[arg(

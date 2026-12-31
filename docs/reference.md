@@ -1210,7 +1210,7 @@ whose process is a halo and nothing else, which it says by naming itself in the 
 program that hosts its halo, an app or a node, is named and left running.
 
 A join that is refused before the network took its key leaves no workspace it made. The network's halo program names what was refused of
-the invite after it: used by another computer first, withdrawn, made for a person. The halo then ends as
+the invite after it: used by another computer first, withdrawn, run out, made for a person. The halo then ends as
 one that was taken off does (below). It refuses a folder that holds a node, whose own halo lends the
 computer.
 

@@ -27,7 +27,8 @@ use crate::{Error, Result};
 
 const SOCKET: &str = node_home::names::HALO_SOURCE;
 const MEMBER: &str = "halo:";
-pub(crate) const SPENT: &str = "this invite was used already, or withdrawn: ask for a new one";
+pub(crate) const SPENT: &str =
+    "this invite was used already, was withdrawn or ran out: ask for a new one";
 
 /// Why a text leads to no node.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -671,7 +672,7 @@ fn turned_away(shown: Option<&Proof>) -> &'static str {
         }
         Some(Proof::Invite { .. } | Proof::Setup(_)) => {
             "reached the node, which turned this computer away: an invite that already made an \
-             account or was withdrawn opens nothing more, so print a new one"
+             account, was withdrawn or ran out opens nothing more, so print a new one"
         }
         None => {
             "reached the node, which turned this computer away: no account there holds this \
