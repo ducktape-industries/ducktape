@@ -4305,21 +4305,27 @@ answered and nothing is written. Where a log is kept, the halo's own log says th
 
 Whoever sits at the computer reads one with `ducktape logs <program>` (or `halo logs <program>`), from the files. Anybody else
 asks the halo program, which decides by the owner's word who may and then writes a row under `log-asks/` with the node and the
-ask's number, an `Open<halo::LogAsk>`. The halo follows those rows and answers each once with that program's op `log_read`: the
-lines, at most 64 KiB of them and the number to ask on before (`halo::LogLines`), or why it finds none
-(`crates/halo-node/src/placed/log_asks.rs`). What it goes by is the newest height a member told it of, so one that is behind
-brings no ask back, and a row that goes ends the answer it began; a halo that verifies what its node tells it answers a row
-once it is proven. So nothing is read that no row lets be read, an ask taken back is answered nothing, and lines answered are
-on the chain, for all who read it. Where the owner was shown the lines first, the ask holds the sha256 of their text
-(`LogAsk::exactly`), and the halo answers that very text or an error, never a line logged since.
+ask's number, an `Open<halo::LogAsk>`. Once the computer is listed under its owner, the halo follows those rows and answers
+with that program's op `log_read`: the lines, at most 64 KiB of them and the number to ask on before (`halo::LogLines`), or
+why it finds none (`crates/halo-node/src/placed/log_asks.rs`). After a restart, both a reading and a preview wait until the
+halo has opened that program's log, knows from the full list that it keeps none, or reports a disk error.
 
-It shows them to its computer's owner without the chain, on the halo role's own lane, `<the program that fills it>/logs`
+By default the halo trusts its node to tell it what was allowed. It follows the newest height a member told it of, so a
+member that is behind brings no ask back. A halo that verifies what its node tells it waits for proof of the ask. When a
+row goes, the halo stops answering it. That cannot recall an answer already sent: even a refused op can stand in a block,
+where everyone on the network can read the lines.
+
+Where the owner was shown the lines first, the ask holds the SHA-256 of their text (`LogAsk::exactly`), and the halo answers
+that very text or an error, never a line logged since. Inside the app it refuses any other account's ask without that digest,
+even before the network hears that the computer now runs in the app. A reader allowed outside the app must ask again.
+
+The halo shows the lines to the computer's owner without the chain, on the halo role's own lane, `<the program that fills it>/logs`
 (`role::halo::LOGS_LANE`, `crates/halo-node/src/placed/log_lane.rs`). An app opens a stream there as it follows any lane
-(`lane.follow`): what is asked (`LogShow`) comes signed with the key of whoever asks, for this lane of this computer, so any
-node may carry it, and the answer (`LogShown`) is an age file to a key made for that one ask, which none of them opens. Whose
-key it is the halo asks of its node; where that is not an account that owns this computer, the stream ends with nothing said.
-A halo that verifies what its node tells it can't know so whose key asks: it says that it shows none there, and the files are
-read at the computer.
+(`lane.follow`). It signs the ask (`LogShow`) for this lane of this computer. The answer (`LogShown`) is an age file sealed to
+a key made for that one ask. A node that only relays the answer cannot open it. The halo asks its own node which account
+holds the signing key and shows nothing unless that account owns the computer. If that node falsely names its own key as
+the owner's, it can get a preview itself. A halo that requires proof cannot establish whose key asks, so it shows no
+preview. The owner can still read the files at the computer.
 
 A halo tells the network that it does all this (`Runs::keeps_logs`) and whether it runs inside the app of the person at that
 computer (`Runs::in_app`), which the program that decides may go by.

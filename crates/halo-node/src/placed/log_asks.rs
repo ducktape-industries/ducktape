@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use super::halo_op::{Unsaid, log_read, said};
 use super::run::{Served, Unlanded};
 use super::state::{Claim, opened};
-use super::{TARGET, current};
+use super::{Registration, TARGET, current};
 use crate::Seek;
 use crate::mesh::vouched::keyed;
 
@@ -27,6 +27,10 @@ type Rows = BTreeMap<Vec<u8>, Vec<u8>>;
 
 /// Answers what is asked for as long as the halo hears heads.
 pub(super) async fn answered(served: Arc<Served>, me: Vec<u8>, mut claim: Claim) {
+    let claimed = |state: &Registration| *state == Registration::Held;
+    if claim.registration.wait_for(claimed).await.is_err() {
+        return;
+    }
     let rows = keyed(LOG_ASKS.as_bytes(), &me);
     let mut heads = served.newest.subscribe();
     let mut roles = served.roles.subscribe();

@@ -356,7 +356,7 @@ impl Host {
             processes: process::Processes::new(ready, run_cpus),
             beyond: beyond::Beyond::of(halo.peering()),
             logs: home.join(LOGS),
-            program_logs: logs::ProgramLogs::in_home(&home),
+            program_logs: logs::ProgramLogs::in_home(&home, in_app.then_some(owner)),
             home: home.to_path_buf(),
             plane: halo.plane().clone(),
             peering: halo.peering(),
