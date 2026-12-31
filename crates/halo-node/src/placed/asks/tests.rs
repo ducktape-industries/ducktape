@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use commonware_codec::Encode as _;
 use commonware_cryptography::Signer as _;
+use tokio::io::AsyncReadExt as _;
 
 use super::*;
 
@@ -340,6 +341,25 @@ async fn an_answer_to_an_asker_that_left_is_dropped_with_its_ask() {
     assert!(!at.join(named("dd", ASK)).exists());
     let refused = answered(&at, "../dd", b"{}").await.unwrap_err();
     assert_eq!(refused.reason, reason::INVALID_INPUT);
+}
+
+#[tokio::test]
+async fn an_asker_that_leaves_in_the_middle_of_its_answer_is_dropped_with_its_ask() {
+    let (_dir, at) = mailbox();
+    let waiting = Waiting::opened(&at.join(named("ee", ANSWER))).unwrap();
+    std::fs::write(at.join(named("ee", ASK)), "{}").unwrap();
+    let mut asker = pipe::Receiver::from_file(waiting.0).unwrap();
+    let longer_than_a_pipe_holds = vec![0; 4 << 20];
+    let mut its_length = [0; 8];
+    let answering = answered(&at, "ee", &longer_than_a_pipe_holds);
+    tokio::pin!(answering);
+    tokio::select! {
+        ended = &mut answering => panic!("the answer ended before its asker left: {ended:?}"),
+        read = asker.read_exact(&mut its_length) => { read.unwrap(); }
+    }
+    drop(asker);
+    answering.await.unwrap();
+    assert!(!at.join(named("ee", ASK)).exists());
 }
 
 #[test]

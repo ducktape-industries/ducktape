@@ -322,7 +322,7 @@ pub(crate) async fn answered(at: &Path, ask: &str, answer: &[u8]) -> Result<(), 
         .open(at.join(named(ask, ANSWER)))
         .and_then(pipe::Sender::from_file);
     let said = match waiting {
-        Ok(mut waiting) => framed(&mut waiting, answer).await,
+        Ok(mut waiting) => framed(&mut waiting, answer).await.or_else(unheard),
         Err(error) => unheard(error),
     };
     forgotten(at, ask);
@@ -330,9 +330,10 @@ pub(crate) async fn answered(at: &Path, ask: &str, answer: &[u8]) -> Result<(), 
 }
 
 fn unheard(error: io::Error) -> io::Result<()> {
-    let asker_left = error.raw_os_error() == Some(libc::ENXIO);
+    let never_opened = error.raw_os_error() == Some(libc::ENXIO);
+    let closed_midway = error.kind() == io::ErrorKind::BrokenPipe;
     let wait_gone = error.kind() == io::ErrorKind::NotFound;
-    match asker_left || wait_gone {
+    match never_opened || closed_midway || wait_gone {
         true => Ok(()),
         false => Err(error),
     }
