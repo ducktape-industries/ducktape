@@ -289,7 +289,7 @@ fn a_run_reads_the_system_where_it_names_no_folder_and_its_toolchain_where_that_
     let opening = at.opening(&[Capability::Process], &[(&toolchains, false)]);
     let read = opening.read_by(&steps(&[], &link), &[]).unwrap();
     assert_eq!(read.folders, opening.system());
-    assert!(read.folders.contains(&PathBuf::from("/usr")));
+    assert!(read.folders.contains(&PathBuf::from("/bin")));
     assert_eq!(read.toolchains["rust"].at, rust);
     assert_eq!(read.toolchains["rust"].read, vec![rust.clone()]);
     let notes = at.owners.join("notes");

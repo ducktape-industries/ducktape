@@ -3790,11 +3790,18 @@ Every run uses the operating system account that runs the halo. An operator
 who wants a separate account runs the halo there. A `Steps` ask's lines name
 cache lines, not a host identity. The halo neither
 manages accounts nor changes ownership or grants access to parent folders.
-On macOS Seatbelt confines the command, on Linux it runs in its own
-namespaces. The keeper ends the run's process group on exit or stop. This
-is not a sweep of the account or of processes that left the group. When the
-keeper signals the end of the run, log capture drains the bytes queued when it
-hears that signal, without waiting for such a process to close an output pipe.
+On macOS Seatbelt confines the command, on Linux it runs in its own namespaces. On
+macOS it reads the preferences of no app (`defaults read` answers none), but one thing
+there stays in its reach: the arguments and the environment of every other process of
+that account but Apple's own (`kern.procargs2`), since the kernel asks for the account
+alone and Seatbelt has no rule for it. The halo hands no process it starts a secret by
+either. A secret somebody gives a program so is read there: the password in
+`DUCKTAPE_PASSWORD`, for as long as `ducktape mcp` or the bridge runs with it under
+that account, though not the wallet file it opens, which stays closed. The keeper ends
+the run's process group on exit or stop. This is not a sweep of the account or of
+processes that left the group. When the keeper signals the end of the run, log capture
+drains the bytes queued when it hears that signal, without waiting for such a process
+to close an output pipe.
 
 A run writes only its own tree, its own copy of each cache line its steps
 name (which the line keeps only when a step writes it back), and the

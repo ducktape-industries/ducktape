@@ -8,14 +8,13 @@ use crate::{Net, Refused, Rules};
 
 const NAME_SERVER_PORT: u16 = 53;
 const NAME_SERVER_SOCKET: &str = "/private/var/run/mDNSResponder";
-const BASE: [&str; 18] = [
+const BASE: [&str; 17] = [
     "(version 1)",
     "(deny default)",
     "(allow process-fork)",
     "(allow signal (target same-sandbox))",
     "(allow process-info* (target same-sandbox))",
     "(allow sysctl-read)",
-    "(allow user-preference-read)",
     "(allow file-read-metadata)",
     "(allow file-read-data (literal \"/\"))",
     "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))",
@@ -232,6 +231,12 @@ mod tests {
         }
         let writes_outside = made.lines().any(|line| line.starts_with("(allow file* "));
         assert!(!writes_outside, "{made}");
+    }
+
+    #[test]
+    fn a_profile_opens_no_preferences_of_the_accounts_other_programs() {
+        let made = profile(&Rules::default()).unwrap();
+        assert!(!made.contains("user-preference"), "{made}");
     }
 
     #[test]
