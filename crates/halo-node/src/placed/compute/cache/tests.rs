@@ -29,7 +29,35 @@ fn emptied_folder(path: &Path) -> bool {
     fs::read_dir(path).unwrap().next().is_none()
 }
 
-fn refused(_: &Path, _: &Path) -> io::Result<()> {
+/// Each path in a folder with its mode, when it was written, and its bytes or where it leads.
+type Holding = BTreeMap<PathBuf, (u32, Stamp, Vec<u8>)>;
+
+fn held_in(folder: &Path) -> Holding {
+    let mut held = Holding::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(at) = folders.pop() {
+        for entry in fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let name = path.strip_prefix(folder).unwrap().to_path_buf();
+            let (written, says) = match (meta.is_dir(), meta.is_symlink()) {
+                (true, _) => (written_at(&meta), Vec::new()),
+                (_, true) => {
+                    let leads_to = fs::read_link(&path).unwrap();
+                    ((0, 0), leads_to.to_str().unwrap().as_bytes().to_vec())
+                }
+                _ => (written_at(&meta), fs::read(&path).unwrap()),
+            };
+            held.insert(name, (meta.mode(), written, says));
+            if meta.is_dir() {
+                folders.push(path);
+            }
+        }
+    }
+    held
+}
+
+fn refused(_: &Path, _: &Path, _: Option<&Laid>) -> io::Result<Option<Laid>> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -43,7 +71,7 @@ fn sharing(root: &Path, allowance: &Arc<Allowance>) -> Cache {
 }
 
 fn kept_by(cache: &Cache) -> u64 {
-    layered(&cache.lines, |_| true).unwrap()
+    summed(&cache.lines, Line::kept_bytes).unwrap()
 }
 
 fn line_of(name: &str) -> LineKey {
@@ -151,7 +179,7 @@ fn a_passed_run_leaves_its_folder_as_the_lines_layer_and_the_next_starts_from_a_
         );
         let ended = ended_run(&cache, next, true);
         assert_eq!(ended.released, Released::Added(1));
-        assert!(!layer.exists(), "the layer a passed run replaced goes");
+        assert!(layer.exists(), "it waits for the next run that writes");
         let on_disk: Manifest = serde_json::from_slice(
             &fs::read(
                 root.path()
@@ -164,6 +192,7 @@ fn a_passed_run_leaves_its_folder_as_the_lines_layer_and_the_next_starts_from_a_
         .unwrap();
         assert_eq!(on_disk.layer.map(|layer| layer.number), Some(1));
         let third = cache.lease(&writing("7")).unwrap();
+        assert!(!layer.exists(), "the third run started in it");
         assert_eq!(
             text(&third.cache.join("registry/crate")).as_deref(),
             Some("changed")
@@ -205,13 +234,148 @@ fn bound_runs_of_one_line_each_clone_it_and_the_last_to_pass_leaves_the_layer() 
     assert!(one.cache.join("target/a").exists());
     assert_eq!(cache.release(one, true).unwrap(), Released::Added(1));
     assert_eq!(cache.release(two, true).unwrap(), Released::Added(2));
+    assert_eq!(cache.settled(|| Ok(u64::MAX)), Ok(0));
+    let present = cache.line(&line_of("a")).unwrap().lock().unwrap().top();
+    let layers = present.as_deref().and_then(Path::parent).unwrap();
+    let left = fs::read_dir(layers).unwrap().count();
+    assert_eq!(left, 1, "it did not start from the layer it replaced");
     let next = cache.lease(&writing("a")).unwrap();
     assert_eq!(text(&next.cache.join("who")).as_deref(), Some("two"));
 }
 
 #[test]
+fn a_run_that_writes_its_line_starts_in_the_layer_before_and_one_that_reads_it_leaves_that_there() {
+    for lending in [Lending::Bound, Lending::Lent] {
+        let root = tempfile::tempdir().unwrap();
+        let cache = cache_of(root.path(), lending);
+        let top = || cache.line(&line_of("a")).unwrap().lock().unwrap().top();
+        let inode = |folder: &Path| fs::metadata(folder).unwrap().ino();
+        written(&cache, "a", 1, TOOK, u64::MAX);
+        let first = top().unwrap();
+        let folder = inode(&first);
+        built(&cache, "a", "target/b", 2, TOOK, u64::MAX);
+        read_from(&cache, "a");
+        assert!(first.is_dir(), "{lending:?}: a reader's folder is dropped");
+        let present = top().unwrap();
+        let next = cache.lease(&writing("a")).unwrap();
+        assert!(!first.exists(), "{lending:?}");
+        assert_eq!(inode(&next.cache), folder, "{lending:?}");
+        assert_eq!(held_in(&next.cache), held_in(&present), "{lending:?}");
+        put(&next.cache.join("target/b"), "half");
+        ended_run(&cache, next, false);
+        let again = cache.lease(&writing("a")).unwrap();
+        assert_eq!(
+            held_in(&again.cache),
+            held_in(&present),
+            "{lending:?}: nothing of the run that failed"
+        );
+    }
+}
+
+#[test]
+fn a_layer_brought_up_to_date_is_the_present_one_and_only_what_its_run_touched_is_copied() {
+    use std::os::unix::fs::symlink;
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let as_before = |path: &Path, text: &str| {
+        put(path, text);
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(then).unwrap();
+    };
+    let mode = |folder: &Path, mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (before, ran) = (root.path().join("before"), root.path().join("ran"));
+    let files = [
+        "same/a",
+        "same/b",
+        "rewritten",
+        "gone",
+        "one/crate",
+        "two/crate",
+        "file",
+        "folder/in",
+        "closed/old",
+    ];
+    for (number, name) in files.iter().enumerate() {
+        as_before(&before.join(name), &number.to_string());
+    }
+    symlink("same/a", before.join("link")).unwrap();
+    symlink("same/a", before.join("led")).unwrap();
+    mode(&before.join("closed"), 0o555);
+    let mut laid = copied(&before, &ran, None).unwrap().unwrap();
+    let laid_last = laid.at;
+    while laid.at == laid_last {
+        laid.at = now_on_the_disk_of(&ran).unwrap();
+    }
+    as_before(&ran.join("rewritten"), "x");
+    fs::remove_file(ran.join("gone")).unwrap();
+    put(&ran.join("same/new"), "new");
+    for (from, into) in [("one", "aside"), ("two", "one"), ("aside", "two")] {
+        fs::rename(ran.join(from), ran.join(into)).unwrap();
+    }
+    fs::remove_file(ran.join("file")).unwrap();
+    put(&ran.join("file/now"), "a folder");
+    fs::remove_dir_all(ran.join("folder")).unwrap();
+    put(&ran.join("folder"), "a file");
+    fs::remove_file(ran.join("led")).unwrap();
+    symlink("same/b", ran.join("led")).unwrap();
+    mode(&ran.join("closed"), 0o755);
+    put(&ran.join("closed/new"), "new");
+    mode(&ran.join("closed"), 0o555);
+    static COPIES: AtomicUsize = AtomicUsize::new(0);
+    let counted: &FileClone = &|mut target, mut source| {
+        COPIES.fetch_add(1, Ordering::Relaxed);
+        io::copy(&mut source, &mut target).map(drop)
+    };
+    walked(&ran, &before, Some(&laid), counted).unwrap();
+    let (brought, present) = (held_in(&before), held_in(&ran));
+    for folder in [&before, &ran] {
+        mode(&folder.join("closed"), 0o755);
+    }
+    assert_eq!(brought, present);
+    let touched = [
+        "rewritten",
+        "same/new",
+        "one/crate",
+        "two/crate",
+        "file/now",
+        "folder",
+        "closed/new",
+    ];
+    assert_eq!(COPIES.load(Ordering::Relaxed), touched.len());
+}
+
+#[test]
+fn the_layer_before_goes_ahead_of_any_line_for_a_build_short_of_room_and_for_what_the_owner_lends()
+{
+    let root = tempfile::tempdir().unwrap();
+    let allowance = Arc::new(Allowance::default());
+    let cache = sharing(root.path(), &allowance);
+    let replaced = || {
+        let top = cache.line(&line_of("a")).unwrap().lock().unwrap().top();
+        built(&cache, "a", "target/b", 3, TOOK, u64::MAX);
+        let replaced = top.unwrap();
+        assert!(replaced.is_dir());
+        replaced
+    };
+    written(&cache, "idle", 1, TOOK, u64::MAX);
+    written(&cache, "a", 2, TOOK, u64::MAX);
+    let before = replaced();
+    let free = || Ok(if before.exists() { 0 } else { u64::MAX });
+    let next = cache.leased_with(&writing("b"), free).unwrap();
+    assert_eq!(next.emptied, 0);
+    assert!(!before.exists());
+    cache.release(next, false).unwrap();
+    let before = replaced();
+    allowance.is(Some(kept_by(&cache) - 1));
+    assert_eq!(cache.settled(|| Ok(u64::MAX)), Ok(0));
+    assert!(!before.exists());
+    assert_eq!((layers_of(&cache, "a"), layers_of(&cache, "idle")), (1, 1));
+}
+
+#[test]
 fn the_walk_keeps_each_files_mode_and_times_and_each_link_whatever_clones_its_bytes() {
-    use std::os::unix::fs::PermissionsExt as _;
     let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let root = tempfile::tempdir().unwrap();
     let (from, into) = (root.path().join("from"), root.path().join("into"));
@@ -233,7 +397,7 @@ fn the_walk_keeps_each_files_mode_and_times_and_each_link_whatever_clones_its_by
     let bin = fs::File::open(from.join("bin")).unwrap();
     bin.set_modified(then).unwrap();
     read_only(&from.join("bin"), 0o555);
-    copied(&from, &into).unwrap();
+    copied(&from, &into, None).unwrap();
     for number in 0..100 {
         let file = into.join(format!("deps/{number}/file"));
         assert_eq!(text(&file), Some(number.to_string()));
@@ -250,7 +414,7 @@ fn the_walk_keeps_each_files_mode_and_times_and_each_link_whatever_clones_its_by
     assert_eq!(text(&into.join("bin/tool")).as_deref(), Some("#!/bin/sh"));
     let link = fs::read_link(into.join("tool")).unwrap();
     assert_eq!(link, Path::new("bin/tool"));
-    let again = copied(&from, &into).unwrap_err();
+    let again = copied(&from, &into, None).unwrap_err();
     assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
 }
 
@@ -325,7 +489,6 @@ fn a_copy_leaves_the_builds_going_what_they_have_yet_to_write() {
 
 #[test]
 fn a_run_that_leaves_what_a_clone_cannot_carry_keeps_nothing_and_the_layer_stays() {
-    use std::os::unix::fs::PermissionsExt as _;
     for lending in [Lending::Bound, Lending::Lent] {
         let root = tempfile::tempdir().unwrap();
         let cache = cache_of(root.path(), lending);
@@ -499,7 +662,8 @@ fn what_an_ended_run_leaves_stays_until_the_cache_settles_or_a_build_is_short_of
         "the run's end waits for no removal"
     );
     assert_eq!(cache.settled(|| Ok(u64::MAX)), Ok(0));
-    assert!(!run.exists() && !replaced.exists());
+    assert!(!run.exists());
+    assert!(replaced.exists(), "the next run that writes starts in it");
     let run = ended_over_it();
     cache.leased_with(&writing("c"), || Ok(u64::MAX)).unwrap();
     assert!(

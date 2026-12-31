@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{Line, Lines, Weighed, all_removed, given_way, in_turn, layered, poisoned, weighed};
+use super::{
+    Line, Lines, Weighed, all_removed, before_given_way, given_way, in_turn, poisoned, summed,
+    weighed,
+};
 
 #[derive(Clone)]
 struct Sharing {
@@ -64,10 +67,10 @@ impl Allowance {
         Ok(self.caches.lock().map_err(poisoned)?.clone())
     }
 
-    fn layered(&self, counts: fn(&Line) -> bool) -> Result<u64, String> {
+    fn summed(&self, bytes: fn(&Line) -> u64) -> Result<u64, String> {
         let caches = self.caches()?;
         (caches.iter())
-            .map(|cache| layered(&cache.lines, counts))
+            .map(|cache| summed(&cache.lines, bytes))
             .sum()
     }
 
@@ -85,7 +88,7 @@ impl Allowance {
         for cache in self.caches()? {
             let Under { disk, taken } = under(&cache.root)?;
             let (kept, _) = disks.entry(disk).or_insert((0, taken));
-            *kept += layered(&cache.lines, |_| true)?;
+            *kept += summed(&cache.lines, Line::kept_bytes)?;
         }
         let each = disks.values().map(|(kept, taken)| kept.min(taken));
         Ok((!disks.is_empty()).then(|| each.sum()))
@@ -96,7 +99,7 @@ impl Allowance {
         let Some(disk) = *self.disk() else {
             return Ok(None);
         };
-        let held = self.layered(|line| line.leases > 0)?;
+        let held = self.summed(Line::held_bytes)?;
         Ok(Some(disk.saturating_sub(held)))
     }
 
@@ -104,7 +107,7 @@ impl Allowance {
         let Some(disk) = *self.disk() else {
             return Ok(false);
         };
-        Ok(self.layered(|_| true)? > disk)
+        Ok(self.summed(Line::kept_bytes)? > disk)
     }
 
     /// Empties lines until all caches together keep no more than the owner lends, and answers how many.
@@ -121,8 +124,15 @@ impl Allowance {
         for cache in self.caches()? {
             lines.extend(weighed(&cache.lines)?);
         }
+        let lines = in_turn(lines);
+        for Weighed { line, .. } in &lines {
+            if !self.is_passed()? {
+                break;
+            }
+            to_remove.extend(before_given_way(line)?);
+        }
         let mut lines_emptied = 0;
-        for Weighed { line, .. } in in_turn(lines) {
+        for Weighed { line, .. } in lines {
             if !self.is_passed()? {
                 break;
             }

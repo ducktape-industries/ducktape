@@ -4046,13 +4046,26 @@ named by the ask's `lines`, which a step sees at `/compute/<at>`; the guest
 names them, so keeping one account's runs from reading what another's wrote is
 the guest's (compute names each line by its requester). A step writes a line
 only when it names it with `writes`. A
-line keeps one layer, a passed run's folder, never changed after. A run starts
-from a copy-on-write clone of that layer (`FICLONE` on Linux, on a filesystem
+line keeps one layer, a passed run's folder, unchanged while it is the line's.
+A run starts from a copy-on-write clone of that layer (`FICLONE` on Linux, on a filesystem
 with reflinks such as btrfs or XFS; APFS `clonefile` on macOS), or from a plain
 copy of it where the filesystem makes no such clone, such as ext4, which costs
 each run the time and room of the whole layer; opening the cache tries a clone
 and settles which. Its files go eight at once, since on a busy btrfs disk a clone
-is a wait and hardly any work. The folder these clones lie in is marked
+is a wait and hardly any work. A run that writes its line starts in the layer
+before the present one, where the line still has it, and clones anew only what
+the run between them touched: laying then costs what that run changed, not what
+the cache holds. The line keeps that layer where the present one was laid from
+it file by file, which `clonefile` does not do, and only until this halo ends. A
+file counts as touched where its ctime, which no run can set, is no earlier than
+the moment the copy was laid, by the disk's own clock; where its folder is
+another than the one laid there, by its inode; or where its size or mtime
+differs. A run that only reads its line never starts in that layer: no process
+has seen it but the passed runs that wrote the line, while a reader's folder, or
+the one of a run that failed, is dropped and never becomes what the next run
+starts from. So a reader clones the whole layer, and so do a writer after one
+that failed and the first writer of each line once a halo starts.
+The folder these clones lie in is marked
 (`FS_NOCOMP_FL`, which files and folders made in it inherit), so a disk that
 compresses what it holds, as btrfs can, keeps what a run writes there as it is:
 compressed, a file lies in pieces of 128 KB at most, and each clone and each
@@ -4084,13 +4097,15 @@ could not be cleared, clones the same last successful layer into its own folder,
 progress. It can reuse the layer's portable contents, but paths into the seat are
 not remapped or shared. Its changes never replace the layer: only the seat can
 leave absolute paths valid for the next writer. When a run passes and writes its line, its folder becomes the
-line's layer and the one before goes; the folder of a failed run, or of one
+line's layer, and the one before waits for the next writer as above, or goes where
+the run did not start from it; the folder of a failed run, or of one
 whose `writes` is false, is dropped, and so is one holding what a clone cannot
 carry (a socket, FIFO or device, or a file or folder its owner cannot read),
 which the run's log says. The run's end is told before any of these folders is removed,
 since that takes minutes on a busy disk and nobody waits for it: they go right after,
 and a halo that starts again clears what was left. Only a run short of room waits for
-them to go. One that builds from nothing does before any line empties for it. One
+them to go, and after them for the layers kept before the present ones, the least
+recently leased line's first. One that builds from nothing does before any line empties for it. One
 that starts from a layer does while the free space covers less than the runs now
 building, itself included, would write if each built its line anew: otherwise runs
 that end faster than their folders go would fill the disk. It waits until there is
@@ -4114,8 +4129,8 @@ counts as the largest, or a few first builds begun together would each ask for
 what the whole machine had written and empty every line. Where
 runs copy the layer, a lease first makes room for the copy beside what those
 builds have still to write. It copies while no other run makes room, and its run
-builds from nothing where the layer does not fit. Where the lines keep more than the computer's owner lends the caches (above), lines are
-emptied for that by the same order. The
+builds from nothing where the layer does not fit. Where the lines keep more than the computer's owner lends the caches (above), the
+layers before the present ones go for that, and then lines are emptied by the same order. The
 last run to end on the line it built in leaves the disk room to build that line
 again, as much as the record says and, where runs copy it, the layer once more,
 whether it added a layer or not: on a disk its line filled,

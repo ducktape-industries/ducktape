@@ -1,13 +1,12 @@
-//! A machine's build cache in lines: each keeps one layer, a passed run's folder, that a run starts
-//! from as a private copy-on-write clone (Linux FICLONE, macOS clonefile), or as a plain copy on a
-//! disk that makes none. Only a run at the line's stable path can leave a layer for the next one.
-//! Lines are emptied where the disk lacks the room a run needs, or where they keep more than the
-//! computer's owner lends its caches.
+//! A machine's build cache in lines: a run starts from a private copy of its line's layer, the folder of the
+//! last passed run at the line's stable path. Lines are emptied where the disk lacks the room a run needs, or
+//! where they keep more than the computer's owner lends. How each is laid and goes: docs/reference.md.
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -33,7 +32,8 @@ const SEAT_CACHE: &str = "cache";
 const PROBE: &str = "probe";
 const FILES_AT_ONCE: usize = 8;
 
-type Cloner = fn(&Path, &Path) -> io::Result<()>;
+/// Lays a folder as a copy of another: anew, or in the one that other was itself laid from.
+type Cloner = fn(&Path, &Path, Option<&Laid>) -> io::Result<Option<Laid>>;
 
 type SharedLine = Arc<Mutex<Line>>;
 
@@ -80,7 +80,30 @@ impl Build {
 struct Line {
     dir: PathBuf,
     manifest: Manifest,
+    before: Option<Before>,
     leases: usize,
+}
+
+/// The layer the present one replaced, and how the run that left the present one was laid from it.
+struct Before {
+    layer: Layer,
+    laid: Laid,
+}
+
+/// When a copy was laid, by the clock of its disk, and the inode of each folder in it.
+#[derive(Debug)]
+struct Laid {
+    at: Stamp,
+    folders: HashMap<PathBuf, u64>,
+}
+
+type Stamp = (i64, i64);
+
+/// What a run starts from: its line's layer, and the folder of the one before to bring up to date.
+#[derive(Default)]
+struct Start {
+    top: Option<PathBuf>,
+    before: Option<(PathBuf, Laid)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -160,6 +183,8 @@ pub struct Lease {
     pub seat: Option<PathBuf>,
     #[serde(skip)]
     pub emptied: usize,
+    #[serde(skip)]
+    laid: Option<Laid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,15 +260,13 @@ fn every_line(lines: &Lines) -> Result<Vec<(LineKey, SharedLine)>, String> {
         .collect())
 }
 
-fn layered(lines: &Lines, counts: fn(&Line) -> bool) -> Result<u64, String> {
-    let mut bytes = 0;
+fn summed(lines: &Lines, bytes: fn(&Line) -> u64) -> Result<u64, String> {
+    let mut sum = 0;
     for (_, line) in every_line(lines)? {
         let held = line.lock().map_err(poisoned)?;
-        if counts(&held) {
-            bytes += held.layered_bytes();
-        }
+        sum += bytes(&held);
     }
-    Ok(bytes)
+    Ok(sum)
 }
 
 fn weighed(lines: &Lines) -> Result<Vec<Weighed>, String> {
@@ -282,6 +305,10 @@ fn given_way(line: &Mutex<Line>, to_remove: &mut Vec<PathBuf>) -> Result<Option<
     Ok(Some(bytes))
 }
 
+fn before_given_way(line: &Mutex<Line>) -> Result<Option<PathBuf>, String> {
+    Ok(unbusy(line)?.and_then(|mut held| held.before_let_go()))
+}
+
 fn said(path: &Path) -> impl Fn(io::Error) -> String + '_ {
     move |error| format!("{}: {error}", path.display())
 }
@@ -316,7 +343,6 @@ pub(crate) fn removed(path: &Path) -> Result<(), String> {
 }
 
 fn opened(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -349,6 +375,7 @@ fn emptied(held: &mut Line, to_remove: &mut Vec<PathBuf>) -> Result<(), String> 
     let layer = held.manifest.layer.take();
     held.manifest.generation += 1;
     to_remove.extend(layer.map(|layer| held.layer(layer.number)));
+    to_remove.extend(held.before_let_go());
     held.written(&held.manifest)
 }
 
@@ -357,6 +384,7 @@ impl Line {
         Line {
             dir,
             manifest: Manifest::default(),
+            before: None,
             leases: 0,
         }
     }
@@ -375,6 +403,41 @@ impl Line {
 
     fn layered_bytes(&self) -> u64 {
         self.manifest.layer.map_or(0, |layer| layer.bytes)
+    }
+
+    fn unheld_bytes(&self) -> u64 {
+        match self.leases {
+            0 => self.layered_bytes(),
+            _ => 0,
+        }
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.layered_bytes() - self.unheld_bytes()
+    }
+
+    fn kept_bytes(&self) -> u64 {
+        let before = self.before.as_ref().map_or(0, |before| before.layer.bytes);
+        self.layered_bytes().saturating_add(before)
+    }
+
+    fn before_let_go(&mut self) -> Option<PathBuf> {
+        let before = self.before.take()?;
+        Some(self.layer(before.layer.number))
+    }
+
+    fn start(&mut self, layer: Option<u64>, writes: bool) -> Start {
+        let Some(layer) = layer else {
+            return Start::default();
+        };
+        let before = match writes {
+            true => self.before.take(),
+            false => None,
+        };
+        Start {
+            top: Some(self.layer(layer)),
+            before: before.map(|before| (self.layer(before.layer.number), before.laid)),
+        }
     }
 
     fn leased(&mut self, order: u64) -> Result<(), String> {
@@ -581,7 +644,7 @@ impl Cache {
     }
 
     fn room_within(&self, space: Option<disk::Space>) -> Result<u64, String> {
-        let unheld = layered(&self.lines, |line| line.leases == 0)?;
+        let unheld = summed(&self.lines, Line::unheld_bytes)?;
         let on_the_disk = space.map_or(u64::MAX, |space| {
             space.available.saturating_add(unheld.min(space.taken()))
         });
@@ -661,21 +724,15 @@ impl Cache {
             Ok(to_copy) => to_copy,
             Err(error) => return given_up(&line, &run, None, error),
         };
-        let held = line.lock().map_err(poisoned)?;
+        let mut held = line.lock().map_err(poisoned)?;
         let layer = (held.manifest.layer).filter(|layer| layer.bytes <= to_copy.free);
         let layer = layer.map(|layer| layer.number);
-        let top = layer.map(|layer| held.layer(layer));
+        let start = held.start(layer, writes);
         let seat = held.seat();
-        let laid = laid(
-            self.lending,
-            self.cloner,
-            top.as_deref(),
-            &seat,
-            run.join(UPPER),
-        );
+        let laid = laid(self.lending, self.cloner, start, &seat, run.join(UPPER));
         drop(held);
         drop(making_room);
-        let (cache, lent) = match laid {
+        let (cache, lent, laid) = match laid {
             Ok(laid) => laid,
             Err(error) => return given_up(&line, &run, None, error),
         };
@@ -709,21 +766,22 @@ impl Cache {
             cache,
             seat,
             emptied,
+            laid,
         })
     }
 
-    pub fn release(&self, lease: Lease, passed: bool) -> Result<Released, String> {
+    pub fn release(&self, mut lease: Lease, passed: bool) -> Result<Released, String> {
         let line = self.line(&lease.line)?;
-        let cache = &lease.cache;
-        self.building()?.remove(cache);
+        let cache = lease.cache.clone();
+        self.building()?.remove(&cache);
         let take = match (passed, lease.lent, lease.writes) {
             (false, _, _) => Ok(Take::Skip(Unadded::Failed)),
             (true, Lent::Beside, _) => Ok(Take::Skip(Unadded::Beside)),
             (true, _, false) => Ok(Take::Skip(Unadded::Read)),
-            (true, _, true) => match measured(cache, &mut BTreeSet::new()) {
+            (true, _, true) => match measured(&cache, &mut BTreeSet::new()) {
                 Ok(Some(bytes)) => Ok(Take::Add(bytes)),
                 Ok(None) => Ok(Take::Skip(Unadded::Uncloneable)),
-                Err(error) => Err(said(cache)(error)),
+                Err(error) => Err(said(&cache)(error)),
             },
         };
         let mut held = line.lock().map_err(poisoned)?;
@@ -732,22 +790,12 @@ impl Cache {
             Err(error) => Err(error),
             Ok(Take::Skip(why)) => Ok(Released::Unadded(why)),
             Ok(Take::Add(bytes)) => {
-                let from_nothing = lease.layer.is_none();
-                let seated = lease.lent == Lent::Line;
-                added(
-                    &mut held,
-                    cache,
-                    bytes,
-                    seated,
-                    from_nothing,
-                    &mut to_remove,
-                )
-                .map(Released::Added)
+                added(&mut held, &mut lease, bytes, &mut to_remove).map(Released::Added)
             }
         };
         let returned = match (lease.lent, &released) {
             (Lent::Line, Ok(Released::Added(_))) => Ok(()),
-            (Lent::Line, _) => returned(cache, &lease.run),
+            (Lent::Line, _) => returned(&cache, &lease.run),
             (Lent::Own | Lent::Beside, _) => Ok(()),
         };
         held.unleased();
@@ -792,36 +840,67 @@ impl Cache {
     }
 
     fn left_removed(&self) -> Result<(), String> {
-        self.left_removed_until(|| Ok(false))
+        while self.one_removed(|| self.left_by_an_ended_run())? {}
+        Ok(())
     }
 
-    fn left_removed_until(&self, enough: impl Fn() -> Result<bool, String>) -> Result<(), String> {
-        while !enough()? {
-            let _one_at_a_time = self.removing.lock().map_err(poisoned)?;
-            let Some(folder) = self.leaving()?.folders.pop_front() else {
-                return Ok(());
-            };
-            if let Err(error) = removed(&folder) {
-                tracing::warn!(
-                    target: super::TARGET,
-                    event = "cache_folder_unremoved",
-                    %error,
-                    "what an ended run left stays on the disk until this halo starts again"
-                );
+    fn one_given_back(&self) -> Result<bool, String> {
+        self.one_removed(|| match self.left_by_an_ended_run()? {
+            Some(folder) => Ok(Some(folder)),
+            None => self.layer_before_the_stalest(),
+        })
+    }
+
+    fn one_removed(
+        &self,
+        next: impl FnOnce() -> Result<Option<PathBuf>, String>,
+    ) -> Result<bool, String> {
+        let _one_at_a_time = self.removing.lock().map_err(poisoned)?;
+        let Some(folder) = next()? else {
+            return Ok(false);
+        };
+        if let Err(error) = removed(&folder) {
+            tracing::warn!(
+                target: super::TARGET,
+                event = "cache_folder_unremoved",
+                %error,
+                "what an ended run left stays on the disk until this halo starts again"
+            );
+        }
+        Ok(true)
+    }
+
+    fn left_by_an_ended_run(&self) -> Result<Option<PathBuf>, String> {
+        Ok(self.leaving()?.folders.pop_front())
+    }
+
+    fn layer_before_the_stalest(&self) -> Result<Option<PathBuf>, String> {
+        let mut lines = weighed(&self.lines)?;
+        lines.sort_by_key(|line| line.manifest.last_leased);
+        for Weighed { line, .. } in lines {
+            let given = before_given_way(&line)?;
+            if given.is_some() {
+                return Ok(given);
+            }
+        }
+        Ok(None)
+    }
+
+    fn room_awaited(&self, free: impl Fn() -> Result<u64, String>) -> Result<(), String> {
+        while free()? < self.built_anew()? {
+            let went = self.one_given_back()?;
+            if !went {
+                break;
             }
         }
         Ok(())
     }
 
-    /// Holds a run that starts from a layer until the disk has room for every run that builds now to
-    /// write its whole build anew, or nothing is left of the ended ones to go.
-    fn room_awaited(&self, free: impl Fn() -> Result<u64, String>) -> Result<(), String> {
-        self.left_removed_until(|| {
-            let lines = weighed(&self.lines)?;
-            let building = self.building()?;
-            let builds = building.values().map(|build| build.bytes(&lines));
-            Ok(free()? >= builds.fold(0, u64::saturating_add))
-        })
+    fn built_anew(&self) -> Result<u64, String> {
+        let lines = weighed(&self.lines)?;
+        let building = self.building()?;
+        let builds = building.values().map(|build| build.bytes(&lines));
+        Ok(builds.fold(0, u64::saturating_add))
     }
 
     fn left_to_build(&self) -> Result<u64, String> {
@@ -883,10 +962,12 @@ impl Cache {
         weigh: impl Fn() -> Result<Weight, String>,
     ) -> Result<Room, String> {
         let mut weight = weigh()?;
-        let is_short = weight.free < weight.need;
-        if is_short {
-            self.left_removed()?;
+        while weight.free < weight.need {
+            let went = self.one_given_back()?;
             weight = weigh()?;
+            if !went {
+                break;
+            }
         }
         let mut to_remove = Vec::new();
         let room = self.lines_emptied(weight, &mut to_remove);
@@ -917,58 +998,64 @@ impl Cache {
 
 fn added(
     held: &mut Line,
-    cache: &Path,
+    lease: &mut Lease,
     bytes: u64,
-    seated: bool,
-    from_nothing: bool,
     to_remove: &mut Vec<PathBuf>,
 ) -> Result<u64, String> {
     let number = held.manifest.next;
     let layer = held.layer(number);
-    fs::rename(cache, &layer).map_err(said(&layer))?;
+    fs::rename(&lease.cache, &layer).map_err(said(&layer))?;
     let mut manifest = held.manifest.clone();
     manifest.next = number + 1;
-    if from_nothing {
+    if lease.layer.is_none() {
         manifest.build_from_nothing = Some(bytes);
     }
-    let laid = Layer {
+    let replaced = manifest.layer.replace(Layer {
         number,
         bytes,
-        seated,
-    };
-    let replaced = manifest.layer.replace(laid);
+        seated: lease.lent == Lent::Line,
+    });
     if let Err(error) = held.written(&manifest) {
-        fs::rename(&layer, cache).map_err(said(&layer))?;
+        fs::rename(&layer, &lease.cache).map_err(said(&layer))?;
         return Err(error);
     }
     held.manifest = manifest;
-    to_remove.extend(replaced.map(|layer| held.layer(layer.number)));
+    to_remove.extend(held.before_let_go());
+    let started_from = replaced.filter(|layer| lease.layer == Some(layer.number));
+    let before = started_from.zip(lease.laid.take());
+    held.before = before.map(|(layer, laid)| Before { layer, laid });
+    let goes = replaced.filter(|_| held.before.is_none());
+    to_remove.extend(goes.map(|layer| held.layer(layer.number)));
     Ok(number)
 }
 
 fn laid(
     lending: Lending,
     cloner: Cloner,
-    top: Option<&Path>,
+    start: Start,
     seat: &Path,
     own: PathBuf,
-) -> Result<(PathBuf, Lent), String> {
+) -> Result<(PathBuf, Lent, Option<Laid>), String> {
     let lent = match lending {
         Lending::Bound => Lent::Own,
         Lending::Lent => match fs::create_dir(seat) {
-            Ok(()) => return seated(cloner, top, seat),
+            Ok(()) => return seated(cloner, start, seat),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Lent::Beside,
             Err(error) => return Err(said(seat)(error)),
         },
     };
-    cloned(cloner, top, &own).map_err(said(&own))?;
-    Ok((own, lent))
+    let laid = cloned(cloner, start, &own).map_err(said(&own))?;
+    Ok((own, lent, laid))
 }
 
-fn seated(cloner: Cloner, top: Option<&Path>, seat: &Path) -> Result<(PathBuf, Lent), String> {
+fn seated(
+    cloner: Cloner,
+    start: Start,
+    seat: &Path,
+) -> Result<(PathBuf, Lent, Option<Laid>), String> {
     let cache = seat.join(SEAT_CACHE);
-    match cloned(cloner, top, &cache) {
-        Ok(()) => Ok((cache, Lent::Line)),
+    match cloned(cloner, start, &cache) {
+        Ok(laid) => Ok((cache, Lent::Line, laid)),
         Err(error) => {
             removed(seat)?;
             Err(said(&cache)(error))
@@ -976,11 +1063,16 @@ fn seated(cloner: Cloner, top: Option<&Path>, seat: &Path) -> Result<(PathBuf, L
     }
 }
 
-fn cloned(cloner: Cloner, top: Option<&Path>, into: &Path) -> io::Result<()> {
-    match top {
-        Some(top) => cloner(top, into),
-        None => fs::create_dir(into),
-    }
+fn cloned(cloner: Cloner, start: Start, into: &Path) -> io::Result<Option<Laid>> {
+    let Some(top) = start.top else {
+        fs::create_dir(into)?;
+        return Ok(None);
+    };
+    let Some((before, laid)) = start.before else {
+        return cloner(&top, into, None);
+    };
+    fs::rename(&before, into)?;
+    cloner(&top, into, Some(&laid))
 }
 
 #[cfg(target_os = "linux")]
@@ -1007,7 +1099,7 @@ fn clones(root: &Path, cloner: Cloner) -> Result<bool, String> {
     let from = probe.join("from");
     fs::create_dir_all(&from).map_err(said(&from))?;
     fs::write(from.join(PROBE), PROBE).map_err(said(&from))?;
-    let cloned = cloner(&from, &probe.join("into"));
+    let cloned = cloner(&from, &probe.join("into"), None);
     removed(&probe)?;
     if let Err(why) = &cloned {
         tracing::info!(
@@ -1041,13 +1133,13 @@ fn given_up(
 }
 
 #[cfg(target_os = "macos")]
-fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
+fn clonefile(from: &Path, into: &Path, _: Option<&Laid>) -> io::Result<Option<Laid>> {
     use std::os::unix::ffi::OsStrExt as _;
     let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
     let into = std::ffi::CString::new(into.as_os_str().as_bytes())?;
     let made = unsafe { libc::clonefile(from.as_ptr(), into.as_ptr(), 0) };
     match made {
-        0 => Ok(()),
+        0 => Ok(None),
         _ => Err(io::Error::last_os_error()),
     }
 }
@@ -1055,31 +1147,39 @@ fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
 type FileClone = dyn Fn(&fs::File, &fs::File) -> io::Result<()> + Sync;
 
 #[cfg(not(target_os = "macos"))]
-fn clonefile(from: &Path, into: &Path) -> io::Result<()> {
-    walked(from, into, &|target, source| {
+fn clonefile(from: &Path, into: &Path, before: Option<&Laid>) -> io::Result<Option<Laid>> {
+    let laid = walked(from, into, before, &|target, source| {
         rustix::fs::ioctl_ficlone(target, source).map_err(io::Error::from)
-    })
+    });
+    laid.map(Some)
 }
 
-fn copied(from: &Path, into: &Path) -> io::Result<()> {
-    walked(from, into, &|mut target, mut source| {
+fn copied(from: &Path, into: &Path, before: Option<&Laid>) -> io::Result<Option<Laid>> {
+    let laid = walked(from, into, before, &|mut target, mut source| {
         io::copy(&mut source, &mut target).map(drop)
-    })
+    });
+    laid.map(Some)
 }
 
-#[derive(Default)]
-struct Walk {
+/// A folder being laid as a copy of another; `before` is how that other was laid from this one.
+struct Walk<'a> {
+    before: Option<&'a Laid>,
     folders: Vec<(PathBuf, fs::Metadata)>,
     files: Vec<(PathBuf, PathBuf)>,
 }
 
-fn walked(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
-    let mut walk = Walk::default();
-    folders_made(from, into, &mut walk)?;
+fn walked(from: &Path, into: &Path, before: Option<&Laid>, file: &FileClone) -> io::Result<Laid> {
+    let mut walk = Walk {
+        before,
+        folders: Vec::new(),
+        files: Vec::new(),
+    };
+    walk.folder(from, into, PathBuf::new())?;
+    let laid_at = before.map(|laid| laid.at);
     let next = AtomicUsize::new(0);
     let carry = || -> io::Result<()> {
         while let Some((source, target)) = walk.files.get(next.fetch_add(1, Ordering::Relaxed)) {
-            carried(source, target, file)?;
+            carried(source, target, laid_at, file)?;
         }
         Ok(())
     };
@@ -1090,36 +1190,130 @@ fn walked(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
         });
         ended.collect::<io::Result<()>>()
     })?;
-    for (folder, meta) in walk.folders.iter().rev() {
-        let dir = fs::File::open(folder)?;
-        dir.set_times(times_of(meta)?)?;
-        dir.set_permissions(meta.permissions())?;
+    let mut folders = HashMap::with_capacity(walk.folders.len());
+    for (at, meta) in walk.folders {
+        let folder = into.join(&at);
+        let there = fs::symlink_metadata(&folder)?;
+        let is_alike = (there.mode(), written_at(&there)) == (meta.mode(), written_at(&meta));
+        if !is_alike {
+            let dir = fs::File::open(&folder)?;
+            dir.set_times(times_of(&meta)?)?;
+            dir.set_permissions(meta.permissions())?;
+        }
+        folders.insert(at, there.ino());
     }
-    Ok(())
+    let at = now_on_the_disk_of(into)?;
+    Ok(Laid { at, folders })
 }
 
-fn folders_made(from: &Path, into: &Path, walk: &mut Walk) -> io::Result<()> {
-    let meta = fs::symlink_metadata(from)?;
-    fs::create_dir(into)?;
-    walk.folders.push((into.to_path_buf(), meta));
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let (source, target) = (entry.path(), into.join(entry.file_name()));
-        let kind = entry.file_type()?;
-        match (kind.is_dir(), kind.is_symlink(), kind.is_file()) {
-            (true, _, _) => folders_made(&source, &target, walk)?,
-            (_, true, _) => std::os::unix::fs::symlink(fs::read_link(&source)?, &target)?,
-            (_, _, true) => walk.files.push((source, target)),
-            _ => {
-                let what = format!("{} is no file, folder or link", source.display());
-                return Err(io::Error::other(what));
+fn now_on_the_disk_of(folder: &Path) -> io::Result<Stamp> {
+    let mark = folder.with_extension("laid");
+    let made = fs::File::create(&mark)?.metadata()?;
+    fs::remove_file(&mark)?;
+    Ok(touched_at(&made))
+}
+
+fn touched_at(meta: &fs::Metadata) -> Stamp {
+    (meta.ctime(), meta.ctime_nsec())
+}
+
+fn written_at(meta: &fs::Metadata) -> Stamp {
+    (meta.mtime(), meta.mtime_nsec())
+}
+
+impl Walk<'_> {
+    fn folder(&mut self, from: &Path, into: &Path, at: PathBuf) -> io::Result<()> {
+        let meta = fs::symlink_metadata(from)?;
+        let mut there = self.folder_with_what_it_holds(into, &at, &meta)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let (source, name) = (entry.path(), entry.file_name());
+            let target = into.join(&name);
+            let kind = entry.file_type()?;
+            let is_another_kind = there.remove(&name).is_some_and(|stood| stood != kind);
+            if is_another_kind {
+                taken_away(&target)?;
+            }
+            match (kind.is_dir(), kind.is_symlink(), kind.is_file()) {
+                (true, _, _) => self.folder(&source, &target, at.join(&name))?,
+                (_, true, _) => linked(&source, &target)?,
+                (_, _, true) => self.files.push((source, target)),
+                _ => {
+                    let what = format!("{} is no file, folder or link", source.display());
+                    return Err(io::Error::other(what));
+                }
             }
         }
+        for name in there.into_keys() {
+            taken_away(&into.join(name))?;
+        }
+        self.folders.push((at, meta));
+        Ok(())
     }
-    Ok(())
+
+    fn folder_with_what_it_holds(
+        &self,
+        into: &Path,
+        at: &Path,
+        source: &fs::Metadata,
+    ) -> io::Result<HashMap<OsString, fs::FileType>> {
+        let Some(laid) = self.before else {
+            fs::create_dir(into)?;
+            return Ok(HashMap::new());
+        };
+        let is_the_one_laid = laid.folders.get(at) == Some(&source.ino());
+        let stands = fs::symlink_metadata(into).ok().filter(fs::Metadata::is_dir);
+        let Some(meta) = stands.filter(|_| is_the_one_laid) else {
+            taken_away(into)?;
+            fs::create_dir(into)?;
+            return Ok(HashMap::new());
+        };
+        let is_open_to_its_owner = meta.mode() & 0o700 == 0o700;
+        if !is_open_to_its_owner {
+            fs::set_permissions(into, fs::Permissions::from_mode(0o700))?;
+        }
+        (fs::read_dir(into)?)
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), entry.file_type()?))
+            })
+            .collect()
+    }
 }
 
-fn carried(from: &Path, into: &Path, file: &FileClone) -> io::Result<()> {
+fn taken_away(path: &Path) -> io::Result<()> {
+    removed(path).map_err(io::Error::other)
+}
+
+fn linked(from: &Path, into: &Path) -> io::Result<()> {
+    let leads_to = fs::read_link(from)?;
+    let stands = fs::read_link(into).is_ok_and(|there| there == leads_to);
+    if stands {
+        return Ok(());
+    }
+    taken_away(into)?;
+    std::os::unix::fs::symlink(leads_to, into)
+}
+
+fn stands_as_laid(from: &Path, into: &Path, laid_at: Stamp) -> io::Result<bool> {
+    let there = match fs::symlink_metadata(into) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        there => there?,
+    };
+    let source = fs::symlink_metadata(from)?;
+    let is_untouched = touched_at(&source).max(touched_at(&there)) < laid_at;
+    let looks_alike = (source.len(), written_at(&source)) == (there.len(), written_at(&there));
+    Ok(is_untouched && looks_alike)
+}
+
+fn carried(from: &Path, into: &Path, laid_at: Option<Stamp>, file: &FileClone) -> io::Result<()> {
+    if let Some(laid_at) = laid_at {
+        let stands = stands_as_laid(from, into, laid_at)?;
+        if stands {
+            return Ok(());
+        }
+        taken_away(into)?;
+    }
     let source = fs::File::open(from)?;
     let meta = source.metadata()?;
     let target = fs::File::create_new(into)?;
