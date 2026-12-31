@@ -95,14 +95,8 @@ impl Talk {
         if !names_any {
             return Ok(reads);
         }
-        let ask = async || {
-            let status = self.client.status().await?;
-            match status.roles.get(abi::role::PROGRAMS) {
-                Some(programs) => super::renames_at(&self.client, programs, status.height).await,
-                None => Ok(BTreeMap::new()),
-            }
-        };
-        let renames = self.asked("renames", ask).await?;
+        let renames = self.asked("renames", || super::renames(&self.client));
+        let renames = renames.await?;
         Ok((reads.into_iter())
             .map(|reads| with_earlier_names(reads, &renames))
             .collect())

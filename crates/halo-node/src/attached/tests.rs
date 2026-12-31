@@ -329,6 +329,94 @@ async fn a_step_reads_what_it_was_let_as_this_computer_and_past_it_only_what_it_
     assert!(running.lender.told_read(&running.folder).is_empty());
 }
 
+/// A node that answers its own alone, which moved its forge from `forge` to `a/forge`: this computer reads all it
+/// runs, and the key of `run` the one program `a/open`.
+fn of_members_alone(run: &PrivateKey) -> Router {
+    use abi::kernel::programs::Reply;
+    let code = |named: &str| (named.to_owned(), code_of(named));
+    let all: Codes = ["a/chat", "a/forge", "a/open", "programs"].map(code).into();
+    let to_run: Codes = [code("a/open")].into();
+    let run = public(run);
+    let listed = move |headers: HeaderMap| {
+        let codes = match asker(&headers) {
+            Some(by) if by == public(&key()) => Ok(abi::encode(&all)),
+            Some(by) if by == run => Ok(abi::encode(&to_run)),
+            _ => Err(refused(&Refusal::new(
+                reason::ANCHOR,
+                "its pass is too old",
+            ))),
+        };
+        async { codes }
+    };
+    let asked = |body: axum::body::Bytes| async move {
+        let Ask::Signed(frame) = abi::decode::<Query>(&body).unwrap().ask else {
+            panic!("a node that answers its own alone is asked by a key");
+        };
+        let asked = Frame::decode(&frame).unwrap().body;
+        assert_eq!(asked.signer, public(&key()));
+        let renames = vec![("forge".to_owned(), "a/forge".to_owned())];
+        let answer = match asked.target.as_str() {
+            "programs" => abi::encode(&Reply::Renames(renames)),
+            "forge" => b"refs".to_vec(),
+            target => panic!("{target} is asked nothing"),
+        };
+        abi::encode(&answer)
+    };
+    let status = node_client::wire::Status {
+        roles: abi::Roles::declared([(abi::role::PROGRAMS, "programs")]).unwrap(),
+        ..status()
+    };
+    Router::new()
+        .route(route::STATUS, get(|| async move { abi::encode(&status) }))
+        .route(route::PROGRAMS, get(listed))
+        .route(route::QUERY, axum::routing::post(asked))
+}
+
+type Codes = BTreeMap<ProgramId, BlobId>;
+
+fn code_of(named: &str) -> BlobId {
+    BlobId::Sha256([named.bytes().fold(0, u8::wrapping_add); 32])
+}
+
+#[tokio::test]
+async fn a_step_is_listed_what_it_was_let_read_by_every_name_and_what_its_own_key_reads() {
+    let running = running();
+    let run = PrivateKey::from_seed(7);
+    let node = sim::client(of_members_alone(&run));
+    let door = sim::way(routes(node, running.lender.clone()));
+    let forge = Reads::These(vec!["forge".to_owned(), "a/forge".to_owned()]);
+    let forge = Client::by(door.clone(), running.lent(forge));
+    let listed = async |client: &Client| -> Vec<(ProgramId, BlobId)> {
+        client.programs().await.unwrap().into_iter().collect()
+    };
+    let named = |names: &[(&str, &str)]| -> Vec<(ProgramId, BlobId)> {
+        (names.iter())
+            .map(|(name, runs)| ((*name).to_owned(), code_of(runs)))
+            .collect()
+    };
+    let let_read = [("a/forge", "a/forge"), ("forge", "a/forge")];
+    assert_eq!(listed(&forge).await, named(&let_read));
+    let [now, earlier] = let_read;
+    let git = forge.asking_as(run.clone());
+    assert_eq!(
+        listed(&git).await,
+        named(&[now, ("a/open", "a/open"), earlier])
+    );
+    let schemas = tempfile::tempdir().unwrap();
+    let signer = || Ok(run.clone());
+    let found = program_client::running(schemas.path(), &git, "git", signer, "forge").await;
+    assert_eq!(found.unwrap(), code_of("a/forge"));
+    let refs = git.ask(Layer::Confirmed, "forge", b"refs".to_vec()).await;
+    assert_eq!(refs.unwrap(), b"refs");
+    let late = Client::by(door.clone(), git.base()).asking_as(PrivateKey::from_seed(8));
+    let Err(Error::Refused(refusal)) = late.programs().await else {
+        panic!("whoever asks with a pass the node refuses hears so, to sign it anew");
+    };
+    assert_eq!(refusal.reason, reason::ANCHOR);
+    let everything = Client::by(door, running.lent(Reads::Everything)).asking_as(run);
+    assert_eq!(listed(&everything).await.len(), 4);
+}
+
 fn frame_of(key: &PrivateKey) -> Vec<u8> {
     use chain_frame::frame::Signing as _;
     Frame::sign_read(key, b"pond", status().anchor()).encode()

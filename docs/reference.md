@@ -4109,8 +4109,10 @@ of the caller's (`node_client::Client::asked_for`, `socket_at`), as far as the s
 (`ProcessAsk::StepsThatRead`): `Nothing` hands it no address and opens the door's port to it no more than any other;
 `These` answers blobs and the queries, scans and changes of the programs it names, each by the names it had before as well, which no
 other program can take, and what it asks of another goes on as the
-step asked it where it signed with a key of its own, and is refused by the program's name where it did not; `Everything` answers all of them, the
-program list and `/v1/health` too. A code that asks by the older `Steps`, and a command in an env, has `Everything`. Its asker says what a step
+step asked it where it signed with a key of its own, and is refused by the program's name where it did not. Its program list
+(`/v1/programs`) holds what it answers the step, as a node's holds what that answers a reader: the programs named, by each of
+those names, since git finds forge's code there by the name a link gives it, and what the list tells the step's own key where
+it signed with one. `Everything` answers all of them, the whole list and `/v1/health` too. A code that asks by the older `Steps`, and a command in an env, has `Everything`. Its asker says what a step
 reads, and the halo holds no opinion of it: in compute that is the program's rule, and the run's log ends with the programs its steps
 read, so whoever tightens it can see what they need. A run asks where its members answer before it starts, and its
 places are the halo's to read, so neither is a step's. The changes are among them

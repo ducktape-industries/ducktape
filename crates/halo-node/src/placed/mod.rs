@@ -1497,6 +1497,17 @@ fn followed(renames: Vec<(ProgramId, ProgramId)>) -> BTreeMap<ProgramId, Program
     renames.into_iter().collect()
 }
 
+/// Each name a program had, with the one it has now.
+pub(crate) async fn renames(
+    client: &Client,
+) -> node_client::Result<BTreeMap<ProgramId, ProgramId>> {
+    let status = client.status().await?;
+    match status.roles.get(abi::role::PROGRAMS) {
+        Some(programs) => renames_at(client, programs, status.height).await,
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 /// Each name a program had, with the one it has at `height`.
 async fn renames_at(
     client: &Client,

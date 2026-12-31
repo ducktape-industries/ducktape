@@ -10,10 +10,10 @@ pub(crate) mod way;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use abi::role::halo::Reads;
-use abi::{Refusal, reason};
+use abi::{BlobId, ProgramId, Refusal, reason};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::Message;
 use axum::extract::{Path as Named, Request, State};
@@ -32,12 +32,12 @@ use node_client::{Client, Error, Handed};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+use crate::placed::renames;
 use lent::{Lender, Says, UNDER};
 
-const ASKED_AS_THIS_COMPUTER: [&str; 11] = [
+const ASKED_AS_THIS_COMPUTER: [&str; 10] = [
     route::QUERY,
     route::SCAN,
-    route::PROGRAMS,
     route::BLOB_GET,
     route::BLOBS,
     route::BLOBS_RANGES,
@@ -93,7 +93,9 @@ pub(crate) fn routes(source: Client, lender: Arc<Lender>) -> Router {
         attached: attached.clone(),
         lender: lender.clone(),
     });
-    let mut as_this_computer = Router::new().route(&changes, get(socket_as_this_computer));
+    let mut as_this_computer = Router::new()
+        .route(&changes, get(socket_as_this_computer))
+        .route(route::PROGRAMS, any(programs_as_this_computer));
     for route in ASKED_AS_THIS_COMPUTER {
         as_this_computer = as_this_computer.route(route, any(asked_as_this_computer));
     }
@@ -187,8 +189,26 @@ async fn asked_as_this_computer(
     }
     match lending.own.asked_for(&handed).await {
         Ok(answer) => answered(answer),
-        Err(Error::Refused(refusal)) => refused(&refusal),
-        Err(error) => unanswered(error),
+        Err(error) => failed(error),
+    }
+}
+
+fn failed(error: Error) -> Response {
+    match error {
+        Error::Refused(refusal) => refused(&refusal),
+        error => unanswered(error),
+    }
+}
+
+/// Lists what the door answers of the network, as a node lists to each reader what it answers them.
+async fn programs_as_this_computer(
+    State(lending): State<Arc<Lending>>,
+    Extension(says): Told,
+    request: Request,
+) -> Response {
+    match says.as_deref().map(|says| &says.reads) {
+        Some(Reads::These(programs)) => lending.listed(programs, request).await,
+        _ => asked_as_this_computer(State(lending), Extension(says), request).await,
     }
 }
 
@@ -217,6 +237,41 @@ enum May {
 }
 
 impl Lending {
+    async fn listed(&self, programs: &[ProgramId], request: Request) -> Response {
+        let mut listed = BTreeMap::new();
+        if request.headers().contains_key(READ_HEADER) {
+            let its_own = self.attached.proxied(request).await;
+            if its_own.status() != StatusCode::OK {
+                return its_own;
+            }
+            let read = axum::body::to_bytes(its_own.into_body(), usize::MAX).await;
+            let Ok(Ok(told)) = read.map(|read| abi::decode(&read)) else {
+                return unanswered("its list of programs does not read");
+            };
+            listed = told;
+        }
+        match self.running(programs).await {
+            Ok(running) => {
+                listed.extend(running);
+                abi::encode(&listed).into_response()
+            }
+            Err(error) => failed(error),
+        }
+    }
+
+    /// The code each of `programs` runs, under the name it is given by, an earlier one of it too.
+    async fn running(
+        &self,
+        programs: &[ProgramId],
+    ) -> node_client::Result<BTreeMap<ProgramId, BlobId>> {
+        let codes = self.own.programs().await?;
+        let renames = renames(&self.own).await?;
+        let code = |name: &ProgramId| (codes.get(name)).or_else(|| codes.get(renames.get(name)?));
+        Ok((programs.iter())
+            .filter_map(|name| Some((name.clone(), *code(name)?)))
+            .collect())
+    }
+
     fn may_ask(&self, says: Option<&Says>, parts: &Parts, handed: &Handed) -> Result<May, Refusal> {
         let asks = handed.asks()?;
         let is_a_blobs = ![route::PROGRAMS, route::HEALTH].contains(&parts.uri.path());
