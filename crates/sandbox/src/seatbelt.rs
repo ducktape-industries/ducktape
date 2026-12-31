@@ -2,7 +2,8 @@
 //! tools read and ask of the system to start, read and execute beneath `read`, all of it beneath
 //! `write`, outbound TCP to each port in `connect` or any IP socket on the host's network, TCP served
 //! on the loopback where it may listen, and signals inside the sandbox.
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use crate::{Net, Refused, Rules};
 
@@ -40,6 +41,14 @@ pub(crate) const SYSTEM_FOLDERS: [&str; 12] = [
     "/private/etc",
     "/private/var/db/dyld",
     "/private/var/select",
+];
+const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
+/// Where macOS finds the developer tools that `git`, `cc`, `python3` and their like in `/usr/bin` start: those its
+/// owner selected, else an Xcode or the Command Line Tools where Apple installs them.
+const DEVELOPER_FOLDERS: [&str; 3] = [
+    "/private/var/db/xcode_select_link",
+    "/Applications/Xcode.app/Contents/Developer",
+    COMMAND_LINE_TOOLS,
 ];
 const HOST: [&str; 3] = [
     "(allow network-outbound (remote ip \"*:*\"))",
@@ -105,10 +114,32 @@ fn system() -> Vec<String> {
     let files = SYSTEM_FILES
         .iter()
         .map(|file| format!("(literal \"{file}\")"));
+    let tools = developer_tools(&DEVELOPER_FOLDERS);
+    let tools = tools.iter().filter_map(|tools| named(tools).ok());
     let read = folders
         .chain(files)
+        .chain(tools)
         .map(|at| format!("(allow file-read* file-map-executable process-exec {at})"));
     read.chain(SERVICES.into_iter().map(service)).collect()
+}
+
+fn developer_tools(folders: &[&str]) -> BTreeSet<PathBuf> {
+    let lead_to = folders.iter().flat_map(std::fs::canonicalize);
+    lead_to
+        .filter_map(|folder| loaded_from(&folder).map(Path::to_path_buf))
+        .collect()
+}
+
+/// The whole app for the folder of an Xcode, whose tools load frameworks that lie beside that folder in it. None for
+/// a folder Apple does not make: whoever may write where the tools lie could have put a link to anything there.
+fn loaded_from(developer: &Path) -> Option<&Path> {
+    if developer == Path::new(COMMAND_LINE_TOOLS) {
+        return Some(developer);
+    }
+    let app = developer.ancestors().nth(2)?;
+    let is_in_an_app = developer.ends_with("Contents/Developer")
+        && app.extension().is_some_and(|kind| kind == "app");
+    is_in_an_app.then_some(app)
 }
 
 pub(crate) fn service(named: &str) -> String {
@@ -149,11 +180,16 @@ fn beneath(path: &Path) -> Result<String, Refused> {
         path: path.to_path_buf(),
         error,
     })?;
-    let text = resolved.to_str().ok_or_else(|| Refused::NotUtf8 {
+    named(&resolved)
+}
+
+/// What lies at `path`, which no link leads from, and beneath it.
+fn named(path: &Path) -> Result<String, Refused> {
+    let text = path.to_str().ok_or_else(|| Refused::NotUtf8 {
         path: path.to_path_buf(),
     })?;
     let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
-    let filter = match resolved.is_dir() {
+    let filter = match path.is_dir() {
         true => "subpath",
         false => "literal",
     };
@@ -250,6 +286,46 @@ mod tests {
         for line in needed {
             assert!(made.lines().any(|made| made == line), "{line} in {made}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_systems_own_tools_load_is_the_whole_app_of_the_xcode_they_were_led_to() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let app = root.join("Xcode-beta.app");
+        let developer = app.join("Contents/Developer");
+        std::fs::create_dir_all(&developer).unwrap();
+        let selected = root.join("xcode_select_link");
+        std::os::unix::fs::symlink(&developer, &selected).unwrap();
+        let none = root.join("none");
+        let folders = [&selected, &developer, &none].map(|folder| folder.to_str().unwrap());
+        assert_eq!(super::developer_tools(&folders), [app.clone()].into());
+
+        std::fs::remove_dir_all(app.join("Contents")).unwrap();
+        std::fs::create_dir(root.join("Developer")).unwrap();
+        std::os::unix::fs::symlink(&root, app.join("Contents")).unwrap();
+        let opened = super::developer_tools(&folders);
+        assert!(opened.is_empty(), "a link in the app led to {opened:?}");
+
+        let tools = std::path::Path::new(super::COMMAND_LINE_TOOLS);
+        assert_eq!(super::loaded_from(tools), Some(tools));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_kept_to_its_own_folder_starts_the_systems_own_git() {
+        let folder = tempfile::tempdir().unwrap();
+        let rules = Rules {
+            read: Vec::new(),
+            write: vec![folder.path().to_path_buf()],
+            net: Net::default(),
+        };
+        let confined = rules.confined(crate::Pids::Shared).unwrap();
+        let mut git = confined.command("/usr/bin/git");
+        git.arg("--version").env("HOME", folder.path());
+        let ended = git.env_remove("DEVELOPER_DIR").output().unwrap();
+        assert!(ended.status.success(), "{ended:?}");
     }
 
     #[test]

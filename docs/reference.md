@@ -2689,7 +2689,8 @@ placement's, of one plain name that is none of the halo's) and `shell` (workdir 
 the placement's own folder that nothing confines, and all that `confined` lets).
 An env says how far its commands are confined. `Isolation::Unconfined` runs them as the
 halo's own user; `Folder` has the sandbox keep them to writing the scope's folder
-and each path it opens writable, reading the computer's system folders and the
+and each path it opens writable, reading the computer's system folders (on macOS the developer
+tools their commands start too, below) and the
 paths it opens read-only, on the computer's own network (Seatbelt included).
 What it opens the owner's row holds to the folders it names, unless the program has `shell`
 (`crates/halo-node/src/placed/opening.rs`). A path a program asks for is judged by where it leads, and that is what the
@@ -3830,7 +3831,7 @@ account's other programs and other runs keep there, and the halo does not
 clean them at the end of a run. A run reads the offer's `read` folders alone, or, where the offer names
 none, the folders the computer's own programs lie in (`sandbox::system().read`), which core names for
 each platform. What an offer names, its toolchains too, is held to the folders the computer's owner gave
-compute, as an env's paths are (above), and a run that names another is refused before it starts. On macOS it reads beside either the developer folder its halo found (below). Every run
+compute, as an env's paths are (above), and a run that names another is refused before it starts. On macOS it reads beside either the developer tools of the system's own commands (below). Every run
 it accepts sees them; keep private data out of them.
 
 The host runs each run in a folder of its own under the placement's folder
@@ -4079,7 +4080,10 @@ halo asks
 `xcode-select -p`, `xcrun --sdk macosx --show-sdk-path` and `xcrun --find clang`
 once as it starts, outside any run, and hands every run what they answered:
 `/usr/bin/git`, `cc`, `ld` and `ar` are `xcrun` shims for the tools in that developer
-folder, so every run reads the folder. Using the selected toolchain
+folder. So whatever Seatbelt confines, a run and an env's command alike, reads those tools as it reads
+`/usr/bin`, with no word of the owner: the Command Line Tools' folder, or the whole app of an Xcode, as
+its tools load frameworks that lie beside the developer folder in it (`crates/sandbox/src/seatbelt.rs`). A
+developer folder that is neither the owner opens as any other. Using the selected toolchain
 directly avoids a fresh lookup through the OS user's shared temp folder.
 A cross build still finds its own SDK, since `cc-rs` and `rustc` pass over an
 `SDKROOT` naming another platform's. A halo that finds no Xcode logs

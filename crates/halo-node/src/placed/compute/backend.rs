@@ -596,7 +596,6 @@ fn rules(
             .iter()
             .flat_map(|toolchain| toolchain.read.clone()),
     );
-    read.extend(machine.xcode.as_ref().map(|xcode| xcode.developer.clone()));
     if let Some(Lending { names, image }) = lent {
         read.extend([names.clone(), image.clone()]);
     }
