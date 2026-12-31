@@ -16,7 +16,9 @@ use abi::carrier::{Runs, WentBack};
 use abi::open::{Later, Open};
 use abi::protocol::{Binary, Core, Platform};
 
-use crate::{Error, Hold, On as _, Result, Workspace, cpus, inherited, mac_app, service, signal};
+use crate::{
+    Error, Hold, On as _, Result, Workspace, cpus, inherited, mac_app, service, signal, whole,
+};
 
 pub mod moves;
 
@@ -712,7 +714,8 @@ fn placed(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         .on(part.display())?;
     file.write_all(bytes).on(part.display())?;
     file.sync_all().on(part.display())?;
-    std::fs::rename(&part, path).on(path.display())
+    std::fs::rename(&part, path).on(path.display())?;
+    whole::closed_by_all(file, path).on(path.display())
 }
 
 #[cfg(test)]

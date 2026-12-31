@@ -2,6 +2,7 @@
 //! a folder made beside its place is synced and moved there the same way.
 //! A stop at any moment leaves each as it was or as it was meant to be.
 
+use std::fs::File;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -26,10 +27,20 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub(crate) fn replace_program(path: &Path, bytes: &[u8]) -> Result<()> {
     let written = || {
-        beside(path, bytes, runnable())?.persist(path)?;
-        folder_synced(path)
+        let program = beside(path, bytes, runnable())?.persist(path)?;
+        folder_synced(path)?;
+        closed_by_all(program, path)
     };
     written().on(path.display())
+}
+
+/// Closes a file just written and returns once no process holds it open for writing: the system starts no program that
+/// is (`ETXTBSY`). A child another thread forked meanwhile holds it until it starts its own program, and has this file's
+/// lock with it, which the last of them lets go.
+pub(crate) fn closed_by_all(written: File, path: &Path) -> std::io::Result<()> {
+    written.lock()?;
+    drop(written);
+    File::open(path)?.lock_shared()
 }
 
 pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -65,10 +76,10 @@ fn contents_synced(folder: &Path) -> std::io::Result<()> {
             contents_synced(&entry.path())?;
         }
         if kind.is_file() {
-            std::fs::File::open(entry.path())?.sync_all()?;
+            File::open(entry.path())?.sync_all()?;
         }
     }
-    std::fs::File::open(folder)?.sync_all()
+    File::open(folder)?.sync_all()
 }
 
 fn beside(
@@ -103,7 +114,7 @@ fn with_mode(mode: u32) -> Builder<'static, 'static> {
 }
 
 fn folder_synced(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(folder(path))?.sync_all()
+    File::open(folder(path))?.sync_all()
 }
 
 #[cfg(test)]
@@ -161,5 +172,51 @@ mod tests {
             b"code"
         );
         assert!(!made.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_starts_once_written_while_a_child_forked_during_its_writing_had_not_started_yet() {
+        use std::io::{Read as _, Write as _, pipe};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("halo");
+        let mut written = super::runnable().tempfile_in(dir.path()).unwrap();
+        written.write_all(b"#!/bin/sh\n").unwrap();
+        let (mut forked, tells) = pipe().unwrap();
+        let (waits, mut lets_go) = pipe().unwrap();
+        let (tells_at, waits_at) = (tells.as_raw_fd(), waits.as_raw_fd());
+        let mut sibling = Command::new("/bin/true");
+        // SAFETY: the hook calls only write and read, which are async-signal-safe.
+        unsafe {
+            sibling.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::write(tells_at, (&raw const byte).cast(), 1);
+                libc::read(waits_at, (&raw mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let sibling = std::thread::spawn(move || sibling.status());
+        forked.read_exact(&mut [0]).unwrap();
+        let program = written.persist(&path).unwrap();
+        let inode = format!(":{} ", program.metadata().unwrap().ino());
+        let started = std::thread::spawn(move || {
+            super::closed_by_all(program, &path)?;
+            Command::new(&path).status()
+        });
+        let is_waited_for = || {
+            let locks = std::fs::read_to_string("/proc/locks").unwrap();
+            let mut waiting = locks.lines().filter(|lock| lock.contains("->"));
+            waiting.any(|lock| lock.contains(&inode))
+        };
+        while !started.is_finished() && !is_waited_for() {
+            std::thread::yield_now();
+        }
+        lets_go.write_all(&[0]).unwrap();
+        assert!(started.join().unwrap().unwrap().success());
+        assert!(sibling.join().unwrap().unwrap().success());
     }
 }
