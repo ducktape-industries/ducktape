@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use abi::BlobId;
+use abi::kernel::validators::Member;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -148,11 +149,33 @@ fn an_offer_counts_by_the_key_that_signed_it_alone() {
 }
 
 #[test]
+fn a_network_with_a_web_address_meets_no_browser_and_the_same_one_without_it_does() {
+    let at = |address: Option<&str>| {
+        let member = |address: Option<&str>| Member {
+            key: vec![7; 32],
+            address: address.map(str::to_owned),
+            halo: "198.51.100.7:9100".to_owned(),
+        };
+        let members = vec![member(None), member(address)];
+        is_read_at_home(&Answer::Valset(valset::Answer::Members(members)))
+    };
+    assert_eq!(at(Some("wss://harbor.example.org")), Err(Turned::Addressed));
+    assert_eq!(at(None), Ok(()));
+    let no_page_asks_there = ["ws://192.168.0.7:8844", "tcp://harbor.example.org:9000"];
+    for address in no_page_asks_there {
+        assert_eq!(at(Some(address)), Ok(()));
+    }
+    let untold = is_read_at_home(&Answer::Valset(valset::Answer::Validators(Vec::new())));
+    assert!(matches!(untold, Err(Turned::Unmet(_))));
+}
+
+#[test]
 fn a_page_hears_whether_a_network_is_unknown_or_away_or_its_link_opens_nothing() {
     let code = |turned| untaken(&Unasked::Turned(turned)).reason;
     assert_eq!(code(Turned::Unknown), reason::NOT_FOUND);
     assert_eq!(code(Turned::Away), reason::AWAY);
     assert_eq!(code(Turned::Unopened), reason::UNAUTHORIZED);
+    assert_eq!(code(Turned::Addressed), reason::WRONG_STATE);
     let from_an_older_introducer = code(Turned::Unread);
     let from_an_older_computer = code(Turned::Unheard);
     assert_eq!(from_an_older_introducer, reason::UNSUPPORTED);

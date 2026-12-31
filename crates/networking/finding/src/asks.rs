@@ -108,6 +108,8 @@ pub enum Turned {
     /// It ended the stream of `Offered` and said nothing.
     #[error("the network's computer runs a core from before browsers came through an introducer")]
     Unheard,
+    #[error("the network has a web address, and what its links open is read there")]
+    Addressed,
 }
 
 #[cfg(test)]

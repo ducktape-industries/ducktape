@@ -149,6 +149,15 @@ pub fn relay_address(address: Option<&str>) -> Option<String> {
     web.then(|| endpoint.to_string())
 }
 
+/// Whether a page in a browser reads the network at an address one of its `members` registered: a
+/// `wss` one, since such a page asks nothing of an address without a certificate.
+pub fn has_a_web_address(members: &[Member]) -> bool {
+    let mut registered = members
+        .iter()
+        .filter_map(|member| member.address.as_deref()?.parse::<Endpoint>().ok());
+    registered.any(|endpoint| endpoint.scheme == Scheme::Wss)
+}
+
 #[cfg(test)]
 mod tests {
     use abi::kernel::validators::Member;

@@ -2439,7 +2439,9 @@ connection to the routes of the lane `ducktape/halo` (`noded`'s `browsers.rs`):
    has a web address (`POST /v1/meet`, `finding::Offered`), of whatever network.
 2. That node looks the network up at the introducers it knows (`Halo::look_up`) and has the one that names it bring the
    offer to the computer its card names (`Halo::brings`). The computer asks its identity program, as anyone may ask it,
-   whether that key opens something now, and answers a key that does alone.
+   whether that key opens something now, and answers a key that does alone. Where one of the network's members registered
+   a `wss://` address (`seating::has_a_web_address`) it answers none (`finding::Turned::Addressed`): a page reads that
+   network there, and whoever put the address before the computer may have done it so that nobody learns where it is.
 3. The node checks that computer's signature over the offer and the answer, and tells the page the answer and the
    addresses of the introducer.
 4. The browser calls each address in the answer and then the introducer, as WebRTC does (STUN). The introducer tells the
@@ -4566,7 +4568,7 @@ One other learns it, since two computers that link directly see each other's add
 network whose key opens something there at that moment ("A page of a network at home, in a browser", above). The answer
 it is met with says where the computer is on the internet and on its own network, so the browser of somebody at home finds
 it too. The introducer and the node that brought the offer pass that answer on and read it. Once the key opens nothing it
-is told nothing, and a network that chose no introducer to be found by meets nobody so.
+is told nothing, and a network that has a web address, or chose no introducer to be found by, meets nobody so.
 
 Anyone else is told only how to come in, on a closed network too: what a node says of
 itself and of its tip (`/v1/status`, `/v1/capabilities`, `/v1/network`,

@@ -1,15 +1,17 @@
 //! Browsers without the app that come by a link of a network. One that an introducer brings to this
 //! computer is met where the key in its link opens something here now, and is served as whoever came by
 //! the network's link alone. A page asks here (`/v1/meet`) to have one brought to a network that has no
-//! web address.
+//! web address, and a computer of one that has turns every browser away.
 #[cfg(test)]
 mod tests;
 
+use std::fmt::Display;
 use std::path::Path;
 use std::sync::Arc;
 
 use ::halo::browsers::Stream;
 use ::halo::{Offering, Unasked, Unfound};
+use abi::carrier::{Answer, Read, valset};
 use abi::chain::Layer;
 use abi::{Refusal, reason, role};
 use commonware_codec::{Copying, DecodeExt as _};
@@ -21,6 +23,7 @@ use keyscheme::KeyScheme;
 use node_client::Client;
 use program_client::asks::identity as asks;
 use rand_core::CryptoRng;
+use seating::has_a_web_address;
 use tokio::sync::mpsc;
 
 use crate::wire::Introduced;
@@ -97,10 +100,29 @@ async fn admitted<E: Context>(
     offered: &Offered,
 ) -> Result<(), Turned> {
     is_for(daemon.founded.as_ref(), offered)?;
-    match opens(&daemon.dir, client, &offered.key).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Turned::Unopened),
-        Err(error) => Err(Turned::Unmet(error.to_string())),
+    let opens = opens(&daemon.dir, client, &offered.key).await;
+    if !opens.map_err(unmet)? {
+        return Err(Turned::Unopened);
+    }
+    let members = daemon.carried(Read::Valset(valset::Read::Members)).await;
+    is_read_at_home(&members.map_err(unmet)?)
+}
+
+fn unmet(why: impl Display) -> Turned {
+    Turned::Unmet(why.to_string())
+}
+
+/// A page reads a network that has a web address there, and whoever put one before this computer may
+/// have done it so that nobody learns where the computer is.
+fn is_read_at_home(told: &Answer) -> Result<(), Turned> {
+    match told {
+        Answer::Valset(valset::Answer::Members(members)) => match has_a_web_address(members) {
+            true => Err(Turned::Addressed),
+            false => Ok(()),
+        },
+        _ => Err(unmet(
+            "the validators program did not say who the members are",
+        )),
     }
 }
 
@@ -172,6 +194,7 @@ fn untaken(why: &Unasked) -> Refusal {
     let code = match why {
         Unasked::Turned(Turned::Unknown) => reason::NOT_FOUND,
         Unasked::Turned(Turned::Unopened) => reason::UNAUTHORIZED,
+        Unasked::Turned(Turned::Addressed) => reason::WRONG_STATE,
         Unasked::Turned(Turned::Away) | Unasked::Unreached(_) | Unasked::Cut(_) => reason::AWAY,
         _ => reason::UNSUPPORTED,
     };
