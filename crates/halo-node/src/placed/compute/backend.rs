@@ -310,7 +310,10 @@ async fn joined_chunks(chunks: &[BlobId], talk: &Talk) -> Result<Vec<u8>, String
 }
 
 async fn blob_body(id: BlobId, talk: &Talk) -> Result<Vec<u8>, String> {
-    let ask = |ids: Vec<BlobId>| async move { talk.client.blobs(&ids).await };
+    let ask = |ids: Vec<BlobId>| async move {
+        let ask = || talk.client.blobs(&ids);
+        talk.asked("blobs", ask).await
+    };
     let read = talk.blobs.read(&[id], ask).await;
     let held = read.map_err(|refusal| refusal.sentence)?.pop().flatten();
     let held = held.ok_or_else(|| format!("the node holds no blob {}", super::blob_text(&id)))?;

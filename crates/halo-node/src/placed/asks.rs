@@ -374,7 +374,7 @@ pub(crate) async fn put(
         path: path.clone(),
     };
     let handed = super::compute::handed::Handed::default();
-    let put = super::compute::out::put(talk, vec![entry], vec![upload], &handed).await;
+    let put = super::compute::out::put(talk, &[entry], &[upload], &handed).await;
     let _ = std::fs::remove_file(&path);
     let bundle = put.map_err(|unsaid| failed(unsaid.why()))?;
     Ok(AskedPut {

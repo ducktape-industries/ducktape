@@ -4312,6 +4312,10 @@ answer brings more (`/v1/blobs/ranges`, below).
 A halo's placed runs ask their node again at its next head when it did not
 answer or did not know the block the ask was signed at, so a run whose call a
 dropped link cut finishes once the link is back.
+What the halo itself reads and puts for such a call is asked again so too: the
+files a confined run starts with, the way to the node that such a run and a
+fully confined command are told, and the blobs a run or a program leaves. So a
+run that starts while the link is down starts once it is back.
 A frame it sends again that the node already holds counts as sent; one refused
 because its anchor aged out counts as sent if the chain carried it, and is
 signed again at a newer head if not. A frame the node took is carried until a
@@ -4322,7 +4326,7 @@ node shows without it. A frame whose window the node no longer shows whole, or
 whose node is one from before the route, is never signed again: whether it
 applied is unknown, so the halo lets it go (`placed_submit_unknown`), and a call
 that waited on it answers that. The halo's own housekeeping (listing its
-placements, its head stream, compute's talk) asks once and tries again on the
+placements, its head stream) asks once and tries again on the
 next head. A mesh round asks once too, and the next round comes when the chain
 writes what the round read, a link to a member the halo dials opens or closes,
 an address it asked at its start answers, the halo goes through another member,

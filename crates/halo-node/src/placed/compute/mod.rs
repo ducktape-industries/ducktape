@@ -18,6 +18,8 @@ pub(crate) mod seats;
 pub(crate) mod used;
 pub(crate) mod wrap;
 
+use crate::attached::way::Network;
+
 pub(crate) const TARGET: &str = "halo::compute";
 
 /// The system a halo confines its runs on.
@@ -62,6 +64,26 @@ pub(crate) struct Talk {
     pub(crate) key: commonware_cryptography::ed25519::PrivateKey,
     pub(crate) placing: Option<super::retain::Reading>,
     pub(crate) heads: tokio::sync::watch::Receiver<Option<node_client::wire::Head>>,
+}
+
+impl Talk {
+    /// Asks the node, and again at its next head for as long as it is away.
+    pub(crate) async fn asked<T, F>(
+        &self,
+        asking: &str,
+        ask: impl Fn() -> F,
+    ) -> node_client::Result<T>
+    where
+        F: Future<Output = node_client::Result<T>>,
+    {
+        let mut heads = self.heads.clone();
+        super::state::asked(ask, &mut heads, asking).await
+    }
+
+    pub(crate) async fn network(&self) -> node_client::Result<Network> {
+        let ask = || Network::asked(&self.client, &self.key);
+        self.asked("network", ask).await
+    }
 }
 
 pub(crate) trait Sentence<T> {

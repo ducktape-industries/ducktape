@@ -296,13 +296,11 @@ async fn full(
     talk: &Talk,
 ) -> Result<Full, Refusal> {
     let wrapper = wrapper(ready, backend::on_path("bwrap"), backend::on_path("pasta"))?;
-    let network = Network::asked(&talk.client, &talk.key)
-        .await
-        .map_err(|why| {
-            failed(format!(
-                "a fully confined env reaches its node, which did not answer: {why}"
-            ))
-        })?;
+    let network = talk.network().await.map_err(|why| {
+        failed(format!(
+            "a fully confined env reaches its node, which did not answer: {why}"
+        ))
+    })?;
     let way = way_opened(&talk.own_api, &network, &mut connect);
     let mut env = kept_env(&located.folder);
     env.extend(names(&way, network.link()));

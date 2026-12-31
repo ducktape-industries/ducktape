@@ -21,7 +21,7 @@ use super::log::Log;
 use super::seats::{Place, Turn};
 use super::used::{self, USED};
 use super::wrap;
-use super::{Machine, Talk, out};
+use super::{Machine, Sentence as _, Talk, out};
 
 const ASKED: &str = "asked";
 const LEASES: &str = "leases";
@@ -289,7 +289,7 @@ fn let_be(ending: Ending) -> Result<KeptFiles, LetGo> {
 
 async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
     let _ = log.line(ASKING);
-    let network = Network::asked(&talk.client, &talk.key).await?;
+    let network = talk.network().await.sentence()?;
     let way = talk.own_api.way(&network, connect);
     if way.url().is_none() {
         let _ = log.line(NO_NODE);
@@ -768,8 +768,7 @@ async fn put_unless_ended<T>(
         Ok(gathered) => gathered,
         Err(why) => return Ok(Err(why)),
     };
-    let putting = kept_through(&talk.heads, || gathered.put(talk, handed));
-    let put = decide::unless_ended(stop, putting).await?;
+    let put = decide::unless_ended(stop, gathered.put(talk, handed)).await?;
     Ok(put.map(|()| gathered.named()).map_err(Unsaid::why))
 }
 
@@ -975,6 +974,10 @@ mod tests {
     }
 
     fn silent() -> Silent {
+        silent_by(node_client::sim::client)
+    }
+
+    fn silent_by(client: impl FnOnce(axum::Router) -> node_client::Client) -> Silent {
         let (tells, asked) = tokio::sync::mpsc::unbounded_channel();
         let takes = move || async move {
             tells.send(()).unwrap();
@@ -982,7 +985,95 @@ mod tests {
         };
         Silent {
             asked,
-            client: node_client::sim::client(axum::Router::new().fallback(takes)),
+            client: client(axum::Router::new().fallback(takes)),
+        }
+    }
+
+    /// A node that is away for the first ask, and serves `routes` from the next one on.
+    fn away_at_first(routes: axum::Router) -> node_client::Client {
+        use axum::response::IntoResponse as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let is_back = Arc::new(AtomicBool::new(false));
+        let answers = move |ask: axum::extract::Request, routes: axum::middleware::Next| {
+            let was_back = is_back.swap(true, Ordering::SeqCst);
+            async move {
+                match was_back {
+                    true => routes.run(ask).await,
+                    false => axum::http::StatusCode::BAD_GATEWAY.into_response(),
+                }
+            }
+        };
+        node_client::sim::client(routes.layer(axum::middleware::from_fn(answers)))
+    }
+
+    async fn heads_keep_coming(head: &watch::Sender<Option<node_client::wire::Head>>) {
+        loop {
+            head.send_replace(None);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_starts_while_its_node_is_away_asks_it_again_at_its_next_head() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = silent_by(away_at_first);
+        let (head, heads) = watch::channel(None);
+        let mut asked = with_a_step(asked(root.path(), "run"));
+        asked.talk.client = node.client;
+        asked.talk.heads = heads;
+        let (said, heard) = watch::channel(Heard::Phase(Phase::Placing));
+        let (ask, stop) = ending();
+        let driving = tokio::spawn(driven(asked, said, stop));
+        tokio::select! {
+            again = node.asked.recv() => again.expect("the run ended without asking again"),
+            () = heads_keep_coming(&head) => unreachable!("heads never end"),
+        }
+        ask.send_replace(Ending::Stopped);
+        driving.await.unwrap();
+        assert_eq!(outcome(&heard), Some(RunOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_file_whose_node_is_away_is_placed_at_the_nodes_next_head() {
+        use abi::role::halo::{Content, Place};
+        use node_client::wire::{Served, route};
+        let root = tempfile::tempdir().unwrap();
+        let framed = blob::frame("part", b"placed").unwrap();
+        let id = blob::id_of(abi::HashKind::Sha256, &framed).unwrap();
+        let answer = abi::encode(&vec![Served::Held(framed)]);
+        let serves = axum::routing::post(move || std::future::ready(answer.clone()));
+        let (head, heads) = watch::channel(None);
+        let mut talk = asked(root.path(), "run").talk;
+        talk.client = away_at_first(axum::Router::new().route(route::BLOBS, serves));
+        talk.heads = heads;
+        let places = [Place {
+            path: "work/input".to_owned(),
+            content: Content::Blob(id),
+            exec: false,
+        }];
+        let (_ask, mut stop) = ending();
+        let tree = root.path().join(backend::TREE);
+        tokio::select! {
+            placed = backend::placed(&tree, &places, &talk, &mut stop) => placed.unwrap(),
+            () = heads_keep_coming(&head) => unreachable!("heads never end"),
+        }
+        let input = std::fs::read(tree.join("work/input")).unwrap();
+        assert_eq!(input, b"placed");
+    }
+
+    #[tokio::test]
+    async fn blobs_whose_node_is_away_are_put_again_at_its_next_head() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = silent_by(away_at_first);
+        let (head, heads) = watch::channel(None);
+        let mut talk = asked(root.path(), "run").talk;
+        talk.client = node.client;
+        talk.heads = heads;
+        let items = vec![("part".to_owned(), b"put".to_vec())];
+        tokio::select! {
+            put = out::put_bytes(&talk, root.path(), items) => panic!("it gave up: {put:?}"),
+            again = node.asked.recv() => again.unwrap(),
+            () = heads_keep_coming(&head) => unreachable!("heads never end"),
         }
     }
 

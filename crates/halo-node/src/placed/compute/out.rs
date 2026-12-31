@@ -16,6 +16,7 @@ use node_client::Upload;
 use super::backend::{self, blocking};
 use super::decide::{self, Unsaid};
 use super::handed::Handed;
+use super::run::kept_through;
 use super::{Sentence as _, Talk};
 
 /// Files read from a run's tree once, to be put as often as the node takes to hear them, and what
@@ -51,11 +52,7 @@ impl<T> Gathered<T> {
         if self.entries.is_empty() {
             return Ok(());
         }
-        let uploads = self.uploads.iter().map(|upload| Upload {
-            kind: upload.kind.clone(),
-            path: upload.path.clone(),
-        });
-        put(talk, self.entries.clone(), uploads.collect(), handed).await?;
+        put(talk, &self.entries, &self.uploads, handed).await?;
         Ok(())
     }
 
@@ -203,7 +200,7 @@ pub async fn put_bytes(
     let handed = Handed::default();
     let put = match entries.is_empty() {
         true => Ok(None),
-        false => put(talk, entries, uploads, &handed).await.map(Some),
+        false => put(talk, &entries, &uploads, &handed).await.map(Some),
     };
     let _ = blocking(move || {
         paths
@@ -240,19 +237,33 @@ fn written_items(dir: &Path, items: Vec<(String, Vec<u8>)>) -> Result<Written, S
     Ok((entries, uploads, ids))
 }
 
+/// Puts the files in one bundle, and again at the node's next head for as long as it is away.
 pub async fn put(
     talk: &Talk,
-    entries: Vec<blob::contract::Entry>,
-    uploads: Vec<Upload>,
+    entries: &[blob::contract::Entry],
+    uploads: &[Upload],
+    handed: &Handed,
+) -> Result<u64, Unsaid> {
+    kept_through(&talk.heads, || put_once(talk, entries, uploads, handed)).await
+}
+
+async fn put_once(
+    talk: &Talk,
+    entries: &[blob::contract::Entry],
+    uploads: &[Upload],
     handed: &Handed,
 ) -> Result<u64, Unsaid> {
     let op = blob::contract::Op::Put {
-        blobs: entries.clone(),
+        blobs: entries.to_vec(),
     };
     let frame = signed(talk, &op).await?;
     let mut blocks = talk.client.changes(RECENT).await.map_err(Unsaid::of)?;
-    handed.note(&frame, entries);
-    let put = talk.client.land_blobs(&frame, uploads).await;
+    handed.note(&frame, entries.to_vec());
+    let uploads = uploads.iter().map(|upload| Upload {
+        kind: upload.kind.clone(),
+        path: upload.path.clone(),
+    });
+    let put = talk.client.land_blobs(&frame, uploads.collect()).await;
     let (_, receipt) = put.map_err(Unsaid::of)?;
     let bundle: u64 = match receipt.outcome {
         Outcome::Applied { output } => {
