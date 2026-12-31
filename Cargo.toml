@@ -288,9 +288,16 @@ quinn-proto = { path = "vendor/quinn-proto" }
 # build: CARGO_PROFILE_DEV_DEBUG=2.
 [profile.dev]
 debug = false
-# As many as without incremental sessions, which would cut each crate into 256: its tests run slower then, and
-# a kept build holds six times the files.
+# The parts rustc keeps of a crate from one build to the next: it makes a part whole again for one function that
+# changed in it. The crates of many files have a part for each module, below.
 codegen-units = 16
+
+# Not every crate, since each part is a file on the disk of every computer that keeps a build. Eleven landings in
+# programs cost rustc 449 seconds so and 738 in sixteen parts, and tests ran no slower.
+[profile.dev.package.noded]
+codegen-units = 4096
+[profile.dev.package.halo-node]
+codegen-units = 4096
 
 # dev/test builds compile wasm programs through cranelift (the fixture programs
 # in the kernel tests). unoptimized
