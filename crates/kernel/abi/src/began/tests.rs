@@ -277,7 +277,7 @@ fn a_request_is_walked_only_where_it_can_hold_a_tag_its_version_leaves_out() {
 #[test]
 fn an_acts_root_is_the_one_its_own_tag_carries() {
     let session = Session {
-        program: "town".into(),
+        program: "tour".into(),
         room: "plaza".into(),
     };
     let acts = [
@@ -412,7 +412,7 @@ fn joined() -> Input {
 
 fn replay(scheme: Scheme) -> HostOp {
     HostOp::Replay(Replay {
-        program: "town".into(),
+        program: "tour".into(),
         code: BlobId::Sha256([5; 32]),
         state: vec![(vec![1], vec![2; 40])],
         prev_root: crate::Root([6; 32]),
@@ -442,7 +442,7 @@ fn a_request_reads_from_the_version_its_newest_tag_began_at() {
 fn commit(scheme: Scheme) -> carrier::Act {
     let log = Log {
         session: Session {
-            program: "town".into(),
+            program: "tour".into(),
             room: "plaza".into(),
         },
         code: BlobId::Sha256([5; 32]),

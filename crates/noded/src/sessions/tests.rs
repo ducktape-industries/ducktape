@@ -31,7 +31,7 @@ const NEXT_CODE: BlobId = BlobId::Sha256([4; 32]);
 
 fn session(room: &str) -> Session {
     Session {
-        program: "town".into(),
+        program: "tour".into(),
         room: room.into(),
     }
 }
@@ -76,7 +76,7 @@ fn running(height: u64, me: &[u8], code: BlobId) -> Now {
         height,
         me: me.to_vec(),
         members: ranked(),
-        programs: BTreeMap::from([("town".into(), code)]),
+        programs: BTreeMap::from([("tour".into(), code)]),
     }
 }
 
@@ -339,18 +339,56 @@ fn a_fault_of_this_node_passes_no_commit_and_a_restart_goes_on_from_the_last_it_
     let dir = tempfile::tempdir().expect("a folder");
     let checks = dir.path().join("checks");
     let mut cursor = Cursor::new(Kept::at(&checks, "room"));
-    assert_eq!(cursor.after(&Ok(After::Next)), After::Next);
+    assert_eq!(cursor.after(&Ok(After::Next), 40), After::Next);
     let faults = [
         Error::Io(std::io::ErrorKind::BrokenPipe.into()),
         Error::Session("the sandbox refused its rules".into()),
         Error::Host(host::Error::BlobUnavailable(CODE)),
     ];
     for fault in faults {
-        assert_eq!(cursor.after(&Err(fault)), After::Block);
+        assert_eq!(cursor.after(&Err(fault), 50), After::Block);
     }
-    assert_eq!(cursor.after(&Ok(After::Block)), After::Block);
+    assert_eq!(cursor.after(&Ok(After::Block), 50), After::Block);
     assert_eq!(cursor.at, 1);
     assert_eq!(Cursor::new(Kept::at(&checks, "room")).at, 1);
+}
+
+/// `held` is the room's commits by number and the block each landed in, as the role keeps them.
+fn goes_on_at(cursor: &mut Cursor, held: &[(u64, u64)]) -> u64 {
+    let from = cursor.asks_from();
+    let first = held.iter().copied().find(|(index, _)| *index >= from);
+    cursor.begins_anew(first);
+    cursor.at
+}
+
+#[test]
+fn a_checker_starts_over_in_another_room_of_the_name_however_many_commits_that_one_holds() {
+    for passed in [1, 3] {
+        let dir = tempfile::tempdir().expect("a folder");
+        let mut cursor = Cursor::new(Kept::at(dir.path(), "room"));
+        for number in 0..passed {
+            cursor.after(&Ok(After::Next), 40 + number);
+        }
+        let restarted = || Cursor::new(Kept::at(dir.path(), "room"));
+        let the_same: Vec<_> = (0..passed + 2)
+            .map(|number| (number, 40 + number))
+            .collect();
+        assert_eq!(goes_on_at(&mut restarted(), &the_same), passed);
+        let settled_since = &the_same[passed as usize..];
+        assert_eq!(goes_on_at(&mut restarted(), settled_since), passed);
+        for held in [0, passed, passed + 1, passed + 9] {
+            let another: Vec<_> = (0..held).map(|number| (number, 90 + number)).collect();
+            assert_eq!(goes_on_at(&mut restarted(), &another), 0, "{held} commits");
+            assert_eq!(goes_on_at(&mut cursor, &the_same), passed);
+        }
+    }
+}
+
+#[test]
+fn a_position_kept_without_its_block_is_none() {
+    let dir = tempfile::tempdir().expect("a folder");
+    std::fs::write(dir.path().join("room.next"), 7u64.to_le_bytes()).expect("a file");
+    assert_eq!(Cursor::new(Kept::at(dir.path(), "room")).at, 0);
 }
 
 #[tokio::test]

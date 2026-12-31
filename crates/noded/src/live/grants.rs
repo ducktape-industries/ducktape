@@ -905,10 +905,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            places("net#0a1b2c3d/ducktape-industries/town/field")[1],
+            places("net#0a1b2c3d/ducktape-industries/tour/field")[1],
             Place {
                 chain: "net#0a1b2c3d",
-                program: "ducktape-industries/town",
+                program: "ducktape-industries/tour",
                 room: "field",
             }
         );
@@ -962,13 +962,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_namespace_names_the_reading_whose_program_runs() {
-        let grants = Grants::new(Arc::new(Running(&["chat", "ducktape-industries/town"])));
-        let town = grants
-            .place("net#0a1b2c3d/ducktape-industries/town/field")
+        let grants = Grants::new(Arc::new(Running(&["chat", "ducktape-industries/tour"])));
+        let tour = grants
+            .place("net#0a1b2c3d/ducktape-industries/tour/field")
             .await;
         assert_eq!(
-            town.map(|place| (place.program, place.room)),
-            Some(("ducktape-industries/town", "field"))
+            tour.map(|place| (place.program, place.room)),
+            Some(("ducktape-industries/tour", "field"))
         );
         let chat = grants.place("net#0a1b2c3d/chat/general/sub").await;
         assert_eq!(
@@ -1094,7 +1094,7 @@ mod tests {
     #[test]
     fn new_leaders_name_the_sessions_led_by_another_node_than_before() {
         let session = |room: &str| Session {
-            program: "town".into(),
+            program: "tour".into(),
             room: room.into(),
         };
         let leaders = |led: &[(&str, &str)]| -> Leaders {

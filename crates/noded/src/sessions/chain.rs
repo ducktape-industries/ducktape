@@ -220,18 +220,19 @@ pub(super) async fn log_of<E: Context>(daemon: &Daemon<E>, commit: &Commit) -> R
     abi::decode(&blob_body(daemon, &commit.log).await?).map_err(Error::Decode)
 }
 
-pub(super) async fn first_kept<E: Context>(
+pub(super) async fn kept_from<E: Context>(
     daemon: &Daemon<E>,
     session: &Session,
     from: u64,
-) -> Result<Option<(u64, Committed)>> {
+    limit: u32,
+) -> Result<Vec<(u64, Committed)>> {
     let read = sessions::Read::Commits {
         session: session.clone(),
         after: from.checked_sub(1),
-        limit: 1,
+        limit,
     };
     match ask(daemon, read).await? {
-        sessions::Answer::Commits(page) => Ok(page.into_iter().next()),
+        sessions::Answer::Commits(page) => Ok(page),
         _ => Err(Error::Session(
             "the sessions role answered commits with something else".into(),
         )),
@@ -243,8 +244,10 @@ pub(super) async fn kept_commit<E: Context>(
     session: &Session,
     index: u64,
 ) -> Result<Option<Committed>> {
-    let kept = first_kept(daemon, session, index).await?;
+    let kept = kept_from(daemon, session, index, 1).await?;
     Ok(kept
+        .into_iter()
+        .next()
         .filter(|(at, _)| *at == index)
         .map(|(_, committed)| committed))
 }

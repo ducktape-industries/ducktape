@@ -12,7 +12,7 @@ const CATALOG: &str = "[[programs]]\nid = \"programs\"\ncode = \"programs.wasm\"
      [[programs]]\nid = \"chat\"\ncode = \"chat.wasm\"\nroles = [\"chat\"]\ntitle = \"Chat\"\nsummary = \"s\"\n\
      [[programs]]\nid = \"activity\"\ncode = \"activity.wasm\"\ntitle = \"Activity\"\nsummary = \"s\"\n\
      [[programs]]\nid = \"o/sessions\"\ncode = \"sessions.wasm\"\nroles = [\"sessions\"]\ntitle = \"Sessions\"\nsummary = \"s\"\n\
-     [[programs]]\nid = \"o/town\"\ncode = \"town.wasm\"\nparams = \"town.params\"\ntitle = \"Town\"\nsummary = \"s\"\nneeds = [\"o/sessions\", \"chat\"]\n\
+     [[programs]]\nid = \"o/tour\"\ncode = \"tour.wasm\"\nparams = \"tour.params\"\ntitle = \"Tour\"\nsummary = \"s\"\nneeds = [\"o/sessions\", \"chat\"]\n\
      [[programs]]\nid = \"lens\"\ncode = \"lens_view.wasm\"\nview = true\ntitle = \"Lens\"\nsummary = \"s\"\n";
 
 fn folder(catalog: &str) -> tempfile::TempDir {
@@ -24,13 +24,13 @@ fn folder(catalog: &str) -> tempfile::TempDir {
         "chat",
         "activity",
         "sessions",
-        "town",
+        "tour",
         "lens_view",
     ] {
         let code = format!("code of {name}");
         std::fs::write(dir.path().join(format!("{name}.wasm")), code).unwrap();
     }
-    std::fs::write(dir.path().join("town.params"), b"p").unwrap();
+    std::fs::write(dir.path().join("tour.params"), b"p").unwrap();
     dir
 }
 
@@ -58,13 +58,13 @@ fn a_pick_brings_what_it_needs_and_a_program_no_network_runs_without_stays() {
     let dir = folder(CATALOG);
     let catalog = Catalog::read(dir.path()).unwrap();
     let mut picked = founding(&dir);
-    catalog.pick(&mut picked, &["o/town".to_owned()]).unwrap();
-    assert_eq!(ids(&picked), ["programs", "chat", "o/sessions", "o/town"]);
+    catalog.pick(&mut picked, &["o/tour".to_owned()]).unwrap();
+    assert_eq!(ids(&picked), ["programs", "chat", "o/sessions", "o/tour"]);
     assert!(picked.hooks.is_empty());
-    let town = picked.programs.iter().find(|p| p.id == "o/town").unwrap();
+    let tour = picked.programs.iter().find(|p| p.id == "o/tour").unwrap();
     assert_eq!(
-        town.params.as_deref(),
-        Some(std::path::Path::new("town.params"))
+        tour.params.as_deref(),
+        Some(std::path::Path::new("tour.params"))
     );
     assert_eq!(
         picked
@@ -81,7 +81,7 @@ fn a_pick_brings_what_it_needs_and_a_program_no_network_runs_without_stays() {
 fn programs_that_need_each_other_come_together_in_catalog_order() {
     let cycled = CATALOG.replace(
         "title = \"Sessions\"\nsummary = \"s\"\n",
-        "title = \"Sessions\"\nsummary = \"s\"\nneeds = [\"o/town\"]\n",
+        "title = \"Sessions\"\nsummary = \"s\"\nneeds = [\"o/tour\"]\n",
     );
     let dir = folder(&cycled);
     let catalog = Catalog::read(dir.path()).unwrap();
@@ -89,14 +89,14 @@ fn programs_that_need_each_other_come_together_in_catalog_order() {
     catalog
         .pick(&mut picked, &["o/sessions".to_owned()])
         .unwrap();
-    assert_eq!(ids(&picked), ["programs", "chat", "o/sessions", "o/town"]);
+    assert_eq!(ids(&picked), ["programs", "chat", "o/sessions", "o/tour"]);
     let offered = super::offered_in(dir.path()).unwrap();
     let sessions = offered
         .iter()
         .find(|offer| offer.id == "o/sessions")
         .unwrap();
-    assert_eq!(sessions.needs, ["chat", "o/town"]);
-    assert_eq!(sessions.needed_by, ["o/town"]);
+    assert_eq!(sessions.needs, ["chat", "o/tour"]);
+    assert_eq!(sessions.needed_by, ["o/tour"]);
 }
 
 #[test]
@@ -128,14 +128,14 @@ fn each_offer_names_every_program_it_needs_and_every_one_needing_it() {
     let of = |id: &str| offered.iter().find(|o| o.id == id).unwrap();
     assert!(of("programs").required && of("programs").founded);
     assert!(!of("chat").required && of("chat").founded);
-    assert!(!of("o/town").founded);
-    assert_eq!(of("o/town").needs, ["chat", "o/sessions"]);
-    assert_eq!(of("chat").needed_by, ["o/town"]);
-    assert_eq!(of("o/town").params, b"p");
-    let framed = blob::frame(host::CODE_KIND, b"code of town").unwrap();
+    assert!(!of("o/tour").founded);
+    assert_eq!(of("o/tour").needs, ["chat", "o/sessions"]);
+    assert_eq!(of("chat").needed_by, ["o/tour"]);
+    assert_eq!(of("o/tour").params, b"p");
+    let framed = blob::frame(host::CODE_KIND, b"code of tour").unwrap();
     let entry = blob::contract::Entry::of(&framed).unwrap();
     assert_eq!(
-        (of("o/town").code, of("o/town").code_len),
+        (of("o/tour").code, of("o/tour").code_len),
         (entry.id, entry.len)
     );
 }

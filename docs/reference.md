@@ -3736,8 +3736,11 @@ Every other member checks each standing commit it did not make: it verifies each
 check ends in, so the two never judge one proof differently; replays the log blob in a confined process that
 runs while there is a commit to check (`session::wire`'s `Replay`), and tells the role of the
 first input no key signed or the first tick whose root differs, with the state that tick ran
-from, until the commit is settled. It keeps the number of the last commit it passed in the
-workspace (`checks/`), so a restart goes on from there. A fault of its own (no process, a blob
+from, until the commit is settled. It keeps the number of the last commit it passed, and the block that one
+landed in, in the workspace (`checks/`), so a restart goes on from there. The role may let a whole
+room go and hold another by the same name later, whose commits count from 0 again: where a commit
+of another block stands in the place of the last one passed, or none does from there on, the
+checker starts over at the first. A fault of its own (no process, a blob
 not here yet) passes no commit: it looks again at the next block, in an ended room too. It passes
 over, saying so, only what no member can settle: a commit whose log or code the network does not
 name, a log that does not decode, code that does not load, and below `Version::RoomBounds` a state

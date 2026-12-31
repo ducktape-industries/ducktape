@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn each_entry_names_the_role_whose_program_answers_it() {
         let session = Session {
-            program: "town".into(),
+            program: "tour".into(),
             room: "plaza".into(),
         };
         let enroll = valset::Act::Enroll {

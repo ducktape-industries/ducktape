@@ -134,7 +134,7 @@ mod tests {
             packed.map(named),
             ["bot.halo.wasm", "chat.params", "chat.wasm"]
         );
-        let missing = read(&folder.path().join("town.wasm")).unwrap_err();
+        let missing = read(&folder.path().join("tour.wasm")).unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
     }
 

@@ -18,7 +18,7 @@ use super::{ARRIVALS, Arrival, Custody, Doors, Feeds, Held, Knock, Lanes, Lived,
 use crate::reach::tests::HOME;
 
 const LIVE: &str = "huddle/live";
-const OTHER: &str = "town/live";
+const OTHER: &str = "tour/live";
 
 struct Net {
     planes: Vec<Plane<SimLink>>,
@@ -740,7 +740,7 @@ async fn a_bound_lane_opens_its_door_and_releasing_the_lanes_closes_it() {
     let doors = Doors::default();
     let (lanes, _arrivals) = bound_at(&net, &doors);
     assert!(doors.entered("huddle/live/http").is_some());
-    assert!(doors.entered("town/live/http").is_none());
+    assert!(doors.entered("tour/live/http").is_none());
     lanes.release().await;
     assert!(doors.entered("huddle/live/http").is_none());
 }

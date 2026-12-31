@@ -19,7 +19,7 @@ fn root(state: &State) -> Root {
 
 fn room(state: State) -> Room {
     let session = Session {
-        program: "town".into(),
+        program: "tour".into(),
         room: "plaza".into(),
     };
     let tip = Tip {
@@ -131,7 +131,7 @@ impl Player {
 #[test]
 fn a_room_taken_over_goes_on_with_who_was_in_it_and_runs_any_number_a_player_signed() {
     let session = Session {
-        program: "town".into(),
+        program: "tour".into(),
         room: "plaza".into(),
     };
     let tip = Tip {

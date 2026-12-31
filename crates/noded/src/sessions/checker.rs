@@ -14,7 +14,7 @@ use tokio::sync::watch;
 
 use super::TARGET;
 use super::chain::{
-    Handed, Telling, a_block_carries, commit_overhead, first_kept, held, kept_commit, setting,
+    Handed, Telling, a_block_carries, commit_overhead, held, kept_commit, kept_from, setting,
     speaks, submit, validators,
 };
 use super::process::Process;
@@ -89,6 +89,14 @@ impl Due {
     }
 }
 
+/// The commit a checker passed last: how many it is through with, and the block that commit landed
+/// in, which no commit of another room of the same name shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Passed {
+    pub through: u64,
+    pub height: u64,
+}
+
 pub(super) struct Kept(PathBuf);
 
 impl Kept {
@@ -96,18 +104,24 @@ impl Kept {
         Kept(checks.join(format!("{session}.next")))
     }
 
-    fn next(&self) -> u64 {
-        std::fs::read(&self.0)
-            .ok()
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-            .map_or(0, u64::from_le_bytes)
+    fn passed(&self) -> Option<Passed> {
+        let bytes = <[u8; 16]>::try_from(std::fs::read(&self.0).ok()?).ok()?;
+        let (through, height) = bytes.split_at(8);
+        Some(Passed {
+            through: u64::from_le_bytes(through.try_into().ok()?),
+            height: u64::from_le_bytes(height.try_into().ok()?),
+        })
     }
 
-    fn keep(&self, next: u64) -> std::io::Result<()> {
+    fn keep(&self, passed: Passed) -> std::io::Result<()> {
         if let Some(checks) = self.0.parent() {
             std::fs::create_dir_all(checks)?;
         }
-        std::fs::write(&self.0, next.to_le_bytes())
+        let Passed { through, height } = passed;
+        std::fs::write(
+            &self.0,
+            [through.to_le_bytes(), height.to_le_bytes()].concat(),
+        )
     }
 }
 
@@ -122,22 +136,49 @@ pub(super) enum After {
 /// commit's, so it passes nothing.
 pub(super) struct Cursor {
     kept: Kept,
+    passed: Option<Passed>,
     pub at: u64,
 }
 
 impl Cursor {
     pub(super) fn new(kept: Kept) -> Cursor {
-        let at = kept.next();
-        Cursor { kept, at }
+        let passed = kept.passed();
+        let at = passed.map_or(0, |passed| passed.through);
+        Cursor { kept, passed, at }
     }
 
-    pub(super) fn after(&mut self, looked: &Result<After>) -> After {
+    /// From which commit on the role is asked what it keeps: the one passed last, where any was.
+    pub(super) fn asks_from(&self) -> u64 {
+        self.at.saturating_sub(1)
+    }
+
+    /// Goes back to the first commit where the role keeps another in the place of the one passed
+    /// last, or none from there on: it let that room go, and this is another of its name. One it
+    /// let go alone was settled. `first` is the first it keeps, with the block it landed in.
+    pub(super) fn begins_anew(&mut self, first: Option<(u64, u64)>) -> bool {
+        let Some(passed) = self.passed else {
+            return false;
+        };
+        let anew = first.is_none_or(|(index, height)| index < self.at && height != passed.height);
+        if anew {
+            self.passed = None;
+            self.at = 0;
+        }
+        anew
+    }
+
+    pub(super) fn after(&mut self, looked: &Result<After>, height: u64) -> After {
         let passed = matches!(looked, Ok(After::Next));
         if !passed {
             return After::Block;
         }
         self.at += 1;
-        if let Err(error) = self.kept.keep(self.at) {
+        let passed = Passed {
+            through: self.at,
+            height,
+        };
+        self.passed = Some(passed);
+        if let Err(error) = self.kept.keep(passed) {
             tracing::warn!(target: TARGET, event = "session_check_unkept", path = %self.kept.0.display(), next = self.at, %error, "this node will check a session's commits again when it restarts");
         }
         After::Next
@@ -191,6 +232,14 @@ impl Stage {
     }
 }
 
+/// The commit a checker is at as the role keeps it, how far it was looked at, and the fault the role
+/// is told of it.
+struct AtHand {
+    committed: Committed,
+    stage: Stage,
+    fault: Option<Telling>,
+}
+
 /// What one commit is found to be: nothing wrong with it, a fault to settle, or beyond checking.
 enum Found {
     Passed,
@@ -203,8 +252,7 @@ struct Checker<E: Context> {
     session: Session,
     dir: PathBuf,
     cursor: Cursor,
-    stage: Stage,
-    fault: Option<Telling>,
+    at_hand: Option<AtHand>,
     process: Option<Process>,
     said: Option<String>,
     told: u64,
@@ -223,15 +271,14 @@ pub(super) async fn check<E: Context>(
         cursor: Cursor::new(Kept::at(&checks, &place)),
         daemon,
         session,
-        stage: Stage::Proofs,
-        fault: None,
+        at_hand: None,
         process: None,
         said: None,
         told: 0,
     };
     loop {
         let now = due.borrow_and_update().clone();
-        let looked = checker.goes_on(&now).await;
+        let looked = checker.goes_on(now.period).await;
         checker.process = None;
         let after = checker.says_checked(looked).await;
         if !woken(after, &now, &mut due, &mut tips).await {
@@ -241,20 +288,58 @@ pub(super) async fn check<E: Context>(
 }
 
 impl<E: Context> Checker<E> {
-    async fn goes_on(&mut self, due: &Due) -> After {
-        while self.cursor.at < due.commits {
-            let stepped = self.step(due.period).await;
+    async fn goes_on(&mut self, period: u64) -> After {
+        loop {
+            let mut hand = match self.turns_to_next().await {
+                Ok(Some(hand)) => hand,
+                Ok(None) => return After::Next,
+                Err(error) => {
+                    self.could_not(&error);
+                    return After::Block;
+                }
+            };
+            let stepped = self.step(&mut hand, period).await;
             if let Err(error) = &stepped {
                 self.process = None;
                 self.could_not(error);
             }
-            if self.cursor.after(&stepped) == After::Block {
+            if self.cursor.after(&stepped, hand.committed.height) == After::Block {
+                self.at_hand = Some(hand);
                 return After::Block;
             }
-            self.stage = Stage::Proofs;
             self.said = None;
         }
-        After::Next
+    }
+
+    /// The first commit the role keeps after the one passed last, as it stands now, with what this
+    /// checker had found of that very commit before.
+    async fn turns_to_next(&mut self) -> Result<Option<AtHand>> {
+        let from = self.cursor.asks_from();
+        let mut kept = kept_from(&self.daemon, &self.session, from, 2).await?;
+        let first = kept
+            .first()
+            .map(|(index, committed)| (*index, committed.height));
+        if self.cursor.begins_anew(first) {
+            self.told = 0;
+            kept = kept_from(&self.daemon, &self.session, 0, 1).await?;
+        }
+        let next = kept.into_iter().find(|(index, _)| *index >= self.cursor.at);
+        let Some((index, committed)) = next else {
+            return Ok(None);
+        };
+        let before = self
+            .at_hand
+            .take()
+            .filter(|hand| index == self.cursor.at && hand.committed.height == committed.height);
+        self.cursor.at = index;
+        Ok(Some(match before {
+            Some(hand) => AtHand { committed, ..hand },
+            None => AtHand {
+                committed,
+                stage: Stage::Proofs,
+                fault: None,
+            },
+        }))
     }
 
     async fn says_checked(&mut self, after: After) -> After {
@@ -289,34 +374,34 @@ impl<E: Context> Checker<E> {
         self.said = Some(why);
     }
 
-    async fn step(&mut self, period: u64) -> Result<After> {
+    async fn step(&mut self, hand: &mut AtHand, period: u64) -> Result<After> {
         loop {
-            if self.fault.is_none() {
-                match self.look().await? {
+            if hand.fault.is_none() {
+                match self.look(hand).await? {
                     Found::Passed => return Ok(After::Next),
                     Found::Never(why) => {
                         tracing::warn!(target: TARGET, event = "session_unchecked", program = %self.session.program, room = %self.session.room, commit = self.cursor.at, reason = "beyond_checking", why, "no member can settle this commit of a session; passing over it");
                         return Ok(After::Next);
                     }
-                    Found::Fault(act) => self.fault = Some(Telling::of(act)),
+                    Found::Fault(act) => hand.fault = Some(Telling::of(act)),
                 }
             }
-            let told = self.tell(period).await?;
+            let told = self.tell(hand.fault.as_mut(), period).await?;
             if told != Told::Waits {
-                self.fault = None;
+                hand.fault = None;
             }
-            if let Some(after) = self.stage.after(told) {
+            if let Some(after) = hand.stage.after(told) {
                 return Ok(after);
             }
         }
     }
 
-    async fn tell(&mut self, period: u64) -> Result<Told> {
+    async fn tell(&mut self, fault: Option<&mut Telling>, period: u64) -> Result<Told> {
         let height = self.daemon.view()?.tip().height;
         let stands = kept_commit(&self.daemon, &self.session, self.cursor.at)
             .await?
             .is_some_and(|committed| committed.standing == Standing::Standing);
-        let Some(fault) = self.fault.as_mut().filter(|_| stands) else {
+        let Some(fault) = fault.filter(|_| stands) else {
             return Ok(Told::Settled);
         };
         let refused = match fault.due(height, period) {
@@ -329,23 +414,14 @@ impl<E: Context> Checker<E> {
         })
     }
 
-    async fn look(&mut self) -> Result<Found> {
-        let kept = first_kept(&self.daemon, &self.session, self.cursor.at).await?;
-        let Some((index, committed)) = kept else {
-            return Ok(Found::Never("the sessions role does not keep it".into()));
-        };
-        let passed_over = index != self.cursor.at;
-        if passed_over {
-            self.cursor.at = index;
-            self.stage = Stage::Proofs;
-        }
+    async fn look(&mut self, hand: &mut AtHand) -> Result<Found> {
         let Committed {
             commit,
             by,
             height,
             standing,
-        } = committed;
-        let nothing_to_check = standing != Standing::Standing || by == self.daemon.identity;
+        } = &hand.committed;
+        let nothing_to_check = *standing != Standing::Standing || *by == self.daemon.identity;
         if nothing_to_check {
             return Ok(Found::Passed);
         }
@@ -361,13 +437,13 @@ impl<E: Context> Checker<E> {
             .daemon
             .view()?
             .source()
-            .runs(height, Version::RoomFaults);
-        let judged = reported && self.stage == Stage::Proofs;
+            .runs(*height, Version::RoomFaults);
+        let judged = reported && hand.stage == Stage::Proofs;
         let (log, unsigned) = match judged {
-            true => unsigned_in(&self.session, index, setting.version, log).await?,
+            true => unsigned_in(&self.session, self.cursor.at, setting.version, log).await?,
             false => (log, None),
         };
-        self.stage = Stage::Replay;
+        hand.stage = Stage::Replay;
         if let Some(unsigned) = unsigned {
             return Ok(Found::Fault(unsigned));
         }
@@ -389,8 +465,8 @@ impl<E: Context> Checker<E> {
             Ok(Replayed::Diverged {
                 position, state, ..
             }) => {
-                self.stage = Stage::Over;
-                self.forged(index, position, state.into_iter().collect())
+                hand.stage = Stage::Over;
+                self.forged(self.cursor.at, position, state.into_iter().collect())
             }
         }
     }
