@@ -47,7 +47,14 @@ per-thread arenas after bursts of work. The binary keeps one jemalloc arena a
 core (`malloc_conf` in `bin/node/src/main.rs`), where jemalloc would keep four:
 an arena gives its freed pages back only as a thread asks something of it, so a
 node that went quiet holds more of them the more arenas it has. Other targets
-keep the system allocator. No preload library or allocator tuning is required.
+keep the system allocator, and so does a halo on every target. On Linux GNU a
+halo tells glibc as it starts to keep one arena a core and to give back what is
+freed at an arena's end (`crates/halo-node/src/freed.rs`): it hands its work
+round hundreds of threads, and glibc would keep up to eight arenas a core, each
+with as much freed memory as twice the largest buffer it took back. A program
+that embeds a halo and has more than eight arenas before the halo starts gets
+the second alone, since glibc settles their number once. No preload library or
+allocator tuning is required.
 
 ## Found a network
 

@@ -436,6 +436,7 @@ pub fn run(
     mut runner: RunBy,
     hold: &Hold,
 ) -> Result<(), Ended> {
+    crate::freed::goes_back();
     let is_a_process = matches!(runner, RunBy::Process);
     if is_a_process {
         moves::began(workspace.dir(), Role::Halo).map_err(said)?;

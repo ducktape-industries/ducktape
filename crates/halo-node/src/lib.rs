@@ -5,6 +5,7 @@ mod admission;
 mod attached;
 mod by_link;
 mod cpus;
+mod freed;
 pub mod introducing;
 mod join;
 mod light;
