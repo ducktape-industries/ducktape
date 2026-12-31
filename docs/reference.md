@@ -143,8 +143,8 @@ code = "ping.wasm"
 params = "ping.params"        # optional: the bytes the program's init receives
 
 [[blobs]]                     # optional: files the network stores from genesis, handed to the programs role by name; what each is for is that program's to say
-name = "explorer"
-code = "explorer_view.wasm"
+name = "reports"
+code = "reports_view.wasm"
 
 [limits]                      # optional, and each key in it; a file without it founds on these. `limits = "none"`, among the first keys, founds on none
 fuel = 2000000000             # what one frame may spend ("What a run may spend")

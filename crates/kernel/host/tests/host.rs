@@ -436,7 +436,7 @@ fn founding_admits_every_program_and_the_host_reopens() {
         let mut founded = standard();
         // a blob has no program behind it: it is stored, never admitted
         founded.blobs.push(FoundingBlob {
-            name: "explorer".into(),
+            name: "events".into(),
             bytes: b"view".to_vec(),
         });
         let founder = abi::kernel::identity::Founder {
@@ -514,7 +514,7 @@ fn founding_admits_every_program_and_the_host_reopens() {
         let handed = stored(&host, "programs", fixture_programs::FOUNDING).unwrap();
         let (blobs, by, params): (Vec<programs::Stored>, Option<_>, Vec<u8>) =
             abi::decode(&handed).unwrap();
-        assert_eq!(blobs[0].name, "explorer");
+        assert_eq!(blobs[0].name, "events");
         assert!(stored(&host, BLOBS, &abi::encode(&blobs[0].blob)).is_some());
         assert_eq!(by, Some(founder));
         assert_eq!(params, b"its own");

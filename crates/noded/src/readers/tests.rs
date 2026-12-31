@@ -46,11 +46,11 @@ fn with_no_name_listed_every_read_is_admitted() {
 
 #[test]
 fn a_reader_reads_every_program_but_the_listed_ones_it_is_not_admitted_to() {
-    let designer = listed(&["compute", "explorer"], Some(30), false);
+    let designer = listed(&["compute", "events"], Some(30), false);
     assert!(admits(&designer, Read::Program("chat")));
     assert!(!admits(&designer, Read::Program("compute")));
-    let explorer = Read::Program("explorer");
-    let judged = designer.admitted(&explorer, undeclared).unwrap();
+    let events = Read::Program("events");
+    let judged = designer.admitted(&events, undeclared).unwrap();
     assert_eq!(judged.unwrap_err().reason, reason::UNAUTHORIZED);
 }
 
