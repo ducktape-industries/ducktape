@@ -88,6 +88,8 @@ per-area README under `ops/`.
 - Which binary runs a workspace is the workspace's own network's to say: the core its vote
   adopted (`node_home::adopted`), which `run`, `start`, a service, a container and `halo` all
   become by themselves. Nothing else, no app, starter or installer, replaces, picks or pins it.
+  A coordinator is of no network: it runs the file its operator starts, or, at the time of day they
+  set, its publisher's later release (`halo-node`'s `renewing.rs`).
 - What an earlier core a network was given left on a disk opens in every later one, on networks
   nobody here founded or can name. A release that needs something new of a ledger makes it
   itself at start, from what the ledger holds, and a test opens a ledger the earlier

@@ -152,6 +152,22 @@ pub fn take(workspace: &Path, role: Role, version: u64, blob: &BlobId, body: &[u
     placed(&dir.join(role.taken()), &abi::encode(blob), READS)
 }
 
+/// Removes each program of `role` that was taken here and is neither the one that worked last nor the one that runs.
+pub fn lets_go_of_the_rest(workspace: &Path, role: Role) -> Result<()> {
+    let kept = [moves::worked(workspace, role)?, running()];
+    for version in versions(workspace)? {
+        let taken = taken(workspace, role, version)?;
+        let is_kept = taken.is_some() && kept.contains(&taken);
+        if is_kept {
+            continue;
+        }
+        let dir = folder(workspace, version);
+        unmarked(&dir, role)?;
+        removed(&dir.join(role.file()))?;
+    }
+    Ok(())
+}
+
 fn unmarked(dir: &Path, role: Role) -> Result<()> {
     removed(&dir.join(role.taken()))?;
     let folder = std::fs::File::open(dir).on(dir.display())?;
@@ -447,6 +463,23 @@ pub fn become_at_start(
     Err(unstarted(&program, &error))
 }
 
+/// Has the workspace run the file this process was started with where that was built later, at `built`, than the core a
+/// start would run here: a person put it there since. Each core here was taken as the version its own time says, and a
+/// file that names no time is later than none.
+pub fn runs_a_later_file(workspace: &Workspace, role: Role, built: Option<u64>) -> Result<()> {
+    let dir = workspace.dir();
+    let is_the_file = running().is_none();
+    let record = moves::read(dir, role)?.filter(|_| is_the_file);
+    let Some(runs) = record.and_then(|record| moves::at_start(record).0) else {
+        return Ok(());
+    };
+    let core = program_of(dir, role, runs)?;
+    match core.is_some_and(|core| built > Some(core.version)) {
+        true => moves::runs_the_file_it_is_started_with(dir, role),
+        false => Ok(()),
+    }
+}
+
 fn begins(workspace: &Workspace, role: Role) -> Result<()> {
     let dir = workspace.dir();
     if !moves::is_tried_here(dir, role)? {
@@ -534,11 +567,14 @@ fn starts_as_the_last_named(workspace: &Workspace, role: Role, executes: u64) ->
     Ok(Some((named, command)))
 }
 
+/// The socket a process serves on and the hold it keeps, for the program that takes its place. One that serves no HTTP
+/// hands on neither: its hold is let go as the next program begins, which takes it anew.
+pub type Hands<'a> = Option<(&'a TcpListener, &'a Hold)>;
+
 pub fn become_in_place(
     workspace: &Workspace,
     role: Role,
-    http: &TcpListener,
-    hold: &Hold,
+    hands: Hands,
     stop_was_asked: impl FnOnce() -> bool,
 ) -> Stayed {
     let chosen = chosen(workspace.dir(), role).and_then(|(program, left)| {
@@ -551,7 +587,7 @@ pub fn become_in_place(
         Ok(chosen) => chosen,
         Err(why) => return Stayed::Failed(why),
     };
-    if let Err(stayed) = handed_on(&mut command, http, hold, stop_was_asked) {
+    if let Err(stayed) = handed_on(&mut command, hands, stop_was_asked) {
         return stayed;
     }
     let said_for_it = unsaid.map(|left| moves::started(workspace.dir(), role, &left));
@@ -562,19 +598,18 @@ pub fn become_in_place(
     Stayed::Failed(unstarted(&program, &error))
 }
 
-/// Starts this process anew in its place, asked at the height `at`, as whoever started it would: the file it was
-/// started with, with the same arguments, which then becomes the core its workspace names, if it names one.
+/// Starts this process anew in its place, asked at the height `at` where its network asked, as whoever started it would:
+/// the file it was started with, with the same arguments, which then becomes the core its workspace names, if it names one.
 pub fn start_again_in_place(
-    at: u64,
-    http: &TcpListener,
-    hold: &Hold,
+    at: Option<u64>,
+    hands: Hands,
     stop_was_asked: impl FnOnce() -> bool,
 ) -> Stayed {
     let mut command = match started_with().and_then(|file| anew(&file, at)) {
         Ok(command) => command,
         Err(error) => return Stayed::Failed(format!("the file this was started with: {error}")),
     };
-    if let Err(stayed) = handed_on(&mut command, http, hold, stop_was_asked) {
+    if let Err(stayed) = handed_on(&mut command, hands, stop_was_asked) {
         return stayed;
     }
     let error = command.exec();
@@ -585,7 +620,7 @@ pub fn start_again_in_place(
 }
 
 /// Where the file is gone from the disk, the program this process runs still starts, and the computer comes back.
-fn anew(file: &Path, at: u64) -> std::io::Result<Command> {
+fn anew(file: &Path, at: Option<u64>) -> std::io::Result<Command> {
     let program = match file.exists() {
         true => file.to_owned(),
         false => own_program()?,
@@ -594,9 +629,12 @@ fn anew(file: &Path, at: u64) -> std::io::Result<Command> {
     command
         .arg0(file)
         .args(std::env::args_os().skip(1))
-        .env(ASKED_AT, leaving(std::process::id(), at.to_string()))
+        .env_remove(ASKED_AT)
         .env_remove(STARTED_WITH)
         .env_remove(RUNNING);
+    if let Some(at) = at {
+        command.env(ASKED_AT, leaving(std::process::id(), at.to_string()));
+    }
     Ok(command)
 }
 
@@ -610,15 +648,17 @@ pub fn own_program() -> std::io::Result<PathBuf> {
 
 fn handed_on(
     command: &mut Command,
-    http: &TcpListener,
-    hold: &Hold,
+    hands: Hands,
     stop_was_asked: impl FnOnce() -> bool,
 ) -> std::result::Result<(), Stayed> {
-    let handed = hold
-        .handed()
-        .map_err(said)
-        .and_then(|hold| service::hand_on(command, http, hold))
-        .and_then(|()| cpus::unpin_first().map_err(said));
+    let handed = match hands {
+        Some((http, hold)) => hold
+            .handed()
+            .map_err(said)
+            .and_then(|hold| service::hand_on(command, http, hold)),
+        None => Ok(()),
+    };
+    let handed = handed.and_then(|()| cpus::unpin_first().map_err(said));
     handed.map_err(Stayed::Failed)?;
     match stop_was_asked() {
         true => Err(Stayed::Asked),
@@ -804,7 +844,7 @@ mod tests {
         moves::choose(dir.path(), Role::Node, blob(1), Some(1), 3).unwrap();
         let hold = workspace.hold(crate::Holder::Run).unwrap();
         let http = TcpListener::bind("127.0.0.1:0").unwrap();
-        become_in_place(&workspace, Role::Node, &http, &hold, stop_was_asked)
+        become_in_place(&workspace, Role::Node, Some((&http, &hold)), stop_was_asked)
     }
 
     #[test]
@@ -817,7 +857,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hold = Workspace::at(dir.path()).hold(crate::Holder::Run).unwrap();
         let http = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stayed = start_again_in_place(7, &http, &hold, || true);
+        let stayed = start_again_in_place(Some(7), Some((&http, &hold)), || true);
         assert_eq!(stayed, Stayed::Asked);
     }
 
@@ -992,6 +1032,48 @@ mod tests {
     }
 
     #[test]
+    fn a_file_built_later_than_the_core_a_start_would_run_runs_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let dir = dir.path();
+        let built = |at| {
+            runs_a_later_file(&workspace, Role::Node, Some(at)).unwrap();
+            starts(&workspace)
+        };
+        moves::began(dir, Role::Node).unwrap();
+        assert_eq!(built(20), None);
+        take(dir, Role::Node, 20, &blob(1), b"one").unwrap();
+        let worked = moves::Moves {
+            worked: Some(blob(1)),
+            tries: None,
+        };
+        moves::started(dir, Role::Node, &worked).unwrap();
+        assert_eq!(built(20), Some(folder(dir, 20).join("ducktape")));
+        assert_eq!(built(21), None);
+    }
+
+    #[test]
+    fn a_workspace_lets_go_of_every_core_but_the_one_that_worked() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        take(dir, Role::Halo, 10, &blob(1), b"worked").unwrap();
+        take(dir, Role::Halo, 20, &blob(2), b"went back").unwrap();
+        take(dir, Role::Node, 20, &blob(3), b"a node").unwrap();
+        std::fs::create_dir_all(folder(dir, 30)).unwrap();
+        std::fs::write(folder(dir, 30).join("halo"), b"cut").unwrap();
+        let worked = moves::Moves {
+            worked: Some(blob(1)),
+            tries: None,
+        };
+        moves::started(dir, Role::Halo, &worked).unwrap();
+        lets_go_of_the_rest(dir, Role::Halo).unwrap();
+        assert_eq!(newest(dir, Role::Halo).unwrap().unwrap().blob, blob(1));
+        assert!(!folder(dir, 20).join("halo").exists());
+        assert!(!folder(dir, 30).join("halo").exists());
+        assert_eq!(newest(dir, Role::Node).unwrap().unwrap().blob, blob(3));
+    }
+
+    #[test]
     fn a_workspace_that_does_not_follow_takes_only_what_its_operator_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::at(dir.path());
@@ -1097,7 +1179,7 @@ mod tests {
         assert_eq!(file, std::env::current_exe().unwrap());
         std::fs::write(workspace.settings_file(), "follow_core = false\n").unwrap();
         moves::runs_the_file_it_is_started_with(dir.path(), Role::Node).unwrap();
-        let again = anew(&file, 91).unwrap();
+        let again = anew(&file, Some(91)).unwrap();
         assert_eq!(Path::new(again.get_program()), file);
         assert_eq!(left_by(&again, RUNNING), Some(None), "it is no core yet");
         assert_eq!(left_by(&again, STARTED_WITH), Some(None));
@@ -1109,7 +1191,7 @@ mod tests {
     #[test]
     fn a_process_whose_file_is_gone_starts_again_as_the_program_it_runs() {
         let gone = tempfile::tempdir().unwrap().path().join("ducktape");
-        let again = anew(&gone, 91).unwrap();
+        let again = anew(&gone, Some(91)).unwrap();
         assert_eq!(Path::new(again.get_program()), own_program().unwrap());
     }
 }

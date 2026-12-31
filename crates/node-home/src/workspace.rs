@@ -12,11 +12,14 @@ use stored::Stored;
 
 use crate::config::{LightSettings, Settings, cpu_list};
 use crate::names::{
-    ANCHOR, CARRIED, COORDINATORS, COORDINATORS_LISTED as LISTED, COORDINATORS_TOLD as TOLD,
+    ANCHOR, CARRIED, COORDINATORS, COORDINATORS_LISTED as LISTED, COORDINATORS_TOLD as TOLD, CORE,
     DESCRIPTOR, FOUNDING, HALO, HALO_NODE, HTTP, IDENTITY, INTRODUCED, KNOWN_NETWORK, NODE,
-    OLDER_WAYS, OWNER, PROGRAMS, REMEMBERED, RUNTIME, SETUP_CODE, SOURCE, UNLISTED,
+    OLDER_WAYS, OWNER, PROGRAMS, REMEMBERED, RUNTIME, SETUP_CODE, SOURCE, STOOD, UNLISTED,
 };
 use crate::{CpuList, Error, On as _, Place, Result, whole};
+
+/// All a coordinator keeps that the next core has to read.
+const OF_A_COORDINATOR: [&str; 5] = [IDENTITY, NODE, REMEMBERED, CARRIED, OLDER_WAYS];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HaloOwner {
@@ -627,6 +630,41 @@ impl Workspace {
         whole::replace(&folder.join(way), &[])
     }
 
+    /// The networks that stood with this workspace's coordinator as it left for a later core, until that one worked.
+    pub fn stood<T: Stored>(&self) -> Result<Option<T>> {
+        self.kept_record(STOOD)
+    }
+
+    pub fn keep_stood<T: Stored>(&self, stood: &T) -> Result<()> {
+        self.write_record(STOOD, stood)
+    }
+
+    pub fn forget_stood(&self) -> Result<()> {
+        removed([self.dir.join(STOOD)].into_iter())
+    }
+
+    /// A copy of what this workspace's coordinator keeps, its key too, for a later core to be tried on.
+    pub fn copied_for_a_trial(&self) -> Result<Workspace> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        self.forget_the_trial()?;
+        let copy = self.trial();
+        let mut private = std::fs::DirBuilder::new();
+        let made = private.recursive(true).mode(0o700).create(&copy);
+        made.on(copy.display())?;
+        for name in OF_A_COORDINATOR {
+            copied(&self.dir.join(name), &copy.join(name))?;
+        }
+        Ok(Workspace::at(copy))
+    }
+
+    pub fn forget_the_trial(&self) -> Result<()> {
+        removed([self.trial()].into_iter())
+    }
+
+    fn trial(&self) -> PathBuf {
+        self.dir.join(CORE).join("trial")
+    }
+
     pub fn clear_unfounded(&self, left: &[&str]) -> Result<()> {
         if self.joined() {
             return Ok(());
@@ -751,6 +789,25 @@ pub fn invite(identity: &ed25519::PrivateKey, grant: Grant) -> Invite {
 
 fn read<T: Stored>(bytes: &[u8]) -> Result<T> {
     stored::decode(bytes).map_err(|unread| Error::Corrupt(unread.to_string()))
+}
+
+/// Copies a file, or a folder of files, where there is one.
+fn copied(from: &Path, to: &Path) -> Result<()> {
+    let files = match std::fs::read_dir(from) {
+        Ok(files) => files,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            return std::fs::copy(from, to).map(drop).on(from.display());
+        }
+        Err(error) => return Err(Error::io(from.display(), error)),
+    };
+    std::fs::create_dir(to).on(to.display())?;
+    for file in files {
+        let name = file.on(from.display())?.file_name();
+        let from = from.join(&name);
+        std::fs::copy(&from, to.join(&name)).on(from.display())?;
+    }
+    Ok(())
 }
 
 fn removed(paths: impl Iterator<Item = PathBuf>) -> Result<()> {
@@ -1093,6 +1150,29 @@ mod tests {
         workspace.forget_setup_code().unwrap();
         assert!(!dir.path().join("setup-code").exists());
         assert!(workspace.setup_code().unwrap() != code);
+    }
+
+    #[test]
+    fn a_trial_is_given_what_a_coordinator_keeps_and_changes_none_of_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        std::fs::write(dir.path().join("hold"), "").unwrap();
+        std::fs::write(dir.path().join("identity.key"), "key").unwrap();
+        std::fs::create_dir(dir.path().join("remembered")).unwrap();
+        std::fs::write(dir.path().join("remembered/7577"), "network").unwrap();
+        workspace.copied_for_a_trial().unwrap();
+        let copy = workspace.copied_for_a_trial().unwrap();
+        let mode = std::fs::metadata(copy.dir()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let kept = |of: &Workspace, name: &str| std::fs::read_to_string(of.dir().join(name)).ok();
+        assert_eq!(kept(&copy, "identity.key").as_deref(), Some("key"));
+        assert_eq!(kept(&copy, "hold"), None);
+        std::fs::write(copy.dir().join("remembered/7577"), "another").unwrap();
+        let own = kept(&workspace, "remembered/7577");
+        assert_eq!(own.as_deref(), Some("network"));
+        workspace.forget_the_trial().unwrap();
+        assert!(!copy.dir().exists());
     }
 
     #[test]

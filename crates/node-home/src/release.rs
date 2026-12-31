@@ -6,6 +6,7 @@ use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use abi::BlobId;
 use node_client::{Tcp, Way};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -17,6 +18,7 @@ pub mod signed;
 pub const FILE: &str = "release.signed.json";
 pub const DUCKTAPE: &str = "ducktape";
 const FOUND: &str = "ducktape-found";
+const HALO: &str = "halo";
 /// The names git runs ducktape by: a `duck://` remote's helper, and the command `git duck`.
 const GIT_NAMES: [&str; 2] = ["git-remote-duck", "git-duck"];
 const PUBLISHER: &str = "https://dl.ducktape.industries";
@@ -96,6 +98,8 @@ struct Named {
     time: u64,
     #[serde(default)]
     binaries: BTreeMap<String, Program>,
+    #[serde(default)]
+    halo: BTreeMap<String, Program>,
     #[serde(default)]
     found: BTreeMap<String, Program>,
     /// The other commands of the release, by the name each goes by in a folder.
@@ -177,6 +181,30 @@ impl Channel {
 impl Release<'_> {
     pub fn commit(&self) -> Option<&str> {
         self.names.commit.as_deref()
+    }
+
+    /// What tells it from every other release, and an earlier one from a later: the time of its commit, in seconds.
+    pub fn number(&self) -> u64 {
+        self.names.time
+    }
+
+    /// This release's `halo` for this platform, by its sha256.
+    pub fn halo(&self) -> Result<BlobId, Refused> {
+        let halo = self.halo_named()?;
+        let sum = hex::decode(&halo.sha256).ok();
+        let sum = sum.and_then(|sum| <[u8; 32]>::try_from(sum).ok());
+        sum.map(BlobId::Sha256).ok_or_else(|| Refused::Unsigned {
+            url: self.channel.url(),
+            said: format!("{} is no sha256", halo.sha256),
+        })
+    }
+
+    pub async fn halo_fetched(&self) -> Result<Vec<u8>, Refused> {
+        self.halo_named()?.fetched(self.channel, |_, _| {}).await
+    }
+
+    fn halo_named(&self) -> Result<&Program, Refused> {
+        self.program(&self.names.halo, HALO, &adopted::platform())
     }
 
     /// Puts this release's `ducktape` in `folder`, unless the one there is it or came of a release as new. It makes

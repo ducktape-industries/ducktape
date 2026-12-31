@@ -3272,6 +3272,7 @@ dependencies = [
  "delivery",
  "disk",
  "ducklink",
+ "ed25519-dalek",
  "finding",
  "futures",
  "git-remote-duck",

@@ -473,6 +473,11 @@ impl Coordinator {
         self.links.connected()
     }
 
+    /// Closes its links and ends once each close is sent, so whoever held one links anew at once.
+    pub async fn stopped(self) {
+        self.links.hang_up().await;
+    }
+
     pub fn endpoint_lost(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.links.endpoint_lost()
     }

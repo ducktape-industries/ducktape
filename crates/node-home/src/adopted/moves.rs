@@ -249,7 +249,7 @@ pub(super) fn comes_back_to(workspace: &Path, role: Role, core: Option<BlobId>) 
     Ok(worked(workspace, role)? == core)
 }
 
-pub(super) fn is_tried_here(workspace: &Path, role: Role) -> Result<bool> {
+pub fn is_tried_here(workspace: &Path, role: Role) -> Result<bool> {
     let tries = read(workspace, role)?.and_then(|moves| moves.tries);
     Ok(tries.is_some_and(|tried| tried.is_here()))
 }

@@ -14,6 +14,7 @@ mod mesh;
 mod placed;
 pub mod process;
 mod reach;
+pub mod renewing;
 mod tunnel;
 mod verb;
 

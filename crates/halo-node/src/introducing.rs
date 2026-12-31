@@ -103,7 +103,7 @@ pub fn enter(workspace: &Workspace, card: &str) -> Result<Entry, String> {
     entry.ok_or_else(|| "the network was not entered".to_owned())
 }
 
-fn kept(workspace: &Workspace, taken: &Taken) -> Result<(), node_home::Error> {
+pub(crate) fn kept(workspace: &Workspace, taken: &Taken) -> Result<(), node_home::Error> {
     for network in &taken.keep {
         workspace.remember(&name(network.genesis()), network)?;
     }

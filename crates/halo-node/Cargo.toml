@@ -57,6 +57,7 @@ url = "2"
 wasmparser = { workspace = true }
 
 [dev-dependencies]
+ed25519-dalek = { workspace = true }
 finding = { workspace = true, features = ["testkit"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 halo = { workspace = true, features = ["sim"] }

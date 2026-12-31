@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use halo_node::process::{Bootstrap, Ended, RunBy};
+use halo_node::process::{Bootstrap, Coordinating, Ended, RunBy};
+use halo_node::renewing::{self, Daily};
 use node_home::adopted::{self, Role};
 use node_home::service::{self, LOG, Refused, Unit};
 use node_home::{Holder, Place, Settings, Workspace, lifetime};
@@ -168,6 +169,32 @@ enum Verb {
                     entered are kept beside them"
         )]
         keeps: usize,
+        #[arg(
+            long,
+            value_name = "HH:MM",
+            help = "when it moves to a later release by itself, a time of day in UTC [default: \
+                    never]. An hour before, it takes the release its publisher signed last, tries it \
+                    beside itself and says in its log which it is. It moves in its own process, \
+                    under the same key and line, and goes back once if most of its networks do not \
+                    come back within five minutes. `follow_core = false` in its node.toml holds it \
+                    where it is. Without this it runs the file it is started with"
+        )]
+        updates_at: Option<Daily>,
+    },
+    #[command(
+        name = renewing::TRIES,
+        hide = true,
+        about = "run a coordinator's line in a copy of its workspace until a device was answered there; \
+                 the coordinator that is to become this core asks"
+    )]
+    Tries {
+        #[arg(long = "in", value_name = "FOLDER")]
+        copy: PathBuf,
+        #[arg(
+            last = true,
+            help = "what the coordinator was started with, without its program"
+        )]
+        line: Vec<OsString>,
     },
     #[command(
         about = "enter a network whose first block names no computers into this workspace's \
@@ -241,25 +268,66 @@ fn exit_of(done: &Result<(), Ended>) -> u8 {
     }
 }
 
-fn takes_over(line: Vec<OsString>) -> Result<(), String> {
+/// What the line of a running halo, without its program, says to this one.
+fn read(line: Vec<OsString>) -> Result<Cli, String> {
     let line = std::iter::once("halo".into()).chain(line);
-    match Cli::try_parse_from(line).map_err(said)?.verb {
-        None => Ok(()),
-        Some(_) => Err("this line runs no halo".to_owned()),
+    Cli::try_parse_from(line).map_err(said)
+}
+
+fn takes_over(line: Vec<OsString>) -> Result<(), String> {
+    let cli = read(line)?;
+    match cli.verb.is_none() || cli.renews() {
+        true => Ok(()),
+        false => Err("this line runs no halo".to_owned()),
+    }
+}
+
+fn tries(copy: PathBuf, line: Vec<OsString>) -> Result<(), String> {
+    match read(line)?.verb {
+        Some(Verb::Coordinate {
+            carries,
+            carries_a_day,
+            keeps,
+            ..
+        }) => {
+            let carries = halo_node::introducing::carries(carries, carries_a_day);
+            renewing::tries(&Workspace::at(copy), carries, keeps)
+        }
+        _ => Err("this line runs no coordinator".to_owned()),
+    }
+}
+
+impl Cli {
+    /// Whether it runs a coordinator that moves to later releases by itself.
+    fn renews(&self) -> bool {
+        matches!(
+            self.verb,
+            Some(Verb::Coordinate {
+                updates_at: Some(_),
+                ..
+            })
+        )
     }
 }
 
 fn execute(cli: Cli) -> Result<(), Ended> {
-    if let Some(Verb::TakesOver { line }) = cli.verb {
-        return Ok(takes_over(line)?);
+    match cli.verb {
+        Some(Verb::TakesOver { line }) => return Ok(takes_over(line)?),
+        Some(Verb::Tries { copy, line }) => return Ok(tries(copy, line)?),
+        _ => {}
     }
     service::reserves_what_it_hands_on_at().map_err(said)?;
+    let (serves, renews) = (cli.verb.is_none(), cli.renews());
     let dir = match cli.workspace {
         Some(dir) => dir,
         None => ducktape_home::root().map_err(said)?,
     };
     let workspace = Workspace::at(dir);
-    let serves = cli.verb.is_none();
+    if renews {
+        let built = node_home::build_time();
+        adopted::runs_a_later_file(&workspace, Role::Halo, built).map_err(said)?;
+        adopted::become_at_start(&workspace, Role::Halo, halo_node::EXECUTES)?;
+    }
     if serves {
         adopted::become_at_start(&workspace, Role::Halo, halo_node::EXECUTES)?;
         halo_node::delegated(&workspace, Role::Halo)?;
@@ -302,15 +370,22 @@ fn execute(cli: Cli) -> Result<(), Ended> {
             print!("{logs}");
             Ok(())
         }
-        Some(Verb::TakesOver { .. }) => unreachable!("answered before the workspace is found"),
+        Some(Verb::TakesOver { .. } | Verb::Tries { .. }) => {
+            unreachable!("answered before the workspace is found")
+        }
         Some(Verb::Coordinate {
             carries,
             carries_a_day,
             keeps,
+            updates_at,
         }) => {
             let hold = workspace.hold(Holder::Run).map_err(said)?;
-            let carries = halo_node::introducing::carries(carries, carries_a_day);
-            halo_node::process::coordinate(&workspace, &flags, carries, keeps, &hold)
+            let lets = Coordinating {
+                carries: halo_node::introducing::carries(carries, carries_a_day),
+                keeps,
+                updates_at,
+            };
+            halo_node::process::coordinate(&workspace, &flags, lets, &hold)
         }
         Some(Verb::Introduce { card }) => {
             let _stopped = workspace.hold(Holder::Run).map_err(said)?;

@@ -1115,6 +1115,36 @@ moved, whatever `[light] verify` says, since that program runs outside every gra
 with its node. A halo with no `[light]` proves nothing and stays on the file it was
 started as.
 
+A coordinator (`halo coordinate`) is of no network, so no vote names its core. It runs the file it is started
+with, unless its operator gives it a time of day, `--updates-at HH:MM` in UTC: then it moves to later releases of
+its publisher by itself (`crates/halo-node/src/renewing.rs`). It reads the channel its build names. The time in the
+signed file, that of the release's commit, is the release's number, and a release is later where that time is
+later than the running build's; a build that names no time counts as older than any.
+
+An hour before that time of day it takes the `halo` of such a release into `core/<number>/halo`, checked against
+the signed sha256, and starts it beside itself as `tries`, with its own line, on a copy of what the workspace keeps
+(`core/trial/`) and a port of its own. The release reads all of it and writes each network anew, and a device whose
+key nobody knows asks it for every one by the network's link. It prints the genesis of each it answered for, a line
+each, and the running core refuses a release that leaves out one it reads itself. Then the running core reads that
+copy, since it may have to go on from what a later one wrote. Its log says `core_waits` with the number and the time it moves, or
+`core_untaken` with why it does not, and it looks again the next day.
+
+At that time it keeps which networks stand with it, each by its link (`stood`), closes its links, so that every node links anew at
+once, and becomes the release in its own process as a halo becomes a voted core, with the same line and key, the
+same record (`core/halo.moves`) and the number for the decision. It serves no HTTP and hands on nothing: its hold is
+let go as the next program begins, which takes it anew. The release has worked once most of those networks stand
+again after five minutes, as a device that asks there for each is told; the log says `core_works` and names the
+missing ones. No answer within a minute is no work done.
+Else the core before it starts in the same process, on the same workspace, the log says `core_went_back` and why,
+and that number is not tried again; the next release is, on a later day. A release that crashes in those minutes
+comes to the same once the coordinator is started again, so one that updates itself runs under a service manager
+that does so. The programs of releases that neither worked last nor run are removed as the next one is taken.
+
+`follow_core = false` in `node.toml` holds a coordinator on the core it runs, and needs no restart: it is read as the
+hour begins and again as it ends. A file built later than the core that worked last runs at the next start, so a
+person can still put a newer one in place by hand. Without `--updates-at` the file it is started with runs, whatever
+`core/` holds, which is the way back from a release that proved bad later.
+
 A node tells valset what it runs, and a halo the halo program: the commit it was
 built from (none for a build that names none), the voted blob it became (none
 for a file a person put there) and the highest protocol it executes, whenever
@@ -5919,7 +5949,8 @@ of a pack of its op logs, history's block summaries, closes, openings, set chang
 first protocol decision and what became of the ops that wait, the activity index's frames and refusals, the workspace's
 `network`, `anchor`, `protocol`, `open-founding`, `coordinators`,
 `coordinators-told` and `known-network` files, each network an introducer remembers (`remembered/`) and what the
-links it carried took of a day (`carried-of-a-day`), the light node's trust, the lanes table in a halo's peer
+links it carried took of a day (`carried-of-a-day`), those that stood as it left for a later core (`stood`), the light
+node's trust, the lanes table in a halo's peer
 book, which cores the workspace ran and accepted (`core/node.moves`,
 `core/halo.moves`, `core/accepted`) and a confined run's `asked` and `ended`. A
 record of layout 1 is its bare borsh bytes; a later

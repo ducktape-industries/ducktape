@@ -17,6 +17,7 @@ use node_home::{End, HaloNode, Hold, Holder, Keeping, Logs, On as _, Settings, W
 use crate::introducing;
 use crate::join::By;
 use crate::reach::{Holds, Source, Vouch};
+use crate::renewing::{Daily, Here, Renewing};
 use crate::{HaloStands, Taken};
 
 mod words;
@@ -536,13 +537,22 @@ fn served(
                 return Err(Ended::Unlisted(why));
             }
             Err(crate::Error::Outdated) => {
-                adopted::become_in_place(&home, Role::Halo, &kept, hold, node_home::was_asked)
+                adopted::become_in_place(
+                    &home,
+                    Role::Halo,
+                    Some((&kept, hold)),
+                    node_home::was_asked,
+                )
             }
             Err(crate::Error::AskedAgain { at }) if is_a_process => {
                 if let Err(error) = moves::stops(home.dir(), Role::Halo) {
                     tracing::error!(target: "ducktape::halo", event = "core_unmarked", %error, "the workspace does not keep how this core ended");
                 }
-                adopted::start_again_in_place(at, &kept, hold, node_home::was_asked)
+                adopted::start_again_in_place(
+                    Some(at),
+                    Some((&kept, hold)),
+                    node_home::was_asked,
+                )
             }
             ran => return ran.map_err(Ended::from),
         };
@@ -567,26 +577,73 @@ pub fn end_of(ran: &Result<(), Ended>) -> End {
 /// warning of a send that failed says the address it was for.
 const COORDINATOR_LOG: &str = "info,quinn_udp=off";
 
+/// What a coordinator's operator lets it do.
+pub struct Coordinating {
+    pub carries: halo::Carries,
+    pub keeps: usize,
+    /// When it moves to a later release, where it may.
+    pub updates_at: Option<Daily>,
+}
+
+/// How a coordinator that did its work goes on.
+enum Goes {
+    Stops,
+    /// As the release it chose.
+    On,
+}
+
 pub fn coordinate(
     workspace: &Workspace,
     flags: &Settings,
-    carries: halo::Carries,
-    keeps: usize,
+    lets: Coordinating,
     hold: &Hold,
 ) -> Result<(), Ended> {
-    let ran = coordinated(workspace, flags, carries, keeps, hold);
+    let dir = workspace.dir();
+    if lets.updates_at.is_some() {
+        moves::began(dir, Role::Halo).map_err(said)?;
+    }
+    let stayed = match coordinated(workspace, flags, lets, hold) {
+        Ok(Goes::Stops) => {
+            moves::stops(dir, Role::Halo).map_err(said)?;
+            Ok(Stayed::Asked)
+        }
+        Ok(Goes::On) => Ok(adopted::become_in_place(
+            workspace,
+            Role::Halo,
+            None,
+            node_home::was_asked,
+        )),
+        Err(ended) => goes_back(dir, ended),
+    };
+    let ran = match stayed {
+        Ok(Stayed::Asked) => Ok(()),
+        Ok(Stayed::Failed(why)) => Err(Ended::Failed(why)),
+        Err(ended) => Err(ended),
+    };
     hold.ended(end_of(&ran)).map_err(said)?;
     ran
+}
+
+/// Has a release that ended before it had worked here give way to the core before it, in the same process.
+fn goes_back(workspace: &Path, ended: Ended) -> Result<Stayed, Ended> {
+    if !moves::is_tried_here(workspace, Role::Halo).map_err(said)? {
+        return Err(ended);
+    }
+    moves::fails(workspace, Role::Halo, &ended.to_string()).map_err(said)?;
+    Ok(adopted::start_again_in_place(
+        None,
+        None,
+        node_home::was_asked,
+    ))
 }
 
 fn coordinated(
     workspace: &Workspace,
     flags: &Settings,
-    carries: halo::Carries,
-    keeps: usize,
+    lets: Coordinating,
     hold: &Hold,
-) -> Result<(), Ended> {
-    let introducer = introducing::introducer(workspace, carries, keeps).map_err(said)?;
+) -> Result<Goes, Ended> {
+    let introducer = introducing::introducer(workspace, lets.carries, lets.keeps).map_err(said)?;
     let (_, halo) = node_home::settle_sockets(workspace, flags).map_err(said)?;
     let halo = halo.at();
     let udp = named("--halo", halo, UdpSocket::bind(halo))?;
@@ -604,12 +661,24 @@ fn coordinated(
         let coordinator = halo::Coordinator::start(&context, key.clone(), udp.into(), introducer)
             .map_err(said)?;
         println!("key {}", abi::hex(key.public_key().as_ref()));
-        println!("halo {}", coordinator.udp().map_err(said)?);
+        let udp = coordinator.udp().map_err(said)?;
+        println!("halo {udp}");
         hold.serving().map_err(said)?;
-        tokio::select! {
+        let renewed = async {
+            let Some(at) = lets.updates_at else {
+                return std::future::pending().await;
+            };
+            let here = Here::at(udp, key.public_key());
+            let renewing = Renewing::new(context, workspace, at, here);
+            renewing.goes_on().await
+        };
+        let goes = tokio::select! {
             () = coordinator.endpoint_lost() => Err(Ended::EndpointLost),
-            () = signalled => Ok(()),
-        }
+            () = signalled => Ok(Goes::Stops),
+            chose = renewed => chose.map(|()| Goes::On).map_err(Ended::from),
+        };
+        coordinator.stopped().await;
+        goes
     })
 }
 

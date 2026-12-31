@@ -16,7 +16,7 @@ fn becomes(dir: &Path) {
     let workspace = Workspace::at(dir);
     let hold = workspace.hold(Holder::Run).unwrap();
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
-    let stayed = become_in_place(&workspace, Role::Node, &http, &hold, || false);
+    let stayed = become_in_place(&workspace, Role::Node, Some((&http, &hold)), || false);
     panic!("{stayed:?}");
 }
 

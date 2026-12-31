@@ -1654,11 +1654,14 @@ fn end_of(
         Ok(()) => return (End::Asked, Ok(())),
         Err(Stopped::Lost(said)) => return (End::Lost { said: said.clone() }, Err(said)),
         Err(Stopped::Failed(said)) => return (End::Failed { said: said.clone() }, Err(said)),
-        Err(Stopped::Outdated(http)) => {
-            adopted::become_in_place(workspace, Role::Node, &http, hold, node_home::was_asked)
-        }
+        Err(Stopped::Outdated(http)) => adopted::become_in_place(
+            workspace,
+            Role::Node,
+            Some((&http, hold)),
+            node_home::was_asked,
+        ),
         Err(Stopped::AskedAgain { at, http }) => {
-            adopted::start_again_in_place(at, &http, hold, node_home::was_asked)
+            adopted::start_again_in_place(Some(at), Some((&http, hold)), node_home::was_asked)
         }
     };
     match stayed {

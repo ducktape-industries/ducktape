@@ -61,6 +61,7 @@ names! {
     SOURCE = "source",
     STARTS_AGAIN = "starts-again",
     STATE = "state",
+    STOOD = "stood",
     STOPPED = "stopped-in-app",
     TOOLS = "tools",
     TURN = "turn",
