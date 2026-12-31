@@ -1,6 +1,8 @@
 //! The web app a node serves under `/app`: its own folder, else the last archive placed whole beside the node's
 //! start, and the artifact loader the node's settings pair with its pages, answered on the artifact origin's host
 //! under the policy the web app packs beside it: what an artifact may load is the app's to say.
+//! A network goes back to an older page as it went to a newer one, so a browser that kept a file of one page is told by
+//! the file's entity tag, never by its date, whether the page served now has it so (`taken_from`).
 use std::convert::Infallible;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,7 @@ use async_compression::Level;
 use async_compression::tokio::bufread::{BrotliDecoder, GzipEncoder};
 use axum::body::Body;
 use axum::extract::{Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Redirect, Response};
@@ -504,13 +507,84 @@ async fn answer_page(State(web): State<Web>, request: Request) -> Response {
         .precompressed_br()
         .precompressed_gzip()
         .fallback(page);
-    uncached(taken_from(files, Request::from_parts(parts, body)).await)
+    uncached(taken_from(&folder, files, Request::from_parts(parts, body)).await)
+}
+
+/// A file of the page `folder` holds, unless its reader has it as it stands there. A path names one file in one page and
+/// another in the next, or none and so the index, and the page put back is the older of the two: only the tag says
+/// which one a reader holds, so what it asks by a date is not heard, and a part is sent only of the file it began.
+async fn taken_from<S>(folder: &Path, files: S, request: Request) -> Response
+where
+    S: Service<
+            Request,
+            Response = axum::http::Response<ServeFileSystemResponseBody>,
+            Error = Infallible,
+        > + Clone,
+{
+    let (mut asked, _) = request.into_parts();
+    let held = asked.headers.remove(header::IF_NONE_MATCH);
+    let begun = asked.headers.remove(header::IF_RANGE);
+    asked.headers.remove(header::IF_MODIFIED_SINCE);
+    asked.headers.remove(header::IF_UNMODIFIED_SINCE);
+    let mut answer = tagged(folder, in_a_coding_taken(files.clone(), &asked).await);
+    let of_another = begun.is_some_and(|begun| Some(&begun) != answer.headers().get(header::ETAG));
+    if of_another {
+        asked.headers.remove(header::RANGE);
+        answer = tagged(folder, in_a_coding_taken(files, &asked).await);
+    }
+    match held.is_some_and(|held| names_what_is_sent(&held, &answer)) {
+        true => not_modified(answer),
+        false => answer,
+    }
+}
+
+/// The answer with a tag of its file in place of its date: of the page's folder, which an archive's sha256 names, of
+/// the date, which tells apart what a folder its owner fills held at two times, and of the coding.
+fn tagged(folder: &Path, mut answer: Response) -> Response {
+    let headers = answer.headers_mut();
+    let Some(dated) = headers.remove(header::LAST_MODIFIED) else {
+        return answer;
+    };
+    let page = folder.file_name().unwrap_or_default().as_encoded_bytes();
+    let coding = headers.get(header::CONTENT_ENCODING);
+    let coding = coding.map_or(&b""[..], HeaderValue::as_bytes);
+    let sum = Sha256::digest([page, dated.as_bytes(), coding].join(&b'/'));
+    let tag = format!("\"{}\"", hex::encode(&sum[..16]));
+    let tag = HeaderValue::try_from(tag).expect("hex in quotes is a header's text");
+    headers.insert(header::ETAG, tag);
+    answer
+}
+
+/// Whether one of the tags a reader holds is the answer's. One that a server on the way marked weak (`W/`) counts: it
+/// coded the file anew.
+fn names_what_is_sent(held: &HeaderValue, answer: &Response) -> bool {
+    let sent = answer.headers().get(header::ETAG);
+    let (Some(sent), Ok(held)) = (sent, held.to_str()) else {
+        return false;
+    };
+    let mut held = held.split(',').map(str::trim);
+    held.any(|tag| tag.strip_prefix("W/").unwrap_or(tag).as_bytes() == sent.as_bytes())
+}
+
+fn not_modified(answer: Response) -> Response {
+    let (mut head, _) = answer.into_parts();
+    head.status = StatusCode::NOT_MODIFIED;
+    for name in [
+        header::ACCEPT_RANGES,
+        header::CONTENT_ENCODING,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::CONTENT_TYPE,
+    ] {
+        head.headers.remove(name);
+    }
+    Response::from_parts(head, Body::empty())
 }
 
 /// A file of the page in a coding whoever asks takes. An archive ships most files as a brotli copy
 /// alone, so a reader that names no brotli, as a browser does to a plain-HTTP node, is sent what that
 /// copy unpacks to.
-async fn taken_from<S>(files: S, request: Request) -> Response
+async fn in_a_coding_taken<S>(files: S, asked: &Parts) -> Response
 where
     S: Service<
             Request,
@@ -518,10 +592,11 @@ where
             Error = Infallible,
         >,
 {
-    if codings::taken(request.headers(), BROTLI) {
+    let request = Request::from_parts(asked.clone(), Body::empty());
+    if codings::taken(&asked.headers, BROTLI) {
         return answered(files.oneshot(request).await);
     }
-    let takes_gzip = codings::taken(request.headers(), GZIP);
+    let takes_gzip = codings::taken(&asked.headers, GZIP);
     let answer = answered(files.oneshot(asking_for_brotli(request)).await);
     let ships_packed = answer.headers().contains_key(header::CONTENT_ENCODING);
     match ships_packed {
@@ -591,7 +666,7 @@ async fn answer_artifact(State(web): State<Web>) -> Vec<u8> {
     abi::encode(&web.artifact().cloned())
 }
 
-/// The placed web app's `artifact` folder, as the loader's answers read it.
+/// The placed web app's folder, as the loader's answers read it.
 #[derive(Clone)]
 struct Loader(PathBuf);
 
@@ -613,14 +688,14 @@ async fn under_policy(State(web): State<Web>, mut request: Request, next: Next) 
 }
 
 async fn loader_and_policy(web: &Web) -> std::result::Result<(Loader, HeaderValue), Said> {
-    let folder = placed_or_said(web.settled().await)?.join(LOADER);
+    let folder = placed_or_said(web.settled().await)?;
     let unsaid = |why: String| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             format!("this node's web app does not say what an artifact may load: {why}"),
         )
     };
-    let policy = read(&folder.join(POLICY))
+    let policy = read(&folder.join(LOADER).join(POLICY))
         .await
         .map_err(|error| unsaid(error.to_string()))?;
     let policy =
@@ -640,10 +715,10 @@ async fn answer_loader_worker(Extension(loader): Extension<Loader>, request: Req
 }
 
 async fn loader_file(Loader(folder): Loader, file: &str, request: Request) -> Response {
-    let served = ServeFile::new(folder.join(file))
+    let served = ServeFile::new(folder.join(LOADER).join(file))
         .precompressed_br()
         .precompressed_gzip();
-    taken_from(served, request).await
+    taken_from(&folder, served, request).await
 }
 
 async fn answer_pages(State(pairing): State<Arc<Pairing>>) -> Response {

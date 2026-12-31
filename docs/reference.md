@@ -1337,7 +1337,9 @@ is served under `/app/`, where `/` and `/app` send with their query, before and
 after founding, in
 brotli, gzip or as it is, as its reader takes it: a path beneath `/app` that names no file reads
 `index.html`, `/app/artifact/` answers nothing, and every answer carries
-`Cache-Control: no-cache`. It is `--web DIR`, else `web` beside the binary,
+`Cache-Control: no-cache`. A file's answer carries an `ETag` that no two pages share, and
+no `Last-Modified`: a network may go back to an older page, and a browser that kept the
+newer one is then sent the older. It is `--web DIR`, else `web` beside the binary,
 else the archive the network's validators voted for (valset's `web`, a blob of
 kind `web`), which every node takes from the network's blobs and serves with no
 restart, so a new web app needs no node release. A node of a network that voted

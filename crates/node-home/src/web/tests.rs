@@ -503,6 +503,124 @@ async fn whoever_asks_is_sent_a_file_in_a_coding_they_take() {
     assert_eq!(policy, PACKED_POLICY);
 }
 
+/// What a browser holds of an answer, asked again as it asks: by the tag, or by the date where a node sent one.
+fn asked_again(held: &Answer) -> Vec<(HeaderName, &str)> {
+    let told = [
+        (header::IF_NONE_MATCH, header::ETAG),
+        (header::IF_MODIFIED_SINCE, header::LAST_MODIFIED),
+    ];
+    let told = told.into_iter().filter_map(|(asks, name)| {
+        let told = held.headers.get(name)?;
+        Some((asks, told.to_str().unwrap()))
+    });
+    told.collect()
+}
+
+/// A page whose every file says which page it is, packed as of `at`.
+fn dated(says: &str, script: &str, at: u64) -> Vec<u8> {
+    let files = [
+        (PAGE, says),
+        (script, says),
+        ("artifact/index.html", says),
+        ("artifact/policy", PACKED_POLICY),
+    ];
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, text) in files {
+        let mut head = tar::Header::new_gnu();
+        head.set_size(text.len() as u64);
+        head.set_mode(0o644);
+        head.set_mtime(at);
+        tar.append_data(&mut head, path, text.as_bytes()).unwrap();
+    }
+    zstd::encode_all(&tar.into_inner().unwrap()[..], 0).unwrap()
+}
+
+#[tokio::test]
+async fn a_browser_that_holds_a_file_of_a_page_taken_back_is_sent_the_one_served_now() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(home.path().to_path_buf());
+    let web = Web::start(&workspace, None, Some(pairing()));
+    let served = web.served(Router::new());
+    let older = dated("the older page", "older.js", 1_000_000);
+    let newer = dated("the newer page", "newer.js", 2_000_000);
+    let host = pairing().host;
+    let addresses = [
+        ("pond.example.org", "/app/"),
+        ("pond.example.org", "/app/older.js"),
+        ("pond.example.org", "/app/newer.js"),
+        (host.as_str(), "/"),
+    ];
+    web.place(archive(1), older.clone(), "the older").await;
+    web.place(archive(2), newer, "the newer").await;
+    let mut held = Vec::new();
+    for (host, path) in addresses {
+        let answer = asked(&served, host, path).await;
+        assert_eq!(answer.text(), "the newer page", "{path}");
+        let mut asks = asked_again(&answer);
+        asks.push((header::HOST, host));
+        let unchanged = asked_with(&served, path, &asks).await;
+        assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(unchanged.body, b"", "{path}");
+        assert_eq!(unchanged.headers[header::CACHE_CONTROL], "no-cache");
+        held.push((host, path, answer));
+    }
+    web.place(archive(1), older, "the older again").await;
+    for (host, path, answer) in &held {
+        let mut asks = asked_again(answer);
+        asks.push((header::HOST, host));
+        let sent = asked_with(&served, path, &asks).await;
+        assert_eq!(sent.status, StatusCode::OK, "{path}");
+        assert_eq!(sent.text(), "the older page", "{path}");
+    }
+    let of_an_earlier_core = [(header::IF_MODIFIED_SINCE, "Sat, 24 Jan 1970 03:33:20 GMT")];
+    let sent = asked_with(&served, "/app/", &of_an_earlier_core).await;
+    assert_eq!(sent.text(), "the older page");
+}
+
+#[tokio::test]
+async fn each_coding_of_a_file_has_its_tag_and_a_reader_that_holds_it_is_sent_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = Workspace::at(home.path().to_path_buf());
+    let web = Web::start(&workspace, None, None);
+    web.place(archive(7), shipped(), "the first").await;
+    let served = web.served(Router::new());
+    let mut tags = std::collections::BTreeSet::new();
+    for coding in ["br", "gzip", "identity"] {
+        let takes = (header::ACCEPT_ENCODING, coding);
+        let sent = asked_with(&served, "/app/", std::slice::from_ref(&takes)).await;
+        let tag = sent.headers[header::ETAG].to_str().unwrap();
+        let weakened = format!("\"another\", W/{tag}");
+        for held in [tag, weakened.as_str()] {
+            let asks = [takes.clone(), (header::IF_NONE_MATCH, held)];
+            let unchanged = asked_with(&served, "/app/", &asks).await;
+            assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED, "{coding}");
+            assert_eq!(unchanged.headers.get(header::CONTENT_ENCODING), None);
+            assert_eq!(unchanged.headers[header::ETAG], tag);
+        }
+        assert!(tags.insert(tag.to_owned()), "{coding}");
+    }
+}
+
+#[tokio::test]
+async fn the_rest_of_a_file_is_sent_only_to_a_reader_that_began_the_same_one() {
+    let built = built_page();
+    let served = serving(built.path(), None).served(Router::new());
+    let takes = (header::ACCEPT_ENCODING, "br");
+    let began = asked_with(&served, "/app/app.js", std::slice::from_ref(&takes)).await;
+    let tag = began.headers[header::ETAG].to_str().unwrap();
+    let rest = [takes, (header::RANGE, "bytes=4-")];
+    let same = [&rest[..], &[(header::IF_RANGE, tag)]].concat();
+    let same = asked_with(&served, "/app/app.js", &same).await;
+    assert_eq!(same.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(same.text(), "script");
+    for another in ["\"another\"", "Fri, 01 Jan 2100 00:00:00 GMT"] {
+        let another = [&rest[..], &[(header::IF_RANGE, another)]].concat();
+        let whole = asked_with(&served, "/app/app.js", &another).await;
+        assert_eq!(whole.status, StatusCode::OK);
+        assert_eq!(whole.text(), "the script");
+    }
+}
+
 #[tokio::test]
 async fn a_page_an_earlier_core_placed_is_served_until_the_same_one_is_placed_as_it_ships() {
     let home = tempfile::tempdir().unwrap();
