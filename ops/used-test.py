@@ -1,13 +1,16 @@
 """What each kind of run and query costs a network joins the newest release, a day at a time, counted since the node's
 last answer and since its start where it started anew. A kind that cost twice its cheapest two days in a row is said
 once, by name, when both are over, unless the whole node slowed or the kind takes next to nothing. One dear day is no
-growth, one cheap day no measure, and kinds that came in other shares are neither, whatever a program's mean does."""
+growth, one cheap day no measure, and kinds that came in other shares are neither, whatever a program's mean does. A node
+from before it counted by kind is asked for what it has."""
+import http.server
 import importlib.util
 import json
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 
 spec = importlib.util.spec_from_file_location("used", pathlib.Path(__file__).parent / "used.py")
 used = importlib.util.module_from_spec(spec)
@@ -168,3 +171,26 @@ with tempfile.TemporaryDirectory() as folder:
     adds = [sys.executable, spec.origin, "added", told, listed]
     ran = subprocess.run(adds, check=True, capture_output=True, text=True)
     assert "from before" in ran.stdout and listed.read_text() == "[{}]", ran.stdout
+
+
+class Tells(http.server.BaseHTTPRequestHandler):
+    knows = True
+
+    def do_GET(self):
+        self.send_response(200 if self.knows or "?" not in self.path else 400)
+        self.end_headers()
+        self.wfile.write(self.path.encode())
+
+    def log_message(self, *said):
+        pass
+
+
+class ToldByAnOlderNode(Tells):
+    knows = False
+
+
+for tells, asked in ((Tells, "/v1/health?counted=runs,queries"), (ToldByAnOlderNode, "/v1/health")):
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), tells) as node:
+        threading.Thread(target=node.serve_forever, daemon=True).start()
+        assert used.told(f"http://127.0.0.1:{node.server_port}/") == asked
+        node.shutdown()

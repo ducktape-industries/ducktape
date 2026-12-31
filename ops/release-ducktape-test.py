@@ -1,4 +1,4 @@
-"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding and then keeps what the network's node tells, which what counts it waits for, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, what is made of programs is made at the commit `ran` left, where it left the channel's release too `codes` and `founding` make nothing and `programs` hands on the pack that release names, and every job of the release wants a machine that may build what ships."""
+"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, what is made of programs is made at the commit `ran` left, where it left the channel's release too `codes` and `founding` make nothing and `programs` hands on the pack that release names, every job of the release wants a machine that may build what ships, and one that builds reads no more of the network than every run may."""
 import functools
 import hashlib
 import http.server
@@ -73,27 +73,8 @@ def git(folder, *asked, **dated):
     return ran.stdout.strip()
 
 
-class Told(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(self.path.encode())
-
-    def log_message(self, *said):
-        pass
-
-
-class ToldByAnOlderNode(Told):
-    def do_GET(self):
-        if "?" in self.path:
-            self.send_error(400)
-        else:
-            super().do_GET()
-
-
-def founds(answers, tells=Told):
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), tells) as node, tempfile.TemporaryDirectory() as temp:
-        threading.Thread(target=node.serve_forever, daemon=True).start()
+def founds(answers):
+    with tempfile.TemporaryDirectory() as temp:
         root = pathlib.Path(temp)
         built = root / "needs" / "linux-x86_64"
         packed = root / "needs" / "programs"
@@ -108,17 +89,14 @@ def founds(answers, tells=Told):
         )
         pack = subprocess.run(["zstd", "-q"], input=tar.stdout, check=True, stdout=subprocess.PIPE)
         (packed / "programs-0.tar.zst").write_bytes(pack.stdout)
-        reached = f"http://127.0.0.1:{node.server_port}"
-        env = {**os.environ, "NEEDS": str(root / "needs"), "TMPDIR": temp, "DUCKTAPE_NODE": reached}
+        env = {**os.environ, "NEEDS": str(root / "needs"), "TMPDIR": temp}
         ran = subprocess.run(
             [SCRIPT, "founds", str(root / "out")], env=env, capture_output=True, text=True
         )
         assert (root / "asked").read_text() == "http://127.0.0.1:1\n" * len(answers), ran.stderr
         assert (root / "pack").read_text() == "this release", ran.stderr
         assert (root / "node").read_text() == "start\nstop\n", ran.stderr
-        node.shutdown()
-        kept = root / "out" / "told.json"
-        return ran, kept.read_text() if kept.exists() else None
+        return ran
 
 
 class Served(http.server.SimpleHTTPRequestHandler):
@@ -244,16 +222,14 @@ for made_of_programs in (lambda: packs(founds_with=nowhere), lambda: packs(found
         raise AssertionError("a commit that neither main nor a branch stable/* of programs holds founds nobody")
 asked = {NAMED: (APPS.format(at="7.3"), 3), "--at 7.3 --choose all": (AI, 3)}
 done = {**asked, "--at 7.5 --choose later": ("The network is made.", 0)}
-finished, told = founds(done)
-assert (finished.returncode, told) == (0, "/v1/health?counted=runs,queries\n"), (told, finished.stderr)
-finished, told = founds(done, tells=ToldByAnOlderNode)
-assert (finished.returncode, told) == (0, "/v1/health\n"), f"an older node holds no release back: {finished.stderr}"
-finished, _ = founds({NAMED: (AI, 3), "--at 7.5 --choose later": ("The network is made.", 0)})
+finished = founds(done)
+assert finished.returncode == 0, finished.stderr
+finished = founds({NAMED: (AI, 3), "--at 7.5 --choose later": ("The network is made.", 0)})
 assert finished.returncode == 0, f"a founding that asks only for the AI is answered too: {finished.stderr}"
 again = {NAMED: (APPS.format(at="7.3"), 3), "--at 7.3 --choose all": (APPS.format(at="7.5"), 3)}
 stopped = {**asked, "--at 7.5 --choose later": ("The founding stopped: refused", 1)}
 for ends_short in (again, stopped, {NAMED: (FAILED, 3)}, {NAMED: (STOPPED, 3)}):
-    unfinished, _ = founds(ends_short)
+    unfinished = founds(ends_short)
     assert unfinished.returncode == 1, unfinished.stdout
     assert "nobody could found a network with this release" in unfinished.stderr
     assert list(ends_short.values())[-1][0] in unfinished.stderr, "what the founding said last is told"
@@ -266,9 +242,12 @@ assert not early, f"{early} would start for a core that is not to go out"
 makes_of_programs = lambda job: any(given["path"] == "programs" for given in job.get("inputs", [])) and "release-ducktape.sh" in job["steps"][-1]
 unread = [job["id"] for job in stable if makes_of_programs(job) and "ran" not in needs[job["id"]]]
 assert not unread, f"{unread} make something of programs and are not handed the release `ran` left"
-assert {"same", "founds"} <= set(needs["mirror"]) and "founds" in needs["cost"]
+assert {"same", "founds"} <= set(needs["mirror"]) and "founds" in needs["told"] and "told" in needs["cost"]
 kinds = {job["id"]: job.get("outputs") for job in first if job["id"] != "motion"}
 assert set(kinds.values()) == {"core"}, f"a network runs a node or halo from a blob of kind core alone: {kinds}"
+reads_more = {job["id"]: job for job in stable + first if "with" in job}
+builds = [job for job, of in reads_more.items() if of.get("inputs") or "image" in of and of["with"]["reads"] == "everything"]
+assert not builds, f"{builds} run what others wrote, which could then read what the network's members did"
 may_build_what_ships = {"after-landing", "mac-release"}
 for job in stable + first:
     wants = job.get("runs-on", [])

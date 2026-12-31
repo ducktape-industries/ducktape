@@ -1,7 +1,8 @@
 # The node's stable release: a Dispatch of "stable" at core's main packs the released programs that stable-codes' main lists, and programs at the commit ran leaves for the rest, with the web app of app's main in it and builds the node, which founds from the pack its channel names, all under DUCKTAPE_PUBLISHED's ducktape/.
 # ran, which every build here needs, passes for the core this network voted for and runs, where the payload says what other networks need it for, and for the one the channel offers, where the payload is the full commit of programs new networks are founded with. release-ducktape-next.toml builds a core for this network first, and same holds the node and halo built again here to the files that vote named.
 # A new core goes out beside the very pack the channel names, which ran leaves and programs hands on: codes and founding then make nothing, and the core waits for no program that other networks don't have yet. Beside a core the channel offers goes a new pack.
-# founds keeps what the node of the network the run reached has told, and cost reads it there.
+# told keeps what the node of the network the run reached has told, late, since that node counts from its start, and cost reads it there. A node tells it only to what reads everything, so the job that asks builds nothing and runs nothing else.
+# with names all that a job's steps read of the network, in place of what every run reads, so ran names forge as well, where git fetches core's history from. allow_reads for forge-ci's account has to allow what it names.
 # mirror is the signer's ducktape-mirror with CHANNEL stable (ops/README.md § A ducktape release).
 name = "release-ducktape-stable"
 
@@ -14,6 +15,7 @@ supersede = "waiting"
 id = "ran"
 runs-on = ["after-landing"]
 steps = ["git config --global --add safe.directory '*'", "ops/next.py ran \"$DUCKTAPE_NODE\" \"$DUCKTAPE_PUBLISHED\" \"$(git rev-parse HEAD)\" \"$OUT\""]
+with = {reads = {these = ["valset", "ducktape-industries/forge"]}}
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
@@ -96,6 +98,7 @@ id = "same"
 runs-on = ["after-landing"]
 needs = ["linux-x86_64", "linux-aarch64", "macos-aarch64"]
 steps = ["ops/next.py same \"$DUCKTAPE_NODE\" \"$DUCKTAPE_PUBLISHED\" \"$NEEDS\""]
+with = {reads = {these = ["valset"]}}
 
 [jobs.env]
 DUCKTAPE_PUBLISHED = "https://dl.ducktape.industries/ducktape"
@@ -108,12 +111,20 @@ image = "rust-1.96.1"
 steps = ["ops/release-ducktape.sh founds \"$OUT\""]
 
 [[jobs]]
+id = "told"
+runs-on = ["after-landing"]
+needs = ["founds"]
+steps = ["ops/used.py told \"$DUCKTAPE_NODE\" > \"$OUT/told.json\""]
+with = {reads = "everything"}
+
+[[jobs]]
 id = "cost"
 runs-on = ["udp", "after-landing"]
-needs = ["programs", "linux-x86_64", "founds"]
+needs = ["programs", "linux-x86_64", "told"]
 image = "rust-1.96.1"
 keep = "files"
 steps = ["ops/release-ducktape.sh cost \"$OUT\""]
+with = {reads = {these = ["ducktape-industries/forge-ci", "ducktape-industries/files"]}}
 
 [jobs.env]
 COSTS_CI = "ducktape-industries/forge-ci"
