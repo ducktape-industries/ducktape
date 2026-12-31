@@ -1,33 +1,62 @@
-//! A command a computer's owner approved for a program (`abi::role::halo::Approved`): its row, read
-//! proven from halo's own, and the command it names judged against this computer as it stands.
+//! A command a computer's owner approved for a program (`abi::role::halo::Approved`): its rows, read
+//! proven from halo's own, and the command they name judged against this computer as it stands.
 //! Nothing of either comes from the program that asks.
 #[cfg(test)]
 mod tests;
 
 use std::fs;
 use std::io;
+use std::net::SocketAddrV4;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use abi::role::halo::{APPROVED, Approved};
+use abi::open::Open;
+use abi::role::halo::{APPROVED, APPROVED_PLACES, Approved, ApprovedPlace};
 use abi::{Refusal, reason, role};
 use borsh::BorshSerialize;
 use commonware_cryptography::Signer as _;
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use super::run::{Served, held_roles};
 use crate::mesh::vouched::keyed;
 use crate::{Seek, Sought};
 
-/// Where a computer's approvals are read: the row of one, as it stands at `after` or later.
+/// An approval as halo's rows hold it: the command's own and, where its owner named a place it reaches
+/// beside, that place's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Rows {
+    pub(crate) row: Vec<u8>,
+    #[serde(default)]
+    pub(crate) place: Option<Vec<u8>>,
+}
+
+impl Rows {
+    pub(crate) fn read(&self) -> Result<(Approved, Option<SocketAddrV4>), Refusal> {
+        let approved = abi::decode(&self.row)?;
+        let place = self.place.as_deref().map(place_in).transpose()?;
+        Ok((approved, place))
+    }
+}
+
+fn place_in(row: &[u8]) -> Result<SocketAddrV4, Refusal> {
+    let place: Open<ApprovedPlace> = abi::decode(row)?;
+    let ApprovedPlace { ip, port } = place.read().ok_or_else(|| {
+        let said = "the place this command may reach is written as this halo can't read it";
+        Refusal::new(reason::WRONG_STATE, said)
+    })?;
+    Ok(SocketAddrV4::new(ip.into(), port))
+}
+
+/// Where a computer's approvals are read: the rows of one, as they stand at `after` or later.
 pub(crate) trait Approvals: Sync {
     fn read<'a>(
         &'a self,
         program: &'a str,
         command: &'a str,
         after: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>>;
+    ) -> BoxFuture<'a, Result<Option<Rows>, String>>;
 }
 
 /// halo's rows of this computer, through its light node, as they stand at the newest head it knows.
@@ -39,32 +68,34 @@ impl Approvals for Proven<'_> {
         program: &'a str,
         command: &'a str,
         after: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
+    ) -> BoxFuture<'a, Result<Option<Rows>, String>> {
         Box::pin(async move {
             let Proven(served) = self;
             let roles = held_roles(served).await?;
             let halo = (roles.get(role::HALO)).ok_or("the network's roles bind no halo program")?;
-            let sought = Seek {
-                key: row(served.key.public_key().as_ref(), program, command),
-                value: None,
-            };
+            let node = served.key.public_key();
+            let sought = keys(node.as_ref(), program, command).map(|key| Seek { key, value: None });
             let newest = (*served.newest.borrow()).map_or(after, |head| head.height.max(after));
-            let found = served.light.seek(halo, &[sought], newest).await?;
-            Ok(match found.into_iter().next() {
-                Some(Sought::Written(row)) => Some(row),
-                _ => None,
-            })
+            let found = served.light.seek(halo, &sought, newest).await?;
+            let mut found = found.into_iter().map(|sought| match sought {
+                Sought::Written(row) => Some(row),
+                Sought::Missing => None,
+            });
+            let (row, place) = (found.next().flatten(), found.next().flatten());
+            Ok(row.map(|row| Rows { row, place }))
         })
     }
 }
 
-pub(crate) fn rows_of(node: &[u8]) -> Vec<u8> {
-    keyed(APPROVED.as_bytes(), node)
+pub(crate) fn rows_of(node: &[u8]) -> [Vec<u8>; 2] {
+    [APPROVED, APPROVED_PLACES].map(|table| keyed(table.as_bytes(), node))
 }
 
-fn row(node: &[u8], program: &str, command: &str) -> Vec<u8> {
-    let of_the_program = keyed(&rows_of(node), program.as_bytes());
-    keyed(&of_the_program, command.as_bytes())
+fn keys(node: &[u8], program: &str, command: &str) -> [Vec<u8>; 2] {
+    rows_of(node).map(|of_the_computer| {
+        let of_the_program = keyed(&of_the_computer, program.as_bytes());
+        keyed(&of_the_program, command.as_bytes())
+    })
 }
 
 /// An approved command's files as this computer holds them, every link followed.

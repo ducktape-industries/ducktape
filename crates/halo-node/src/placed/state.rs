@@ -462,12 +462,14 @@ fn following(
 }
 
 fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
+    let [approved, places] = approved::rows_of(me);
     vec![
         keyed(NODES.as_bytes(), me),
         keyed(OWNER_GRANTS.as_bytes(), me),
         keyed(SHARES.as_bytes(), me),
         keyed(SLOTS.as_bytes(), me),
-        approved::rows_of(me),
+        approved,
+        places,
         GRANTS.as_bytes().to_vec(),
         OPTIONAL.as_bytes().to_vec(),
         COUNTS_BY_NAME.as_bytes().to_vec(),

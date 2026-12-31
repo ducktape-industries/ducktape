@@ -1409,6 +1409,10 @@ pub mod role {
         /// The state prefix of what each computer's owner approved a program to start there, an `Approved`
         /// keyed by the node, the program and the command's name.
         pub const APPROVED: &str = "approved/";
+        /// The state prefix of the one place an approved command reaches beside its `Approved`, an
+        /// `Open<ApprovedPlace>` keyed as that row is. A halo built before it starts the command, which then
+        /// doesn't reach the place.
+        pub const APPROVED_PLACES: &str = "approved-places/";
         /// The state prefix of how much of each computer its owner lets the network use, an `Open<Share>`
         /// keyed by the node. A computer without a row is used without a limit.
         pub const SHARES: &str = "share/";
@@ -1433,7 +1437,8 @@ pub mod role {
         /// home is `folder`, the one place it writes, it reads the system's folders, its file and its parts
         /// beside, and it reaches these TCP ports of the internet, its node neither: what it asks of the network
         /// the program answers (`ProcessAsk::HearApproved`). On Linux it reaches
-        /// nothing of the computer or its network but their name servers; on macOS these ports there stay
+        /// nothing of the computer or its network but their name servers and the `ApprovedPlace` its owner named
+        /// beside; on macOS these ports there stay
         /// reachable, and what it serves on the computer's loopback is reached by what else runs there.
         #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Approved {
@@ -1448,6 +1453,17 @@ pub mod role {
             pub connect: Vec<u16>,
             /// The person who signed it.
             pub by: AccountNumber,
+        }
+
+        /// The one place an approved command reaches over TCP beside the internet's ports its `Approved` names: one
+        /// port of one IPv4 address, though it stand in the computer's own network, and no other port there. macOS
+        /// tells no address from another, so a halo there starts no command that has one.
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
+        pub struct ApprovedPlace {
+            pub ip: [u8; 4],
+            pub port: u16,
         }
 
         /// What one run of a placed program is handed.

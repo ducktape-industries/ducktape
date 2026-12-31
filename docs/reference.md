@@ -4289,9 +4289,11 @@ with its command.
 An approved command (`StartApproved`, `WriteApproved`, `ReadApproved`, `HearApproved`, `AnswerApproved`; grant `command`) is one a computer's
 owner approved for one program under a name: a row of the halo program's, `approved/` with the node, the program and the
 name, an `abi::role::halo::Approved`. It names the file and the words after it, the folder of its parts
-where the command is more than one file, their checksum, the folder it works in and the TCP ports it reaches. The
+where the command is more than one file, their checksum, the folder it works in and the TCP ports it reaches. Where the
+owner also let it reach one place on the computer's own network, a second row under the same key, `approved-places/`, holds
+that place, an `Open` of an `abi::role::halo::ApprovedPlace`: one IPv4 address and one TCP port of it. The
 program that asks names the approval and nothing else, so it starts nothing its owner did not read.
-At each start the halo reads the row proven at its newest head, follows the links of each path, takes the
+At each start the halo reads both rows proven at its newest head, follows the links of each path, takes the
 checksum again and compares: a row that is not there answers `Unapproved`, and another checksum, or a row that holds none
 yet, `Another` with the one found, which is how a first approval and one for an updated file learn what
 to name (`crates/halo-node/src/placed/approved.rs`). A file is summed by its bytes; with parts, the sum covers the
@@ -4302,19 +4304,22 @@ reading the system folders, its file and its parts, except that it is given no w
 no port of it, and neither `DUCKTAPE_NODE` nor `DUCKTAPE_NETWORK`. It opens terminals of its own, as an agent does to
 run a shell (`sandbox::TERMINALS`), and on macOS listens on the computer's loopback, as an agent does to talk with its
 own parts: what else runs on the computer reaches what it serves there, and it reaches there the ports named alone.
-It reaches the internet that `http` reaches, over IPv4 on the ports named, and nothing of this computer or its network. On
+It reaches the internet that `http` reaches, over IPv4 on the ports named, and nothing of this computer or its network but
+the place its owner named. On
 Linux pasta makes the command's network, and before bubblewrap starts there `halo beyond` sets its rules
 (`crates/networking/routes/src/closing.rs`), which the command can't take back. The first lets TCP port 53 of the
-computer's name servers through, the next closes every range no public address lies in, those where a cloud serves
-its own machines alone and the public addresses the computer holds or is seen at
+computer's name servers and the place named through, the next closes every range no public address lies in,
+those where a cloud serves its own machines alone and the public addresses the computer holds or is seen at
 (`crates/halo-node/src/placed/beyond.rs`), and the last lead out on the ports named alone.
 `halo beyond` stays while the command runs, and closes each further address the computer comes to hold or be seen at,
 which the halo writes to `further`, a FIFO in the command's folder: to each command in the folders of the slots listed
 here, whichever halo started it. A command that can't be told is stopped, and one whose
-keeper is gone ends, as nothing holds that FIFO open for it then. The name servers let through stay those of its start. A
+keeper is gone ends, as nothing holds that FIFO open for it then. The name servers let through stay those of its start, and
+the place named stays open though the computer comes to hold its address or be seen there. A
 name is resolved over TCP port 53, so an approval whose command names hosts needs that port too. On macOS those ports of
 the computer's own servers and of its network stay reachable, as Seatbelt gives no command a network of its own and tells
-no address from another.
+no address from another, so a halo there refuses to start a command whose owner named one place. A halo from before
+`approved-places/` starts it, and it doesn't reach the place.
 Its keeper holds a dialogue with it (`crates/halo-node/src/placed/dialogue.rs`): `WriteApproved` writes its input whole, one write
 after another, and `ReadApproved` answers what it wrote past a byte its asker names, waited for, then its end with its stderr. It
 is given an asks folder too, as `AskingIn` gives one, for what it asks the program: `HearApproved` answers the first ask
@@ -4322,8 +4327,8 @@ its asker doesn't hold yet and `AnswerApproved` answers one, so whatever it does
 program does or refuses. The halo answers none of its asks itself: `logs`, `left` and `end` are refused. Its
 output is kept in its folder until that end is told, so after a change of code or a halo's restart a run
 finds it with `Held` and reads on from any byte. `Stop` ends it, and so does its approval: the halo follows
-those rows, and stops a running command, whichever halo started it, once its row is gone or says anything else than when
-it started, or its program no longer holds `command` there. All it started ends with it: on Linux with its process
+those rows, and stops a running command, whichever halo started it, once its own is gone or either says anything else than
+when it started, or its program no longer holds `command` there. All it started ends with it: on Linux with its process
 namespace, and on macOS by the service only its own profile opens, which its keeper finds each process of it by, whatever
 session that moved to (`crates/sandbox/src/marked.rs`).
 

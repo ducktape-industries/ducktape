@@ -344,9 +344,10 @@ fn an_approved_command_is_confined_to_what_its_approval_names_and_asks_its_progr
     let made = of_an_approval(
         placement,
         &approved,
+        None,
         &found,
         home.clone(),
-        Leads::beyond(Vec::new()),
+        Vec::new(),
         Wrapper::Seatbelt,
     );
     assert_eq!(made.kept_as(), None);
@@ -393,7 +394,7 @@ fn an_approved_command_is_confined_to_what_its_approval_names_and_asks_its_progr
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_command_led_beyond_its_computer_is_told_where_it_hears_of_a_further_address() {
+fn a_command_led_beyond_is_told_its_one_place_and_where_it_hears_of_a_further_address() {
     use std::os::unix::fs::FileTypeExt as _;
     let (dir, kept) = (folder(), folder());
     let approved = Approved {
@@ -410,12 +411,14 @@ fn a_command_led_beyond_its_computer_is_told_where_it_hears_of_a_further_address
         parts: None,
         sha256: [0; 32],
     };
+    let place = "100.64.0.7:22".parse().unwrap();
     let made = of_an_approval(
         real(dir.path()),
         &approved,
+        Some(place),
         &found,
         "/home/eddy/neon".into(),
-        Leads::beyond(Vec::new()),
+        Vec::new(),
         Wrapper::Bubblewrap {
             bwrap: "/usr/bin/bwrap".into(),
             pasta: Some("/usr/bin/pasta".into()),
@@ -425,10 +428,35 @@ fn a_command_led_beyond_its_computer_is_told_where_it_hears_of_a_further_address
     let asked = found.argv(&approved).unwrap();
     let keeper = made.keeper(image, kept.path(), None, &asked).unwrap();
     let further = kept.path().join(beyond::FURTHER);
-    let mut pairs = keeper.argv.windows(2);
-    let told = pairs.find(|pair| pair[0] == "--further").unwrap();
-    assert_eq!(told[1], further);
+    let said: Vec<&str> = (keeper.argv.iter())
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let of = |said: &[&str], flag: &str| {
+        let pairs = said.windows(2).filter(|pair| pair[0] == flag);
+        pairs
+            .map(|pair| pair[1].to_owned())
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(of(&said, "--further"), [further.to_str().unwrap()]);
     assert!(fs::metadata(further).unwrap().file_type().is_fifo());
+    let confined = said.iter().position(|arg| *arg == CONFINE).unwrap();
+    let (led, confined) = said.split_at(confined);
+    assert_eq!(of(led, "--connect"), ["443"]);
+    assert_eq!(of(led, "--place"), ["100.64.0.7:22"]);
+    assert_eq!(of(confined, "--connect"), ["443", "22"]);
+}
+
+#[test]
+fn a_command_that_may_reach_one_place_starts_only_where_addresses_are_told_apart() {
+    let place = "100.64.0.7:22".parse().unwrap();
+    let linux = Wrapper::Bubblewrap {
+        bwrap: "/usr/bin/bwrap".into(),
+        pasta: Some("/usr/bin/pasta".into()),
+    };
+    assert_eq!(led_to(place, &linux), Ok(()));
+    let refused = led_to(place, &Wrapper::Seatbelt).unwrap_err();
+    assert_eq!(refused.reason, reason::WRONG_STATE);
+    assert!(refused.sentence.contains("100.64.0.7:22"), "{refused}");
 }
 
 #[tokio::test]

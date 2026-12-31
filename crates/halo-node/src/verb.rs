@@ -68,6 +68,9 @@ struct Beyond {
     names: Vec<std::net::Ipv4Addr>,
     #[arg(long)]
     connect: Vec<u16>,
+    /// What its computer's owner lets the command reach, wherever it stands.
+    #[arg(long)]
+    place: Option<std::net::SocketAddrV4>,
     /// The FIFO the halo writes each further address of its computer to.
     #[arg(long)]
     further: Option<PathBuf>,
@@ -163,6 +166,7 @@ fn led(asked: Beyond) -> ExitCode {
         here,
         names,
         connect,
+        place,
         further,
         command,
     } = asked;
@@ -170,6 +174,7 @@ fn led(asked: Beyond) -> ExitCode {
         here,
         names,
         ports: connect,
+        place,
         further,
     };
     crate::placed::led_beyond(leading, &command).unwrap_or_else(|why| failed(&why))
@@ -259,6 +264,8 @@ mod tests {
             "53",
             "--connect",
             "443",
+            "--place",
+            "100.64.0.7:22",
             "--further",
             "/k/7/further",
             "--",
@@ -269,8 +276,9 @@ mod tests {
         assert_eq!(asked.here, [std::net::Ipv4Addr::new(5, 9, 0, 1)]);
         assert_eq!(asked.names, [std::net::Ipv4Addr::new(192, 168, 1, 1)]);
         assert_eq!(asked.connect, [53, 443]);
+        assert_eq!(asked.place, "100.64.0.7:22".parse().ok());
         assert_eq!(asked.further, Some(PathBuf::from("/k/7/further")));
-        assert_eq!(asked.command, line[12..]);
+        assert_eq!(asked.command, line[14..]);
     }
 
     #[test]

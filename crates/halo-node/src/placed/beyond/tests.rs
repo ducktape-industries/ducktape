@@ -77,9 +77,19 @@ fn google_apis_are_beyond_this_computer_at_the_unrouted_addresses_they_answer_at
 #[test]
 fn a_name_server_at_a_closed_address_is_let_through_for_names_alone() {
     let (server, _) = AZURE_HOST;
-    let ways = ways(Vec::new(), vec![server], vec![443]);
+    let ways = ways(Vec::new(), vec![server], vec![443], None);
     assert!(ways.closed.contains(&AZURE_HOST));
     assert_eq!(ways.let_through, [(server, NAMES)].into());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_approved_place_is_let_through_at_its_port_alone_and_its_network_stays_closed() {
+    let place = "100.64.0.7:22".parse().unwrap();
+    let led = ways(vec![OWN], Vec::new(), vec![443], Some(place));
+    assert_eq!(led.let_through, [(*place.ip(), 22)].into());
+    let without = ways(vec![OWN], Vec::new(), vec![443], None);
+    assert_eq!((led.closed, led.ports), (without.closed, without.ports));
 }
 
 #[test]

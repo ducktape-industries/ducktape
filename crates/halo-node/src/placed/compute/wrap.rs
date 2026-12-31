@@ -3,7 +3,7 @@
 //! its keeper's program, with the libraries it starts with, at one path whatever the run; `halo confine`
 //! inside sets Landlock and seccomp, told which of those namespaces are its own.
 use std::ffi::{OsStr, OsString};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,12 +38,14 @@ pub struct Net<'a> {
 pub enum Leads {
     /// Wherever its computer's own does, and to this port of its loopback.
     AsItsComputer { loopback: Option<u16> },
-    /// To the ports a run may reach, on the internet past its computer and the network that stands in
-    /// and to nothing of either, whose public addresses `here` are, but the computer's name servers. It
-    /// hears of each further one in its folder (`beyond::made`).
+    /// To these ports of the internet past its computer and the network that stands in and to nothing of
+    /// either, whose public addresses `here` are, but the computer's name servers and the one place its
+    /// owner named. It hears of each further address in its folder (`beyond::made`).
     Beyond {
         here: Vec<Ipv4Addr>,
         names: Vec<Ipv4Addr>,
+        ports: Vec<u16>,
+        place: Option<SocketAddrV4>,
     },
 }
 
@@ -132,7 +134,7 @@ pub fn net_probe(pasta: &Path, image: Option<&Path>, bwrap: &Path) -> Command {
 
 /// A network that leads beyond its computer is of IPv4 alone, as the names a run resolves are, and the
 /// halo's own image says where it leads before bubblewrap starts there, while it still may.
-fn bwrapped(bwrap: &Path, mounts: &Mounts<'_>, reached: &sandbox::Net) -> Command {
+fn bwrapped(bwrap: &Path, mounts: &Mounts<'_>) -> Command {
     let Some(net) = &mounts.net else {
         return Command::new(bwrap);
     };
@@ -143,7 +145,12 @@ fn bwrapped(bwrap: &Path, mounts: &Mounts<'_>, reached: &sandbox::Net) -> Comman
             let out = loopback.map(|port| port.to_string());
             command.arg(out.as_deref().unwrap_or("none")).arg("--");
         }
-        Leads::Beyond { here, names } => {
+        Leads::Beyond {
+            here,
+            names,
+            ports,
+            place,
+        } => {
             command.args(["none", "-4", "--"]);
             command.arg(image_kept_in(mounts.dir)).arg(beyond::VERB);
             for ip in here {
@@ -152,10 +159,11 @@ fn bwrapped(bwrap: &Path, mounts: &Mounts<'_>, reached: &sandbox::Net) -> Comman
             for ip in names {
                 command.arg("--names").arg(ip.to_string());
             }
-            if let sandbox::Net::Ports { connect, .. } = reached {
-                for port in connect {
-                    command.arg("--connect").arg(port.to_string());
-                }
+            for port in ports {
+                command.arg("--connect").arg(port.to_string());
+            }
+            if let Some(place) = place {
+                command.arg("--place").arg(place.to_string());
             }
             command
                 .arg("--further")
@@ -180,9 +188,13 @@ fn name_servers() -> Result<Vec<Ipv4Addr>, String> {
 }
 
 impl Leads {
-    pub fn beyond(here: Vec<Ipv4Addr>) -> Leads {
-        let names = name_servers().unwrap_or_default();
-        Leads::Beyond { here, names }
+    pub fn beyond(here: Vec<Ipv4Addr>, ports: Vec<u16>, place: Option<SocketAddrV4>) -> Leads {
+        Leads::Beyond {
+            here,
+            names: name_servers().unwrap_or_default(),
+            ports,
+            place,
+        }
     }
 }
 
@@ -333,7 +345,7 @@ pub fn wrapped(
 ) -> Result<Command, String> {
     let shown = mounts.dir.join(super::keep::IMAGE);
     let halo = image_seen().join(super::keep::OWN);
-    let mut command = bwrapped(bwrap, mounts, &rules.net);
+    let mut command = bwrapped(bwrap, mounts);
     command.env_clear().current_dir("/");
     command.args(UNSHARED);
     if let Some(net) = &mounts.net {
@@ -786,7 +798,12 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--listen"));
         let here = vec![Ipv4Addr::new(5, 9, 0, 1)];
         let names = vec![Ipv4Addr::new(192, 168, 1, 1)];
-        let beyond = texts(&started(Leads::Beyond { here, names }));
+        let beyond = texts(&started(Leads::Beyond {
+            here,
+            names,
+            ports: vec![53],
+            place: Some(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 9), 443)),
+        }));
         let first = beyond.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(after(&beyond[..first], "-T"), ["none"]);
         assert!(beyond[..first].iter().any(|arg| arg == "-4"), "{beyond:?}");
@@ -798,7 +815,9 @@ mod tests {
             "--names",
             "192.168.1.1",
             "--connect",
-            "443",
+            "53",
+            "--place",
+            "192.168.1.9:443",
             "--further",
             "/w/r-1/further",
             "--",

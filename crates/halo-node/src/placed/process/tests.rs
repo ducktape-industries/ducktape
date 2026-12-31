@@ -1,4 +1,4 @@
-use abi::role::halo::KeptFiles;
+use abi::role::halo::{Approved, ApprovedPlace, KeptFiles};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
@@ -69,11 +69,22 @@ fn run_kept_at(runs: &Path, name: &str) -> PathBuf {
 
 /// What a computer's owner approved the program acp to start there as agy.
 #[derive(Default)]
-struct Row(Mutex<Option<Approved>>);
+struct Row(Mutex<Option<Rows>>);
 
 impl Row {
     fn says(&self, approved: Option<Approved>) {
-        *self.0.lock().unwrap() = approved;
+        self.holds(approved.map(|approved| rows(&approved, None)));
+    }
+
+    fn holds(&self, rows: Option<Rows>) {
+        *self.0.lock().unwrap() = rows;
+    }
+}
+
+fn rows(approved: &Approved, place: Option<ApprovedPlace>) -> Rows {
+    Rows {
+        row: abi::encode(approved),
+        place: place.map(|place| abi::encode(&Open::of(&place))),
     }
 }
 
@@ -83,10 +94,10 @@ impl Approvals for Row {
         program: &'a str,
         command: &'a str,
         _: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, String>> {
-        let row = self.0.lock().unwrap().as_ref().map(abi::encode);
+    ) -> BoxFuture<'a, Result<Option<Rows>, String>> {
+        let rows = self.0.lock().unwrap().clone();
         let is_its_own = (program, command) == ("acp", "agy");
-        Box::pin(std::future::ready(Ok(row.filter(|_| is_its_own))))
+        Box::pin(std::future::ready(Ok(rows.filter(|_| is_its_own))))
     }
 }
 
@@ -391,7 +402,7 @@ fn approved_kept(dir: &Path, approved: &Approved) -> std::thread::JoinHandle<()>
     let folder = command_folder(dir, 7, Some("9-1"));
     let approval = Approval {
         command: "agy".into(),
-        row: abi::encode(approved),
+        rows: rows(approved, None),
     };
     let record = Record {
         approval: Some(approval),
@@ -427,10 +438,15 @@ async fn an_approved_command_is_talked_with_across_halos_until_its_approval_is_a
         connect: Vec::new(),
         ..approved.clone()
     };
+    let nas = ApprovedPlace {
+        ip: [192, 168, 1, 9],
+        port: 22,
+    };
     let withdrawn = [
         (None, true),
-        (Some(narrower), true),
-        (Some(approved.clone()), false),
+        (Some(rows(&narrower, None)), true),
+        (Some(rows(&approved, Some(nas))), true),
+        (Some(rows(&approved, None)), false),
     ];
     for (now, commands) in withdrawn {
         row.says(Some(approved.clone()));
@@ -456,7 +472,7 @@ async fn an_approved_command_is_talked_with_across_halos_until_its_approval_is_a
         let stands = processes.unapproved_stopped(5, &standing, &row);
         stands.await.unwrap();
         assert!(keep::running(&dir.path().join(KEPT).join("7")));
-        row.says(now);
+        row.holds(now);
         let moved = judged(commands);
         let left = processes.unapproved_stopped(6, &moved, &row);
         left.await.unwrap();

@@ -97,8 +97,39 @@ fn a_command_writes_a_folder_that_holds_neither_itself_nor_anything_of_its_halo(
 #[test]
 fn an_approval_lies_under_its_computer_its_program_and_its_name() {
     let node = [7, 0, 7];
-    let key = row(&node, "acp", "agy");
-    assert!(key.starts_with(&rows_of(&node)));
-    let said = b"approved/\x07\0\xff\x07\0\0acp\0\0agy\0\0";
-    assert_eq!(key, said);
+    let keys = keys(&node, "acp", "agy");
+    for (key, of_the_computer) in keys.iter().zip(rows_of(&node)) {
+        assert!(key.starts_with(&of_the_computer));
+    }
+    let said = [
+        &b"approved/\x07\0\xff\x07\0\0acp\0\0agy\0\0"[..],
+        b"approved-places/\x07\0\xff\x07\0\0acp\0\0agy\0\0",
+    ];
+    assert_eq!(keys, said);
+}
+
+#[test]
+fn the_place_named_beside_an_approval_is_read_with_it_or_the_approval_is_not() {
+    let approved = approved(Path::new("/apps/agy"), None, Path::new("/w/neon"));
+    let read = |place: Option<Vec<u8>>| {
+        let row = abi::encode(&approved);
+        Rows { row, place }.read()
+    };
+    assert_eq!(read(None), Ok((approved.clone(), None)));
+    let place = ApprovedPlace {
+        ip: [100, 64, 0, 7],
+        port: 22,
+    };
+    let written = abi::encode(&Open::of(&place));
+    let named = "100.64.0.7:22".parse().unwrap();
+    assert_eq!(read(Some(written)), Ok((approved.clone(), Some(named))));
+    let unknown = abi::encode(&Open::<ApprovedPlace>::carried(vec![100, 64]));
+    assert_eq!(read(Some(unknown)).unwrap_err().reason, reason::WRONG_STATE);
+}
+
+#[test]
+fn an_approval_kept_by_a_halo_from_before_places_names_none() {
+    let kept: Rows = serde_json::from_str(r#"{"command":"agy","row":[7]}"#).unwrap();
+    let row = vec![7];
+    assert_eq!(kept, Rows { row, place: None });
 }

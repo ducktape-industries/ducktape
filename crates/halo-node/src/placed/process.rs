@@ -16,15 +16,15 @@ use std::time::Duration;
 
 use abi::open::Open;
 use abi::role::halo::{
-    Approved, ApprovedAsk, ApprovedSaid, ApprovedStart, Ended, Env, InUse, Isolation, Phase,
-    PlacementId, ProcessAsk, RunInUse, Scope, Share, Started, Steps, Stopped, Waited,
+    ApprovedAsk, ApprovedSaid, ApprovedStart, Ended, Env, InUse, Isolation, Phase, PlacementId,
+    ProcessAsk, RunInUse, Scope, Share, Started, Steps, Stopped, Waited,
 };
 use abi::{Refusal, reason};
 use node_home::CpuList;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
-use super::approved::{self, Approvals};
+use super::approved::{self, Approvals, Rows};
 use super::aside::aside;
 use super::asks::{self, Asking, Carrying, Hearing, OfHalo};
 use super::beyond::{self, Beyond};
@@ -64,11 +64,12 @@ struct Record {
     approval: Option<Approval>,
 }
 
-/// The approval a command was started under: its name, and its row as the start read it.
+/// The approval a command was started under: its name, and its rows as the start read them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Approval {
     command: String,
-    row: Vec<u8>,
+    #[serde(flatten)]
+    rows: Rows,
 }
 
 struct Commanded {
@@ -1112,15 +1113,15 @@ impl Processes {
         command: String,
     ) -> Result<ApprovedStart, Refusal> {
         let judged = self.0.judged.lock().await;
-        let row = (slot.approvals.read(slot.service, &command, *judged).await).map_err(|why| {
+        let rows = (slot.approvals.read(slot.service, &command, *judged).await).map_err(|why| {
             failed(format!(
                 "what this computer's owner approved was not read: {why}"
             ))
         })?;
-        let Some(row) = row else {
+        let Some(rows) = rows else {
             return Ok(ApprovedStart::Unapproved);
         };
-        let approved: Approved = abi::decode(&row)?;
+        let (approved, place) = rows.read()?;
         let (dir, home) = (slot.dir.to_owned(), slot.home.to_owned());
         let judging = tokio::task::spawn_blocking(move || {
             let found = approved::found(&approved)?;
@@ -1145,6 +1146,7 @@ impl Processes {
         let made = env::approved(
             slot.dir,
             &approved,
+            place,
             &found,
             folder,
             slot.beyond,
@@ -1157,7 +1159,7 @@ impl Processes {
             made: &made,
             argv: &argv,
             background: false,
-            approval: Some(Approval { command, row }),
+            approval: Some(Approval { command, rows }),
         };
         let started = self.kept_launched(slot.service, slot.dir, starting, Carrying::Asks);
         started.await.map(ApprovedStart::Started)
@@ -1242,14 +1244,15 @@ impl Processes {
                     continue;
                 }
             };
-            for (folder, Approval { command, row }) in running {
+            for (folder, Approval { command, rows }) in running {
                 let now = match slot.commands {
                     true => approvals.read(&slot.program, &command, *judged).await?,
                     false => None,
                 };
-                if now != Some(row)
-                    && let Err(error) = keep::stop(&folder)
-                {
+                if now == Some(rows) {
+                    continue;
+                }
+                if let Err(error) = keep::stop(&folder) {
                     undone.push(format!("{} was not stopped: {error}", folder.display()));
                 }
             }

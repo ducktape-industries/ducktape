@@ -7,6 +7,7 @@ mod tests;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -222,10 +223,11 @@ async fn told_here(talk: &Talk) -> Told {
 
 /// The env a command its computer's owner approved runs in, taken whole from the approval: as fully
 /// confined as an env is, in `folder`, with no way to its node, in a network that leads `beyond` its
-/// computer where the system has such.
+/// computer where the system has such, and to `place` alone of what lies before.
 pub(crate) fn approved(
     dir: &Path,
     approved: &Approved,
+    place: Option<SocketAddrV4>,
     found: &Found,
     folder: PathBuf,
     beyond: &Beyond,
@@ -239,24 +241,38 @@ pub(crate) fn approved(
     if shares_the_network {
         return Err(unconfinable("pasta is not on this computer's PATH"));
     }
+    if let Some(place) = place {
+        led_to(place, &wrapper)?;
+    }
     let here = (beyond.here())
         .map_err(|error| failed(format!("this computer's addresses are not read: {error}")))?;
     Ok(of_an_approval(
         canonical(dir)?,
         approved,
+        place,
         found,
         folder,
-        Leads::beyond(here),
+        here,
         wrapper,
     ))
+}
+
+fn led_to(place: SocketAddrV4, wrapper: &Wrapper) -> Result<(), Refusal> {
+    match wrapper {
+        Wrapper::Bubblewrap { .. } => Ok(()),
+        Wrapper::Seatbelt => Err(failed(format!(
+            "this command may reach {place} alone, and macOS tells no address from another: it starts on a Linux computer"
+        ))),
+    }
 }
 
 fn of_an_approval(
     placement: PathBuf,
     approved: &Approved,
+    place: Option<SocketAddrV4>,
     found: &Found,
     folder: PathBuf,
-    leads: Leads,
+    here: Vec<Ipv4Addr>,
     wrapper: Wrapper,
 ) -> Made {
     let mut system = sandbox::system();
@@ -265,10 +281,12 @@ fn of_an_approval(
     system.write.push(folder.clone());
     system.write.push(sandbox::TERMINALS.into());
     let serves_itself = true;
+    let ports = approved.connect.clone();
+    let opened = (ports.iter().copied()).chain(place.map(|place| place.port()));
     let full = Full {
-        rules: full_rules(&system, approved.connect.clone(), serves_itself),
+        rules: full_rules(&system, opened.collect(), serves_itself),
         env: kept_env(&folder),
-        leads,
+        leads: Leads::beyond(here, ports, place),
         wrapper,
     };
     let located = Located {

@@ -9,6 +9,8 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
+#[cfg(target_os = "linux")]
+use std::net::SocketAddrV4;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -208,22 +210,30 @@ pub(crate) fn closed(folder: &Path, here: &io::Result<Vec<Ipv4Addr>>) -> Result<
 }
 
 /// What `halo beyond` leads a network with: the addresses only the halo knows are none of the internet
-/// past its computer, the name servers reached though they are none, the ports, and where the halo writes
-/// each further address, which stays closed from then on.
+/// past its computer, the name servers and the place its owner approved, reached though they are none, the
+/// ports, and where the halo writes each further address, which stays closed from then on.
 #[cfg(target_os = "linux")]
 pub struct Leading {
     pub here: Vec<Ipv4Addr>,
     pub names: Vec<Ipv4Addr>,
     pub ports: Vec<u16>,
+    pub place: Option<SocketAddrV4>,
     pub further: Option<PathBuf>,
 }
 
 #[cfg(target_os = "linux")]
-fn ways(here: Vec<Ipv4Addr>, names: Vec<Ipv4Addr>, ports: Vec<u16>) -> routes::Ways {
+fn ways(
+    here: Vec<Ipv4Addr>,
+    names: Vec<Ipv4Addr>,
+    ports: Vec<u16>,
+    place: Option<SocketAddrV4>,
+) -> routes::Ways {
     let here = here.into_iter().map(|ip| (ip, Ipv4Addr::BITS as u8));
+    let names = names.into_iter().map(|ip| (ip, NAMES));
+    let place = place.map(|place| (*place.ip(), place.port()));
     routes::Ways {
         closed: UNROUTED.into_iter().chain(here).collect(),
-        let_through: names.into_iter().map(|ip| (ip, NAMES)).collect(),
+        let_through: names.chain(place).collect(),
         ports: ports.into_iter().collect(),
     }
 }
@@ -239,11 +249,12 @@ pub fn led_beyond(leading: Leading, command: &[OsString]) -> Result<ExitCode, St
         here,
         names,
         ports,
+        place,
         further,
     } = leading;
     let unled = |error: io::Error| format!("this network is not led past its computer: {error}");
     set_parent_process_death_signal(Some(Signal::KILL)).map_err(|errno| unled(errno.into()))?;
-    routes::lead(&ways(here, names, ports)).map_err(unled)?;
+    routes::lead(&ways(here, names, ports, place)).map_err(unled)?;
     if let Some(further) = further {
         let further = File::open(further).map_err(unled)?;
         std::thread::spawn(move || {

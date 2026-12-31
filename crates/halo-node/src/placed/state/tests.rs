@@ -266,12 +266,14 @@ fn a_node_that_fails_is_busy_or_does_not_answer_is_away_and_one_that_refuses_is_
 fn the_halo_follows_every_row_its_placements_and_what_it_lends_are_read_from() {
     let me = [7u8; 32];
     let followed = super::halo_prefixes(&me);
+    let [approved, places] = super::super::approved::rows_of(&me);
     let rows = [
         super::keyed(abi::role::halo::NODES.as_bytes(), &me),
         super::keyed(abi::role::halo::OWNER_GRANTS.as_bytes(), &me),
         super::keyed(abi::role::halo::SHARES.as_bytes(), &me),
         super::super::slot_key(&me, 3),
-        super::super::approved::rows_of(&me),
+        approved,
+        places,
         super::super::grants_key("workspace"),
         super::super::optional_key("workspace"),
         abi::role::halo::COUNTS_BY_NAME.as_bytes().to_vec(),
