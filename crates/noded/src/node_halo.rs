@@ -1,6 +1,7 @@
 // The halo every node runs in its own process unless node.toml says `own_halo = false`: its key in
 // the keys folder's halo, its owner settled once into the halo folder, served beside this node and
-// answered at `/v1/listed`; a start that failed waits to be asked again, and a listed halo's end is the node's.
+// answered at `/v1/listed`; a start that failed waits to be asked again, a listed halo's end is the node's, and a node
+// that ends has its halo close its links first.
 
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
@@ -11,6 +12,7 @@ use abi::carrier::identity;
 use axum::http::StatusCode;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
+use futures::future::BoxFuture;
 use halo_node::{LocalMember, Registration, Service};
 use node_client::Client;
 use node_home::{HaloNode, HaloOwner, Hold, Holder, On as _, Place, Settings, Workspace};
@@ -108,6 +110,44 @@ pub(crate) struct Kept {
     pub(crate) cpus: Vec<usize>,
     pub(crate) node: String,
     pub(crate) bound: SocketAddr,
+    pub(crate) stop: HaloStop,
+}
+
+/// How a node has its halo stop before the process ends, which closes no link: whoever the halo was linked with, on this
+/// network or another, would think it on until QUIC's idle limit. A halo listens for it exactly while it serves.
+#[derive(Clone)]
+pub(crate) struct HaloStop(Arc<watch::Sender<bool>>);
+
+impl HaloStop {
+    pub(crate) fn unasked() -> HaloStop {
+        HaloStop(Arc::new(watch::Sender::new(false)))
+    }
+
+    /// Asks the halo to stop and ends once its links are closed, at once where none serves.
+    pub(crate) async fn stopped(&self) {
+        self.0.send_replace(true);
+        self.0.closed().await;
+    }
+
+    fn is_asked(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// How `serve` ends by itself. One that was asked to has closed the links, and the node that asked ends all else.
+    async fn unless_asked<T, S>(&self, serve: impl FnOnce(BoxFuture<'static, ()>) -> S) -> T
+    where
+        S: Future<Output = T>,
+    {
+        let listening = self.0.subscribe();
+        let mut asked = listening.clone();
+        let asked = Box::pin(async move { drop(asked.wait_for(|asked| *asked).await) });
+        let ended = serve(asked).await;
+        drop(listening);
+        match self.is_asked() {
+            true => std::future::pending().await,
+            false => ended,
+        }
+    }
 }
 
 enum Start {
@@ -258,7 +298,7 @@ async fn attempted<E: Context>(daemon: Arc<Daemon<E>>, kept: Arc<Kept>) -> NodeH
     };
     let served = match readied {
         Ok(ready) => {
-            let serving = served(daemon.clone(), kept.node.clone(), ready);
+            let serving = served(daemon.clone(), kept.node.clone(), ready, kept.stop.clone());
             apart(kept.cpus.clone(), serving).await
         }
         Err(error) => Ok(Served::NotStarted(error)),
@@ -376,7 +416,12 @@ async fn account_of<E: Context>(daemon: &Daemon<E>, owner: HaloOwner) -> Result<
     account.ok_or_else(|| Error::Setup("no account holds the halo owner's key".to_owned()))
 }
 
-async fn served<E: Context>(daemon: Arc<Daemon<E>>, node: String, ready: Ready) -> Served {
+async fn served<E: Context>(
+    daemon: Arc<Daemon<E>>,
+    node: String,
+    ready: Ready,
+    stop: HaloStop,
+) -> Served {
     let Ready {
         home,
         halo,
@@ -387,23 +432,31 @@ async fn served<E: Context>(daemon: Arc<Daemon<E>>, node: String, ready: Ready) 
     } = ready;
     let (registers, registration) = watch::channel(Registration::Unasked);
     let context = daemon.context.child("node_halo");
-    let serving = halo_node::serve(
-        &context,
-        home,
-        service,
-        http,
-        None,
-        udp,
-        registers,
-        &hold,
-        node_home::Web::unnamed(),
-        Arc::new(|_| {}),
-        daemon.doors.clone(),
-        std::future::pending(),
-    );
     let paired = one_computer::paired(&daemon, node, &halo, registration.clone());
     let key = halo.public_key();
-    let followed = followed(serving, registration, key.as_ref(), &daemon.node_halo);
+    let followed = stop.unless_asked(|asked| {
+        let serving = halo_node::serve(
+            &context,
+            home,
+            service,
+            http,
+            None,
+            udp,
+            registers,
+            &hold,
+            node_home::Web::unnamed(),
+            Arc::new(|_| {}),
+            daemon.doors.clone(),
+            asked,
+        );
+        followed(
+            serving,
+            registration,
+            key.as_ref(),
+            &daemon.node_halo,
+            &stop,
+        )
+    });
     tokio::pin!(followed);
     tokio::select! {
         served = &mut followed => served,
@@ -416,6 +469,7 @@ async fn followed(
     mut registration: watch::Receiver<Registration>,
     halo: &[u8],
     state: &watch::Sender<NodeHalo>,
+    stop: &HaloStop,
 ) -> Served {
     tokio::pin!(serving);
     loop {
@@ -428,7 +482,9 @@ async fn followed(
         };
         if moved.is_err() {
             return match at {
-                Registration::Unasked => Served::NotStarted(Error::Setup(UNHOSTED.to_owned())),
+                Registration::Unasked if !stop.is_asked() => {
+                    Served::NotStarted(Error::Setup(UNHOSTED.to_owned()))
+                }
                 at => over(at, serving.await),
             };
         }
@@ -623,9 +679,9 @@ mod tests {
     use node_home::{HaloNode, HaloOwner, Workspace};
 
     use super::{
-        Ending, Holder, LocalMember, NodeHalo, OwnHalo, Owner, Registration, Served, Start, answer,
-        answered, apart, ended_serving, followed, listed, over, ready, settled, start, start_again,
-        started_until_over, written,
+        Ending, HaloStop, Holder, LocalMember, NodeHalo, OwnHalo, Owner, Registration, Served,
+        Start, answer, answered, apart, ended_serving, followed, listed, over, ready, settled,
+        start, start_again, started_until_over, written,
     };
 
     const HALO: [u8; 32] = [7; 32];
@@ -829,7 +885,8 @@ mod tests {
         let state = tokio::sync::watch::Sender::new(NodeHalo::Unlisted);
         let registers = tokio::sync::watch::Sender::new(Registration::Unasked);
         let serving = std::future::pending::<halo_node::Result<()>>();
-        let following = followed(serving, registers.subscribe(), &HALO, &state);
+        let stop = HaloStop::unasked();
+        let following = followed(serving, registers.subscribe(), &HALO, &state, &stop);
         tokio::pin!(following);
         assert!(futures::poll!(&mut following).is_pending());
         assert_eq!(*state.borrow(), NodeHalo::Unlisted);
@@ -848,6 +905,44 @@ mod tests {
         assert_eq!(taken_off.why, halo_node::TAKEN_OFF);
         start_again(&state);
         assert!(matches!(following.await, Served::Again));
+    }
+
+    #[tokio::test]
+    async fn a_node_that_ends_waits_until_its_halo_closed_its_links_and_tells_it_as_it_stood() {
+        for stood in [Registration::Unasked, Registration::Held] {
+            let stop = HaloStop::unasked();
+            let state = tokio::sync::watch::Sender::new(NodeHalo::Unlisted);
+            let (registers, registration) = tokio::sync::watch::channel(stood);
+            let (closed, closing) = tokio::sync::oneshot::channel();
+            let following = stop.unless_asked(|asked| {
+                let serving = async move {
+                    asked.await;
+                    drop(registers);
+                    closing.await.unwrap();
+                    Ok(())
+                };
+                followed(serving, registration, &HALO, &state, &stop)
+            });
+            let stopped = stop.stopped();
+            tokio::pin!(following, stopped);
+            assert!(futures::poll!(&mut following).is_pending());
+            let before = state.borrow().clone();
+            assert!(futures::poll!(&mut stopped).is_pending());
+            assert!(futures::poll!(&mut following).is_pending());
+            assert!(futures::poll!(&mut stopped).is_pending(), "{stood:?}");
+            closed.send(()).unwrap();
+            assert!(futures::poll!(&mut following).is_pending());
+            assert!(futures::poll!(&mut stopped).is_ready());
+            assert_eq!(*state.borrow(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_that_ends_waits_for_no_halo_that_is_not_serving() {
+        HaloStop::unasked().stopped().await;
+        let stop = HaloStop::unasked();
+        assert_eq!(stop.unless_asked(|_| async { 7 }).await, 7);
+        stop.stopped().await;
     }
 
     #[tokio::test]

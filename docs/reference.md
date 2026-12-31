@@ -3049,19 +3049,22 @@ A start reads no epoch the chain lived through: consensus reads an epoch's
 validators from the state the first time it signs or verifies in that epoch
 and keeps them, and membership seats each epoch as the node crosses into it.
 A stop first waits until every live session has heard its `GoAway` and
-closed, then ends everything that serves the node or brings it frames (the
+closed, then has the halo the node runs for its network stop, where it serves
+one, then ends everything that serves the node or brings it frames (the
 RPC runtime with its HTTP and halo lanes, peer relays, reads, sessions and
 halo dialing), cutting requests still in flight, so the writer's close waits
 on nothing that is still asked of it. The pool takes its close before any
 work queued ahead of it. The writer answers the stop once the state is
 closed, so marshal's archives, the activity index and the history store
 close right after it. A stop logs `node_stopping` with each step as it
-finishes, in order: `sessions_gone`, `serving_stopped`, `changes_hung_up`, `pool_closed`,
-`consensus_stopped`, `state_closed`, `writer_closed`, `marshal_stopped`,
+finishes, in order: `sessions_gone`, `halo_stopped`, `serving_stopped`,
+`changes_hung_up`, `pool_closed`, `consensus_stopped`, `state_closed`, `writer_closed`, `marshal_stopped`,
 `links_closed` and `activity_closed`, whichever is first, and `history_closed`,
-then `node_stopped`. The links are closed before the process ends, as a halo
-closes its own on a stop, so the peers hear of it at once and none waits out
-QUIC's idle limit. The stop waits only until each close is sent, never for a peer, and each link
+then `node_stopped`. A node and the halo it runs each have links of their own, and
+both close theirs before the process ends (`halo_stopped`, `links_closed`), as a halo
+that is a process of its own does on a stop, so whoever was linked with either, on this
+network or a linked one, hears of it at once and none waits out QUIC's idle limit.
+The stop waits only until each close is sent, never for a peer, and each link
 runs on its halo's runtime, whichever runtime dialed it, so the request runtime's end leaves none
 that can't be closed. The process ends there: what the node holds only in memory is the operating
 system's to free, so a stop never waits on it. A node whose state is

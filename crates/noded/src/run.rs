@@ -293,6 +293,7 @@ pub struct Running<E: Context> {
     marshal: Option<Marshal>,
     mesh: Mesh<E>,
     pump: Handle<()>,
+    halo_stop: crate::node_halo::HaloStop,
     tasks: Vec<Handle<()>>,
     rpc: crate::server::Rpc,
     router_port: Option<router_port::RouterPort>,
@@ -369,6 +370,7 @@ impl<E: Context> Running<E> {
             marshal,
             mesh,
             pump,
+            halo_stop,
             tasks,
             rpc,
             router_port,
@@ -378,6 +380,8 @@ impl<E: Context> Running<E> {
         daemon.shutdown.send_replace(true);
         daemon.live.gone().await;
         stopping("sessions_gone");
+        halo_stop.stopped().await;
+        stopping("halo_stopped");
         drop(rpc);
         for task in &tasks {
             task.abort();
@@ -1424,6 +1428,7 @@ async fn start<E: Context>(
         let daemon = daemon.clone();
         move |_| crate::halo_self::dialing(daemon)
     });
+    let halo_stop = crate::node_halo::HaloStop::unasked();
     let node_halo = context.child("node_halo").spawn({
         let daemon = daemon.clone();
         let kept = crate::node_halo::Kept {
@@ -1433,6 +1438,7 @@ async fn start<E: Context>(
             cpus: halo_cpus,
             node: halo_node::reachable_base(http),
             bound: udp,
+            stop: halo_stop.clone(),
         };
         move |_| crate::node_halo::running(daemon, kept)
     });
@@ -1489,6 +1495,7 @@ async fn start<E: Context>(
         marshal,
         mesh,
         pump,
+        halo_stop,
         tasks,
         rpc,
         router_port: router_port.flatten(),
