@@ -351,6 +351,7 @@ pub struct Tells {
     pub caught_up: Option<u64>,
     pub keeps_logs: bool,
     pub in_app: bool,
+    pub reads_given: bool,
 }
 
 pub fn runs(protocol: u64, tells: Tells) -> Open<Runs> {
@@ -372,6 +373,7 @@ pub fn runs(protocol: u64, tells: Tells) -> Open<Runs> {
         caught_up: Later(tells.caught_up),
         keeps_logs: Later(tells.keeps_logs),
         in_app: Later(tells.in_app),
+        reads_given: Later(tells.reads_given),
     };
     let past = abi::encode(&runs).len().saturating_sub(Runs::BYTES);
     if let Some(back) = &mut runs.went_back.0 {
@@ -1117,12 +1119,14 @@ mod tests {
             caught_up: Some(7),
             keeps_logs: true,
             in_app: true,
+            reads_given: true,
         };
         let told = runs(9, tells(None, &"가".repeat(Runs::BYTES)));
         assert_eq!(Runs::told(&told), Ok(()));
         let told = runs(9, tells(Some(4), "no disk")).read().unwrap();
         assert_eq!(told.caught_up, Later(Some(7)));
         assert_eq!((told.keeps_logs, told.in_app), (Later(true), Later(true)));
+        assert_eq!(told.reads_given, Later(true));
         assert_eq!(told.leaves, Later(Some(4)));
         assert_eq!(told.went_back.0.unwrap().why, "no disk");
     }

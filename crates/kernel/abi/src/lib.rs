@@ -7,6 +7,7 @@ pub mod bulk;
 pub mod carrier;
 pub mod chain;
 pub mod founding;
+pub mod given;
 pub mod kernel;
 pub mod lane_follow;
 pub mod locale;
@@ -854,6 +855,7 @@ pub mod role {
     /// pauses or closes a pinned lane.
     pub mod halo {
         use crate::AccountNumber;
+        pub use crate::given::{Given, GivenTo, Servers};
         use crate::open::{Later, Open};
         use crate::spread::Spread;
         use crate::{BlobId, BorshDeserialize, BorshSchema, BorshSerialize, ProgramId};
@@ -974,11 +976,20 @@ pub mod role {
                 /// Is told what every program placed on the computer did there, not its own doings alone
                 /// (`HALO_COUNTED`), on a network whose halo program gives that by name (`COUNTS_BY_NAME`).
                 Counts = 12,
+                /// Runs commands confined to the program's folder and what the owner opened to it, on this
+                /// computer's own network. `Shell` can all of this, and what no confinement holds.
+                Confined = 13,
+                /// Meets computers outside the network, which learn this computer's internet address by it
+                /// (`LaneAsk::Keep`, and `LaneAsk::Open` with an address).
+                Abroad = 14,
+                /// Puts files of this computer on the network as blobs. A halo that reads no `GIVEN` puts them for
+                /// whoever has `Submit`, and what a run of `Process` keeps.
+                Upload = 15,
             }
         }
 
         impl Capability {
-            pub const ALL: [Capability; 12] = [
+            pub const ALL: [Capability; 15] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -991,6 +1002,9 @@ pub mod role {
                 Capability::Loopback,
                 Capability::Command,
                 Capability::Counts,
+                Capability::Confined,
+                Capability::Abroad,
+                Capability::Upload,
             ];
 
             /// What a computer can do where its operator's settings name nothing.
@@ -1027,6 +1041,9 @@ pub mod role {
                     Capability::Loopback => "loopback",
                     Capability::Command => "command",
                     Capability::Counts => "counts",
+                    Capability::Confined => "confined",
+                    Capability::Abroad => "abroad",
+                    Capability::Upload => "upload",
                     Capability::Other(_) => "a grant this build has no name for",
                 }
             }
@@ -1402,7 +1419,16 @@ pub mod role {
         pub const CODES: &str = "c/";
         pub const OPTIONAL: &str = "x/";
         pub const GRANTS: &str = "r/";
+        /// The state prefix of what each computer's owner gave any program placed there, together. A halo that
+        /// reads `GIVEN` holds each program to its own row instead.
         pub const OWNER_GRANTS: &str = "w/";
+        /// The state prefix of what a computer's owner gave one program placed there, an `Open<GivenTo>` keyed by
+        /// the node and the program. The halo program writes it, for the owner alone.
+        pub const GIVEN: &str = "given/";
+        /// The state key of the halo program's code that keeps a `GIVEN` row for every placement, its `BlobId`.
+        /// While another code runs, or no row stands there, the rows are nobody's word and a halo reads
+        /// `OWNER_GRANTS`: a network that went back to an earlier halo program goes back to what that one says.
+        pub const GIVEN_BY_NAME: &str = "given-by-name";
         /// The state key by which the halo program says that it gives `Capability::Counts` by name. While no row
         /// stands there, the program is from before that grant and names it nowhere, so every placed program is
         /// told what all of them did.
@@ -2142,7 +2168,7 @@ pub mod role {
             Unconfined = 2,
         }
 
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Opened {
             pub path: String,
             pub writable: bool,
@@ -2725,7 +2751,10 @@ mod tests {
             .iter()
             .map(|grant| borsh::to_vec(grant).unwrap()[0])
             .collect();
-        assert_eq!(bytes, vec![0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12]);
+        assert_eq!(
+            bytes,
+            vec![0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+        );
         let retired = borsh::from_slice::<Capability>(&[7]).unwrap();
         assert_eq!(retired, Capability::Other(7));
     }

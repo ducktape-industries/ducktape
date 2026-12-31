@@ -96,6 +96,9 @@ pub struct Runs {
     pub keeps_logs: Later<bool>,
     /// Whether this halo runs inside the app of the person at that computer, not by itself or in a node.
     pub in_app: Later<bool>,
+    /// Whether this halo holds each program to what its computer's owner gave that one
+    /// ([`role::halo::GIVEN`]). Another tells them apart by nothing.
+    pub reads_given: Later<bool>,
 }
 
 /// A core a node or a halo became and did not stay.
@@ -593,6 +596,7 @@ mod tests {
             caught_up: Later(None),
             keeps_logs: Later(true),
             in_app: Later(false),
+            reads_given: Later(false),
         };
         let told = |length: usize| {
             let mut bytes = crate::encode(&runs);

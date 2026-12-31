@@ -43,6 +43,12 @@ impl<T: BorshSerialize> Open<T> {
     }
 }
 
+impl<T: BorshSerialize + Default> Default for Open<T> {
+    fn default() -> Open<T> {
+        Open::of(&T::default())
+    }
+}
+
 impl<T: BorshDeserialize> Open<T> {
     pub fn read(&self) -> Option<T> {
         read(&self.bytes)

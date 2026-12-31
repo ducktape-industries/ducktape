@@ -99,6 +99,7 @@ const FOLDERS: &str = node_home::names::PLACED;
 const OUTSIDE: &str = "outside";
 const LOGS: &str = node_home::names::PROCESS_LOGS;
 const UNSEEN: &str = "no halo shows its computer's screen or moves its mouse and keyboard";
+const UNTOLD_APART: &str = "this halo does it only as a part of shell, lane, submit or process";
 
 /// How long a word to the member the halo goes through and back takes, while it goes through one.
 pub(crate) type RoundTrip = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
@@ -1428,6 +1429,7 @@ fn grants_served(
         Capability::Process => ready.runs_none(),
         Capability::Command => ready.starts_none_approved(),
         Capability::Screen | Capability::Input => Some(UNSEEN),
+        Capability::Confined | Capability::Abroad | Capability::Upload => Some(UNTOLD_APART),
         _ => None,
     };
     let in_part = |grant: &Capability| match grant {
@@ -2196,6 +2198,15 @@ mod current_tests {
             grants_served(command.clone(), &ready()),
             (command, Vec::new())
         );
+    }
+
+    #[test]
+    fn a_power_this_halo_gives_only_within_another_is_not_accepted_by_its_own_name() {
+        let apart = [Capability::Confined, Capability::Abroad, Capability::Upload];
+        let named = [&apart[..], &[Capability::Lane]].concat();
+        let (accepted, lacked) = grants_served(named, &ready());
+        assert_eq!(accepted, [Capability::Lane]);
+        assert_eq!(lacked, apart.map(|power| (power, UNTOLD_APART.to_owned())));
     }
 
     #[test]

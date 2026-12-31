@@ -92,6 +92,9 @@ const TAGS: [(Version, &[&str]); 12] = [
             "Capability 10 Loopback",
             "Capability 11 Command",
             "Capability 12 Counts",
+            "Capability 13 Confined",
+            "Capability 14 Abroad",
+            "Capability 15 Upload",
             "Capability 255 Other",
         ],
     ),
@@ -310,6 +313,7 @@ fn what_a_process_runs_is_told_and_read_from_the_version_its_act_began_at() {
             caught_up: crate::open::Later(None),
             keeps_logs: crate::open::Later(false),
             in_app: crate::open::Later(false),
+            reads_given: crate::open::Later(false),
         })
     };
     let told = [
@@ -359,7 +363,7 @@ fn a_word_with_no_name_here_reads_from_the_version_words_opened() {
         words.unread_from(&listed, reads)
     };
     assert_eq!(unread_from(9, opened - 1), None);
-    for byte in [10, 11, 12, 200] {
+    for byte in [10, 11, 12, 13, 14, 15, 200] {
         assert_eq!(unread_from(byte, opened - 1), Some(5));
         assert_eq!(unread_from(byte, opened), None);
         assert_eq!(Capability::of_byte(byte).began(), opened);

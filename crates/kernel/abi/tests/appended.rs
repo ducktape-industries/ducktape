@@ -305,6 +305,7 @@ fn what_a_process_runs_is_carried_whole_when_a_later_build_grew_it() {
         caught_up: Later(caught_up),
         keeps_logs: Later(false),
         in_app: Later(false),
+        reads_given: Later(false),
     };
     let back = WentBack {
         core: BlobId::Sha1([3; 20]),
@@ -325,7 +326,8 @@ fn what_a_process_runs_is_carried_whole_when_a_later_build_grew_it() {
     let hears = [&returned[..], &[1]].concat();
     let caught_up = [&earlier[..], &[0, 0, 0, 1], &number(6)].concat();
     let in_an_app = [&caught_up[..], &[1, 1]].concat();
-    let grown = [&caught_up[..], &[0, 0, 1]].concat();
+    let holds_to_rows = [&caught_up[..], &[1, 0, 1]].concat();
+    let grown = [&caught_up[..], &[0, 0, 0, 1]].concat();
     let told = [
         (earlier, runs(None, None, false, None)),
         (leaving, runs(Some(4), None, false, None)),
@@ -337,6 +339,14 @@ fn what_a_process_runs_is_carried_whole_when_a_later_build_grew_it() {
             Runs {
                 keeps_logs: Later(true),
                 in_app: Later(true),
+                ..runs(None, None, false, Some(6))
+            },
+        ),
+        (
+            holds_to_rows,
+            Runs {
+                keeps_logs: Later(true),
+                reads_given: Later(true),
                 ..runs(None, None, false, Some(6))
             },
         ),
