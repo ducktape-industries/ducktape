@@ -1942,10 +1942,32 @@ where
         })?)
     }
 
+    /// Pays for the rows under a prefix that this block took away already, as [`Self::releasing`] does where
+    /// it passes them: what a run spends decides what a block carries, so it is no less with the store unasked.
+    fn pays_for_let_go(&self, prefix: &[u8], fuel: &mut Option<u64>) -> bool {
+        let rows = abi::Scan::prefix(prefix);
+        let hi = rows.hi.as_deref();
+        let mut gone = self
+            .overlay
+            .range(namespace::BLOBS, &rows.lo, hi, rows.reverse);
+        gone.all(|_| self.world.pays(fuel, price::RELEASED))
+    }
+
     fn release(&mut self, id: &BlobId, fuel: &mut Option<u64>) -> Result<HostReply> {
         let me = self.place();
         let prefix = namespace::on_lines(id, &me);
-        let Some(held_on) = self.releasing(&prefix, fuel)? else {
+        let roster = self.roster(&namespace::blob(id))?;
+        let held_on = match namespace::may_be_on_a_line(roster.as_deref(), &me)? {
+            true => self.releasing(&prefix, fuel)?,
+            false => {
+                debug_assert!(
+                    (self.releasing(&prefix, &mut None)?).is_some_and(|rows| rows.is_empty()),
+                    "a line of {me} holds {id:?}, and its roster counts none"
+                );
+                self.pays_for_let_go(&prefix, fuel).then(Vec::new)
+            }
+        };
+        let Some(held_on) = held_on else {
             return Ok(HostReply::Refused(unpaid()));
         };
         for entry in held_on {

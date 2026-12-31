@@ -5402,7 +5402,7 @@ program's length-prefixed name followed by the line's own bytes, so a prefix is 
 prefix is a byte prefix, not a folder: `scratch/b` also covers `scratch/bx/1`, so a
 caller who means a folder passes its trailing `/`. The roster row keeps only how many lines hold a blob; each line that holds
 it is a key of its own, so a put rewrites one small row however many paths share
-the blob. Once no program holds it, the row goes, and after that block commits the
+the blob, and a `BlobRelease` looks for lines only where the row counts some. Once no program holds it, the row goes, and after that block commits the
 node deletes the blob's file, unless a held bundle names it or a program runs it
 as code or ran it just before. A block that drops a bundle's claim on a blob, or after
 which a code is no longer what a program runs or ran just before, has the node check that

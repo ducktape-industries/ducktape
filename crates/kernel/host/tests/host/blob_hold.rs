@@ -468,3 +468,193 @@ fn a_block_that_asks_what_a_held_blob_is_waits_for_no_body() {
         assert_eq!(carrier.asked(), [first], "its body is what this one reads");
     });
 }
+
+/// What each program's puts, holds and releases leave: its lines, and the blobs it holds alone.
+#[derive(Default)]
+struct Expected {
+    lines: BTreeMap<(String, Vec<u8>), BlobId>,
+    alone: BTreeSet<(String, BlobId)>,
+}
+
+impl Expected {
+    fn after(&mut self, program: &str, asked: &HostOp) {
+        let mine = |holder: &String| holder == program;
+        match asked {
+            HostOp::BlobPutAlone { kind, body, .. } => {
+                self.alone.insert((program.into(), blob_id(kind, body)));
+            }
+            HostOp::BlobPut {
+                kind, body, line, ..
+            } => {
+                let held = (program.into(), line.clone());
+                self.lines.insert(held, blob_id(kind, body));
+            }
+            HostOp::BlobHold { id, line } => {
+                let named_by_a_program = self.lines.values().any(|held| held == id)
+                    || self.alone.iter().any(|(_, held)| held == id);
+                if named_by_a_program {
+                    self.lines.insert((program.into(), line.clone()), *id);
+                }
+            }
+            HostOp::BlobRelease(id) => {
+                self.lines
+                    .retain(|(holder, _), held| !mine(holder) || held != id);
+                self.alone.remove(&(program.into(), *id));
+            }
+            HostOp::BlobReleaseLines { prefix } => {
+                self.lines
+                    .retain(|(holder, line), _| !mine(holder) || !line.starts_with(prefix));
+            }
+            other => panic!("{other:?} holds and releases nothing"),
+        }
+    }
+
+    fn stands_in(&self, host: &Host<Ctx>, ids: &[BlobId], when: &str) {
+        let view = host.view(Layer::Confirmed);
+        let rows = |prefix: &[u8]| view.scan(BLOBS, &Scan::prefix(prefix)).unwrap();
+        let on: BTreeSet<(BlobId, String, Vec<u8>)> = (rows(b"on/").iter())
+            .map(|row| abi::decode(&row.key[b"on/".len()..]).unwrap())
+            .collect();
+        let held_on =
+            (self.lines.iter()).map(|((holder, line), id)| (*id, holder.clone(), line.clone()));
+        assert_eq!(on, held_on.collect(), "{when}");
+        assert_eq!(rows(b"line/").len(), self.lines.len(), "{when}");
+        for id in ids {
+            let mut holders: BTreeMap<String, (bool, u32)> = BTreeMap::new();
+            for (holder, _) in self.alone.iter().filter(|(_, held)| held == id) {
+                holders.entry(holder.clone()).or_default().0 = true;
+            }
+            for ((holder, _), _) in self.lines.iter().filter(|(_, held)| *held == id) {
+                holders.entry(holder.clone()).or_default().1 += 1;
+            }
+            let roster = view.get(BLOBS, &abi::encode(id)).unwrap();
+            let roster: BTreeMap<String, Held> =
+                roster.map_or_else(BTreeMap::new, |row| abi::decode(&row).unwrap());
+            let counted = roster.into_iter().map(|(holder, held)| match held {
+                Held::Alone => (holder, (true, 0)),
+                Held::Lines { alone, lines } => (holder, (alone, lines)),
+            });
+            assert_eq!(
+                counted.collect::<BTreeMap<_, _>>(),
+                holders,
+                "{when}: {id:?}"
+            );
+        }
+    }
+}
+
+#[derive(Debug, borsh::BorshDeserialize)]
+enum Held {
+    Alone,
+    Lines { alone: bool, lines: u32 },
+}
+
+/// A release looks for a program's lines only where the roster counts one, so the count and the lines
+/// agree after whatever programs did, in one block or in many.
+#[test]
+fn a_roster_counts_each_line_that_holds_a_blob_whatever_was_put_held_and_released() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let founded = genesis(vec![
+            founding("probe", PROBE, script(Vec::new())),
+            founding("other", PROBE, script(Vec::new())),
+        ]);
+        let mut host = found(context, "net", dir.path(), founded).await;
+        let bodies: [&[u8]; 2] = [b"a", b"b"];
+        let ids = bodies.map(|body| blob_id("chunk", body));
+        let lines: [&[u8]; 3] = [b"file/1", b"file/2", b"page"];
+        let mut drawn: u64 = 1;
+        let mut draw = |below: usize| {
+            drawn = drawn
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (drawn >> 33) as usize % below
+        };
+        let mut expected = Expected::default();
+        for height in 1..=150 {
+            let program = ["probe", "other"][draw(2)];
+            let asked: Vec<HostOp> = (0..=draw(5))
+                .map(|_| {
+                    let (blob, line) = (draw(2), lines[draw(3)].to_vec());
+                    let body = bodies[blob].to_vec();
+                    let kind = "chunk".to_owned();
+                    match draw(6) {
+                        0 => HostOp::BlobPutAlone {
+                            hash: HashKind::Sha256,
+                            kind,
+                            body,
+                        },
+                        1 => HostOp::put(HashKind::Sha256, kind, body, Some(line)),
+                        2 => HostOp::BlobHold {
+                            id: ids[blob],
+                            line,
+                        },
+                        3 | 4 => HostOp::BlobRelease(ids[blob]),
+                        _ => HostOp::BlobReleaseLines {
+                            prefix: [b"file/".to_vec(), Vec::new()][draw(2)].clone(),
+                        },
+                    }
+                })
+                .collect();
+            for each in &asked {
+                expected.after(program, each);
+            }
+            let when = format!("block {height}, {program}: {asked:?}");
+            act(
+                &mut host,
+                height,
+                program,
+                asked.into_iter().map(op).collect(),
+            )
+            .await;
+            expected.stands_in(&host, &ids, &when);
+        }
+    });
+}
+
+/// What a frame spends decides what a block carries, so every node counts the same for it.
+#[test]
+fn a_release_pays_for_the_lines_its_block_let_go_of_already() {
+    deterministic::Runner::default().start(|context| async move {
+        let dir = fixture_wasm::home();
+        let mut founded = genesis(vec![founding("probe", PROBE, script(Vec::new()))]);
+        let fuel = 50_000_000;
+        founded.limits = Some(Limits {
+            fuel,
+            ..Limits::default()
+        });
+        let mut host = found(context, "net", dir.path(), founded).await;
+        // Each is asked for about what one line let go of costs: a frame pays for these once, not twice.
+        let releases = fuel * 2 / (3 * runtime::price::RELEASED);
+        let released = |id: BlobId| {
+            let kept_and_let_go = [
+                HostOp::put(
+                    HashKind::Sha256,
+                    "chunk".to_owned(),
+                    b"kept".to_vec(),
+                    Some(b"line".to_vec()),
+                ),
+                HostOp::BlobRelease(blob_id("chunk", b"kept")),
+            ];
+            let again = (0..releases).map(|_| HostOp::BlobRelease(id));
+            kept_and_let_go
+                .into_iter()
+                .chain(again)
+                .map(op)
+                .collect::<Vec<_>>()
+        };
+        let let_go_of = act(&mut host, 1, "probe", released(blob_id("chunk", b"kept"))).await;
+        assert_eq!(rejected(&let_go_of.submissions[0]).reason, reason::TRAP);
+        let never_on_a_line = act(
+            &mut host,
+            2,
+            "probe",
+            released(blob_id("chunk", b"never put")),
+        )
+        .await;
+        assert!(matches!(
+            never_on_a_line.submissions[0].outcome,
+            Outcome::Applied { .. }
+        ));
+    });
+}

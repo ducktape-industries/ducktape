@@ -374,6 +374,15 @@ pub fn changed(row: Option<&[u8]>, program: &str, change: Change) -> Result<Rost
     Ok(Roster::Written(abi::encode(&held)))
 }
 
+/// Whether a program holds a blob on a line. Each line's `on` row is written as the roster counts the
+/// line, so where the roster counts none no such row stands; one that never said who holds it can't tell.
+pub fn may_be_on_a_line(row: Option<&[u8]>, program: &str) -> Result<bool> {
+    let Some(held) = row.map(holders).transpose()? else {
+        return Ok(false);
+    };
+    Ok(held.is_none_or(|held| held.get(program).is_some_and(|held| held.parts().1 > 0)))
+}
+
 fn one_more(program: &str, lines: u32) -> Result<u32> {
     lines.checked_add(1).ok_or_else(|| {
         corrupt(Refusal::new(
