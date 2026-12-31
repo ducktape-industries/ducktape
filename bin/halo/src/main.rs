@@ -123,6 +123,16 @@ enum Verb {
     )]
     Service(ServiceVerb),
     #[command(
+        about = "print the newest lines of the log this computer keeps of what a program placed on it \
+                 said here, once its owner placed it so"
+    )]
+    Logs {
+        #[arg(help = "the program's name on its network, like ducktape-industries/model")]
+        program: String,
+        #[arg(long, default_value_t = 200, help = "how many lines")]
+        lines: usize,
+    },
+    #[command(
         about = "run as a coordinator on the UDP address --halo names, under the workspace's key: \
                  any network's nodes link to it, it tells each where it sees it and passes their \
                  introductions on with that address. It joins no network and reads nothing it \
@@ -287,6 +297,11 @@ fn execute(cli: Cli) -> Result<(), Ended> {
             cli.relay,
             verb,
         )?),
+        Some(Verb::Logs { program, lines }) => {
+            let logs = node_home::program_logs::told(workspace.dir(), &program, lines)?;
+            print!("{logs}");
+            Ok(())
+        }
         Some(Verb::TakesOver { .. }) => unreachable!("answered before the workspace is found"),
         Some(Verb::Coordinate {
             carries,

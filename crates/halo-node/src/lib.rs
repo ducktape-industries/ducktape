@@ -141,6 +141,8 @@ pub struct Service {
     /// Whether this process is a halo program of its own, which moves to the core its network
     /// adopts, not a part of a program that moves itself.
     moves: bool,
+    /// Whether this process is the app of the person at this computer.
+    in_app: bool,
     ends_once_off_the_list: bool,
     /// The height the run before this one was asked to start again at, which ended it.
     asked_at: Option<u64>,
@@ -157,6 +159,7 @@ impl TryFrom<HaloNode> for Service {
             joined,
             local: None,
             moves: false,
+            in_app: false,
             ends_once_off_the_list: false,
             asked_at: node_home::adopted::asked_at(),
         })
@@ -202,6 +205,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
         run_cpus,
         local,
         moves,
+        in_app,
         ends_once_off_the_list,
         asked_at,
     } = service;
@@ -318,6 +322,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             way_moves,
             doors,
             moves,
+            in_app,
             ends_once_off_the_list,
             placed::again::Again {
                 members: mesh.ways(),

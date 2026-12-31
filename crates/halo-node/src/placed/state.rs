@@ -5,7 +5,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use abi::protocol::LATEST;
-use abi::role::halo::{COUNTS_BY_NAME, GRANTS, NODES, OPTIONAL, OWNER_GRANTS, SHARES, SLOTS};
+use abi::role::halo::{
+    COUNTS_BY_NAME, GRANTS, LOG_KEPT, NODES, OPTIONAL, OWNER_GRANTS, SHARES, SLOTS,
+};
 use abi::{Refusal, Roles, reason, role};
 use futures::StreamExt as _;
 use host::ROLES;
@@ -52,7 +54,8 @@ enum Failed {
 /// What moved of what the halo reads its placements from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Moved {
-    /// Its own row, its slots, the grants they run with or what its owner approved, by this height.
+    /// Its own row, its slots, the grants they run with, whose log it keeps or what its owner approved, by this
+    /// height.
     Placements(u64),
     /// The live code of these programs was written.
     Codes(Vec<String>),
@@ -468,6 +471,7 @@ fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
         keyed(OWNER_GRANTS.as_bytes(), me),
         keyed(SHARES.as_bytes(), me),
         keyed(SLOTS.as_bytes(), me),
+        keyed(LOG_KEPT.as_bytes(), me),
         approved,
         places,
         GRANTS.as_bytes().to_vec(),

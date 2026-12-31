@@ -29,9 +29,10 @@ use abi::open::Open;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
     Event, FOLLOW, FollowAsk, HALO_COUNTED, HEALTH, HEALTH_COUNTED, HOLD, HTTP, HTTP_NEXT,
-    HTTP_OPEN, HTTP_PACE, HTTP_WHILE, Heads, LAND, LANE, LOCK, MAX_PAGE, PLACEMENT, PROCESS,
-    PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY, QUERY_AS,
-    QUERY_AT, QUERY_HERE, Row, Rows, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding, WORKDIR, WorkdirAsk,
+    HTTP_OPEN, HTTP_PACE, HTTP_WHILE, Heads, LAND, LANE, LOCK, LOG, LogLine, MAX_PAGE, PLACEMENT,
+    PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY,
+    QUERY_AS, QUERY_AT, QUERY_HERE, Row, Rows, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding, WORKDIR,
+    WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -45,6 +46,7 @@ use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
 use node_client::wire::{Head, Located, Pinned, TxFind, TxFound};
 use node_client::{Client, PinnedHead};
+use node_home::program_logs::By;
 use runtime::{Code, Host, Ran};
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
@@ -74,6 +76,7 @@ pub(crate) struct Served {
     pub(crate) processes: process::Processes,
     pub(crate) beyond: super::beyond::Beyond,
     pub(crate) logs: PathBuf,
+    pub(crate) program_logs: super::logs::ProgramLogs,
     pub(crate) home: PathBuf,
     pub(crate) plane: Plane<Arc<Links>>,
     pub(crate) peering: halo::Peering,
@@ -426,6 +429,8 @@ struct Lent<'a> {
 }
 
 struct Hosted<'a> {
+    program: &'a str,
+    run: u64,
     tenancy: &'a Tenancy,
     served: &'a Served,
     outside: &'a Outside,
@@ -570,8 +575,8 @@ enum Needs {
 fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
     let needs = match target {
         PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
-        | QUERY_HERE | HOLD | LOCK | BLOBS_READ | FOLLOW | CATALOG | HEALTH | HEALTH_COUNTED
-        | HALO_COUNTED => Needs::Every,
+        | QUERY_HERE | HOLD | LOCK | LOG | BLOBS_READ | FOLLOW | CATALOG | HEALTH
+        | HEALTH_COUNTED | HALO_COUNTED => Needs::Every,
         HTTP | HTTP_OPEN | HTTP_WHILE | HTTP_NEXT | HTTP_PACE => {
             Needs::AnyOf(&[Capability::Http, Capability::Loopback])
         }
@@ -717,7 +722,7 @@ impl Answered {
 fn since_answered_by(target: &str) -> Since {
     match target {
         HTTP | HTTP_OPEN | HTTP_PACE | PROCESS_TAKES | WORKDIR | SECRETS | PLACEMENT | FOLLOW
-        | BLOBS_READ | HOLD | LOCK | SUBMIT | QUERY_HERE | HALO_COUNTED => Since::Heard,
+        | BLOBS_READ | HOLD | LOCK | LOG | SUBMIT | QUERY_HERE | HALO_COUNTED => Since::Heard,
         _ => Since::Now,
     }
 }
@@ -848,10 +853,23 @@ impl Hosted<'_> {
         if let Err(refusal) = self.admitted(&target, &payload) {
             return HostReply::Refused(refusal);
         }
+        if target == LOG
+            && let Err(refusal) = self.logs(&payload)
+        {
+            return HostReply::Refused(refusal);
+        }
         let ticket = self.tickets;
         self.tickets += 1;
         self.awaited.push_back((ticket, target, payload));
         HostReply::Ticket(ticket)
+    }
+
+    /// Written as it is asked, so a run that ends before it next waits has said it.
+    fn logs(&self, payload: &[u8]) -> Result<(), Refusal> {
+        let line: LogLine = abi::decode(payload)?;
+        let logs = &self.served.program_logs;
+        logs.says(self.program, Some(self.run), By::Program, &line.text);
+        Ok(())
     }
 }
 
@@ -956,6 +974,9 @@ async fn logged(
     };
     started(&placed.placement, &handed, head.height, begun);
     let lifecycle = handed.lifecycle;
+    if lifecycle {
+        says_of(served, placed, begun, &handed.said(head.height));
+    }
     let outside = Outside::new(served.connections.clone(), &placed.placement.program);
     let running = run(served, placed, event, head, begun, acts, &outside);
     let ended = outside.ended_for_room(running).await;
@@ -964,9 +985,38 @@ async fn logged(
         .ran(&placed.placement.program, ended.is_err());
     match &ended {
         Ok(()) => ran(&placed.placement, begun, lifecycle),
-        Err(why) => refused(&placed.placement, begun, why, is_news),
+        Err(why) => {
+            if is_news {
+                says_of(
+                    served,
+                    placed,
+                    begun,
+                    &format!("the run ended refused: {why}"),
+                );
+            }
+            let why = told_to_all(served, placed, why);
+            refused(&placed.placement, begun, why, is_news);
+        }
     }
     ended
+}
+
+/// Writes what this halo says of one of a program's runs in that program's log.
+fn says_of(served: &Served, placed: &Placed, begun: Begun, said: &str) {
+    let logs = &served.program_logs;
+    logs.says(
+        &placed.placement.program,
+        Some(begun.number),
+        By::Halo,
+        said,
+    );
+}
+
+/// Why a run ended, for the halo's own log, which more people read than the program's: nothing of it where the program
+/// has a log of its own, which says it.
+fn told_to_all<'a>(served: &Served, placed: &Placed, why: &'a str) -> Option<&'a str> {
+    let is_kept = served.program_logs.is_kept(&placed.placement.program);
+    (!is_kept).then_some(why)
 }
 
 async fn settled(served: &Served, placed: &Placed, finished: Finished) {
@@ -985,13 +1035,21 @@ async fn settled(served: &Served, placed: &Placed, finished: Finished) {
         return;
     };
     if left.is_news() {
+        if ended_well {
+            says_of(
+                served,
+                placed,
+                begun,
+                &format!("what the run sent did not land: {why}"),
+            );
+        }
         tracing::info!(
             target: TARGET,
             event = "placed_run_left_open",
             id = placed.placement.id,
             program = %placed.placement.program,
             run = begun.number,
-            %why,
+            why = told_to_all(served, placed, &why).map(tracing::field::display),
             "a placed program's run left its work open; the slot is handed it again at its next head, a follow's while its code asks that follow"
         );
     }
@@ -1012,7 +1070,8 @@ async fn still_open(
     submitted.lost().await.map(|why| (left, why))
 }
 
-fn refused(placement: &Placement, begun: Begun, why: &str, is_news: bool) {
+fn refused(placement: &Placement, begun: Begun, why: Option<&str>, is_news: bool) {
+    let why = why.map(tracing::field::display);
     match is_news {
         true => tracing::info!(
             target: TARGET,
@@ -1021,7 +1080,7 @@ fn refused(placement: &Placement, begun: Begun, why: &str, is_news: bool) {
             program = %placement.program,
             run = begun.number,
             lived_ms = begun.lived_ms(),
-            %why,
+            why,
             "a placed program's run ended refused"
         ),
         false => tracing::debug!(
@@ -1031,7 +1090,7 @@ fn refused(placement: &Placement, begun: Begun, why: &str, is_news: bool) {
             program = %placement.program,
             run = begun.number,
             lived_ms = begun.lived_ms(),
-            %why,
+            why,
             "a placed program's run ended refused"
         ),
     }
@@ -1099,6 +1158,16 @@ struct Handed {
     since: Option<u64>,
     height: Option<u64>,
     lifecycle: bool,
+}
+
+impl Handed {
+    fn said(&self, at: u64) -> String {
+        let began = format!("a run began at block {at}, handed {}", self.kind);
+        match (self.since, self.height) {
+            (Some(since), Some(height)) => format!("{began} of blocks {since} to {height}"),
+            _ => began,
+        }
+    }
 }
 
 fn handed(event: &Event) -> Handed {
@@ -1191,6 +1260,8 @@ async fn run(
     let node = &served.node();
     let prover = &served.client.sessioned();
     let mut hosted = Hosted {
+        program: &placement.program,
+        run: begun.number,
         tenancy: &placed.tenancy,
         served: served.as_ref(),
         outside,
@@ -1377,6 +1448,7 @@ async fn answered(
             Ok(abi::encode(&()))
         }
         LOCK => own.taken.asked(payload),
+        LOG => Ok(abi::encode(&())),
         PROVE => proved(served, own, payload).await,
         PROVE_FROM => proves_from(served, own, payload).await,
         PROVE_CHANGES => changes::asked(served, own.node, payload).await,

@@ -8,6 +8,7 @@ pub mod carrier;
 pub mod chain;
 pub mod founding;
 pub mod kernel;
+pub mod lane_follow;
 pub mod locale;
 pub mod open;
 pub mod protocol;
@@ -1301,6 +1302,11 @@ pub mod role {
         /// placement, kept in the halo's memory and given back when the run that took it ends;
         /// it hands nothing differently; granted to every placement.
         pub const LOCK: &str = "lock";
+        /// Takes a borsh `LogLine` and answers `()` at once: the halo writes it, as it is asked and not once
+        /// the run waits, in the log it keeps on its computer of what this program says there, where the
+        /// computer's owner has it kept (`LOG_KEPT`), and nowhere else. A program reads no log, its own
+        /// neither. A halo from before this refuses it `unsupported`; granted to every placement.
+        pub const LOG: &str = "log";
         pub const BLOBS: &str = "blobs";
         pub const BLOBS_PUT: &str = "blobs.put";
         pub const BLOBS_READ: &str = "blobs.read";
@@ -1416,6 +1422,67 @@ pub mod role {
         /// The state prefix of how much of each computer its owner lets the network use, an `Open<Share>`
         /// keyed by the node. A computer without a row is used without a limit.
         pub const SHARES: &str = "share/";
+
+        /// The state prefix of the programs whose log a computer keeps, by the node and the program: a row, with
+        /// nothing in it, stands from when its owner let it be kept until the program leaves the computer.
+        pub const LOG_KEPT: &str = "log-kept/";
+        /// The state prefix of what a computer is asked of a program's log and may answer, an `Open<LogAsk>` keyed
+        /// by the node and the ask's number. The halo program writes one only for whom the computer's owner lets
+        /// read it, and the computer answers what stands there and nothing else.
+        pub const LOG_ASKS: &str = "log-asks/";
+
+        /// One line a program placed on a computer logs there.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct LogLine {
+            pub text: String,
+        }
+
+        /// An ask for the newest `lines` of what a computer keeps of `program`'s log, or for those before the
+        /// line numbered `before`.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct LogAsk {
+            pub by: AccountNumber,
+            pub program: ProgramId,
+            pub before: Option<u64>,
+            pub lines: u32,
+            /// The sha256 of the text these lines were as the computer's owner was shown them ([`LogShown`]) and
+            /// let them go. The computer answers that text or an error, and nothing logged since.
+            pub exactly: Option<[u8; 32]>,
+        }
+
+        /// The halo's own lane, named below the halo role's program (`<that program>/logs`): each halo shows its
+        /// computer's owner there what it keeps of a program's log, and the chain hears nothing of it. The stream
+        /// carries a [`Followed`](crate::lane_follow::Followed) whose ask is a borsh `LogShow`, signed with a key
+        /// of the owner's account. What comes back is an age file to `LogShow::to` of a borsh [`LogShown`]; for
+        /// anybody else the stream ends with nothing said.
+        pub const LOGS_LANE: &str = "logs";
+
+        /// An ask, as `LogAsk` is one, of the owner's own device.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        pub struct LogShow {
+            /// A one-time X25519 key of whoever asks: every node between carries the answer unread.
+            pub to: [u8; 32],
+            pub program: ProgramId,
+            pub before: Option<u64>,
+            pub lines: u32,
+        }
+
+        /// The lines, or why the computer has none to show.
+        pub type LogShown = Result<crate::open::Open<LogLines>, String>;
+
+        /// Lines of a program's log, oldest first, one a row of `text`: its number, its time in UTC, the run on
+        /// that computer it was written in, who wrote it (`halo` or `program`) and what it says.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        pub struct LogLines {
+            pub text: String,
+            /// What `LogAsk::before` names for the lines before these, none where the computer keeps none.
+            pub older: Option<u64>,
+        }
+
+        impl LogLines {
+            /// The most bytes of `text` one ask is answered with.
+            pub const BYTES: usize = 64 * 1024;
+        }
 
         /// An amount of a computer: the most of it that everything its halo starts there may use together,
         /// or the most its halo can hold that to. None is no limit, or a kind it can hold to none.

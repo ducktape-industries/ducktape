@@ -254,6 +254,11 @@ asks! {
         Op register_invited(name, invite, proof) =
             { "register_invited": { "name": name, "invite": invite, "proof": proof } },
             reads [], without Fails;
+        /// What a computer finds of a log it is asked for, `{ "ok": <LogLines> }`, or why it finds nothing,
+        /// `{ "err": <why> }`.
+        Op log_read(ask, read like json!({ "ok": { "text": "$text", "older": "$older" } })) =
+            { "log_read": { "ask": ask, "read": read } },
+            reads [], without GoesOn;
     }
 
     validators of role::VALIDATORS => {

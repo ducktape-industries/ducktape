@@ -301,6 +301,7 @@ async fn says_what_it_runs<E: Context>(
                 went_back,
                 starts_again: false,
                 caught_up: says.caught_up(before.and_then(|before| before.caught_up.0)),
+                ..Tells::default()
             };
             let runs = adopted::runs(host::protocol::CURRENT, tells);
             if is_untold(told.as_ref(), &runs, says.leaves) {

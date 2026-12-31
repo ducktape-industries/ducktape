@@ -24,6 +24,7 @@ halo = { workspace = true, features = ["browsers", "http"] }
 hex = "0.4"
 host = { workspace = true }
 ignore = "0.4"
+keyscheme = { workspace = true }
 libc = "0.2"
 light = { workspace = true }
 async-trait = { workspace = true }

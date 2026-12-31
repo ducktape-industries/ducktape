@@ -149,6 +149,32 @@ fn every_placement_reads_blobs() {
 }
 
 #[test]
+fn every_placement_logs_and_says_so_without_waiting_for_a_head() {
+    assert_eq!(needed(LOG, &[]).unwrap(), Needs::Every);
+    assert!(matches!(since_answered_by(LOG), Since::Heard));
+    assert!(!waits_on_other_than_the_node(LOG, &[]));
+}
+
+#[test]
+fn a_programs_log_says_which_blocks_a_run_was_handed() {
+    let unfinished = Event::Unfinished {
+        since: 3,
+        height: 5,
+        why: stopped(),
+    };
+    assert_eq!(
+        handed(&unfinished).said(9),
+        "a run began at block 9, handed unfinished of blocks 3 to 5"
+    );
+    let head = Handed {
+        since: None,
+        height: None,
+        ..handed(&unfinished)
+    };
+    assert_eq!(head.said(9), "a run began at block 9, handed unfinished");
+}
+
+#[test]
 fn a_put_answered_with_its_bundle_is_asked_under_the_submit_grant() {
     assert_eq!(
         needed(BLOBS_PUT, &[]).unwrap(),

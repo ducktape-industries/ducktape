@@ -89,6 +89,15 @@ impl std::fmt::Display for KeyScheme {
 }
 
 impl KeyScheme {
+    /// every scheme an account key can be of, for a verifier handed a key that does not say which.
+    pub const ALL: [KeyScheme; 5] = [
+        KeyScheme::Ed25519,
+        KeyScheme::Secp256k1,
+        KeyScheme::Secp256r1,
+        KeyScheme::MlDsa65,
+        KeyScheme::SlhDsaSha2_192s,
+    ];
+
     /// the one-byte wire tag: folded into signing preimages and the frame
     /// header. NEVER renumber — only append.
     pub fn tag(self) -> u8 {

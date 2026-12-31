@@ -18,6 +18,7 @@ pub mod names;
 pub mod nodes;
 mod open_files;
 pub mod out;
+pub mod program_logs;
 pub mod release;
 pub mod removal;
 pub mod service;

@@ -1,13 +1,13 @@
 //! What `$carrier` has no word for, said to the network's halo program in the op the interface its
 //! live code carries names: why this computer can do none of a grant, the most of it that its halo can
-//! hold what it starts to, and whose it is by an invite.
+//! hold what it starts to, whose it is by an invite, and what it finds in a log it is asked for.
 //! A network whose halo program reads no such op, or tells this key none, is told nothing.
 use abi::role;
-use abi::role::halo::{Capability, Share};
+use abi::role::halo::{Capability, LogLines, Share};
 use node_client::Client;
 use node_home::Invited;
 use program_client::asks::halo as asks;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::run::{Served, Unlanded};
 use super::telling::Untaken;
@@ -67,6 +67,14 @@ pub(crate) fn register_invited(name: &str, invited: &Invited) -> Value {
     asks::register_invited(name, &invited.invite, &invited.proof)
 }
 
+pub(super) fn log_read(ask: u64, read: &Result<LogLines, String>) -> Value {
+    let read = match read {
+        Ok(LogLines { text, older }) => json!({ "ok": { "text": text, "older": older } }),
+        Err(why) => json!({ "err": why }),
+    };
+    asks::log_read(ask, read)
+}
+
 pub(super) async fn said(served: &Served, node: &Client, op: &Value) -> Result<(), Unsaid> {
     let status = node.status().await?;
     let program =
@@ -82,11 +90,11 @@ pub(super) async fn said(served: &Served, node: &Client, op: &Value) -> Result<(
 #[cfg(test)]
 mod tests {
     use abi::open::Open;
-    use abi::role::halo::{Capability, Share};
+    use abi::role::halo::{Capability, LogLines, Share};
     use borsh_json::Interface;
     use node_home::Invited;
 
-    use super::{Unsaid, lacks, lends, register_invited};
+    use super::{Unsaid, lacks, lends, log_read, register_invited};
     use crate::placed::state::Moved;
     use crate::placed::telling::Telling;
 
@@ -111,6 +119,10 @@ mod tests {
         },
         Lends {
             most: Open<Share>,
+        },
+        LogRead {
+            ask: u64,
+            read: Result<Open<LogLines>, String>,
         },
     }
 
@@ -163,7 +175,27 @@ mod tests {
         let shares = lends(&most);
         let most = Open::of(&most);
         assert_eq!(read(&shares), Told::Lends { most });
-        for op in [reasons, register, shares] {
+        let lines = LogLines {
+            text: "0 2026-12-31T00:00:00Z 7 program asked\n".to_owned(),
+            older: Some(3),
+        };
+        let found = Ok(Open::of(&lines));
+        let answered = log_read(40, &Ok(lines));
+        assert_eq!(
+            read(&answered),
+            Told::LogRead {
+                ask: 40,
+                read: found
+            }
+        );
+        let why = "this computer keeps no log of it".to_owned();
+        let refused = log_read(41, &Err(why.clone()));
+        let read_none = Told::LogRead {
+            ask: 41,
+            read: Err(why),
+        };
+        assert_eq!(read(&refused), read_none);
+        for op in [reasons, register, shares, answered, refused] {
             assert!(interface::<Older>().encode_op(&op).is_err());
         }
     }

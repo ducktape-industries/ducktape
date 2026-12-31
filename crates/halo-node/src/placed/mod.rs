@@ -38,6 +38,9 @@ mod http;
 mod images;
 mod lane;
 mod locks;
+mod log_asks;
+mod log_lane;
+mod logs;
 mod outside;
 mod process;
 mod query;
@@ -64,10 +67,10 @@ use abi::carrier::{
 use abi::chain::Layer;
 use abi::open::Open;
 use abi::role::halo::{
-    COUNTS_BY_NAME, Capability, Event, GRANTS, Grants, MAX_PAGE, OPTIONAL, OWNER_GRANTS, Placement,
-    PlacementId, SHARES, SLOTS, Share, Slot,
+    COUNTS_BY_NAME, Capability, Event, GRANTS, Grants, LOG_KEPT, MAX_PAGE, OPTIONAL, OWNER_GRANTS,
+    Placement, PlacementId, SHARES, SLOTS, Share, Slot,
 };
-use abi::{AccountNumber, BlobId, ProgramId, Refusal, reason};
+use abi::{AccountNumber, BlobId, Entry, ProgramId, Refusal, Scan, reason};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::StreamExt as _;
@@ -75,6 +78,7 @@ use node_client::Client;
 use node_client::wire::Head;
 use node_home::Invited;
 use node_home::adopted::{self, Role, Tells, moves};
+use node_home::program_logs::By;
 use runtime::Side;
 use tokio::sync::{mpsc, watch};
 
@@ -134,6 +138,7 @@ pub(crate) struct Host {
     lending: Telling,
     way_moves: watch::Receiver<u64>,
     moves: bool,
+    in_app: bool,
     ends_once_off_the_list: bool,
     again: again::Again,
 }
@@ -196,7 +201,7 @@ impl EarlierLoads {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reconciled {
     Owed,
     Current,
@@ -335,6 +340,7 @@ impl Host {
         way_moves: watch::Receiver<u64>,
         doors: Doors,
         moves: bool,
+        in_app: bool,
         ends_once_off_the_list: bool,
         again: again::Again,
     ) -> Host {
@@ -350,6 +356,7 @@ impl Host {
             processes: process::Processes::new(ready, run_cpus),
             beyond: beyond::Beyond::of(halo.peering()),
             logs: home.join(LOGS),
+            program_logs: logs::ProgramLogs::in_home(&home),
             home: home.to_path_buf(),
             plane: halo.plane().clone(),
             peering: halo.peering(),
@@ -391,6 +398,7 @@ impl Host {
             lending: Telling::new(),
             way_moves,
             moves,
+            in_app,
             ends_once_off_the_list,
             again,
         }
@@ -427,6 +435,8 @@ impl Host {
         };
         let again = self.again.clone();
         let again = again.asked(served.clone(), self.me.clone(), claim.registration.clone());
+        let log_asks = log_asks::answered(served.clone(), self.me.clone(), claim.clone());
+        let log_lane = log_lane::shown(served.clone());
         tokio::select! {
             ended = follow(
                 || served.client.heads(),
@@ -443,6 +453,8 @@ impl Host {
             why = state => Err(Error::Setup(why)),
             ended = core => Err(ended),
             ended = again => Err(ended),
+            () = log_asks => Err(Error::Client(node_client::Error::Closed)),
+            () = log_lane => Err(Error::Client(node_client::Error::Closed)),
             ended = tracked(
                 self.track(&mut newest, &mut placements),
                 &mut heads,
@@ -736,6 +748,8 @@ impl Host {
         let tells = Tells {
             went_back,
             starts_again: true,
+            keeps_logs: true,
+            in_app: self.in_app,
             ..Tells::default()
         };
         let runs = adopted::runs(crate::EXECUTES, tells);
@@ -867,6 +881,18 @@ impl Host {
         for program in unlisted {
             self.ended(&program).await;
         }
+        let (logged, logs) = self.logged(&listed).await?;
+        undone |= logs == Reconciled::Owed;
+        let all = proven == Reconciled::Current && logs == Reconciled::Current;
+        if let Err(error) = self.served.program_logs.keeps(logged, all) {
+            tracing::warn!(
+                target: TARGET,
+                event = "program_logs_unkept",
+                %error,
+                "this computer's disk did not take a program's log, or did not let go of one; the halo tries again on the next head"
+            );
+            undone = true;
+        }
         if *self.registration.borrow() != Registration::TakenOff {
             self.served.processes.lend(self.share().await?).await;
         }
@@ -963,6 +989,10 @@ impl Host {
                         "a slot's code cannot run on this halo; it stays out until its code changes"
                     );
                     self.ended(&program).await;
+                    let said = format!("this computer can't run the program's code: {why}");
+                    self.served
+                        .program_logs
+                        .says(&program, None, By::Halo, &said);
                     let unrunnable = Unrunnable {
                         code,
                         why,
@@ -1199,6 +1229,27 @@ impl Host {
         (programs.iter().cloned().zip(found))
             .map(|(program, found)| offered(found).map(|grants| (program, grants)))
             .collect()
+    }
+
+    /// Of the programs listed here, those whose log the computer's owner has kept.
+    async fn logged(
+        &self,
+        listed: &BTreeMap<String, Slotted>,
+    ) -> std::result::Result<(BTreeSet<String>, Reconciled), String> {
+        if listed.is_empty() {
+            return Ok((BTreeSet::new(), Reconciled::Current));
+        }
+        let halo = self.bound(abi::role::HALO)?;
+        let of_this_computer = keyed(LOG_KEPT.as_bytes(), &self.me);
+        let scan = Scan::prefix(&of_this_computer);
+        let told = (self.served.client)
+            .scan(Layer::Confirmed, &halo, &scan)
+            .await
+            .map_err(|error| error.to_string())?;
+        let rows = told.len();
+        let row = |entry: &Entry| (entry.key.clone(), entry.value.clone());
+        let proven = proven(&self.served.light, &halo, told, row).await?;
+        Ok(kept_logs(&of_this_computer, listed.keys(), rows, &proven))
     }
 
     async fn takes(&self, halo: &str) -> std::result::Result<Vec<Capability>, String> {
@@ -1663,6 +1714,25 @@ pub(crate) async fn proven<T>(
     Ok(proven)
 }
 
+/// Those of `listed` whose log the rows of this computer say is kept, by those proven of the `told` ones there are.
+fn kept_logs<'a>(
+    of_this_computer: &[u8],
+    listed: impl Iterator<Item = &'a String>,
+    told: usize,
+    proven: &[Entry],
+) -> (BTreeSet<String>, Reconciled) {
+    let kept: BTreeSet<&[u8]> = proven.iter().map(|entry| entry.key.as_slice()).collect();
+    let is_kept = |program: &&String| {
+        let row = keyed(of_this_computer, program.as_bytes());
+        kept.contains(row.as_slice())
+    };
+    let reconciled = match proven.len() < told {
+        true => Reconciled::Owed,
+        false => Reconciled::Current,
+    };
+    (listed.filter(is_kept).cloned().collect(), reconciled)
+}
+
 fn current(found: &Sought, told: &[u8]) -> bool {
     matches!(found, Sought::Written(value) if value == told)
 }
@@ -1795,6 +1865,26 @@ mod current_tests {
         assert!(!current(&now, b"placed v1"));
         assert!(!current(&now, b"placed"));
         assert!(!current(&Sought::Missing, b"placed v2"));
+    }
+
+    #[test]
+    fn a_log_is_kept_by_its_proven_row_and_one_told_and_not_proven_yet_is_looked_at_again() {
+        let of_this_computer = keyed(LOG_KEPT.as_bytes(), &[7, 0]);
+        let row = |program: &str| Entry {
+            key: keyed(&of_this_computer, program.as_bytes()),
+            value: Vec::new(),
+        };
+        let listed = ["compute".to_owned(), "o/model".to_owned()];
+        let kept = |told, proven: &[Entry]| {
+            let (kept, reconciled) = kept_logs(&of_this_computer, listed.iter(), told, proven);
+            (kept.into_iter().collect::<Vec<_>>(), reconciled)
+        };
+        assert_eq!(kept(0, &[]), (Vec::new(), Reconciled::Current));
+        assert_eq!(kept(1, &[]), (Vec::new(), Reconciled::Owed));
+        assert_eq!(
+            kept(2, &[row("o/model"), row("gone")]),
+            (vec!["o/model".to_owned()], Reconciled::Current)
+        );
     }
 
     #[test]

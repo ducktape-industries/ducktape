@@ -272,6 +272,7 @@ fn the_halo_follows_every_row_its_placements_and_what_it_lends_are_read_from() {
         super::keyed(abi::role::halo::OWNER_GRANTS.as_bytes(), &me),
         super::keyed(abi::role::halo::SHARES.as_bytes(), &me),
         super::super::slot_key(&me, 3),
+        super::keyed(abi::role::halo::LOG_KEPT.as_bytes(), &me),
         approved,
         places,
         super::super::grants_key("workspace"),

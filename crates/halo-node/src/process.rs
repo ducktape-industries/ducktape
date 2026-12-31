@@ -500,6 +500,7 @@ fn served(
         let key = workspace.identity().map_err(said)?;
         let is_a_process = matches!(runner, RunBy::Process);
         service.moves = is_a_process;
+        service.in_app = !is_a_process;
         service.ends_once_off_the_list = true;
         service.asked_at = runner.asked_at();
         let kept = http.try_clone().map_err(said)?;

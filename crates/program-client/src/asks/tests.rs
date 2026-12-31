@@ -55,6 +55,7 @@ fn a_program_is_held_to_taking_an_ask_and_to_what_is_read_of_the_answer() {
             ("lacks", "untaken"),
             ("lends", "untaken"),
             ("register_invited", "met"),
+            ("log_read", "untaken"),
         ]
     );
     let mut needed = asks.iter().filter(|ask| ask.without == Without::Fails);

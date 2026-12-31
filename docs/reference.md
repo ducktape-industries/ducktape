@@ -2663,7 +2663,8 @@ that fell silent being an `http.next` that waits, with two waits that no program
 connection its requests needed, and `submit.landed`, a block that holds what it submitted; what the lanes on its
 links carried; a round trip to the member it goes through; and how many times it began to hear its node's heads. A
 field an earlier halo does not have reads as none; one from
-before either ask refuses it `unsupported`), and ask any program a query (`query`), asked as the
+before either ask refuses it `unsupported`), log a line (`log`, a borsh `halo::LogLine`, in the program's log
+below), and ask any program a query (`query`), asked as the
 halo's key, the signer of the frames it signs, or the
 same at a head no lower than a height it names (`query.at`, a borsh
 `halo::QueryAt`: a pin below it is let go and the halo pins again at each head
@@ -4263,7 +4264,7 @@ the time it was written; it is the node's log where the halo runs inside one. No
 says as much, since every one at `DUCKTAPE_NODE` that is not of the chain is answered by the
 node the halo goes through, often another computer. A halo inside the app keeps no log of its
 own: the app's holds the lines of every network it has a halo on, so `logs` is refused there,
-saying so.
+saying so. What a placed program logs stands in neither: that is the program's own log, below.
 `left` lists what the env's earlier commands left running, which a command confined to
 its folder may not signal, and `end` asks one of those to stop, or
 with `--now` stops it at once. A process was left when it carries the env's folder as
@@ -4287,6 +4288,41 @@ as a blob the node puts and answers its bundle, blob, framed length and size; th
 copy stays until its ask is answered, so an ask heard again can be put again.
 An ask unanswered when the halo restarts is heard again, and the folder goes
 with its command.
+
+**The log of a placed program.** What a program does on a computer it can say there, a line at a time (`log`, asked
+without a grant and answered at once): the halo writes the line as it is asked, so one said before a trap is there, under
+`program-logs/<the program's name, @ for each />` in its home, which the halo's user alone opens. Beside them it writes what
+it says itself of that program: each run handed something a halo starts seldom (a placement, a cut, what a run left, a
+stream), why a run ended refused or trapped, an op that did not land, and code that does not run here. A line is
+`<number> <time> <run> <halo or program> <text>`, its control characters written out and cut at 2 KiB, and the log is five
+files of 10 MiB, the oldest let go as a new one begins (`crates/node-home/src/program_logs.rs`). No program names a place in
+it or reads one, its own neither, so a program needs no grant to log and gains none by it.
+
+Whose log is kept is the computer's owner's to say: the halo keeps one for as long as the halo program holds the row
+`log-kept/` with the node and the program, and removes it once that row or the slot is gone. For any other program `log` is
+answered and nothing is written. Where a log is kept, the halo's own log says that a run ended refused and leaves out why
+(`placed_run_refused`, `placed_run_left_open`), since more people read that one.
+
+Whoever sits at the computer reads one with `ducktape logs <program>` (or `halo logs <program>`), from the files. Anybody else
+asks the halo program, which decides by the owner's word who may and then writes a row under `log-asks/` with the node and the
+ask's number, an `Open<halo::LogAsk>`. The halo follows those rows and answers each once with that program's op `log_read`: the
+lines, at most 64 KiB of them and the number to ask on before (`halo::LogLines`), or why it finds none
+(`crates/halo-node/src/placed/log_asks.rs`). What it goes by is the newest height a member told it of, so one that is behind
+brings no ask back, and a row that goes ends the answer it began; a halo that verifies what its node tells it answers a row
+once it is proven. So nothing is read that no row lets be read, an ask taken back is answered nothing, and lines answered are
+on the chain, for all who read it. Where the owner was shown the lines first, the ask holds the sha256 of their text
+(`LogAsk::exactly`), and the halo answers that very text or an error, never a line logged since.
+
+It shows them to its computer's owner without the chain, on the halo role's own lane, `<the program that fills it>/logs`
+(`role::halo::LOGS_LANE`, `crates/halo-node/src/placed/log_lane.rs`). An app opens a stream there as it follows any lane
+(`lane.follow`): what is asked (`LogShow`) comes signed with the key of whoever asks, for this lane of this computer, so any
+node may carry it, and the answer (`LogShown`) is an age file to a key made for that one ask, which none of them opens. Whose
+key it is the halo asks of its node; where that is not an account that owns this computer, the stream ends with nothing said.
+A halo that verifies what its node tells it can't know so whose key asks: it says that it shows none there, and the files are
+read at the computer.
+
+A halo tells the network that it does all this (`Runs::keeps_logs`) and whether it runs inside the app of the person at that
+computer (`Runs::in_app`), which the program that decides may go by.
 
 An approved command (`StartApproved`, `WriteApproved`, `ReadApproved`, `HearApproved`, `AnswerApproved`; grant `command`) is one a computer's
 owner approved for one program under a name: a row of the halo program's, `approved/` with the node, the program and the
@@ -5571,7 +5607,8 @@ block, so the frame is pooled once; a second `submit` would sign and pool a
 second frame. `op --land --preconfirm` answers the landed JSON with the
 prediction under `preconfirmed`.
 A frame predicted to fail is still relayed and waits for a block, save one from outside. `blob put`,
-votes, `ducktape halo` and `ducktape clear-halo` never preconfirm. `ducktape logs`,
+votes, `ducktape halo` and `ducktape clear-halo` never preconfirm. `ducktape logs <program>` prints what this
+computer keeps of a placed program's log and asks no node. `ducktape logs` alone,
 `ducktape log-filter`, `ducktape metrics` and
 `ducktape shutdown` operate the node; the mutating ones are signed with the
 node's own identity key. Each verb's

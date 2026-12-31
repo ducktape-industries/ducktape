@@ -308,6 +308,8 @@ fn what_a_process_runs_is_told_and_read_from_the_version_its_act_began_at() {
             went_back: crate::open::Later(None),
             starts_again: crate::open::Later(false),
             caught_up: crate::open::Later(None),
+            keeps_logs: crate::open::Later(false),
+            in_app: crate::open::Later(false),
         })
     };
     let told = [

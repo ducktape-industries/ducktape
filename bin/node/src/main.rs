@@ -479,8 +479,21 @@ enum Verb {
     Changes { program: String },
     #[command(about = "list every program and its code blob")]
     Programs,
-    #[command(about = "print the node's log ring")]
-    Logs,
+    #[command(
+        about = "print the node's log ring, or with a program's name the newest lines of the log this \
+                 computer keeps of what it said here, once its owner placed it so"
+    )]
+    Logs {
+        #[arg(help = "a program placed on this computer, as `ducktape programs` names it")]
+        program: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 200,
+            requires = "program",
+            help = "how many lines of the program's log"
+        )]
+        lines: usize,
+    },
     #[command(about = "retune the running node's log filter")]
     LogFilter { directives: String },
     #[command(about = "stop the running node")]
@@ -1574,6 +1587,16 @@ fn execute(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+        Verb::Logs {
+            program: Some(program),
+            lines,
+        } => {
+            print!(
+                "{}",
+                node_home::program_logs::told(workspace.dir(), &program, lines)?
+            );
+            Ok(())
+        }
         Verb::Seal { program, node, to } => sealed::seal(&program, &node, to.as_deref()),
         Verb::Open(opening) => sealed::open(&workspace, opening),
         Verb::Wallet(verb) if !matches!(verb, WalletVerb::Consent { .. }) => {
@@ -2124,7 +2147,7 @@ async fn talk(workspace: &Workspace, client: &Client, verb: Verb) -> Result<(), 
             }
             Ok(())
         }
-        Verb::Logs => {
+        Verb::Logs { .. } => {
             for line in client.logs().await.sentence()? {
                 println!("{line}");
             }

@@ -485,6 +485,11 @@ what it does not decide fails by chance, and takes whatever change is staged out
 - Never log a URI path or query string, or any key material: the ring is served
   to every reader of `/v1/logs`. A `reason` is a stable snake_case token, not
   prose — greppable and countable.
+- What a placed program says of its own work is in none of these. It logs with
+  `role::halo::LOG` into a log of its own on the computer it runs on
+  (docs/reference.md, "The log of a placed program"), which is read only as that
+  computer's owner lets it be. So the halo's `tracing` never repeats what a
+  program said, nor why its run ended once such a log is kept.
 - Turn one plane up on a LIVE node rather than restarting it — a restart destroys
   the wedged state you restarted to look at:
   `ducktape log-filter 'info,ducktape::join=debug'`

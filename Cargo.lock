@@ -3280,6 +3280,7 @@ dependencies = [
  "hex",
  "host",
  "ignore",
+ "keyscheme",
  "libc",
  "light",
  "node-client",

@@ -91,6 +91,11 @@ pub struct Runs {
     /// The block a node had applied as it heard a quorum of the validators sign it. It says so once,
     /// and again each time its network waits for it (`protocol::Awaited`).
     pub caught_up: Later<Option<u64>>,
+    /// Whether this halo keeps what programs log on its computer ([`role::halo::LOG`]) and answers what
+    /// the halo role's program lets others ask of it ([`role::halo::LOG_ASKS`]).
+    pub keeps_logs: Later<bool>,
+    /// Whether this halo runs inside the app of the person at that computer, not by itself or in a node.
+    pub in_app: Later<bool>,
 }
 
 /// A core a node or a halo became and did not stay.
@@ -586,6 +591,8 @@ mod tests {
             went_back: Later(None),
             starts_again: Later(true),
             caught_up: Later(None),
+            keeps_logs: Later(true),
+            in_app: Later(false),
         };
         let told = |length: usize| {
             let mut bytes = crate::encode(&runs);

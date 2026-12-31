@@ -49,6 +49,7 @@ names! {
     PLACED = "placed",
     PROCESS_LOGS = "process-logs",
     PROGRAMS = "bin",
+    PROGRAM_LOGS = "program-logs",
     PROTOCOL = "protocol",
     REMEMBERED = "remembered",
     RUNTIME = "runtime",
