@@ -1,6 +1,7 @@
 // What this node tells of itself in its own valset member record: at each epoch, that it reads stated
 // frames, naming to the mesh every member that says the same; that the network's link finds it, for as
-// long as a coordinator the network lists takes its card; and what it runs, once it did its work here,
+// long as a coordinator the network lists takes its card; that it tells no browser where it is, while a
+// member is registered at a web address; and what it runs, once it did its work here,
 // with the block it had caught up to: once, and again each time the network waits for that word to seat it
 // as a validator. What the validators program does not answer is said once, and again when its answer
 // changes.
@@ -8,7 +9,7 @@
 use std::sync::Arc;
 
 use abi::carrier::Runs;
-use abi::carrier::valset::{Act, Answer, FOUND_BY_LINK, Read};
+use abi::carrier::valset::{Act, Answer, BROWSERS_BY_ADDRESS, FOUND_BY_LINK, Read};
 use abi::open::Open;
 use abi::{Origin, Refusal, carrier, reason};
 use commonware_codec::{Copying, DecodeExt as _};
@@ -26,6 +27,12 @@ const TARGET: &str = "ducktape::speaks";
 const STATED: &str = "stated-frames";
 
 type Speaking = Vec<(Vec<u8>, Vec<String>)>;
+
+/// Whether the record of `key` declares `name`.
+pub(crate) fn declares(speaking: &Speaking, key: &[u8], name: &str) -> bool {
+    let mut named = speaking.iter().filter(|(of, _)| of.as_slice() == key);
+    named.any(|(_, speaks)| speaks.iter().any(|told| told == name))
+}
 
 #[derive(Default)]
 struct Unanswered {
@@ -45,20 +52,29 @@ struct Heard {
     declares: Option<Vec<String>>,
 }
 
-/// What this node is to declare, or none where its record says it already. That a link finds the network
-/// stays as it was declared until the coordinators have said, and a name of a later build goes.
-fn undeclared(told: &[String], found: Option<bool>) -> Option<Vec<String>> {
+/// What holds of the network now, none where nobody has said.
+#[derive(Clone, Copy, Debug, Default)]
+struct Holds {
+    found: Option<bool>,
+    has_a_web_address: Option<bool>,
+}
+
+/// What this node is to declare, or none where its record says it already. What nobody has said yet, such
+/// as a coordinator whether it took the card, stays as it was declared, and a name of a later build goes.
+fn undeclared(told: &[String], holds: Holds) -> Option<Vec<String>> {
     let is_told = |name: &str| told.iter().any(|told| told == name);
-    let finds = found.unwrap_or_else(|| is_told(FOUND_BY_LINK));
-    let speaks = match finds {
-        true => vec![FOUND_BY_LINK, STATED],
-        false => vec![STATED],
-    };
+    let stands = |name, now: Option<bool>| now.unwrap_or_else(|| is_told(name)).then_some(name);
+    let speaks = [
+        stands(BROWSERS_BY_ADDRESS, holds.has_a_web_address),
+        stands(FOUND_BY_LINK, holds.found),
+        Some(STATED),
+    ];
+    let speaks: Vec<&str> = speaks.into_iter().flatten().collect();
     let is_declared = told.len() == speaks.len() && speaks.iter().all(|name| is_told(name));
     (!is_declared).then(|| speaks.into_iter().map(str::to_owned).collect())
 }
 
-fn heard(speaking: &Speaking, me: &[u8], found: Option<bool>) -> Heard {
+fn heard(speaking: &Speaking, me: &[u8], holds: Holds) -> Heard {
     let stated = |speaks: &[String]| speaks.iter().any(|name| name == STATED);
     let speakers = speaking
         .iter()
@@ -69,7 +85,7 @@ fn heard(speaking: &Speaking, me: &[u8], found: Option<bool>) -> Heard {
     let told = mine.map(|(_, speaks)| speaks.as_slice());
     Heard {
         speakers,
-        declares: undeclared(told.unwrap_or_default(), found),
+        declares: undeclared(told.unwrap_or_default(), holds),
     }
 }
 
@@ -234,10 +250,29 @@ async fn hear<E: Context>(
         }
     };
     *said = None;
-    let Heard { speakers, declares } = heard(&speaking, &daemon.identity, found);
+    let holds = Holds {
+        found,
+        has_a_web_address: has_a_web_address(daemon).await,
+    };
+    let Heard { speakers, declares } = heard(&speaking, &daemon.identity, holds);
     declared.declare(speakers);
     if let Some(speaks) = declares {
         tell(daemon, Act::Declare { speaks }).await;
+    }
+}
+
+async fn has_a_web_address<E: Context>(daemon: &Daemon<E>) -> Option<bool> {
+    match read(daemon, Read::Members).await {
+        Ok(Ok(Answer::Members(members))) => Some(seating::has_a_web_address(&members)),
+        unread => {
+            tracing::warn!(
+                target: TARGET,
+                event = "members_unread",
+                ?unread,
+                "the node could not read whether a member has a web address"
+            );
+            None
+        }
     }
 }
 
@@ -426,7 +461,7 @@ mod tests {
             (vec![7; 3], vec![STATED.to_owned()]),
         ];
         assert_eq!(
-            heard(&speaking, me.as_ref(), None),
+            heard(&speaking, me.as_ref(), Holds::default()),
             Heard {
                 speakers: vec![key(1)],
                 declares: Some(vec![STATED.to_owned()]),
@@ -500,7 +535,32 @@ mod tests {
             (of(&both), Some(false), Some(of(&[STATED]))),
             (of(&[STATED, "of-a-later-build"]), None, Some(of(&[STATED]))),
         ] {
-            assert_eq!(undeclared(&told, found), declares, "{told:?}");
+            let holds = Holds {
+                found,
+                ..Holds::default()
+            };
+            assert_eq!(undeclared(&told, holds), declares, "{told:?}");
+        }
+    }
+
+    #[test]
+    fn a_node_declares_while_a_member_has_a_web_address_that_it_leads_no_browser_to_itself() {
+        let of = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| n.to_owned()).collect() };
+        let said = [BROWSERS_BY_ADDRESS, STATED];
+        let all = [BROWSERS_BY_ADDRESS, FOUND_BY_LINK, STATED];
+        for (told, has_a_web_address, declares) in [
+            (of(&[STATED]), Some(true), Some(of(&said))),
+            (of(&[FOUND_BY_LINK, STATED]), Some(true), Some(of(&all))),
+            (of(&said), Some(true), None),
+            (of(&said), None, None),
+            (of(&said), Some(false), Some(of(&[STATED]))),
+            (of(&all), Some(false), Some(of(&[FOUND_BY_LINK, STATED]))),
+        ] {
+            let holds = Holds {
+                has_a_web_address,
+                ..Holds::default()
+            };
+            assert_eq!(undeclared(&told, holds), declares, "{told:?}");
         }
     }
 }

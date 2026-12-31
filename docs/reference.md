@@ -2442,6 +2442,10 @@ connection to the routes of the lane `ducktape/halo` (`noded`'s `browsers.rs`):
    whether that key opens something now, and answers a key that does alone. Where one of the network's members registered
    a `wss://` address (`seating::has_a_web_address`) it answers none (`finding::Turned::Addressed`): a page reads that
    network there, and whoever put the address before the computer may have done it so that nobody learns where it is.
+   The computer declares that it does so in its member record (`carrier::valset::BROWSERS_BY_ADDRESS`, `noded`'s
+   `speaks.rs`) as it starts and as each epoch opens, and answers none for as long as the record says it. So a program
+   that tells people what a link gives away reads it there, and where the word is missing, as from an older core, the
+   computer may lead a browser to where it is.
 3. The node checks that computer's signature over the offer and the answer, and tells the page the answer and the
    addresses of the introducer.
 4. The browser calls each address in the answer and then the introducer, as WebRTC does (STUN). The introducer tells the

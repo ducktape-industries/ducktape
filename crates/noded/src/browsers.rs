@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use ::halo::browsers::Stream;
 use ::halo::{Offering, Unasked, Unfound};
-use abi::carrier::{Answer, Read, valset};
+use abi::carrier::valset::{self, BROWSERS_BY_ADDRESS};
+use abi::carrier::{Answer, Read};
 use abi::chain::Layer;
 use abi::{Refusal, reason, role};
 use commonware_codec::{Copying, DecodeExt as _};
@@ -27,7 +28,7 @@ use seating::has_a_web_address;
 use tokio::sync::mpsc;
 
 use crate::wire::Introduced;
-use crate::{Context, Daemon};
+use crate::{Context, Daemon, Error, speaks};
 
 const TARGET: &str = "ducktape::browsers";
 const UNREAD: &str = "the offer does not read";
@@ -105,7 +106,9 @@ async fn admitted<E: Context>(
         return Err(Turned::Unopened);
     }
     let members = daemon.carried(Read::Valset(valset::Read::Members)).await;
-    is_read_at_home(&members.map_err(unmet)?)
+    is_read_at_home(&members.map_err(unmet)?)?;
+    let speaking = daemon.carried(Read::Valset(valset::Read::Speaking)).await;
+    keeps_its_word(speaking, &daemon.identity)
 }
 
 fn unmet(why: impl Display) -> Turned {
@@ -123,6 +126,24 @@ fn is_read_at_home(told: &Answer) -> Result<(), Turned> {
         _ => Err(unmet(
             "the validators program did not say who the members are",
         )),
+    }
+}
+
+/// Whoever made or approved a link read in this computer's record that it tells no browser where it is. The
+/// record is written again as an epoch opens, so after the last web address went it says so a while longer.
+fn keeps_its_word(told: crate::Result<Answer>, me: &[u8]) -> Result<(), Turned> {
+    match told {
+        Ok(Answer::Valset(valset::Answer::Speaking(speaking))) => {
+            match speaks::declares(&speaking, me, BROWSERS_BY_ADDRESS) {
+                true => Err(Turned::Addressed),
+                false => Ok(()),
+            }
+        }
+        Err(Error::Refused(_)) => Ok(()),
+        Ok(_) => Err(unmet(
+            "the validators program did not say what the members declare",
+        )),
+        Err(error) => Err(unmet(error)),
     }
 }
 

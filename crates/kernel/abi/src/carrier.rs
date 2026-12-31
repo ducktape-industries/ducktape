@@ -248,6 +248,11 @@ pub mod valset {
     /// the network's link finds it.
     pub const FOUND_BY_LINK: &str = "found-by-link";
 
+    /// What a node declares while a member of its network is registered at a web address: a page in a
+    /// browser reads the network there, and this node tells none where it is. It keeps to that for as
+    /// long as its record says so. A build that knows no such rule declares nothing of it.
+    pub const BROWSERS_BY_ADDRESS: &str = "browsers-by-address";
+
     #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
     #[non_exhaustive]
     pub enum Act {

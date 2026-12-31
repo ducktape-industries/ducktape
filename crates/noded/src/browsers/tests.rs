@@ -170,6 +170,30 @@ fn a_network_with_a_web_address_meets_no_browser_and_the_same_one_without_it_doe
 }
 
 #[test]
+fn a_computer_whose_record_says_that_it_meets_no_browser_meets_none() {
+    let (this, another) = (vec![7; 32], vec![8; 32]);
+    let says = |key: &[u8]| (key.to_vec(), vec![BROWSERS_BY_ADDRESS.to_owned()]);
+    let told = |speaking| {
+        let told = Answer::Valset(valset::Answer::Speaking(speaking));
+        keeps_its_word(Ok(told), &this)
+    };
+    assert_eq!(
+        told(vec![says(&another), says(&this)]),
+        Err(Turned::Addressed)
+    );
+    assert_eq!(
+        told(vec![says(&another), (this.clone(), Vec::new())]),
+        Ok(())
+    );
+    assert_eq!(told(Vec::new()), Ok(()));
+    let unasked = Refusal::new(reason::INVALID_INPUT, "no such read");
+    assert_eq!(keeps_its_word(Err(Error::Refused(unasked)), &this), Ok(()));
+    let another_answer = Answer::Valset(valset::Answer::Validators(Vec::new()));
+    let untold = keeps_its_word(Ok(another_answer), &this);
+    assert!(matches!(untold, Err(Turned::Unmet(_))));
+}
+
+#[test]
 fn a_page_hears_whether_a_network_is_unknown_or_away_or_its_link_opens_nothing() {
     let code = |turned| untaken(&Unasked::Turned(turned)).reason;
     assert_eq!(code(Turned::Unknown), reason::NOT_FOUND);
