@@ -532,8 +532,7 @@ impl<T: Transport> Drop for Held<'_, T> {
 }
 
 impl<T: Transport> Held<'_, T> {
-    pub(crate) async fn asked(&self, payload: &[u8]) -> Result<Vec<u8>, Refusal> {
-        let ask: LaneAsk = abi::decode(payload)?;
+    pub(crate) async fn asked(&self, ask: LaneAsk) -> Result<Vec<u8>, Refusal> {
         let lanes = self.lanes;
         match ask {
             LaneAsk::Open { lane, to, at, meta } => self.opened(&lane, &to, at, &meta).await,

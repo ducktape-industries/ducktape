@@ -97,7 +97,7 @@ fn a_scoped_command_or_file_ask_needs_confined_or_shell_and_a_plain_file_ask_wor
 
 #[test]
 fn a_step_reads_past_what_the_answer_that_resumed_it_may_have_landed() {
-    for target in [BLOBS_PUT, PROCESS, QUERY, LANE] {
+    for target in [BLOBS_PUT, PROCESS, QUERY] {
         assert_eq!(since_answered_by(target), Since::Now, "{target}");
     }
     for target in [HTTP, HTTP_OPEN, LOCK, SUBMIT] {

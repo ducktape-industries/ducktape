@@ -219,6 +219,42 @@ pub enum Registration {
     TakenOff,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Description {
+    Recorded,
+    Untold,
+}
+
+impl Description {
+    fn of(answer: &std::result::Result<(), Unlanded>) -> Description {
+        match answer {
+            Ok(()) => Description::Recorded,
+            Err(_) => Description::Untold,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AfterDescription {
+    Runs,
+    Placements,
+    Lacks,
+}
+
+fn after_description(
+    tells: bool,
+    placements: Reconciled,
+    description: Description,
+) -> impl Iterator<Item = AfterDescription> {
+    [
+        tells.then_some(AfterDescription::Runs),
+        (placements == Reconciled::Owed).then_some(AfterDescription::Placements),
+        (description == Description::Recorded).then_some(AfterDescription::Lacks),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 struct Unrunnable {
     code: BlobId,
     why: String,
@@ -556,16 +592,18 @@ impl Host {
         }
         let describes =
             *self.registration.borrow() == Registration::Held && self.describing.due(head.height);
-        if describes {
-            self.describe(head.height).await;
-        }
+        let description = match describes {
+            true => self.describe(head.height).await,
+            false => Description::Untold,
+        };
         let tells =
             *self.registration.borrow() == Registration::Held && self.telling.due(head.height);
-        if tells {
-            self.says_what_it_runs(head.height).await;
-        }
-        if self.reconciled == Reconciled::Owed {
-            self.reconciliation(&head).await;
+        for next in after_description(tells, self.reconciled, description) {
+            match next {
+                AfterDescription::Runs => self.says_what_it_runs(head.height).await,
+                AfterDescription::Placements => self.reconciliation(&head).await,
+                AfterDescription::Lacks => self.say_lacked().await,
+            }
         }
         let lends =
             *self.registration.borrow() == Registration::Held && self.lending.due(head.height);
@@ -704,44 +742,44 @@ impl Host {
 
     /// A network that reads no word named after its first version is told the ones it reads, and all of
     /// them again once it may read the rest.
-    async fn describe(&mut self, height: u64) {
+    async fn describe(&mut self, height: u64) -> Description {
         let in_full = self.tell_accepted(self.accepts.clone()).await;
         let from_the_first = named_at_first(&self.accepts);
         let holds_a_later_word = from_the_first != self.accepts;
         let unread = in_full
             .as_ref()
             .is_err_and(Unlanded::names_what_is_not_read);
-        let (is_recorded, answer) = match unread && holds_a_later_word {
+        let (description, answer) = match unread && holds_a_later_word {
             true => {
                 let in_part = self.tell_accepted(from_the_first).await;
-                (in_part.is_ok(), in_part.and(in_full))
+                (Description::of(&in_part), in_part.and(in_full))
             }
-            false => (in_full.is_ok(), in_full),
+            false => (Description::of(&in_full), in_full),
         };
-        if is_recorded {
+        if description == Description::Recorded {
             for unrunnable in self.unrunnable.values_mut() {
                 unrunnable.answered = None;
             }
-            self.say_lacked().await;
             self.lending.forgotten();
         }
         let answer = answer.map_err(|unlanded| Untaken::from(unlanded.refusal()));
         let why = self.describing.answered(height, answer);
-        match (why, is_recorded) {
+        match (why, &description) {
             (None, _) => {}
-            (Some(why), true) => tracing::info!(
+            (Some(why), Description::Recorded) => tracing::info!(
                 target: TARGET,
                 event = "halo_described_in_part",
                 ?why,
                 "the network does not read every grant this computer accepts yet, so the halo told it the ones it reads; it tells the rest once the network's version or its halo program moves"
             ),
-            (Some(why), false) => tracing::warn!(
+            (Some(why), Description::Untold) => tracing::warn!(
                 target: TARGET,
                 event = "halo_undescribed",
                 ?why,
                 "the chain refused the grants this computer accepts; the halo tells them again once its row, a placement or the halo program's code moves"
             ),
         }
+        description
     }
 
     async fn says_what_it_runs(&mut self, height: u64) {

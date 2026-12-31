@@ -211,6 +211,33 @@ fn what_a_slot_was_assigned_while_it_waited_for_its_first_load_here_is_new_to_it
 }
 
 #[test]
+fn a_halo_reports_its_version_before_placing_and_explains_missing_grants_afterwards() {
+    use AfterDescription::{Lacks, Placements, Runs};
+
+    let recorded = Description::of(&Ok(()));
+    let steps = after_description(true, Reconciled::Owed, recorded);
+    assert!(steps.eq([Runs, Placements, Lacks]));
+    let unchanged = after_description(false, Reconciled::Owed, Description::Recorded);
+    assert!(unchanged.eq([Placements, Lacks]));
+    let placed = after_description(false, Reconciled::Current, Description::Recorded);
+    assert!(placed.eq([Lacks]));
+}
+
+#[test]
+fn a_refused_or_missing_description_keeps_no_slot_waiting_and_sends_no_reasons() {
+    use AfterDescription::{Placements, Runs};
+
+    let refusal = Refusal::new(reason::UNAUTHORIZED, "no owner");
+    let refused = Description::of(&Err(Unlanded::Refused(refusal)));
+    let steps = after_description(true, Reconciled::Owed, refused);
+    assert!(steps.eq([Runs, Placements]));
+    let unlisted = after_description(false, Reconciled::Owed, Description::Untold);
+    assert!(unlisted.eq([Placements]));
+    let mut current = after_description(false, Reconciled::Current, Description::Untold);
+    assert!(current.next().is_none());
+}
+
+#[test]
 fn a_placement_that_did_not_load_is_read_again_on_the_next_head() {
     assert!(settled(Reconciled::Current, false) == Reconciled::Current);
     assert!(settled(Reconciled::Current, true) == Reconciled::Owed);

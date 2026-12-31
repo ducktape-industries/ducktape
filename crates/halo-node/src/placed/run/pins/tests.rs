@@ -44,6 +44,32 @@ async fn the_steps_between_two_heads_ask_the_node_for_one_pin() {
 }
 
 #[tokio::test]
+async fn sending_pieces_shares_the_pin_but_a_read_sees_the_block_the_peer_wrote_about() {
+    use super::super::{LaneAsk, since_lane};
+
+    let (pins, node) = (Pins::default(), Node::at(7));
+    assert_eq!(step(&pins, &node, Since::Heard, 7).await, 7);
+    node.head.store(8, Ordering::SeqCst);
+    let stream = 1;
+    let bytes = b"piece".to_vec();
+    let feed = b"answer".to_vec();
+    for ask in [
+        LaneAsk::Write {
+            stream,
+            bytes: bytes.clone(),
+        },
+        LaneAsk::Say { feed, bytes },
+        LaneAsk::Finish { stream },
+    ] {
+        assert_eq!(step(&pins, &node, since_lane(&ask), 7).await, 7);
+    }
+    assert_eq!(node.asked(), 1);
+    let read = LaneAsk::Read { stream };
+    assert_eq!(step(&pins, &node, since_lane(&read), 7).await, 8);
+    assert_eq!(node.asked(), 2);
+}
+
+#[tokio::test]
 async fn a_run_a_lock_let_in_reads_the_write_landed_under_it_before_the_halo_hears_its_block() {
     let (pins, node) = (Pins::default(), Node::at(7));
     let lock = tokio::sync::Mutex::new(());

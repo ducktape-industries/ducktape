@@ -595,18 +595,19 @@ fn admitted(given: &Given, ask: &str, payload: &[u8]) -> Result<(), Refusal> {
     let line = Asked::of(ask, payload).ok_or_else(|| unlisted(ask, payload))?;
     (line.needs.iter()).try_for_each(|any| granted(given, any))?;
     match line.within {
-        Within::Address if leads_abroad(payload)? => granted(given, &[Capability::Abroad]),
+        Within::Address if leads_abroad(&abi::decode(payload)?) => {
+            granted(given, &[Capability::Abroad])
+        }
         _ => Ok(()),
     }
 }
 
 /// Whether a lane's ask leads to a computer outside the network, which is told where this one is.
-fn leads_abroad(payload: &[u8]) -> Result<bool, Refusal> {
-    let ask: LaneAsk = abi::decode(payload)?;
-    Ok(matches!(
+fn leads_abroad(ask: &LaneAsk) -> bool {
+    matches!(
         ask,
         LaneAsk::Open { at: Some(_), .. } | LaneAsk::Keep { .. }
-    ))
+    )
 }
 
 /// Why an ask `abi::asks` has no line for is not answered: where a kind of ask has variants, that it reads as none.
@@ -1316,6 +1317,7 @@ async fn run(
                 };
                 let answered = match target.as_str() {
                     LAND => landed(served, own.node, placed, &payload).await,
+                    LANE => lane_asked(placed, own.lanes, &payload).await,
                     HTTP_WHILE => {
                         let opened = opened_while(served, placed, own, &payload, floor).await;
                         Answered::of_a_request(opened)
@@ -1426,14 +1428,6 @@ async fn answered(
         BLOBS => (blobs_put(served, placed, payload).await).map(|(_, ids)| abi::encode(&ids)),
         BLOBS_PUT => (blobs_put(served, placed, payload).await)
             .map(|(bundle, blobs)| abi::encode(&BlobsPut { bundle, blobs })),
-        LANE => {
-            let answered = lane_asked(own.lanes, payload).await;
-            // Its computer's owner may have taken `abroad` back since the ask was let.
-            if leads_abroad(payload)? {
-                placed.stays_within_unless_let();
-            }
-            answered
-        }
         HOLD => {
             placed.handing.held(own.holding).await;
             Ok(abi::encode(&()))
@@ -1655,17 +1649,50 @@ async fn proves_from(
     Ok(abi::encode(&close.height()))
 }
 
+fn since_lane(ask: &LaneAsk) -> Since {
+    match ask {
+        LaneAsk::Read { .. } => Since::Now,
+        LaneAsk::Open { .. }
+        | LaneAsk::Write { .. }
+        | LaneAsk::Finish { .. }
+        | LaneAsk::Reset { .. }
+        | LaneAsk::Send { .. }
+        | LaneAsk::Route { .. }
+        | LaneAsk::Unroute { .. }
+        | LaneAsk::Pipe { .. }
+        | LaneAsk::Keep { .. }
+        | LaneAsk::Say { .. }
+        | LaneAsk::Hear { .. } => Since::Heard,
+    }
+}
+
 async fn lane_asked(
+    placed: &Placed,
     held: Option<&Held<'_, Arc<Links>>>,
     payload: &[u8],
-) -> Result<Vec<u8>, Refusal> {
-    match held {
-        Some(held) => held.asked(payload).await,
+) -> Answered {
+    let ask = match abi::decode(payload) {
+        Ok(ask) => ask,
+        Err(refusal) => {
+            return Answered {
+                since: Since::Now,
+                answer: Err(refusal),
+            };
+        }
+    };
+    let since = since_lane(&ask);
+    let abroad = leads_abroad(&ask);
+    let answer = match held {
+        Some(held) => held.asked(ask).await,
         None => Err(Refusal::new(
             reason::UNSUPPORTED,
             "this placement binds no lanes",
         )),
+    };
+    if abroad {
+        placed.stays_within_unless_let();
     }
+    Answered { since, answer }
 }
 
 async fn workdir_asked(

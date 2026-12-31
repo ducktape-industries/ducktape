@@ -106,10 +106,6 @@ fn bound_as(net: &Net, program: &str, earlier: &[String]) -> Binding {
     (lanes, arrivals, peered)
 }
 
-fn ask(ask: &LaneAsk) -> Vec<u8> {
-    abi::encode(ask)
-}
-
 async fn next(arrivals: &mut mpsc::UnboundedReceiver<Arrival>) -> (String, Arrived) {
     match arrivals.recv().await.map(|arrival| arrival.event) {
         Some(Event::Lane { lane, arrived }) => (lane, arrived),
@@ -144,7 +140,7 @@ fn handed_stream(event: &Event) -> StreamId {
 }
 
 async fn read(held: &Held<'_, SimLink>, stream: StreamId) -> Vec<u8> {
-    held.asked(&ask(&LaneAsk::Read { stream })).await.unwrap()
+    held.asked(LaneAsk::Read { stream }).await.unwrap()
 }
 
 async fn write(held: &Held<'_, SimLink>, stream: StreamId, bytes: &[u8]) {
@@ -152,7 +148,7 @@ async fn write(held: &Held<'_, SimLink>, stream: StreamId, bytes: &[u8]) {
         stream,
         bytes: bytes.to_vec(),
     };
-    held.asked(&ask(&wrote)).await.unwrap();
+    held.asked(wrote).await.unwrap();
 }
 
 async fn open(held: &Held<'_, SimLink>, to: &PublicKey, at: Option<&str>) -> StreamId {
@@ -162,7 +158,7 @@ async fn open(held: &Held<'_, SimLink>, to: &PublicKey, at: Option<&str>) -> Str
         at: at.map(str::to_owned),
         meta: b"meta".to_vec(),
     };
-    abi::decode(&held.asked(&ask(&open)).await.unwrap()).unwrap()
+    abi::decode(&held.asked(open).await.unwrap()).unwrap()
 }
 
 fn batch(datagrams: &[&[u8]]) -> Batch {
@@ -214,7 +210,7 @@ async fn a_streams_read_half_goes_at_its_end_and_its_write_half_still_answers() 
     let (opened, _, _, _custody) = opened(&mut arrivals).await;
     let held = lanes.held(&Feeds::default());
     assert_eq!(read(&held, opened).await, Vec::<u8>::new());
-    let reread = held.asked(&ask(&LaneAsk::Read { stream: opened })).await;
+    let reread = held.asked(LaneAsk::Read { stream: opened }).await;
     assert_eq!(reread.unwrap_err().reason, abi::reason::NOT_FOUND);
 
     write(&held, opened, b"told").await;
@@ -242,7 +238,7 @@ async fn the_streams_a_run_was_handed_and_opened_go_when_it_ends() {
             stream,
             bytes: b"late".to_vec(),
         };
-        let refused = later.asked(&ask(&wrote)).await.unwrap_err();
+        let refused = later.asked(wrote).await.unwrap_err();
         assert_eq!(refused.reason, abi::reason::NOT_FOUND);
     }
 }
@@ -318,7 +314,7 @@ async fn a_stream_that_does_not_open_is_refused_as_away_only_where_the_peer_is_g
             at: None,
             meta: Vec::new(),
         };
-        held.asked(&ask(&open)).await.unwrap_err().reason
+        held.asked(open).await.unwrap_err().reason
     };
     let gone = PrivateKey::from_seed(9).public_key();
     assert_eq!(refused(LIVE, &gone).await, reason::AWAY);
@@ -356,7 +352,7 @@ async fn a_keep_hands_the_halo_its_peers_with_or_without_an_address_and_their_co
             at: "relay.example:9100".into(),
         }],
     };
-    held.asked(&ask(&keep)).await.unwrap();
+    held.asked(keep).await.unwrap();
     let seat = |key: &PublicKey, halo: Option<&str>| Seat {
         key: key.clone(),
         halo: halo.map(str::to_owned),
@@ -376,7 +372,7 @@ async fn a_keep_hands_the_halo_its_peers_with_or_without_an_address_and_their_co
         }],
         coordinators: Vec::new(),
     };
-    assert!(held.asked(&ask(&unreadable)).await.is_err());
+    assert!(held.asked(unreadable).await.is_err());
     assert_eq!(
         peered.kept.lock().unwrap().len(),
         1,
@@ -429,7 +425,7 @@ async fn one_send_carries_the_whole_batch_to_every_peer_named() {
         to: keyed(&net.keys[1..]),
         batch: batch(&[b"one", b"two"]),
     };
-    held.asked(&ask(&send)).await.unwrap();
+    held.asked(send).await.unwrap();
     for peer in &peers {
         let mut got = vec![peer.recv().await.1, peer.recv().await.1];
         got.sort();
@@ -450,7 +446,7 @@ async fn a_batch_whose_ends_fall_outside_its_bytes_is_refused() {
             ends: vec![1, 9],
         },
     };
-    let refused = held.asked(&ask(&send)).await.unwrap_err();
+    let refused = held.asked(send).await.unwrap_err();
     assert_eq!(refused.reason, abi::reason::INVALID_INPUT);
 }
 
@@ -466,7 +462,7 @@ async fn a_routed_datagram_is_forwarded_by_the_host_and_the_rest_handed_on() {
         prefix: b"t1".to_vec(),
         to: keyed(&net.keys[1..]),
     };
-    held.asked(&ask(&route)).await.unwrap();
+    held.asked(route).await.unwrap();
 
     sender.send(&net.keys[0], b"t1-frame").await.unwrap();
     sender.send(&net.keys[0], b"t2-frame").await.unwrap();
@@ -500,7 +496,7 @@ async fn a_piped_stream_is_copied_after_the_programs_header_and_finished_with_it
     let to = open(&held, &net.keys[2], None).await;
     write(&held, to, b"H").await;
     let pipe = LaneAsk::Pipe { from, to: vec![to] };
-    held.asked(&ask(&pipe)).await.unwrap();
+    held.asked(pipe).await.unwrap();
 
     published.write_all(b"group").await.unwrap();
     published.shutdown().await.unwrap();
@@ -584,7 +580,7 @@ async fn a_run_whose_stream_is_gone_before_it_starts_ends_without_running_and_le
     };
     let refused = lanes
         .held(&Feeds::default())
-        .asked(&ask(&wrote))
+        .asked(wrote)
         .await
         .unwrap_err();
     assert_eq!(refused.reason, abi::reason::NOT_FOUND);
@@ -629,7 +625,7 @@ async fn a_stream_let_hear_a_feed_is_told_it_whole_once_the_run_and_the_code_tha
         stream,
     };
     let hearing = lanes.held(&feeds);
-    hearing.asked(&ask(&hear)).await.unwrap();
+    hearing.asked(hear).await.unwrap();
     drop(hearing);
     drop(custody);
     lanes.release().await;
@@ -639,7 +635,7 @@ async fn a_stream_let_hear_a_feed_is_told_it_whole_once_the_run_and_the_code_tha
     for word in [b"one ".to_vec(), b"two".to_vec()] {
         let feed = feed.clone();
         let say = LaneAsk::Say { feed, bytes: word };
-        saying.asked(&ask(&say)).await.unwrap();
+        saying.asked(say).await.unwrap();
     }
     drop(saying);
     let mut heard = Vec::new();
@@ -656,11 +652,9 @@ async fn a_stream_let_hear_a_feed_takes_no_write_after() {
     let (stream, _, _, _custody) = opened(&mut arrivals).await;
     let held = lanes.held(&Feeds::default());
     let feed = b"answer 7".to_vec();
-    held.asked(&ask(&LaneAsk::Hear { feed, stream }))
-        .await
-        .unwrap();
+    held.asked(LaneAsk::Hear { feed, stream }).await.unwrap();
     let bytes = b"late".to_vec();
-    let refused = held.asked(&ask(&LaneAsk::Write { stream, bytes })).await;
+    let refused = held.asked(LaneAsk::Write { stream, bytes }).await;
     assert_eq!(refused.unwrap_err().reason, abi::reason::NOT_FOUND);
 }
 
@@ -728,7 +722,7 @@ async fn a_knock_at_a_bound_lanes_door_is_handed_as_http_and_its_stream_read_and
     door.shutdown().await.unwrap();
     assert_eq!(read(&held, stream).await, b"ping");
     write(&held, stream, b"pong").await;
-    held.asked(&ask(&LaneAsk::Finish { stream })).await.unwrap();
+    held.asked(LaneAsk::Finish { stream }).await.unwrap();
     let mut answer = Vec::new();
     door.read_to_end(&mut answer).await.unwrap();
     assert_eq!(answer, b"pong");

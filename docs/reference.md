@@ -2365,6 +2365,13 @@ halo program holds that word only while the code stays live, so the halo forgets
 time that program's code is written, tries the code that is live then, and tells again
 what it cannot run. What the chain refused of these it tells again when its row, a
 placement or a program's code moves. `NodesOf { owner }` answers an owner's halos a page at a time.
+
+At startup a claimed halo tells the network what it accepts and what it runs before it reads
+its placements. `Describe` clears old `Unrunnable` reports. The first `Runs` that says the
+halo reads each program's grants can narrow them. Neither the reasons it lacks some grants
+nor how much it can lend change what it starts, so it reports those afterwards. It sends
+`Lacks` only if the network recorded the description, even in part.
+
 Placements: the node's owner, or the validators' vote, places a program on a
 node with `PlaceOn { node, program, folder }`, its grants taken from the
 program's grants row; its owner, the node itself or the vote takes one away
@@ -2817,8 +2824,10 @@ or past the block. A step resumed
 by an answer that may be of a block the halo has not heard yet and does not say which (a
 query, what a process came to, since the blobs it left or was asked to put are landed
 before it is told, a
-catalog page, a proof, the far end of a lane) has the node pin a head after that
-answer. Steps that ask so while a pin is on its way share the one asked once it is there, so
+catalog page, a proof, the bytes a peer wrote on a lane) has the node pin a head after that
+answer. Of a lane's asks only `Read` brings back what the peer wrote. Sending a piece,
+finishing the stream or having the halo forward it reads on at the shared pin.
+Steps that need a new pin while one is on its way share the one asked once it is there, so
 a halo has two on their way at most at one head. The other runs' steps read on at the newest
 pin answered, never waiting for one that only another run needs, and at the new one once it is
 there, so a run that a lock or a `hold` let in reads what the run before it landed.
