@@ -78,6 +78,14 @@ impl Logs {
                 "macOS asks whether this build may reach the devices beside it, and asks again of the next one"
             );
         }
+        if let Some(why) = crate::inherited::WHY_UNREAPED.get() {
+            tracing::warn!(
+                target: "ducktape::core",
+                event = "inherited_unreaped",
+                why,
+                "what the program before this one started is not waited for: each stays in the process table once it ends, until this process ends"
+            );
+        }
         Ok(logs)
     }
 

@@ -9,6 +9,7 @@ pub mod codings;
 mod config;
 pub mod cpus;
 mod hold;
+mod inherited;
 pub mod lifetime;
 mod logout;
 mod logs;

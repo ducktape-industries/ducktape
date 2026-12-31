@@ -16,7 +16,7 @@ use abi::carrier::{Runs, WentBack};
 use abi::open::{Later, Open};
 use abi::protocol::{Binary, Core, Platform};
 
-use crate::{Error, Hold, On as _, Result, Workspace, cpus, mac_app, service, signal};
+use crate::{Error, Hold, On as _, Result, Workspace, cpus, inherited, mac_app, service, signal};
 
 pub mod moves;
 
@@ -436,6 +436,7 @@ pub fn become_at_start(
         mac_app::answered_for(workspace, role)?;
     }
     let Some((program, mut command)) = starts_as(workspace, role, executes)? else {
+        inherited::reaped_as_they_end();
         return Ok(());
     };
     let error = command.exec();

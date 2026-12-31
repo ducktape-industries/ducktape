@@ -946,7 +946,10 @@ the block that records it, it takes the node adopted for its platform
 blob from its peers when its own store lacks it, and becomes it in its turn: the
 same process runs the new program (`exec`), with its pid, its arguments, its `http`
 socket, its hold and the CPUs it started with, so the service manager, the app,
-a container's first process or a shell see one process that never ended. A stop
+a container's first process or a shell see one process that never ended. What the
+program before it started and that still runs, most often a command's keeper, stays a child
+of that process, so whichever program takes the place waits for it and reaps it as it ends
+(`crates/node-home/src/inherited.rs`). A stop
 asked while it moves ends it, as one asked before or after does, and the next start
 goes on to the core it moved to.
 
