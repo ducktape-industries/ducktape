@@ -6,7 +6,8 @@
 # (AGENTS.md § Tests Run Beside Each Other), resolves Cargo.lock
 # under --locked, fails a crate that states no license (ops/check-licenses.py), holds the workspace to
 # rustfmt and the vendored crates' lock to the versions we ship (`make format-check`) and runs the scripts' own tests
-# (`make ops-test`); it goes past what it refuses, so one run names every red. tests runs every unit and boundary test
+# (`make ops-test`) and asks tools' known-holes.py about the libraries the squash adds to a lock (tools
+# `docs/known-holes.md`); it goes past what it refuses, so one run names every red. tests runs every unit and boundary test
 # of the workspace on a slot whose sandbox gives a run UDP and Unix sockets of its own (udp) and whose machine is fast
 # (merge), since the whole line waits for it. tests builds through the rust toolchain's target-used and ends with its
 # sweep, so its cache line keeps only the units that build used (ops/README.md), and its test programs wait for no
@@ -33,6 +34,7 @@ name = "gates"
 id = "ops"
 runs-on = ["check"]
 image = "rust-1.96.1"
+inputs = [{ path = "tools", forge = { repo = "tools", rev = "main" } }]
 steps = ["""
 red=0
 git config --global --add safe.directory '*'
@@ -48,6 +50,7 @@ cargo metadata --format-version 1 --locked > /dev/null || red=1
 python3 ops/check-licenses.py || red=1
 make format-check || red=1
 make ops-test || red=1
+python3 "$WORK/tools/known-holes.py" . --since HEAD^ || red=1
 exit $red
 """]
 

@@ -359,14 +359,14 @@ per-area README under `ops/`.
   forge change at once. Do not wait for a review round, do not open a
   follow-up "verify" pass. core's CI, `.forge/workflows/gates.toml` (`ops`: the greps for one network's
   addresses and for a test on the machine's own network, the locked lock, each crate's license, rustfmt, the vendored lock's versions and the scripts
-  under `ops/`; `tests`: the workspace's tests, and the own ones of the vendored crates a change touches or that are built on one) and `lint.toml` (the macOS clippy of what the macOS release
+  under `ops/`, and tools' `known-holes.py` over the libraries the squash adds to a lock; `tests`: the workspace's tests, and the own ones of the vendored crates a change touches or that are built on one) and `lint.toml` (the macOS clippy of what the macOS release
   builds), runs once in the merge line on the squash a change lands (the merge
   lands only when every job core's required statuses name passes), where what `lint.toml` says on the change's
   head, passed or failed, stands for the squash; that squash is the
   commit `main` then holds, so a push to `main` runs only `lint.toml`, for what the merge alone broke,
   `known-holes.toml`, which looks for known holes in the libraries we lock and also starts when the advisory list
   has a new entry, and `compile.toml`, which checks that every
-  target compiles and passes clippy, tests included, and publishes nothing: the one release is the stable
+  target compiles and passes clippy, tests included, asks about the libraries added to a lock, and publishes nothing: the one release is the stable
   dispatch (`release-ducktape-stable.toml`), of a core that the network publishing it runs already. `lint.toml` and `compile.toml`, which asks for rustfmt too, also run on each
   change opened or given a new head, so a macOS-only break or a test that does not
   compile shows before the change asks to merge; `compile.toml` is no required status,

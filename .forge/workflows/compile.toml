@@ -6,22 +6,27 @@
 # requires it: gates.toml#ops asks the format there, and gates.toml#tests compiles the same targets, and a second
 # build of them would only hold the line longer. The run on each push to main, read against the main before it, writes
 # the cache line the heads read. It builds through the rust toolchain's target-used and ends with its sweep, so that
-# line keeps only the units it used.
+# line keeps only the units it used. It also asks tools' known-holes.py about the libraries the change adds to a lock
+# (tools `docs/known-holes.md`), which gates.toml#ops asks again in the line. That question is about what was added
+# since the change left main, and a commit alone names no main, so nobody starts this file on a bare commit (`trigger`).
 name = "compile"
 
 [on]
 change = ["opened", "updated"]
 push = ["main"]
+trigger = false
 
 [[jobs]]
 id = "targets"
 runs-on = ["check"]
 image = "rust-1.96.1"
+inputs = [{ path = "tools", forge = { repo = "tools", rev = "main" } }]
 steps = ["""
 red=0
 git config --global --add safe.directory '*'
 make format-check || red=1
 target-used cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings || red=1
+python3 "$WORK/tools/known-holes.py" . --since origin/main || red=1
 target-used sweep
 exit $red
 """]

@@ -6573,7 +6573,9 @@ names one network's address or machine or a privileged command, refuses a crate 
 from a ducktape network, checks that `Cargo.lock` resolves under `--locked` and that every crate states its
 license, holds the workspace to rustfmt and
 `vendor/Cargo.lock` to the versions the root lock ships (`make format-check`), and parses the
-shell scripts under `ops/` and runs the tests beside them (`make ops-test`): each takes seconds, so they are one
+shell scripts under `ops/` and runs the tests beside them (`make ops-test`), and asks tools' `known-holes.py`
+whether a library the squash adds to a lock has a known hole that `deny.toml` gives no reason for
+(`--since HEAD^`, tools `docs/known-holes.md`): each takes seconds, so they are one
 job, which asks for one place. And
 `tests` runs every test of the workspace on a compute slot labelled `udp`, whose sandbox gives a
 run UDP and Unix sockets of its own, and `merge`: every change behind a landing waits for its
@@ -6598,7 +6600,8 @@ itself only where the head's run said nothing. Its `macos` runs
 clippy with `-D warnings` over what the macOS release builds (`node-bin` and `halo-bin`, with
 every workspace crate under them) on the compute slot labelled `mac-check`, the one place their
 macOS-only code compiles: a cross build from Linux has no macOS SDK for their dependencies' C.
-`.forge/workflows/compile.toml` asks for the format too and checks that every target of every workspace crate
+`.forge/workflows/compile.toml` asks for the format and about the libraries added to a lock too, and checks that
+every target of every workspace crate
 compiles and passes clippy, tests
 included, on each change opened or given a new head and on each push to `main`, whose run writes the
 cache line the heads read. The merge line does not require it: `ops` and `tests` ask for the same there.
