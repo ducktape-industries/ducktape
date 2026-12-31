@@ -1,6 +1,6 @@
 // The frame relay: the pool hands the epoch's validators every frame a client gave this node, each
 // from where its link stands. What members hand over here is checked, each member's in a line of its
-// own, and goes to this node's own pool. README.md, "Use a network", tells the whole of it.
+// own, and goes to this node's own pool. docs/reference.md, "Use a network", tells the whole of it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::pin;

@@ -16,7 +16,7 @@ use super::{Cli, ForkVerb, Verb};
 fn founding_sample() -> Founding {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("founding.toml");
-    let sample = toml_sample("network =");
+    let sample = toml_sample("docs/reference.md", "network =");
     std::fs::write(&path, &sample.text).unwrap();
     match Founding::read(&path) {
         Ok((founding, _)) => founding,
@@ -24,10 +24,11 @@ fn founding_sample() -> Founding {
     }
 }
 
-fn toml_sample(begins: &str) -> commands::Block {
-    commands::blocks()
-        .into_iter()
-        .find(|block| block.language == "toml" && block.text.starts_with(begins))
+fn toml_sample(document: &str, begins: &str) -> commands::Block {
+    let samples = commands::blocks().into_iter();
+    samples
+        .filter(|block| block.at.starts_with(document) && block.language == "toml")
+        .find(|block| block.text.starts_with(begins))
         .unwrap()
 }
 
@@ -119,16 +120,13 @@ fn whole(read: &Result<Settings, String>) -> bool {
 #[test]
 fn the_documents_founding_file_coordinators_and_node_toml_are_read_whole() {
     assert_eq!(founding_sample().network, "mynet");
-    let sample = toml_sample("listen =");
-    let read = Settings::parse(&sample.text);
-    assert!(whole(&read), "{}: {read:?}", sample.at);
-    let listing = toml_sample("sequence =");
+    let listing = toml_sample("docs/start-a-network.md", "sequence =");
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("coordinators.toml"), &listing.text).unwrap();
     let listed = node_home::coordinators_in(dir.path());
     assert!(listed.is_ok(), "{}: {listed:?}", listing.at);
     let others = commands::blocks().into_iter().filter(|block| {
-        let known = ["network =", "listen =", "sequence ="];
+        let known = ["network =", "sequence ="];
         let read_above = known.iter().any(|begins| block.text.starts_with(begins));
         block.language == "toml" && !read_above
     });
@@ -176,7 +174,8 @@ fn the_documents_node_toml_and_the_stables_show_the_run_flag_beside_each_key_it_
         .collect();
     let shown = taken.iter().filter(|(_, retired)| !**retired);
     let shown: BTreeSet<(String, String)> = shown.map(|(sets, _)| sets.clone()).collect();
-    assert_eq!(flags_beside_keys(&toml_sample("listen =").text), shown);
+    let every_key = toml_sample("docs/reference.md", "listen =");
+    assert_eq!(flags_beside_keys(&every_key.text), shown);
     let stables = include_str!("../../../../crates/node-home/src/config/taken.toml");
     assert_eq!(flags_beside_keys(stables), taken.into_keys().collect());
 }

@@ -21,7 +21,7 @@ people reach the network at `https://mynet.example.org`. Put your own in.
 - **How computers reach it.** Members carry builds, files and calls to each other
   over halo, which is UDP. Open one UDP port to the server if you can. If you
   can't, the same traffic goes over the HTTPS address, more slowly
-  (README § Reach a node).
+  ([`reference.md`](reference.md) § Reach a node).
 - **Where the first agents' model comes from.** The founding asks for a model
   account: an API key or a plan you sign in to.
 
@@ -44,7 +44,7 @@ again every ten seconds until the port is free.
 `http` stays on the server itself: the proxy or tunnel you run there forwards
 `https://mynet.example.org` to it, WebSockets included. Until the network is
 founded, that port answers only setup requests sealed under the node's setup
-code. README § Configure a node lists every other key.
+code. `reference.md` § Configure a node lists every other key.
 
 ## 3. Found it
 
@@ -75,7 +75,7 @@ app, that same address goes into Connect.
 `ops/k8s/deploy` runs the released `ducktape` as one pod with its state on a
 volume. It takes the network's name, which is also the namespace, and the core
 commit the stable `release.json` names. Run it in a clone of this repository
-(README § Install) at that commit. `CONTEXT` names the cluster's kubectl context
+(`reference.md` § Install) at that commit. `CONTEXT` names the cluster's kubectl context
 and `DEPLOY_NODE` the machine, reached over ssh, whose registry it pushes the
 image to. With `HOST` set to the machine's IP, the pod's ports open there;
 without it, the node is reached through a tunnel

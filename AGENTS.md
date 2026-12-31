@@ -4,8 +4,8 @@
 
 `docs/README.md` is the one index: one line per document, grouped by the
 question it answers. Load the document that answers the question, never the
-tree. It covers the repository README, this file and the per-area README
-under `ops/`.
+tree. It covers the repository README, `docs/reference.md`, this file and the
+per-area README under `ops/`.
 
 ## Live contracts and execution history
 
@@ -95,7 +95,8 @@ under `ops/`.
   implements `stored::Stored` (`crates/kernel/stored`), has a type of its own rather
   than a wire message's, and a change to its shape raises its `LAYOUT` and reads the
   earlier ones in `older`. The committed bytes of an earlier layout or ledger are never
-  written again. README.md lists the records, and the files and rows outside this and why.
+  written again. `docs/reference.md` lists the records, and the files and rows
+  outside this and why.
 - A core keeps a workspace openable by the core before it until a protocol version that
   one does not execute begins, or, where none does, until the network votes the core
   after it: a core that does not work goes back to the one before
@@ -301,8 +302,9 @@ under `ops/`.
 
 - This repository lives on a ducktape forge as `core`, and that forge's `main`
   is its one branch of record; its CI and releases run from
-  `.forge/workflows/`. Nothing is mirrored to GitHub, and nobody opens a pull
-  request or an issue there.
+  `.forge/workflows/`. GitHub (`ducktape-industries/ducktape`) holds a copy of
+  `main` for others to read. It only follows: nobody pushes there by hand, or
+  opens a pull request or an issue. `README.md` is the page people meet there.
 - Nobody pushes to forge's `main`. Every piece of work, from anyone,
   lands through a forge change: push the work as a branch, open a change from
   that branch into `main`, and merge the change. The merge's result is ONE

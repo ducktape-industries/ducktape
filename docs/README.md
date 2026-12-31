@@ -10,7 +10,8 @@ nothing cites is deleted, not archived.
 
 | Question | Read |
 | --- | --- |
-| What is this, how is the tree laid out, how do I build, test and run it | [`../README.md`](../README.md) |
+| What is Ducktape, and where do I start as a person or an agent who never saw it | [`../README.md`](../README.md) |
+| How is the tree laid out, how do I build, test, configure and run a node, and what does each part of one do | [`reference.md`](reference.md) |
 | What rules bind an assistant working in this repo | [`../AGENTS.md`](../AGENTS.md) |
 | Which third-party crate is vendored, what our copy patches, and when the copy goes | [`../vendor/README.md`](../vendor/README.md) |
 

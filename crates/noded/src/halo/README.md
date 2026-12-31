@@ -23,13 +23,13 @@ The relay and seen routes need a socket address. The HTTP doors of its halo's la
 stranger a door the node's owner gave no address for. A path neither serves answers 404 naming it
 (`server::unrouted`). The lane's router is `server::halo_lane_router`.
 
-Which keys hold a link to open a stream on is halo's, as the root README says: the admission gate
+Which keys hold a link to open a stream on is halo's, as `docs/reference.md` says: the admission gate
 decides whom a coordinator's introduction reveals this node to, and once founded the node takes a
 link from a key that already knows its address as it takes any unseated key's. What such a link has the
-node hold is bounded like any connection's (root README, "Connections hold no more than the computer
+node hold is bounded like any connection's (`docs/reference.md`, "Connections hold no more than the computer
 has left"), and a request over it counts for the link itself.
 
-A browser that an introducer brought (`browsers.rs`; root README, "A page of a network at home, in a
+A browser that an introducer brought (`browsers.rs`; `docs/reference.md`, "A page of a network at home, in a
 browser") is served the same router, each data channel it opens one HTTP connection, and is judged as
 whoever comes over a link an introducer carried.
 

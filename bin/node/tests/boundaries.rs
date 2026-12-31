@@ -1,4 +1,4 @@
-//! What each crate may not come to link, however many crates lie between (README, How it is built):
+//! What each crate may not come to link, however many crates lie between (docs/reference.md, How it is built):
 //! cargo's own tree of what a build of it takes in, read against the list below.
 use std::collections::BTreeSet;
 use std::process::Command;

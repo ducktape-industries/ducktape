@@ -58,7 +58,7 @@ never reaches the core that network voted for. A version therefore begins, on th
 that publishes the cores too, only once a core that executes it is stable.
 
 A setup-mode founding takes the pack
-its release channel's `release.json` names at that time, by its sha256 (README
+its release channel's `release.json` names at that time, by its sha256 ([`../docs/reference.md`](../docs/reference.md)
 § Found a network). Beside a core the channel offers, the run takes the programs commit the dispatch names and the `main` commits of app, tools and stable-codes, the list of released codes, as it goes: when the stable dispatch arrives or, where a started stable run is still going, once that one has ended, passed or not (`supersede = "waiting"`, forge-ci's README § Runs). So a program published while the run waited is in it. A going or passed run answers another dispatch only for the same inputs, so a list that moved starts a new one, and of those that wait the newest goes. The `founding` check builds that programs commit's
 founding (`make -j"$(nproc)" wasm-founding`) in the step's own target folder, taking cargo's
 sources from `CARGO_HOME`. The founding holds the released codes that the pinned list names (`CODES`, stable-codes `codes.toml`, which
@@ -80,7 +80,7 @@ the core commit it builds, which their `--version` and the node's `/v1/health`
 name. No build carries the web app or names one: the `web` check packs it as a
 zstd tar named by its sha256, `web-<sha256>.tar.zst`, and the `programs` check,
 which waits on it and on `founding`, puts that archive in the pack as `web.tar.zst`, where a
-founding finds it (README § Found a network). A running network takes a new web
+founding finds it (`docs/reference.md` § Found a network). A running network takes a new web
 app by its validators' vote, with no release here.
 `ops/release-ducktape.sh` is each step, and `ops/build-core.sh` in it builds the
 node and halo alone, so whoever votes a core runs the same script
@@ -139,11 +139,11 @@ changing what is built.
 | `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: core's and app's `main` as far as the commit this release is of, and programs' commit in the pack, on `main` or on a branch `stable/*`, each with its history and under the name `main`, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
 | `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
 
-Every Linux check wants `after-landing`, the label of machines that the merge line does not use and that may build what ships ([`../README.md`](../README.md) § Develop). So no landing waits behind a release, and no machine kept for checks alone, which a slot labelled `check` may be, writes a part of one (`ops/release-ducktape-test.py` holds the workflow to it). A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
+Every Linux check wants `after-landing`, the label of machines that the merge line does not use and that may build what ships ([`../docs/reference.md`](../docs/reference.md) § Develop). So no landing waits behind a release, and no machine kept for checks alone, which a slot labelled `check` may be, writes a part of one (`ops/release-ducktape-test.py` holds the workflow to it). A compute slot takes another account's run only once the placement ACL or the validators' vote placed it (a slot a node's owner places takes the owner's runs alone), so what validators and every downloader run is built on a machine the network admitted.
 
-A compute run reads neither its machine user's home nor the machine's `/etc/gitconfig`, so a host's git key and any node its git config names are invisible to it. No job names a node either: app's and programs' `duck://` dependencies come from the one the machine's halo hands the run in `DUCKTAPE_NODE` ([`../README.md`](../README.md), where a step's environment is described), which git-remote-duck reads for cargo, so any compute machine builds a release with no git config of its own.
+A compute run reads neither its machine user's home nor the machine's `/etc/gitconfig`, so a host's git key and any node its git config names are invisible to it. No job names a node either: app's and programs' `duck://` dependencies come from the one the machine's halo hands the run in `DUCKTAPE_NODE` ([`../docs/reference.md`](../docs/reference.md), where a step's environment is described), which git-remote-duck reads for cargo, so any compute machine builds a release with no git config of its own.
 
-Whoever has no account on the network whose forge holds these repositories may be refused there (README § Who may
+Whoever has no account on the network whose forge holds these repositories may be refused there (`docs/reference.md` § Who may
 read what a node answers), so each release brings its own source: `https://dl.ducktape.industries/source/<repo>`
 is read by plain git, with no key and no node. Nothing serves it, so git takes the whole pack (`--depth`
 needs a server that speaks git), and the pack holds the pinned commits other repositories name:
@@ -287,7 +287,7 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 
 - `toolchain/install DEST`, run by the user who owns DEST's folder on a build
   host, installs the toolchain folder a compute offer names in its `toolchains` (core
-  README "Run compute work"): Rust 1.96.1 with rustfmt, clippy and every
+  `docs/reference.md` "Run compute work"): Rust 1.96.1 with rustfmt, clippy and every
   target core's, programs' and app's `rust-toolchain.toml` name (a run
   can't add one, since the folder is read-only to it), binaryen 132 and
   wasm-tools 1.262.0 (which `make wasm-founding`'s view checks need), cargo-deny 0.20.2,
@@ -399,7 +399,7 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
 ## What a network's programs cost
 
 - `used.py` tells whether a program grows slower where people use it, which no throwaway network shows.
-  `used.py told NODE` prints what a node tells at `/v1/health?counted=runs,queries` ([`../README.md`](../README.md)),
+  `used.py told NODE` prints what a node tells at `/v1/health?counted=runs,queries` ([`../docs/reference.md`](../docs/reference.md)),
   and `used.py added TOLD FILE` adds to the newest release of `costs.json` what the node had spent by then since the
   release before: every block's time, the runs of each kind with their time, and the queries of each kind with their
   fuel. The `cost` check runs the second last, and its log shows the kinds of run that took most time, then the kinds of
