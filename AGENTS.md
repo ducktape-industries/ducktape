@@ -148,6 +148,14 @@ per-area README under `ops/`.
   report or the measurement, or of orthory's or eddy's own decision to have that change in
   core, and the reviewer refuses one without it, or whose purpose a program, a view or the
   app can meet with what core has.
+- What people of those networks, or a script of theirs, have to do otherwise because of a change
+  stops them halfway unless it reaches them with the core, and only its author knows it. So the
+  body of every change says it on a line that starts `By hand:`, one line a step: who does it and
+  when, what stops without it, and the command or op as it is typed. `By hand: none` says that
+  there is nothing. A release carries the lines to every network and doesn't go out while a change
+  says nothing (`ops/README.md` § A ducktape release), so each is written for somebody who knows
+  nothing of the change. First see whether the old way can go on working beside the new one. The
+  reviewer refuses a change without the line, or whose diff asks for a step the line does not name.
 - A feature that needs a new core means that a boundary is wrong: say what is missing and
   ask before any code.
 - Tests, documents, gates and the release's own tools land as anything else does, and no core

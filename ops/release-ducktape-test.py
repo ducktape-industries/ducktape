@@ -60,7 +60,7 @@ echo '{"programs": "ab", "pack": "programs-0.tar.zst"}' > "$1/release.json"
 """
 
 OFFERED = "the pack the channel names"
-CHANNEL = {"pack": f"programs-{hashlib.sha256(OFFERED.encode()).hexdigest()}.tar.zst", "commit": "an earlier core", "time": 1}
+CHANNEL = {"pack": f"programs-{hashlib.sha256(OFFERED.encode()).hexdigest()}.tar.zst", "commit": "an earlier core", "time": 1, "by_hand": ["1 May 2026: start the node again."]}
 CHANNEL |= {key: value for made in ("programs", "anchors", "codes", "page") for key, value in ((made, f"earlier {made}"), (f"{made}_time", 1))}
 
 

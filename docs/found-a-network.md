@@ -52,6 +52,12 @@ Go on with steps 2 to 4 of [`start-a-network.md`](start-a-network.md). When they
 end, the network runs with this server as its one validator, you hold its first
 account, and the first agent has answered you.
 
+`ducktape-found` does whatever the programs of its release ask for. A script of
+your own does only what it was written to do. So before you run one with a newer
+release, read what came since: `by-hand.toml` in the programs pack lists what
+each program asks people to do, and `by_hand` in the channel's `release.json`
+what the `ducktape` command and the node do, each step with its day.
+
 Now tell the network where the server's UDP port is, so that members dial it
 directly. The node's own key signs this:
 
