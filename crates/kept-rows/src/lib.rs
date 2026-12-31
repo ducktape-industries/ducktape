@@ -8,6 +8,7 @@ use abi::section::schema::{LONGER, SECTION, returned, roots};
 use abi::{BlobId, HashKind, Scan};
 use borsh::BorshDeserialize;
 use borsh::schema::{BorshSchemaContainer, Definition, Fields};
+use ducklink::ChainId;
 use node_client::Client;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -93,6 +94,12 @@ pub fn code_id(code: &[u8]) -> Result<String> {
     let id =
         blob::id_of(HashKind::Sha256, &framed).map_err(|collision| format!("{collision:?}"))?;
     Ok(hex::encode(id.digest()))
+}
+
+pub fn network_as_links_name_it(name: &str, genesis: &[u8]) -> Result<String> {
+    ChainId::of(name, genesis)
+        .map(|chain| chain.authority())
+        .ok_or_else(|| format!("no link can name a network {name:?}"))
 }
 
 pub fn schema_of(code: &[u8]) -> Result<BorshSchemaContainer> {

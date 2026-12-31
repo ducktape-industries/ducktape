@@ -3,7 +3,7 @@
 //! WORKSPACE's identity key; exit 1 when one does not read or is missing, 2 on an error.
 use std::process::ExitCode;
 
-use kept_rows::{Count, Table, schema_of, tables};
+use kept_rows::{Count, Table, network_as_links_name_it, schema_of, tables};
 
 use node_client::Client;
 use node_home::Workspace;
@@ -59,7 +59,8 @@ async fn run(
         .status()
         .await
         .map_err(|error| format!("status: {error}"))?;
-    println!("network {} height {}", status.network, status.height);
+    let network = network_as_links_name_it(&status.network, &status.genesis)?;
+    println!("network {network} height {}", status.height);
     let running = client
         .programs()
         .await

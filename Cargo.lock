@@ -4120,6 +4120,7 @@ dependencies = [
  "blob",
  "borsh",
  "borsh-json",
+ "ducklink",
  "hex",
  "node-client",
  "node-home",

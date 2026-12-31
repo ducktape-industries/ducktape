@@ -1,7 +1,7 @@
 use borsh::schema::BorshSchemaContainer;
 use borsh::{BorshSchema, BorshSerialize};
 
-use super::{Count, body_unread, row_of, schema_of, unread};
+use super::{Count, body_unread, network_as_links_name_it, row_of, schema_of, unread};
 
 #[allow(dead_code)]
 #[derive(BorshSerialize, BorshSchema)]
@@ -91,4 +91,11 @@ fn a_count_says_each_unread_key() {
         count.to_string(),
         "channel/ read 1 unread 1 missing 0\n  unread 62 variant 2 is no variant"
     );
+}
+
+#[test]
+fn a_report_tells_its_network_from_another_of_the_same_name() {
+    let named = |genesis: [u8; 32]| network_as_links_name_it("harbor", &genesis).unwrap();
+    assert_eq!(named([0x72; 32]), "harbor-72727272");
+    assert_ne!(named([0x72; 32]), named([0x73; 32]));
 }

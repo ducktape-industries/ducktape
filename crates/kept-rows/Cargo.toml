@@ -9,6 +9,7 @@ abi = { workspace = true }
 borsh = { workspace = true }
 blob = { workspace = true }
 borsh-json = { workspace = true }
+ducklink = { workspace = true }
 hex = "0.4"
 node-client = { path = "../node-client" }
 node-home = { path = "../node-home" }
