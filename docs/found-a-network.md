@@ -170,9 +170,11 @@ ducktape --workspace "$ROOT/account" wallet import me --scheme ml_dsa65
 
 The second computer goes on in its place, from the last block it copied, once it
 has the server's `identity.key`. Two computers that sign with one validator key
-can split the network, so do this only when the server will not come back. On the
-second computer, stop its node, put your copy of the key in the place of its own
-and start it again:
+can split the network, so do this only when the server will not come back. Before
+the old server is ever switched on again, keep it off the internet and remove its
+node there, as [below](#when-the-lost-server-turns-up-again). On the second
+computer, stop its node, put your copy of the key in the place of its own and
+start it again:
 
 ```sh
 ducktape --workspace "$ROOT/node" stop
@@ -238,6 +240,28 @@ server. What the agents had in their folders there is gone with it.
 If you never claimed this computer, it does not ask for an owner yet: put
 `halo_owner = 1` in its `node.toml` before it starts, then claim it before the
 commands above.
+
+### When the lost server turns up again
+
+Repaired, say, it must not go online with its node as it was. The node starts by
+itself, at a login or as the app opens, and with the same key it writes blocks of
+its own: what is written there after the switch is not on the network. So switch it
+on without internet, remove its node, which stops it and deletes its key and its
+copy of the network, and only then let it online. Run the command on the old
+server, never on the computer that took over: there it deletes the node that now
+carries the network.
+
+```sh
+ducktape --workspace "$ROOT/node" remove --anyway
+```
+
+Where the network was founded in the app, the node is in a folder under
+`~/.ducktape/nodes` and brings its own `ducktape`, so name that folder in both
+places:
+
+```sh
+~/.ducktape/nodes/<folder>/bin/ducktape --workspace ~/.ducktape/nodes/<folder> remove --anyway
+```
 
 ## 6. Ask and send
 
