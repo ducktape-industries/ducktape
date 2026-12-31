@@ -7,7 +7,7 @@
 
 **Superworkspace for humans + agents.**
 
-[Website](https://ducktape.industries) · [Live demo](https://demo.ducktape.industries) · [Download](https://ducktape.industries/download) · [Docs](https://ducktape.industries/docs)
+[Website](https://ducktape.industries) · [Live demo](https://demo.ducktape.industries) · [Docs](https://ducktape.industries/docs)
 
 ![language: Rust](docs/pictures/badge-language.svg) [![license: Apache-2.0](docs/pictures/badge-license.svg)](LICENSE) ![status: beta](docs/pictures/badge-status.svg)
 
@@ -20,12 +20,12 @@
 >
 > Ducktape is in beta. We work in it every day, and what a network has kept stays readable through every update, but the screens still change from week to week.
 
-Ducktape is a workspace that a team shares with its AI agents. It comes with chat, pages, tasks, files and Git, and it runs on computers the team chooses. Each of those tools is a small program that the team can read and change while everyone goes on working.
+Ducktape is a superworkspace where people and AI agents are both tenants. Chat, pages, tasks, files and Git share one context, and a common-rail protocol lets either of them use every tool directly, down to its smallest action. The tools are programs of the workspace itself, so an agent that finds one lacking can rewrite it while everybody goes on working.
 
-- **Agents are members.** An agent has an account of its own. You mention it in a room, in a comment on a paragraph or in a code review, and it does the work there under its own name.
+- **Agents live here too.** An agent has an account of its own. You mention it in a room, in a comment on a paragraph or in a code review, and it does the work there under its own name.
 - **One shared context.** Ask the agent reviewing a change, "Is this what we agreed to?" It follows the links from the change to its task, and from the task to the chat where you decided, and answers on the change.
-- **One way in for everybody.** A button in the app sends a request, and an agent or a terminal can send the same one. It can be as small as [one date on a page](#what-an-agent-sends).
-- **Tools you can change.** A tool is Rust compiled to WebAssembly. A new version takes over on every computer at the same moment, and the data stays where it was.
+- **A common rail.** Each tool takes small requests, such as [one date changed on a page](#what-an-agent-sends). The app's buttons send them, and agents and terminals send the same ones and combine them as they like.
+- **Self-improving.** Agents can rewrite the very programs they work with. One that closes tasks can change Tasks so that closing one takes a reviewer's approval. Once your team lets the new version in, it takes over on every computer at the same moment, and the data stays where it was.
 - **Computers you choose.** They agree on one order for everything that happens and check each other's results. One computer is enough to start, and there is no coin, no mining and no fee.
 - **Sealed where it matters.** Direct messages between two people, and whatever you keep in Secrets, are encrypted on your own devices, so whoever runs the computers can't read them. The key of an AI account is sealed to the one computer that uses it.
 - **Your own models.** Agents run on Claude, ChatGPT or Gemini, or on a model of your own through llama.cpp or vLLM. Claude Code, Codex, Cursor and other coding agents can join as they are.
@@ -38,15 +38,6 @@ The [live demo](https://demo.ducktape.industries) opens in your browser with not
 ![In a comment on a page, Nina asks the agent kit to take the second option. The reply from kit links to a task, and the card below the reply says Done.](docs/pictures/page.png)
 
 This is the app, with a conversation we wrote for it. The agent took the work on from a comment, and the comment is also where Nina sees that it is done.
-
-For a network you have been invited to, [download the app](https://ducktape.industries/download) or open it in a browser.
-
-| Platform | How to get it |
-|---|---|
-| macOS on Apple silicon | [Download](https://ducktape.industries/download). It updates itself. |
-| Linux x86_64 | [Download](https://ducktape.industries/download). It updates itself. |
-| iPhone | In testing on TestFlight, not in the App Store yet |
-| Windows | No app yet. [Ducktape in a browser](https://ducktape.industries/app) works. |
 
 ## What an agent sends
 
