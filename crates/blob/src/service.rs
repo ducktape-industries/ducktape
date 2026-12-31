@@ -589,7 +589,7 @@ impl<M: Medium> Service<M> {
         once_readable: Readable,
     ) -> impl Future<Output = crate::Result<usize>> + Send + use<Readable, M> {
         let inner = self.inner.clone();
-        let landing = tokio::task::spawn_blocking(move || -> crate::Result<usize> {
+        let landing = disk::cpus::spawn_computing(move || -> crate::Result<usize> {
             let landed = inner.store.land(page, named, once_readable)?;
             inner.came(&landed);
             Ok(landed.len())
@@ -1313,7 +1313,7 @@ impl<M: Medium> Inner<M> {
             return;
         }
         let inner = self.clone();
-        tokio::task::spawn_blocking(move || inner.adopt_wanted(&wanting));
+        disk::cpus::spawn_computing(move || inner.adopt_wanted(&wanting));
     }
 
     fn adopt_wanted(&self, wanting: &BTreeMap<BlobId, Wanting>) {
@@ -1650,7 +1650,7 @@ impl<M: Medium> Inner<M> {
             return;
         };
         let adopter = self.clone();
-        let adopting = tokio::task::spawn_blocking(move || {
+        let adopting = disk::cpus::spawn_computing(move || {
             if matches!(adopter.store.has(&id), Ok(true)) {
                 return;
             }
@@ -1695,7 +1695,7 @@ impl<M: Medium> Inner<M> {
     async fn seeded(&self, id: &BlobId, generation: u64) -> Result<PathBuf, &'static str> {
         let partial = self.store.partial(id).map_err(|_| "unwritten")?;
         let live = self.pulls().live.clone();
-        let seeded = tokio::task::spawn_blocking(move || seed(&partial, generation, &live)).await;
+        let seeded = disk::cpus::spawn_computing(move || seed(&partial, generation, &live)).await;
         seeded.map_err(|_| "unwritten")?.map_err(|_| "unwritten")
     }
 
@@ -2119,7 +2119,7 @@ async fn streamed(
 
 async fn adopted(store: &Blobs, id: &BlobId, file: &Path) -> Result<(), &'static str> {
     let (store, id, file) = (store.clone(), *id, file.to_path_buf());
-    let adopted = tokio::task::spawn_blocking(move || store.adopt(&id, &file)).await;
+    let adopted = disk::cpus::spawn_computing(move || store.adopt(&id, &file)).await;
     adopted.map_err(|_| "unwritten")?.map_err(|_| "unwritten")
 }
 
@@ -2133,7 +2133,7 @@ async fn checked(path: &Path, id: &BlobId, declared: Option<&Entry>) -> Checked 
     let path = path.to_path_buf();
     let id = *id;
     let declared = declared.cloned();
-    let checked = tokio::task::spawn_blocking(move || {
+    let checked = disk::cpus::spawn_computing(move || {
         let header = match names(&path, &id) {
             Ok(Some(header)) => header,
             Err(Error::Collision(_)) => return Checked::Collision,
@@ -2175,7 +2175,7 @@ async fn gathering<M: Medium>(inner: Arc<Inner<M>>) {
             continue;
         };
         let adopter = inner.clone();
-        let held = tokio::task::spawn_blocking(move || {
+        let held = disk::cpus::spawn_computing(move || {
             let unread = adopter.unread(&id);
             let adopted = !unread && adopter.adopt_staged(&id);
             unread || (adopted && matches!(adopter.store.has(&id), Ok(true)))
@@ -2259,7 +2259,7 @@ async fn unstaging<M: Medium>(inner: Arc<Inner<M>>, mut applied: watch::Receiver
     while applied.changed().await.is_ok() {
         let height = *applied.borrow_and_update();
         let unstager = inner.clone();
-        let _ = tokio::task::spawn_blocking(move || unstager.unstage(height)).await;
+        let _ = disk::cpus::spawn_computing(move || unstager.unstage(height)).await;
     }
 }
 
@@ -2339,7 +2339,7 @@ where
     let ask: Ask = abi::decode(&meta).map_err(|_| "malformed")?;
     let (id, offset) = (ask.id, ask.offset);
     let reading = store.clone();
-    let opened = tokio::task::spawn_blocking(move || reading.reader(&id, offset)).await;
+    let opened = disk::cpus::spawn_computing(move || reading.reader(&id, offset)).await;
     let opened = opened.map_err(|_| "unread")?.map_err(|_| "unread")?;
     let Some(mut reader) = opened else {
         return passed_on(&mut stream, offset, elsewhere(id).await).await;
@@ -2351,7 +2351,7 @@ where
     }
     write_answer(&mut stream, &Answer::Have { len }).await?;
     loop {
-        let read = tokio::task::spawn_blocking(move || {
+        let read = disk::cpus::spawn_computing(move || {
             let piece = reader.piece();
             (piece, reader)
         });

@@ -61,7 +61,7 @@ impl Filling {
 
     pub(super) async fn fill(mut self, piece: &mut Vec<u8>) -> Result<Filling, Refusal> {
         let mut bytes = std::mem::take(piece);
-        let filled = tokio::task::spawn_blocking(move || {
+        let filled = disk::cpus::spawn_computing(move || {
             self.write(&bytes)?;
             bytes.clear();
             Ok::<_, std::io::Error>((self, bytes))
@@ -76,7 +76,7 @@ impl Filling {
             Some(file) => file,
             None => self.temp.opened(self.written)?,
         };
-        file.write_all(bytes)?;
+        disk::cpus::storing(|| file.write_all(bytes))?;
         self.file = Some(file);
         self.hasher.update(bytes);
         self.framing.read(bytes);

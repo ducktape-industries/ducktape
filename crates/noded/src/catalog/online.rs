@@ -97,7 +97,7 @@ impl Online {
     pub async fn settled(&self) {
         let settling = || async {
             let inner = self.0.clone();
-            let settled = tokio::task::spawn_blocking(move || inner.settle()).await;
+            let settled = disk::cpus::spawn_computing(move || inner.settle()).await;
             let settled = settled.unwrap_or_else(|error| Err(std::io::Error::other(error)));
             if let Err(error) = settled {
                 tracing::warn!(target: "ducktape::catalog", event = "pack_left_plain", %error, "the programs pack this node offers keeps its codes plain; the next start packs them");
@@ -138,7 +138,7 @@ impl Online {
         }
         let inner = self.0.clone();
         let held = async move {
-            let held = tokio::task::spawn_blocking(move || inner.held(unread));
+            let held = disk::cpus::spawn_computing(move || inner.held(unread));
             held.await.map_err(|error| refused(error.to_string()))?
         };
         self.0.shelves.join(CURRENT, held).await
@@ -174,7 +174,7 @@ impl Inner {
         }
         let sum = hex::encode(sha256);
         self.placed(&pack, &sum, &sha256).await?;
-        let installed = tokio::task::spawn_blocking(move || self.install(pack, sum));
+        let installed = disk::cpus::spawn_computing(move || self.install(pack, sum));
         installed
             .await
             .map_err(|error| refused(error.to_string()))?
@@ -199,7 +199,7 @@ impl Inner {
         let folder = self.dir.join(format!("{sum}{PACKED}"));
         let sum = sum.to_owned();
         let unpacking = move || unpack(&bytes, &sum, &part, &folder);
-        tokio::task::spawn_blocking(unpacking)
+        disk::cpus::spawn_computing(unpacking)
             .await
             .map_err(|error| refused(error.to_string()))?
             .map_err(|error| refused(error.to_string()))

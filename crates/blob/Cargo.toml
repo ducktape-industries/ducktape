@@ -29,7 +29,7 @@ testkit = ["store"]
 abi = { workspace = true }
 borsh = { workspace = true }
 crc32fast = { workspace = true, optional = true }
-disk = { workspace = true, features = ["table"], optional = true }
+disk = { workspace = true, features = ["blocking", "table"], optional = true }
 fluent31 = { workspace = true, optional = true }
 imbl = { workspace = true }
 sha1-checked = { workspace = true }
@@ -46,7 +46,7 @@ zstd = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["fs"], optional = true }
 
 [dev-dependencies]
-blob = { path = ".", features = ["node"] }
+blob = { path = ".", features = ["node", "testkit"] }
 commonware-cryptography = { workspace = true }
 commonware-runtime = { workspace = true }
 halo = { workspace = true, features = ["sim"] }

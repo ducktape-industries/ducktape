@@ -398,7 +398,7 @@ impl LogWriter {
             let file = OpenOptions::new().append(true).open(&path)?;
             if clean_len < bytes.len() {
                 file.set_len(clean_len as u64)?;
-                file.sync_all()?;
+                crate::io::sync_all(&file)?;
             }
             return Ok(LogWriter {
                 dir: dir.to_path_buf(),
@@ -462,7 +462,7 @@ impl LogWriter {
     /// and the new one is durable through its header, so every length the
     /// observer ever hears is an fsynced one.
     fn rotate(&mut self) -> Result<()> {
-        self.file.sync_all()?;
+        crate::io::sync_all(&self.file)?;
         let sealed_file = self.file_id;
         let sealed_bytes = self.bytes_in_file;
         self.file_id += 1;
@@ -482,7 +482,7 @@ impl LogWriter {
     }
 
     fn sync(&mut self) -> Result<()> {
-        self.file.sync_all().map_err(Error::Io)
+        crate::io::sync_all(&self.file).map_err(Error::Io)
     }
 }
 

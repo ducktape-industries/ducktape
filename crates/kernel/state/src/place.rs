@@ -48,7 +48,7 @@ pub async fn discard(
         Ok(()) | Err(_) => {}
     }
     if let Some(parent) = database.parent() {
-        File::open(parent)?.sync_all()?;
+        disk::sync_all(&File::open(parent)?)?;
     }
     let placed = copies(runtime, name)?;
     for partition in commitments(runtime, name)?.into_iter().chain(placed) {

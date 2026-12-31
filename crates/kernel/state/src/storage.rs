@@ -367,7 +367,7 @@ impl Storage {
         };
         Ok(Storage {
             reads: Reads {
-                db: Arc::new(Db::open(dir, options)?),
+                db: Arc::new(disk::open_database(dir, options)?),
                 at: At::Latest,
                 counting: Arc::default(),
             },

@@ -184,7 +184,7 @@ impl<M: Medium> Inner<M> {
         look: impl FnOnce(&dyn Places) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let places = self.places.get().cloned().ok_or("the node only starts")?;
-        tokio::task::spawn_blocking(move || look(&*places))
+        disk::cpus::spawn_computing(move || look(&*places))
             .await
             .map_err(|error| error.to_string())?
     }

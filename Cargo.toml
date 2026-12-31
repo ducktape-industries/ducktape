@@ -16,7 +16,7 @@
 #                        tests of whoever reads one
 #   crates/disk/       — how much room the disk has, what a failed read says of
 #                        it, and the database of rows a node lays again when its
-#                        own checks fail
+#                        own checks fail, and where storage and computing run
 #   crates/memory/     — how much memory a process uses, how much more it can
 #                        take below the limits it lies under, and what a cgroup
 #                        holds

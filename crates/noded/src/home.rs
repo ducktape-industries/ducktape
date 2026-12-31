@@ -19,7 +19,9 @@ pub(crate) const STORE_DIRS: [&str; 6] = [
 ];
 
 pub fn runtime_config(workspace: &Workspace) -> Config {
-    Config::new().with_storage_directory(workspace.runtime_dir())
+    Config::new()
+        .with_storage_directory(workspace.runtime_dir())
+        .with_on_thread_start(disk::cpus::storing_thread)
 }
 
 pub(crate) fn clear_unfounded(workspace: &Workspace, kept: &[&str]) -> Result<()> {

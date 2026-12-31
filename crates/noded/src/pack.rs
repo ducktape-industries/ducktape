@@ -73,7 +73,7 @@ fn packed(code: &Path) -> Result<()> {
     let part = beside(code, PART);
     let mut packing = File::create(&part)?;
     zstd::stream::copy_encode(File::open(code)?, &mut packing, LEVEL)?;
-    packing.sync_all()?;
+    disk::sync_all(&packing)?;
     std::fs::rename(&part, beside(code, PACKED))?;
     std::fs::remove_file(code)
 }

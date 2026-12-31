@@ -292,7 +292,7 @@ pub(crate) fn save(paths: &DbPaths, gen: u64, data: &ManifestData) -> Result<()>
         use std::io::Write;
         let mut f = std::fs::File::create(&mpath)?;
         f.write_all(&data.encode())?;
-        f.sync_all()?;
+        crate::io::sync_all(&f)?;
     }
     sync_dir(&paths.dir)?;
     atomic_write(&paths.current(), format!("MANIFEST-{gen:06}\n").as_bytes())?;

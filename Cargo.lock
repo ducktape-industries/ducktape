@@ -2371,6 +2371,7 @@ dependencies = [
  "fluent31",
  "rustix",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -4568,6 +4569,7 @@ dependencies = [
  "commonware-codec",
  "commonware-cryptography",
  "commonware-runtime",
+ "disk",
  "ducklink",
  "ducktape-home",
  "ed25519-dalek",
@@ -6100,6 +6102,7 @@ dependencies = [
  "abi",
  "async-trait",
  "borsh",
+ "disk",
  "fixture-awaiter",
  "fixture-probe",
  "fixture-wasm",

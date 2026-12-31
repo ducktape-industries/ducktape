@@ -60,11 +60,13 @@ pub(crate) fn on_one_thread<R: Send>(compile: impl FnOnce() -> R + Send) -> io::
 fn on_compile_threads<R: Send>(compile: impl FnOnce() -> R + Send) -> R {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .thread_name(|index| format!("compile-{index}"))
-            .stack_size(COMPILE_THREAD_STACK)
-            .build()
-            .expect("the compile threads start")
+        disk::cpus::computing(|| {
+            rayon::ThreadPoolBuilder::new()
+                .thread_name(|index| format!("compile-{index}"))
+                .stack_size(COMPILE_THREAD_STACK)
+                .build()
+                .expect("the compile threads start")
+        })
     })
     .install(compile)
 }

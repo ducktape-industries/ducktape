@@ -13,8 +13,6 @@ use abi::{BlobHeader, BlobId, HashKind, Refusal, hex, reason};
 use sha1_checked::CollisionResult;
 use sha2::Digest as _;
 
-#[cfg(feature = "testkit")]
-pub use store::CopyGate;
 #[cfg(feature = "store")]
 pub use store::stows;
 #[cfg(feature = "store")]
@@ -23,6 +21,8 @@ pub use store::{
     Names, Packed, Packer, Promoted, Reader, Result, Retaining, Retention, SEGMENT_BYTES, Stage,
     Tidied, Tidier, Told, Unsettled, Usage, file_entry, names, size_of, window,
 };
+#[cfg(feature = "testkit")]
+pub use store::{CopyGate, FrameStep, on_frame};
 
 pub const PIECE_BYTES: u64 = 1 << 20;
 

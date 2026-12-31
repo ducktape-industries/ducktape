@@ -41,6 +41,7 @@ pub use db::{
 };
 pub use error::{Error, Result};
 pub use identity::{InstanceId, StoreIdentity};
+pub use io::{place_syncs, SyncGuard};
 pub use iter::DbIterator;
 pub use journal::{Journal, JournalConfig, JournalObserver, JournalStats, RebuildReport};
 pub use manifest::PinInfo;

@@ -70,19 +70,20 @@ fn ended(status: ExitStatus) -> Ended {
 
 async fn is_kept(job: Job, images: &Path) -> io::Result<(bool, Job)> {
     let images = images.to_path_buf();
-    Ok(tokio::task::spawn_blocking(move || (job.is_kept(&images), job)).await?)
+    Ok(disk::cpus::spawn_computing(move || (job.is_kept(&images), job)).await?)
 }
 
 async fn run(binary: &Path, images: &Path, job: &Job) -> io::Result<ExitStatus> {
-    let mut child = Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .arg("prepare")
         .arg(images)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    let mut child = disk::cpus::computing(|| command.spawn())?;
     let mut asked = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     asked.write_all(&abi::encode(job)).await?;
     asked.flush().await?;

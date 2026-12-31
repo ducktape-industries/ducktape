@@ -119,7 +119,11 @@ pub(super) struct Record {
 }
 
 pub(super) fn record(id: BlobId, framed: &[u8], frame: u64) -> Result<Record> {
-    encoded(id, framed, None, frame)
+    let multiple = framed.len() as u64 > frame;
+    match multiple {
+        true => disk::cpus::computing(|| encoded(id, framed, None, frame)),
+        false => encoded(id, framed, None, frame),
+    }
 }
 
 fn encoded(id: BlobId, framed: &[u8], origin: Option<Origin>, frame: u64) -> Result<Record> {

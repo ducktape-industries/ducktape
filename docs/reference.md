@@ -3055,13 +3055,18 @@ pages = ["https://example.org"]          # --artifact-page; once for each page
 The top level says where the node is reached, what it logs and which CPUs
 its block threads run on. With `block_cpus` set (a Linux CPU list such as
 `0-5` or `0-3,8`), `ducktape run` pins its first thread to those CPUs before
-the block runtime starts, so every thread that orders, applies and stores
-blocks inherits them. Applying the blocks has one of those threads to itself,
-so a vote or a link's answer is never left on a thread that is busy with a
-block. The RPC runtime, the blob store's tidy thread and the
-node's open take the CPUs the process may use on every other core: the open reads the
-state's commitments, the blob store and the programs' code side by side, and
-every thread it starts, the state store's own among them, stays there.
+the block runtime starts. Its workers, including the ones that write blocks,
+take those CPUs even when a thread on another core starts them. The thread
+that applies blocks has no other work, so a vote or a link's answer need not
+wait for that thread to finish a block.
+
+The node opens its stores and prepares programs on the other cores, where
+it also answers RPCs, tidies blobs and compacts tables. A disk flush can
+need the very CPU that asked for it. So the database's commit threads and
+its file syncs take the block CPUs. When a worker keeps a large blob, it
+hashes and compresses the bytes on the other cores and uses the block CPUs
+to write each frame and sync the file. It returns to its own CPUs after
+the job. Without `block_cpus` the node leaves those threads where they start.
 
 A core with two threads is two CPUs to Linux, and what runs on one of them slows
 the other. `/sys/devices/system/cpu/cpu0/topology/thread_siblings_list` names

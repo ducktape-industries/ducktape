@@ -118,6 +118,7 @@ pub struct Config {
     ///
     /// Tokio sets the default value to the number of logical CPUs.
     worker_threads: usize,
+    on_thread_start: Option<fn()>,
 
     /// Number of scheduler ticks between global queue polls.
     ///
@@ -174,6 +175,7 @@ impl Config {
         let storage_directory = env::temp_dir().join(format!("commonware_tokio_runtime_{rng}"));
         Self {
             worker_threads: 2,
+            on_thread_start: None,
             global_queue_interval: None,
             max_blocking_threads: 512,
             thread_stack_size: utils::thread::system_thread_stack_size(),
@@ -182,6 +184,11 @@ impl Config {
             storage_blob_layouts: BlobLayout::ALL,
             network_cfg: NetworkConfig::default(),
         }
+    }
+
+    pub const fn with_on_thread_start(mut self, start: fn()) -> Self {
+        self.on_thread_start = Some(start);
+        self
     }
 
     // Setters
@@ -405,6 +412,9 @@ impl crate::Runner for Runner {
             .enable_all();
         if let Some(global_queue_interval) = self.cfg.global_queue_interval {
             builder.global_queue_interval(global_queue_interval);
+        }
+        if let Some(start) = self.cfg.on_thread_start {
+            builder.on_thread_start(start);
         }
         let runtime = builder.build().expect("failed to create Tokio runtime");
 

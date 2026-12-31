@@ -1,6 +1,7 @@
 //! What a failed read says of the disk, and the room the disk has, told in one place for every store
 //! a node keeps. Each store asks the first of its own errors alone: a store that can be laid again
 //! begins empty, a store that only this node holds stays as it is.
+pub mod cpus;
 #[cfg(feature = "logs")]
 mod logs;
 #[cfg(feature = "table")]
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "logs")]
 pub use logs::log_damage;
 #[cfg(feature = "table")]
-pub use table::{Row, Table, Together, reopened, table_damage};
+pub use table::{Row, Table, Together, open_database, reopened, table_damage};
 
 /// What a failure says of what the disk holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +63,14 @@ pub const REFUSED: i32 = 5;
 
 #[cfg(windows)]
 pub const REFUSED: i32 = 23;
+
+pub fn sync_all(file: &File) -> io::Result<()> {
+    cpus::storing(|| file.sync_all())
+}
+
+pub fn sync_data(file: &File) -> io::Result<()> {
+    cpus::storing(|| file.sync_data())
+}
 
 pub fn refused(error: &io::Error) -> bool {
     error.raw_os_error() == Some(REFUSED)

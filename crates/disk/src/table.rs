@@ -54,6 +54,10 @@ pub struct Together<'a> {
     writes: Txn,
 }
 
+pub fn open_database(path: &Path, options: Options) -> Result<Db> {
+    crate::cpus::computing(|| Db::open(path, options))
+}
+
 impl Table {
     pub fn open(path: &Path, options: impl Fn() -> Options) -> Result<Table> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -61,11 +65,11 @@ impl Table {
         if mark.try_exists()? {
             emptied(path, &mark)?;
         }
-        let db = match Db::open(path, options()) {
+        let db = match open_database(path, options()) {
             Err(error) if table_damage(&error) == Damage::Found => {
                 marked(&mark, &error);
                 emptied(path, &mark)?;
-                Db::open(path, options())?
+                open_database(path, options())?
             }
             opened => opened?,
         };

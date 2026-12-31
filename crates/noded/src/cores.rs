@@ -1,6 +1,5 @@
-//! The CPUs the node's threads run on: `pin_block_threads` pins the starting thread to the
-//! `block_cpus` setting before the block runtime starts, so every thread that orders, applies and
-//! stores blocks runs there, and the node's open and the RPC runtime take the CPUs of other cores.
+//! The node reserves block_cpus for ordering, applying and storing blocks. The open, long computing
+//! and RPC take the CPUs of other cores. A new storage thread can start from either set.
 
 use node_home::CpuList;
 use node_home::cpus::pin;
@@ -15,6 +14,7 @@ pub fn pin_block_threads(block: &CpuList) -> std::io::Result<Vec<usize>> {
     }
     let rpc = block.on_other_cores()?;
     node_home::cpus::pin_first(block.cpus())?;
+    disk::cpus::part(block.cpus(), &rpc)?;
     Ok(rpc)
 }
 
@@ -91,7 +91,7 @@ mod tests {
         let rest: Vec<usize> = all[1..].to_vec();
         let block = CpuList::of(vec![all[0]]);
         let (cpus, priority) = std::thread::spawn(move || {
-            pin_block_threads(&block).unwrap();
+            pin(block.cpus()).unwrap();
             beside_blocks(rest, || {
                 std::thread::spawn(|| {
                     let thread = rustix::thread::gettid();
@@ -111,7 +111,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_open_and_every_thread_it_starts_run_beside_the_block_threads() {
+    fn the_open_and_its_dedicated_child_run_beside_the_block_threads() {
         use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _};
         use node::Steady;
         let all = usable().unwrap();
@@ -121,7 +121,7 @@ mod tests {
         let rest: Vec<usize> = all[1..].to_vec();
         let block = CpuList::of(vec![all[0]]);
         let (polled, opened, started, later) = std::thread::spawn(move || {
-            pin_block_threads(&block).unwrap();
+            pin(block.cpus()).unwrap();
             commonware_runtime::tokio::Runner::default().start(|context| async move {
                 let polled = usable().unwrap();
                 let (opened, started, kept) = open_beside_blocks(
@@ -173,7 +173,7 @@ mod tests {
         let blobs = blob::Blobs::open(dir.path()).unwrap();
         let (said, heard) = std::sync::mpsc::channel();
         let tidier = std::thread::spawn(move || {
-            pin_block_threads(&block).unwrap();
+            pin(block.cpus()).unwrap();
             blob::Tidier::spawn(blobs, move |_, _| {
                 let thread = rustix::thread::gettid();
                 let priority = rustix::process::getpriority_process(Some(thread)).unwrap();
@@ -198,23 +198,6 @@ mod tests {
             priority, started_at,
             "a tidy thread holds the lock commits take, so it keeps its priority"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_thread_started_after_pinning_runs_on_the_block_cpus_and_rpc_takes_the_other_cores() {
-        let all = usable().unwrap();
-        let block = CpuList::of(vec![all[0]]);
-        let other_cores = block.on_other_cores().unwrap();
-        let (rpc, inherited) = std::thread::spawn(move || {
-            let rpc = pin_block_threads(&block).unwrap();
-            let inherited = std::thread::spawn(|| usable().unwrap()).join().unwrap();
-            (rpc, inherited)
-        })
-        .join()
-        .unwrap();
-        assert_eq!(inherited, vec![all[0]]);
-        assert_eq!(rpc, other_cores);
     }
 
     #[cfg(target_os = "linux")]

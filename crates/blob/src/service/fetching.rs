@@ -107,7 +107,7 @@ impl<'a, S: Source, M: Medium> Fetching<'a, S, M> {
             moves.borrow_and_update();
         }
         let adopter = self.inner.clone();
-        let adopted = tokio::task::spawn_blocking(move || adopter.adopt_staged(&id)).await;
+        let adopted = disk::cpus::spawn_computing(move || adopter.adopt_staged(&id)).await;
         let staged = adopted.unwrap_or(false);
         let landed = staged && matches!(self.inner.store.has(&id), Ok(true));
         if landed {

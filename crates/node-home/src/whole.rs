@@ -76,10 +76,10 @@ fn contents_synced(folder: &Path) -> std::io::Result<()> {
             contents_synced(&entry.path())?;
         }
         if kind.is_file() {
-            File::open(entry.path())?.sync_all()?;
+            disk::sync_all(&File::open(entry.path())?)?;
         }
     }
-    File::open(folder)?.sync_all()
+    disk::sync_all(&File::open(folder)?)
 }
 
 fn beside(
@@ -89,7 +89,7 @@ fn beside(
 ) -> std::io::Result<NamedTempFile> {
     let mut beside = opened.suffix(".part").tempfile_in(folder(path))?;
     beside.write_all(bytes)?;
-    beside.as_file().sync_all()?;
+    disk::sync_all(beside.as_file())?;
     Ok(beside)
 }
 
@@ -114,7 +114,7 @@ fn with_mode(mode: u32) -> Builder<'static, 'static> {
 }
 
 fn folder_synced(path: &Path) -> std::io::Result<()> {
-    File::open(folder(path))?.sync_all()
+    disk::sync_all(&File::open(folder(path))?)
 }
 
 #[cfg(test)]

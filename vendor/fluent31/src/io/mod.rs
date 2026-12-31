@@ -8,7 +8,7 @@ mod std_io;
 mod uring_io;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::config::IoBackend;
 use crate::error::{Error, Result};
@@ -96,11 +96,30 @@ pub fn backend(kind: IoBackend) -> Result<(Arc<dyn Io>, &'static str)> {
 // Metadata helpers (control plane)
 // ---------------------------------------------------------------------------
 
+pub type SyncGuard = Box<dyn std::any::Any>;
+
+type Placement = fn() -> Option<SyncGuard>;
+static PLACEMENT: OnceLock<Placement> = OnceLock::new();
+
+#[must_use]
+pub fn place_syncs(enter: Placement) -> bool {
+    PLACEMENT.set(enter).is_ok()
+}
+
+pub(crate) fn syncing() -> Option<SyncGuard> {
+    PLACEMENT.get().and_then(|enter| enter())
+}
+
+pub(crate) fn sync_all(file: &std::fs::File) -> std::io::Result<()> {
+    let _placement = syncing();
+    file.sync_all()
+}
+
 pub fn sync_dir(dir: &Path) -> Result<()> {
     // Directory fsync is how directory entries (created/renamed/linked files)
     // become durable on POSIX.
     let d = std::fs::File::open(dir)?;
-    d.sync_all()?;
+    sync_all(&d)?;
     Ok(())
 }
 
@@ -115,7 +134,7 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         use std::io::Write;
         f.write_all(contents)?;
-        f.sync_all()?;
+        sync_all(&f)?;
     }
     std::fs::rename(&tmp, path)?;
     sync_dir(dir)?;
@@ -130,7 +149,7 @@ pub fn hard_link_or_copy(src: &Path, dst: &Path) -> Result<()> {
         Err(_) => {
             std::fs::copy(src, dst)?;
             let f = std::fs::File::open(dst)?;
-            f.sync_all()?;
+            sync_all(&f)?;
             Ok(())
         }
     }
@@ -156,7 +175,7 @@ pub fn copy_prefix(src: &Path, dst: &Path, len: u64) -> Result<()> {
         to.write_all(&buf[..n])?;
         remaining -= n as u64;
     }
-    to.sync_all()?;
+    sync_all(&to)?;
     Ok(())
 }
 

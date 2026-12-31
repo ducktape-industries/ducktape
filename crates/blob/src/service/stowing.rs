@@ -299,7 +299,7 @@ impl<M: Medium> Inner<M> {
         loop {
             let (inner, rule) = (self.clone(), rule.clone());
             let more = move || inner.weigh_a_page(&rule);
-            let more = tokio::task::spawn_blocking(more).await;
+            let more = disk::cpus::spawn_computing(more).await;
             if !more.map_err(|error| error.to_string())?? {
                 return Ok(());
             }

@@ -1591,7 +1591,10 @@ impl Db {
             threads.push(
                 std::thread::Builder::new()
                     .name("fluent31-commit".into())
-                    .spawn(move || commit_thread(i))
+                    .spawn(move || {
+                        let _placement = io::syncing();
+                        commit_thread(i)
+                    })
                     .expect("spawn commit thread"),
             );
         }
@@ -2647,7 +2650,7 @@ fn open_inner_with(
             .write(true)
             .open(paths.wal(wid))?;
         f.set_len(valid_len)?;
-        f.sync_all()?;
+        io::sync_all(&f)?;
     }
 
     // ---- fresh head vlog (never append to a file that predates a crash) ---

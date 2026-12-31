@@ -13,6 +13,31 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use super::{Decoded, Error, Piece, Result, framed_len, read_at, stored, window};
 use crate::{Hasher, parse_header};
 
+#[cfg(feature = "testkit")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameStep {
+    Encoding,
+    Written,
+    Synced,
+}
+
+#[cfg(feature = "testkit")]
+thread_local! {
+    static STEP: std::cell::Cell<Option<fn(FrameStep)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "testkit")]
+pub fn on_frame(tell: Option<fn(FrameStep)>) {
+    STEP.set(tell);
+}
+
+#[cfg(feature = "testkit")]
+fn step(at: FrameStep) {
+    if let Some(tell) = STEP.get() {
+        tell(at);
+    }
+}
+
 const MAGIC: [u8; 8] = *b"dtframe1";
 const TAIL: u64 = 16;
 
@@ -61,9 +86,16 @@ pub(super) fn write(
         if head.is_none() {
             head = Some(header_in(&id, piece)?);
         }
+        #[cfg(feature = "testkit")]
+        step(FrameStep::Encoding);
         hasher.update(piece);
         let encoded = zstd::bulk::compress(piece, zstd::DEFAULT_COMPRESSION_LEVEL)?;
-        file.write_all(&encoded)?;
+        disk::cpus::storing(|| {
+            file.write_all(&encoded)?;
+            #[cfg(feature = "testkit")]
+            step(FrameStep::Written);
+            Ok::<_, std::io::Error>(())
+        })?;
         frames.push(Frame {
             at,
             encoded: encoded.len() as u64,
@@ -91,11 +123,17 @@ pub(super) fn write(
         frame,
         frames,
     })?;
-    file.write_all(&index)?;
-    file.write_all(&(index.len() as u32).to_le_bytes())?;
-    file.write_all(&crc32fast::hash(&index).to_le_bytes())?;
-    file.write_all(&MAGIC)?;
-    file.sync_data()?;
+    let crc = crc32fast::hash(&index);
+    disk::cpus::storing(|| {
+        file.write_all(&index)?;
+        file.write_all(&(index.len() as u32).to_le_bytes())?;
+        file.write_all(&crc.to_le_bytes())?;
+        file.write_all(&MAGIC)?;
+        file.sync_data()?;
+        #[cfg(feature = "testkit")]
+        step(FrameStep::Synced);
+        Ok::<_, std::io::Error>(())
+    })?;
     Ok((header.kind, header.len))
 }
 

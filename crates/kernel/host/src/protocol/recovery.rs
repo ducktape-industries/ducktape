@@ -163,10 +163,10 @@ impl Recovery {
         let mut file = std::fs::File::create(&pending).map_err(Error::ProtocolFile)?;
         file.write_all(&stored::encode(self))
             .map_err(Error::ProtocolFile)?;
-        file.sync_all().map_err(Error::ProtocolFile)?;
+        disk::sync_all(&file).map_err(Error::ProtocolFile)?;
         std::fs::rename(pending, dir.join(Self::FILE)).map_err(Error::ProtocolFile)?;
         std::fs::File::open(dir)
-            .and_then(|folder| folder.sync_all())
+            .and_then(|folder| disk::sync_all(&folder))
             .map_err(Error::ProtocolFile)
     }
 

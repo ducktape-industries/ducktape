@@ -36,6 +36,8 @@ use crate::contract::Entry;
 use crate::{
     Collision, Hasher, frame, header, id_named, id_of, is_kind, name_of, parse, parse_header,
 };
+#[cfg(feature = "testkit")]
+pub use frames::{FrameStep, on_frame};
 use lacks::Lacks;
 pub use lacks::Listing;
 use rows::Writer;
@@ -199,6 +201,14 @@ pub struct Stage {
     told: Told,
 }
 
+fn stored_id(hash: HashKind, framed: &[u8]) -> std::result::Result<BlobId, Collision> {
+    let multiple = framed.len() as u64 > FRAME_BYTES;
+    match multiple {
+        true => disk::cpus::computing(|| id_of(hash, framed)),
+        false => id_of(hash, framed),
+    }
+}
+
 impl Stage {
     pub fn put(
         &mut self,
@@ -207,7 +217,7 @@ impl Stage {
         body: &[u8],
     ) -> std::result::Result<BlobId, Refusal> {
         let framed = frame(kind, body)?;
-        let id = id_of(hash, &framed)?;
+        let id = stored_id(hash, &framed)?;
         let unstaged = !self.framed.contains_key(&id);
         if unstaged {
             self.framed.insert(id, framed.into());
@@ -769,7 +779,7 @@ impl Blobs {
     }
 
     pub fn write(&self, id: &BlobId, framed: &[u8]) -> Result<()> {
-        let named = id_of(id.kind(), framed)? == *id;
+        let named = stored_id(id.kind(), framed)? == *id;
         if !named {
             return Err(Error::Misnamed(*id));
         }
@@ -791,7 +801,7 @@ impl Blobs {
         once_readable: impl FnOnce(),
     ) -> Result<Vec<BlobId>> {
         for (id, framed) in &page {
-            let its_own = id_of(id.kind(), framed)? == *id;
+            let its_own = stored_id(id.kind(), framed)? == *id;
             if !its_own {
                 return Err(Error::Misnamed(*id));
             }
@@ -1118,7 +1128,10 @@ impl Blobs {
 
     fn framed_partial(&self, id: BlobId, source: impl io::Read, len: u64) -> Result<Partial> {
         let path = self.partial_path(&id);
-        match frames::write(&path, id, source, len, self.shared.sizes.frame) {
+        let written = disk::cpus::computing(|| {
+            frames::write(&path, id, source, len, self.shared.sizes.frame)
+        });
+        match written {
             Ok(_) => Ok(Partial { path }),
             Err(error) => {
                 let _ = fs::remove_file(&path);
@@ -1131,8 +1144,11 @@ impl Blobs {
         if log.holds(&id)? {
             return log.leave(&partial.path);
         }
-        self.frame(&id, &partial.path)?;
-        synced_dir(&self.dir().join(FRAMED))?;
+        disk::cpus::storing(|| {
+            self.frame(&id, &partial.path)?;
+            synced_dir(&self.dir().join(FRAMED))?;
+            Ok::<_, Error>(())
+        })?;
         self.shared.stored.send_replace(());
         Ok(())
     }
@@ -1214,14 +1230,15 @@ impl Blobs {
         let Some(mut reader) = self.reader(id, 0)? else {
             return Ok(false);
         };
-        loop {
+        let check = || loop {
             match reader.piece() {
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(true),
                 Err(Error::Corrupt(..)) => return self.has(id),
                 Err(error) => return Err(error),
             }
-        }
+        };
+        disk::cpus::computing(check)
     }
 
     fn lose(&self, id: &BlobId, why: &str) -> Result<()> {
@@ -1277,7 +1294,7 @@ impl Blobs {
         let Some(file) = open_file(&path)? else {
             return Ok(false);
         };
-        let bad = still_bad(frames::sound(&path, id))?;
+        let bad = still_bad(disk::cpus::computing(|| frames::sound(&path, id)))?;
         if !bad {
             return Ok(false);
         }
@@ -1931,7 +1948,7 @@ fn read_at(file: &fs::File, bytes: &mut [u8], at: u64) -> io::Result<()> {
 
 #[cfg(unix)]
 fn write_at(file: &fs::File, bytes: &[u8], at: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(file, bytes, at)
+    disk::cpus::storing(|| std::os::unix::fs::FileExt::write_all_at(file, bytes, at))
 }
 
 #[cfg(windows)]
@@ -1979,7 +1996,7 @@ fn same_file(_: &fs::File, path: &Path) -> bool {
 #[cfg(unix)]
 fn synced_dir(dir: &Path) -> io::Result<()> {
     let folder = fs::File::open(dir)?;
-    folder.sync_all()?;
+    disk::sync_all(&folder)?;
     touched_disk(Some(&folder));
     Ok(())
 }
@@ -2270,7 +2287,7 @@ fn index_reading() {
 fn index_reading() {}
 
 fn synced(file: &fs::File) -> io::Result<()> {
-    file.sync_data()?;
+    disk::sync_data(file)?;
     touched_disk(Some(file));
     Ok(())
 }

@@ -173,7 +173,7 @@ pub fn lets_go_of_the_rest(workspace: &Path, role: Role) -> Result<()> {
 fn unmarked(dir: &Path, role: Role) -> Result<()> {
     removed(&dir.join(role.taken()))?;
     let folder = std::fs::File::open(dir).on(dir.display())?;
-    folder.sync_all().on(dir.display())
+    disk::sync_all(&folder).on(dir.display())
 }
 
 fn removed(path: &Path) -> Result<()> {
@@ -713,7 +713,7 @@ fn placed(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         .open(&part)
         .on(part.display())?;
     file.write_all(bytes).on(part.display())?;
-    file.sync_all().on(part.display())?;
+    disk::sync_all(&file).on(part.display())?;
     std::fs::rename(&part, path).on(path.display())?;
     whole::closed_by_all(file, path).on(path.display())
 }

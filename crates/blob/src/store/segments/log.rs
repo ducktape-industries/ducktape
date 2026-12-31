@@ -339,7 +339,7 @@ impl Log {
         for (n, stream) in streams.clone() {
             let newest = Some(n) == applied || Some(n) == copied;
             self.replay(n, stream, newest)?;
-            self.file(n)?.sync_data()?;
+            disk::sync_data(self.file(n)?.as_ref())?;
             if !newest {
                 self.rows().delete(key(ROW_OPEN, &[&n.to_be_bytes()]));
             }
@@ -656,7 +656,7 @@ impl Log {
         let unread = at < len;
         if unread && newest {
             file.set_len(at)?;
-            file.sync_data()?;
+            disk::sync_data(&file)?;
             tracing::warn!(
                 target: "ducktape::blobs",
                 event = "blob_segment_torn",

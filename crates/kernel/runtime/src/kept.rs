@@ -236,7 +236,7 @@ fn replace(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         std::process::id(),
         PARTS.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = fs::write(&part, bytes).and_then(|()| fs::File::open(&part)?.sync_data());
+    let written = fs::write(&part, bytes).and_then(|()| disk::sync_data(&fs::File::open(&part)?));
     let placed = written.and_then(|()| fs::rename(&part, folder.join(name)));
     if placed.is_err() {
         let _ = fs::remove_file(&part);

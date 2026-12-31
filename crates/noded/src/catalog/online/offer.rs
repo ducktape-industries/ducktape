@@ -206,7 +206,7 @@ impl Inner {
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
         let part = self.dir.join(format!("{CORE_KIND}{PART}{attempt}"));
         let dir = self.dir.clone();
-        let placed = tokio::task::spawn_blocking(move || {
+        let placed = disk::cpus::spawn_computing(move || {
             std::fs::create_dir_all(dir)?;
             std::fs::write(&part, &bytes)?;
             std::fs::rename(&part, file)

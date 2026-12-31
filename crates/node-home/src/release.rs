@@ -358,7 +358,7 @@ async fn put(path: PathBuf, program: Vec<u8>) -> Result<(), Error> {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let worked = tokio::task::spawn_blocking(work).await;
+    let worked = disk::cpus::spawn_computing(work).await;
     worked.map_err(|error| Error::Setup(error.to_string()))?
 }
 

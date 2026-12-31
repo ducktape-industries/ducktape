@@ -885,7 +885,9 @@ where
         let enough = Arc::new(AtomicBool::new(false));
         let told = enough.clone();
         let thread = context.dedicated();
-        let written = thread.spawn(move |_| async move { serving.reader.pack(most, &told).await });
+        let written = disk::cpus::computing(|| {
+            thread.spawn(move |_| async move { serving.reader.pack(most, &told).await })
+        });
         self.packing = Packing::Running(Writer { written, enough });
     }
 

@@ -62,6 +62,7 @@ impl DbFile for StdFile {
     }
 
     fn sync_data(&self) -> Result<()> {
+        let _placement = super::syncing();
         self.f.sync_data()?;
         Ok(())
     }

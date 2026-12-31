@@ -440,7 +440,7 @@ impl Loaded {
         let kept = self.engine(rules).kept(Side::Chain, &self.images, &code);
         let made = match kept {
             Some(kept) => Some(kept),
-            None => making()?,
+            None => disk::cpus::computing(making)?,
         };
         Ok(made.map(|made| held.insert(made).clone()))
     }
@@ -748,9 +748,11 @@ pub fn one_a_core<T: Sync, R: Send>(work: &[T], each: impl Fn(&T) -> R + Sync) -
         .collect::<Vec<_>>()
     };
     let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..cores().min(work.len()))
-            .map(|_| scope.spawn(takes))
-            .collect();
+        let threads: Vec<_> = disk::cpus::computing(|| {
+            (0..cores().min(work.len()))
+                .map(|_| scope.spawn(takes))
+                .collect()
+        });
         threads
             .into_iter()
             .flat_map(|thread| {

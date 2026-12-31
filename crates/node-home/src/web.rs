@@ -240,14 +240,14 @@ impl Web {
             return;
         };
         let into = dir.clone();
-        let unpacking = tokio::task::spawn_blocking(move || placed(&into, &archive, &bytes));
+        let unpacking = disk::cpus::spawn_computing(move || placed(&into, &archive, &bytes));
         match unpacking.await {
             Ok(Ok(folder)) => self.serves(folder, page.to_owned()),
             Ok(Err(error)) => return self.lacks(page, &error.to_string()),
             Err(error) => return self.lacks(page, &error.to_string()),
         }
         let web = self.clone();
-        let leaving = tokio::task::spawn_blocking(move || web.leaves_the_rest(&dir));
+        let leaving = disk::cpus::spawn_computing(move || web.leaves_the_rest(&dir));
         leaving.await.ok();
     }
 

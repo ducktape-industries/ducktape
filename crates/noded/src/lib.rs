@@ -621,7 +621,7 @@ impl<E: Context> Daemon<E> {
 pub(crate) async fn offload<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(spending::aside(work))
+    disk::cpus::spawn_computing(spending::aside(work))
         .await
         .map_err(|error| Error::Offloaded(error.to_string()))
 }

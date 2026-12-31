@@ -31,7 +31,7 @@ commonware-stream = { workspace = true }
 commonware-utils = { workspace = true }
 connections = { workspace = true, features = ["http"] }
 consensus = { workspace = true }
-disk = { workspace = true, features = ["table"] }
+disk = { workspace = true, features = ["blocking", "table"] }
 fluent31 = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
