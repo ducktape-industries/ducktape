@@ -1,6 +1,6 @@
-// What a placed program's host asks of its grants before it takes an awaited call: a sandboxed run
-// needs Process, a command or a scoped file ask Shell, a plain file ask Workdir, and a target it
-// serves no grant for is refused.
+// What a placed program's host asks of what the program was given before it takes an awaited call: a run of
+// steps needs Process, a command in its own folder Confined, one in none Shell, a plain file ask Workdir,
+// and a target it serves no line for is refused.
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::routing::{get, post};
@@ -9,8 +9,30 @@ use node_client::wire::{SessionAsk, SessionAsked, SessionRoute, SessionTold, Tol
 use super::super::tenancy::Runs;
 use super::*;
 
+const ANY_COMMANDS: [Capability; 4] = [
+    Capability::Process,
+    Capability::Confined,
+    Capability::Shell,
+    Capability::Command,
+];
+const IN_A_FOLDER: [[Capability; 2]; 1] = [[Capability::Confined, Capability::Shell]];
+
+type Needs = &'static [&'static [Capability]];
+
+fn needed(ask: &str, payload: &[u8]) -> Result<Needs, Refusal> {
+    let line = Asked::of(ask, payload).ok_or_else(|| unlisted(ask, payload))?;
+    Ok(line.needs)
+}
+
 fn process(ask: &ProcessAsk) -> Needs {
     needed(PROCESS, &abi::encode(ask)).unwrap()
+}
+
+fn of_powers(powers: &[Capability]) -> Given {
+    Given {
+        powers: powers.to_vec(),
+        ..Given::default()
+    }
 }
 
 #[test]
@@ -25,29 +47,29 @@ fn a_sandboxed_run_needs_process_and_a_command_needs_shell() {
         steps: Vec::new(),
         keep: Vec::new(),
     });
-    assert_eq!(process(&steps), Needs::AnyOf(&[Capability::Process]));
-    assert_eq!(needed(PROCESS_TAKES, &[]).unwrap(), Needs::Every);
+    assert_eq!(
+        process(&steps),
+        [[Capability::Process], [Capability::Upload]]
+    );
+    assert!(needed(PROCESS_TAKES, &[]).unwrap().is_empty());
     let run = ProcessAsk::Run {
         argv: vec!["sh".into()],
     };
-    assert_eq!(process(&run), Needs::AnyOf(&[Capability::Shell]));
+    assert_eq!(process(&run), [[Capability::Shell]]);
     let start = ProcessAsk::Start {
         argv: vec!["sh".into()],
         background: true,
     };
-    assert_eq!(process(&start), Needs::AnyOf(&[Capability::Shell]));
+    assert_eq!(process(&start), [[Capability::Shell]]);
     let next = ProcessAsk::Next {
         id: 1,
         every_ms: None,
     };
-    assert_eq!(
-        process(&next),
-        Needs::AnyOf(&[Capability::Process, Capability::Shell, Capability::Command])
-    );
+    assert_eq!(process(&next), [ANY_COMMANDS]);
 }
 
 #[test]
-fn a_scoped_command_or_file_ask_needs_shell_and_a_plain_file_ask_workdir() {
+fn a_scoped_command_or_file_ask_needs_confined_or_shell_and_a_plain_file_ask_workdir() {
     let scope = abi::role::halo::Scope {
         folder: "21".into(),
         opened: Vec::new(),
@@ -56,21 +78,21 @@ fn a_scoped_command_or_file_ask_needs_shell_and_a_plain_file_ask_workdir() {
         scope: scope.clone(),
         argv: vec!["sh".into()],
     };
-    assert_eq!(process(&run), Needs::AnyOf(&[Capability::Shell]));
+    assert_eq!(process(&run), IN_A_FOLDER);
     let start = ProcessAsk::StartWithin {
         scope: scope.clone(),
         argv: vec!["sh".into()],
         background: false,
     };
-    assert_eq!(process(&start), Needs::AnyOf(&[Capability::Shell]));
+    assert_eq!(process(&start), IN_A_FOLDER);
     let workdir = |ask: &WorkdirAsk| needed(WORKDIR, &abi::encode(ask)).unwrap();
     let read = WorkdirAsk::Read { path: "a".into() };
-    assert_eq!(workdir(&read), Needs::AnyOf(&[Capability::Workdir]));
+    assert_eq!(workdir(&read), [[Capability::Workdir]]);
     let within = WorkdirAsk::ReadWithin {
         scope,
         path: "a".into(),
     };
-    assert_eq!(workdir(&within), Needs::AnyOf(&[Capability::Shell]));
+    assert_eq!(workdir(&within), IN_A_FOLDER);
 }
 
 #[test]
@@ -130,27 +152,24 @@ fn an_http_request_is_asked_under_either_grant_that_lets_it_go_somewhere() {
     for target in [HTTP, HTTP_OPEN, HTTP_WHILE, HTTP_NEXT] {
         assert_eq!(
             needed(target, &[]).unwrap(),
-            Needs::AnyOf(&[Capability::Http, Capability::Loopback])
+            [[Capability::Http, Capability::Loopback]]
         );
     }
 }
 
 #[test]
 fn a_landing_is_asked_under_the_submit_grant() {
-    assert_eq!(
-        needed(LAND, &[]).unwrap(),
-        Needs::AnyOf(&[Capability::Submit])
-    );
+    assert_eq!(needed(LAND, &[]).unwrap(), [[Capability::Submit]]);
 }
 
 #[test]
 fn every_placement_reads_blobs() {
-    assert_eq!(needed(BLOBS_READ, &[]).unwrap(), Needs::Every);
+    assert!(needed(BLOBS_READ, &[]).unwrap().is_empty());
 }
 
 #[test]
 fn every_placement_logs_and_says_so_without_waiting_for_a_head() {
-    assert_eq!(needed(LOG, &[]).unwrap(), Needs::Every);
+    assert!(needed(LOG, &[]).unwrap().is_empty());
     assert!(matches!(since_answered_by(LOG), Since::Heard));
     assert!(!waits_on_other_than_the_node(LOG, &[]));
 }
@@ -175,30 +194,27 @@ fn a_programs_log_says_which_blocks_a_run_was_handed() {
 }
 
 #[test]
-fn a_put_answered_with_its_bundle_is_asked_under_the_submit_grant() {
-    assert_eq!(
-        needed(BLOBS_PUT, &[]).unwrap(),
-        Needs::AnyOf(&[Capability::Submit])
-    );
+fn a_put_answered_with_its_bundle_is_asked_under_the_upload_grant() {
+    assert_eq!(needed(BLOBS_PUT, &[]).unwrap(), [[Capability::Upload]]);
 }
 
 use node_client::wire::Covers;
 
 #[test]
 fn every_placement_reads_its_placement_and_proves() {
-    assert_eq!(needed(PLACEMENT, &[]).unwrap(), Needs::Every);
-    assert_eq!(needed(CATALOG, &[]).unwrap(), Needs::Every);
-    assert_eq!(needed(HEALTH, &[]).unwrap(), Needs::Every);
-    assert_eq!(needed(HEALTH_COUNTED, &[]).unwrap(), Needs::Every);
-    assert_eq!(needed(HALO_COUNTED, &[]).unwrap(), Needs::Every);
+    assert!(needed(PLACEMENT, &[]).unwrap().is_empty());
+    assert!(needed(CATALOG, &[]).unwrap().is_empty());
+    assert!(needed(HEALTH, &[]).unwrap().is_empty());
+    assert!(needed(HEALTH_COUNTED, &[]).unwrap().is_empty());
+    assert!(needed(HALO_COUNTED, &[]).unwrap().is_empty());
     let of_a_stream = needed(HTTP_PACE, &[]).unwrap();
     assert_eq!(of_a_stream, needed(HTTP_NEXT, &[]).unwrap());
     assert!(needed(node_client::wire::route::CATALOG_PUT, &[]).is_err());
-    assert_eq!(needed(PROVE, &[]).unwrap(), Needs::Every);
-    assert_eq!(needed(PROVE_FROM, &[]).unwrap(), Needs::Every);
-    assert_eq!(needed(PROVE_CHANGES, &[]).unwrap(), Needs::Every);
-    assert_eq!(needed(HOLD, &[]).unwrap(), Needs::Every);
-    assert_eq!(needed(LOCK, &[]).unwrap(), Needs::Every);
+    assert!(needed(PROVE, &[]).unwrap().is_empty());
+    assert!(needed(PROVE_FROM, &[]).unwrap().is_empty());
+    assert!(needed(PROVE_CHANGES, &[]).unwrap().is_empty());
+    assert!(needed(HOLD, &[]).unwrap().is_empty());
+    assert!(needed(LOCK, &[]).unwrap().is_empty());
 }
 
 fn head(height: u64, since: u64) -> Vec<Event> {
@@ -216,7 +232,7 @@ fn stopped() -> String {
 
 #[tokio::test]
 async fn a_held_placement_is_handed_nothing_and_the_next_head_covers_the_heights_between() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let handing = Handing::new(3, 3);
     assert_eq!(events(&handing, &tenancy, 5), head(5, 3));
     let holding = Holding::default();
@@ -241,7 +257,7 @@ async fn a_held_placement_is_handed_nothing_and_the_next_head_covers_the_heights
 
 #[test]
 fn code_that_takes_no_heads_starts_no_run_at_a_quiet_block_and_is_handed_what_stays_open() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let handing = Handing::new(3, 3);
     let runs = |heads| {
         (4..=103)
@@ -319,6 +335,41 @@ async fn a_second_run_holds_once_the_first_ended() {
     drop(first);
     waiting.await;
     assert!(second.lock().await.is_some());
+}
+
+#[test]
+fn an_ask_is_admitted_by_what_the_program_itself_was_given() {
+    let lane = |at: Option<&str>| {
+        abi::encode(&LaneAsk::Open {
+            lane: "door".to_owned(),
+            to: vec![1],
+            at: at.map(str::to_owned),
+            meta: Vec::new(),
+        })
+    };
+    let to_a_member = lane(None);
+    let to_an_address = lane(Some("203.0.113.7:443"));
+    let of_lanes = of_powers(&[Capability::Lane]);
+    assert_eq!(admitted(&of_lanes, LANE, &to_a_member), Ok(()));
+    let refused = admitted(&of_lanes, LANE, &to_an_address).unwrap_err();
+    assert_eq!(refused.reason, reason::UNAUTHORIZED);
+    assert!(refused.sentence.contains("abroad"), "{refused:?}");
+    let abroad = of_powers(&[Capability::Lane, Capability::Abroad]);
+    assert_eq!(admitted(&abroad, LANE, &to_an_address), Ok(()));
+    let writes = of_powers(&[Capability::Submit]);
+    assert!(admitted(&writes, BLOBS_PUT, &[]).is_err());
+    assert_eq!(admitted(&Given::default(), QUERY, &[]), Ok(()));
+}
+
+#[test]
+fn a_step_is_answered_at_once_only_what_is_listed() {
+    let query = HostOp::Query {
+        program: "chat".to_owned(),
+        request: Vec::new(),
+    };
+    assert_eq!(step_line(&query).unwrap().variant.unwrap().1, "Query");
+    assert!(step_line(&HostOp::Client).is_none());
+    assert!(step_line(&HostOp::Get(vec![200; 9])).is_none());
 }
 
 #[test]
@@ -845,7 +896,7 @@ async fn a_run_that_computes_without_yielding_leaves_the_halos_links_served() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ended_tenancy_stops_its_runs_and_starts_none_after() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let runs = &tenancy.runs;
     let (kept, stopped) = tokio::sync::oneshot::channel::<()>();
     let started = runs.start(async move {
@@ -859,7 +910,7 @@ async fn an_ended_tenancy_stops_its_runs_and_starts_none_after() {
 }
 
 #[test]
-fn reading_or_stopping_a_scoped_run_needs_shell() {
+fn reading_or_stopping_a_scoped_run_needs_confined_or_shell() {
     let scope = abi::role::halo::Scope {
         folder: "21".into(),
         opened: Vec::new(),
@@ -869,9 +920,9 @@ fn reading_or_stopping_a_scoped_run_needs_shell() {
         id: 1,
         every_ms: None,
     };
-    assert_eq!(process(&next), Needs::AnyOf(&[Capability::Shell]));
+    assert_eq!(process(&next), IN_A_FOLDER);
     let stop = ProcessAsk::StopWithin { scope, id: 1 };
-    assert_eq!(process(&stop), Needs::AnyOf(&[Capability::Shell]));
+    assert_eq!(process(&stop), IN_A_FOLDER);
 }
 
 #[test]
@@ -902,17 +953,16 @@ fn a_call_on_the_computer_a_server_a_peer_or_another_run_waits_on_other_than_the
 }
 
 #[test]
-fn starting_a_kept_command_needs_shell_and_finding_one_by_its_name_either_grant() {
+fn starting_a_kept_command_needs_confined_or_shell_and_finding_one_by_its_name_any_of_them() {
     let start = ProcessAsk::StartKept {
         name: "7-1".into(),
         scope: None,
         argv: vec!["ls".into()],
         background: false,
     };
-    assert_eq!(process(&start), Needs::AnyOf(&[Capability::Shell]));
+    assert_eq!(process(&start), IN_A_FOLDER);
     let held = ProcessAsk::Held { name: "7-1".into() };
-    let either = Needs::AnyOf(&[Capability::Process, Capability::Shell, Capability::Command]);
-    assert_eq!(process(&held), either);
+    assert_eq!(process(&held), [ANY_COMMANDS]);
 }
 
 #[test]
@@ -938,28 +988,33 @@ fn an_approved_command_needs_the_grant_of_its_own_and_no_shell() {
         },
     ];
     for ask in &asks {
-        assert_eq!(process(ask), Needs::AnyOf(&[Capability::Command]));
+        assert_eq!(process(ask), [[Capability::Command]]);
     }
 }
 
 #[test]
-fn a_guest_signs_only_for_its_own_program_and_the_targets_its_grants_row_names() {
-    let targets = vec!["blobs".to_owned()];
-    assert_eq!(super::unreached("compute", &[], &targets, "compute"), None);
-    assert_eq!(super::unreached("compute", &[], &targets, "blobs"), None);
-    let refused = super::unreached("compute", &[], &targets, "model").unwrap();
+fn a_guest_signs_only_for_its_own_program_and_the_targets_it_was_given() {
+    let given = Given {
+        targets: vec!["blobs".to_owned()],
+        ..Given::default()
+    };
+    assert_eq!(super::unreached("compute", &[], &given, "compute"), None);
+    assert_eq!(super::unreached("compute", &[], &given, "blobs"), None);
+    let refused = super::unreached("compute", &[], &given, "model").unwrap();
     assert!(refused.contains("model"), "{refused}");
-    assert!(super::unreached("compute", &[], &[], "blobs").is_some());
+    let nothing = Given::default();
+    assert!(super::unreached("compute", &[], &nothing, "blobs").is_some());
 }
 
 #[test]
 fn a_guest_signs_for_the_names_its_program_had_before_a_rename() {
     let earlier = vec!["compute".to_owned()];
+    let nothing = Given::default();
     assert_eq!(
-        super::unreached("o/compute", &earlier, &[], "compute"),
+        super::unreached("o/compute", &earlier, &nothing, "compute"),
         None
     );
-    assert!(super::unreached("o/compute", &earlier, &[], "model").is_some());
+    assert!(super::unreached("o/compute", &earlier, &nothing, "model").is_some());
 }
 
 fn pinned_at(height: u64) -> Pinned {
@@ -1196,7 +1251,7 @@ fn a_follow_its_predecessor_opened_and_never_handed_loads_from_the_predecessors_
 
 #[test]
 fn what_a_replaced_code_left_open_and_the_heads_it_was_never_handed_go_to_the_code_after_it() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let replaced = Handing::new(3, 3);
     assert_eq!(events(&replaced, &tenancy, 5), head(5, 3));
     let successor = Handing::new(9, 9);
@@ -1215,7 +1270,7 @@ fn what_a_replaced_code_left_open_and_the_heads_it_was_never_handed_go_to_the_co
 }
 
 #[test]
-fn an_env_ask_needs_shell_and_putting_from_one_needs_submit_too() {
+fn an_env_ask_needs_confined_or_shell_and_putting_from_one_needs_upload_too() {
     use abi::role::halo::{Env, Isolation, Scope};
     let env = Env {
         scope: Scope {
@@ -1230,10 +1285,7 @@ fn an_env_ask_needs_shell_and_putting_from_one_needs_submit_too() {
         env: env.clone(),
         argv: vec!["ls".into()],
     });
-    assert_eq!(
-        needed(PROCESS, &run).unwrap(),
-        Needs::AnyOf(&[Capability::Shell])
-    );
+    assert_eq!(needed(PROCESS, &run).unwrap(), IN_A_FOLDER);
     let put = abi::encode(&ProcessAsk::PutAskedIn {
         env,
         id: 1,
@@ -1242,7 +1294,7 @@ fn an_env_ask_needs_shell_and_putting_from_one_needs_submit_too() {
     });
     assert_eq!(
         needed(PROCESS, &put).unwrap(),
-        Needs::AllOf(&[Capability::Shell, Capability::Submit])
+        [IN_A_FOLDER[0].as_slice(), &[Capability::Upload]]
     );
 }
 
@@ -1256,14 +1308,13 @@ fn each_run_a_placement_begins_is_numbered_in_turn_so_its_start_and_end_lines_pa
 
 #[test]
 fn a_query_as_a_kept_key_needs_secrets_while_a_query_as_the_halo_needs_nothing() {
-    let secrets = Needs::AnyOf(&[Capability::Secrets]);
-    assert_eq!(needed(QUERY_AS, &[]).unwrap(), secrets);
-    assert_eq!(needed(QUERY, &[]).unwrap(), Needs::Every);
+    assert_eq!(needed(QUERY_AS, &[]).unwrap(), [[Capability::Secrets]]);
+    assert!(needed(QUERY, &[]).unwrap().is_empty());
 }
 
 #[test]
 fn code_asked_here_needs_nothing_and_what_it_answers_is_of_no_head() {
-    assert_eq!(needed(QUERY_HERE, &[]).unwrap(), Needs::Every);
+    assert!(needed(QUERY_HERE, &[]).unwrap().is_empty());
     assert!(!waits_on_other_than_the_node(QUERY_HERE, &[]));
     assert!(matches!(since_answered_by(QUERY_HERE), Since::Heard));
     assert!(matches!(since_answered_by(QUERY), Since::Now));

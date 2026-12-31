@@ -10,6 +10,7 @@ mod compute;
 mod core;
 mod counting;
 mod follow;
+mod given;
 mod gone;
 mod halo_op;
 mod heads;
@@ -21,12 +22,15 @@ pub(crate) use beyond::VERB as BEYOND;
 #[cfg(target_os = "linux")]
 pub use beyond::{Leading, led_beyond};
 pub use compute::cgroup::{anchor, delegated, enter, lead, unsplit_here};
+pub(crate) use compute::keep as keeper;
 pub use compute::keep::{VERB as KEEP, keep};
 pub(crate) use compute::ready::checked;
 pub use compute::wrap::{Namespaces, confine};
 pub use door::routes as door_routes;
+pub(crate) use given::with_their_parts;
 pub(crate) use halo_op::register_invited;
 pub use lane::Doors;
+pub(crate) use process::started_with_no_address;
 pub use sealing::{sealed_for, value_given};
 pub(crate) use state::untold;
 pub use workdir::{FILE_CHILD, answer_confined};
@@ -41,6 +45,7 @@ mod locks;
 mod log_asks;
 mod log_lane;
 mod logs;
+mod opening;
 mod outside;
 mod process;
 mod query;
@@ -67,8 +72,8 @@ use abi::carrier::{
 use abi::chain::Layer;
 use abi::open::Open;
 use abi::role::halo::{
-    COUNTS_BY_NAME, Capability, Event, GRANTS, Grants, LOG_KEPT, MAX_PAGE, OPTIONAL, OWNER_GRANTS,
-    Placement, PlacementId, SHARES, SLOTS, Share, Slot,
+    COUNTS_BY_NAME, Capability, Event, GRANTS, Given, Grants, LOG_KEPT, MAX_PAGE, OPTIONAL,
+    OWNER_GRANTS, Placement, PlacementId, SHARES, SLOTS, Share, Slot,
 };
 use abi::{AccountNumber, BlobId, Entry, ProgramId, Refusal, Scan, reason};
 use commonware_cryptography::Signer as _;
@@ -85,6 +90,7 @@ use tokio::sync::{mpsc, watch};
 use crate::attached::OwnApi;
 use crate::mesh::vouched::keyed;
 use crate::{Error, GONE, LightNode, Result, Seek, Sought, TAKEN_OFF};
+use given::{Owners, Stands, Voted};
 use halo_op::Unsaid;
 use lane::{Arrival, Lanes};
 use run::{Handing, Placed, Served, Unlanded};
@@ -93,13 +99,11 @@ use telling::{Telling, Untaken};
 use tenancy::{Tenancy, Work};
 
 pub(crate) const TARGET: &str = "ducktape::placed";
-const FOLDERS: &str = node_home::names::PLACED;
+pub(crate) const FOLDERS: &str = node_home::names::PLACED;
 /// Where the computer's operator sets a name of a placement's folder elsewhere: no code of one writes here, so it is
 /// none of `node_home::names` and stays where the halo is taken off its computer.
-const OUTSIDE: &str = "outside";
 const LOGS: &str = node_home::names::PROCESS_LOGS;
 const UNSEEN: &str = "no halo shows its computer's screen or moves its mouse and keyboard";
-const UNTOLD_APART: &str = "this halo does it only as a part of shell, lane, submit or process";
 
 /// How long a word to the member the halo goes through and back takes, while it goes through one.
 pub(crate) type RoundTrip = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
@@ -368,6 +372,7 @@ impl Host {
             counting: Default::default(),
             in_app,
             roles: tokio::sync::watch::channel(None).0,
+            written: Default::default(),
             reads: Default::default(),
             pins: Default::default(),
             followed: Default::default(),
@@ -749,6 +754,7 @@ impl Host {
             went_back,
             starts_again: true,
             keeps_logs: true,
+            reads_given: true,
             in_app: self.served.in_app,
             ..Tells::default()
         };
@@ -897,21 +903,35 @@ impl Host {
             self.served.processes.lend(self.share().await?).await;
         }
         let slots = judged(&self.home, &listed)?;
+        // What a command writes counts until it was stopped, also where it is let no longer.
+        let given = slots.iter().map(|slot| &slot.given);
+        let written = opening::Written::of(given, &self.served.processes.runs_open());
+        (self.served.written).send_modify(|known| known.joined(&written));
         let moved = (self.slots).send_if_modified(|known| listed_since(known, &slots, proven));
         if moved {
             self.lending.forgotten();
         }
-        if proven == Reconciled::Current
-            && let Err(why) = self.unapproved_stopped(&slots).await
-        {
-            tracing::warn!(
-                target: TARGET,
-                event = "approvals_unjudged",
-                height = head.height,
-                %why,
-                "not every command an approval started was judged by it; the halo judges them again on the next head"
-            );
-            undone = true;
+        for (program, slotted) in &listed {
+            let running = self.running.of(program);
+            let running = running.filter(|placed| placed.placement.id == slotted.placement.id);
+            if let Some(placed) = running {
+                placed.allow(&slotted.given);
+            }
+        }
+        if proven == Reconciled::Current {
+            match self.no_longer_let_stopped(&slots).await {
+                Ok(()) => drop(self.served.written.send_replace(written)),
+                Err(why) => {
+                    tracing::warn!(
+                        target: TARGET,
+                        event = "commands_unjudged",
+                        height = head.height,
+                        %why,
+                        "not every command and run was judged by what this computer's owner lets go on; the halo judges them again on the next head"
+                    );
+                    undone = true;
+                }
+            }
         }
         let kept = runs_kept(&self.accepts, &listed, proven == Reconciled::Current);
         let placed = placed_folders(&self.home, &self.accepts, &listed);
@@ -919,13 +939,13 @@ impl Host {
             program,
             Slotted {
                 placement,
-                allowed,
-                targets,
+                needs,
+                given,
                 earlier,
             },
         ) in listed
         {
-            let missing = unaccepted(&self.accepts, &placement);
+            let missing = unaccepted(&self.accepts, &needs);
             if !missing.is_empty() {
                 self.ended(&program).await;
                 let missing: Vec<&str> = missing.into_iter().map(Capability::as_str).collect();
@@ -945,10 +965,9 @@ impl Host {
                     .await;
                 continue;
             }
-            let runs = self.kept_running(&program, placement.id, &allowed, &targets);
-            let runs = runs.await;
+            let runs = self.kept_running(&program, placement.id).await;
             let held = (runs.as_ref())
-                .filter(|placed| placed.targets == targets && placed.earlier == earlier)
+                .filter(|placed| placed.given == given && placed.earlier == earlier)
                 .map(|placed| &placed.placement);
             let left_until = self.left_until(&program, &earlier, head.height);
             let taking_over = taking_over(held, &placement, head.height, left_until);
@@ -958,12 +977,12 @@ impl Host {
             let (id, code) = (placement.id, placement.code);
             let tenancy = match &runs {
                 Some(placed) => placed.tenancy.clone(),
-                None => Arc::new(Tenancy::new(&allowed, &targets)),
+                None => Arc::new(Tenancy::new(&given)),
             };
             let slotted = Slotted {
                 placement,
-                allowed,
-                targets,
+                needs,
+                given,
                 earlier,
             };
             let loaded = self.load(tenancy, slotted, handing.clone()).await;
@@ -1045,13 +1064,18 @@ impl Host {
         Ok(settled)
     }
 
-    async fn unapproved_stopped(
+    async fn no_longer_let_stopped(
         &self,
         slots: &[process::Judged],
     ) -> std::result::Result<(), String> {
         let approvals = approved::Proven(&self.served);
         let processes = &self.served.processes;
-        (processes.unapproved_stopped(self.placements_moved, slots, &approvals)).await
+        let whom = process::Whom {
+            home: &self.home,
+            written: self.served.written.borrow().clone(),
+            slots,
+        };
+        (processes.no_longer_let_stopped(self.placements_moved, whom, &approvals)).await
     }
 
     /// Up to which block a load at `height` may find work left half done, under any name the program had.
@@ -1075,17 +1099,10 @@ impl Host {
         }
     }
 
-    async fn kept_running(
-        &mut self,
-        program: &str,
-        slot: PlacementId,
-        allowed: &[Capability],
-        targets: &[String],
-    ) -> Option<Arc<Placed>> {
+    async fn kept_running(&mut self, program: &str, slot: PlacementId) -> Option<Arc<Placed>> {
         let placed = self.running.of(program)?;
         let same_slot = placed.placement.id == slot;
         if same_slot {
-            placed.tenancy.allow(allowed, targets);
             return Some(placed);
         }
         self.ended(program).await;
@@ -1133,8 +1150,7 @@ impl Host {
                 .collect();
             let optional = self.optional(&halo, &programs).await?;
             let codes = self.codes(&programs).await?;
-            let takes = self.takes(&halo).await?;
-            let unnamed = self.unnamed(&halo).await?;
+            let owners = self.owners(&halo, &programs).await?;
             for granted in proven {
                 let Some(code) = codes.get(&granted.slot.program).copied() else {
                     tracing::info!(
@@ -1146,16 +1162,17 @@ impl Host {
                     );
                     continue;
                 };
-                let offered = optional.get(&granted.slot.program);
-                let offered = offered.map_or(&[][..], Vec::as_slice);
-                let grants = granted.grants.granted(offered, &takes);
-                let earlier = earlier_ids(&renames, &granted.slot.program);
-                let targets = granted.grants.targets;
-                let allowed = [&grants[..], &unnamed].concat();
+                let Granted { slot, grants } = granted;
+                let needs = grants.grants.clone();
+                let optional = optional.get(&slot.program).cloned().unwrap_or_default();
+                let voted = Voted { grants, optional };
+                let Stands { named, given } =
+                    owners.gave(&slot.program, slot.id, voted, &self.accepts);
+                let earlier = earlier_ids(&renames, &slot.program);
                 let slotted = Slotted {
-                    placement: granted.slot.placed(code, grants),
-                    allowed,
-                    targets,
+                    placement: slot.placed(code, named),
+                    needs,
+                    given,
                     earlier,
                 };
                 listed.insert(slotted.placement.program.clone(), slotted);
@@ -1252,6 +1269,27 @@ impl Host {
         Ok(kept_logs(&of_this_computer, listed.keys(), rows, &proven))
     }
 
+    /// What this computer's owner gave `programs`. The halo program's code is read on both sides of its rows,
+    /// so a halo that changes between them keeps what stands and reads again.
+    async fn owners(&self, halo: &str, programs: &[String]) -> std::result::Result<Owners, String> {
+        let named = [halo.to_owned()];
+        let before = self.codes(&named).await?;
+        let code = (before.get(halo).copied())
+            .ok_or_else(|| "the network's halo program runs no code".to_owned())?;
+        let sought = given::sought(&self.me, programs);
+        let found = self.served.light.seek(halo, &sought, 0).await?;
+        if self.codes(&named).await? != before {
+            return Err("the halo program changed while its rows were read".to_owned());
+        }
+        match given::rows(found, programs, code)? {
+            Some(rows) => Ok(Owners::Each(rows)),
+            None => Ok(Owners::Together {
+                takes: self.takes(halo).await?,
+                anyones: self.unnamed(halo).await?,
+            }),
+        }
+    }
+
     async fn takes(&self, halo: &str) -> std::result::Result<Vec<Capability>, String> {
         let sought = [Seek {
             key: keyed(OWNER_GRANTS.as_bytes(), &self.me),
@@ -1317,17 +1355,8 @@ impl Host {
         height: u64,
     ) -> std::result::Result<BTreeMap<ProgramId, ProgramId>, String> {
         let programs = self.bound(abi::role::PROGRAMS)?;
-        let asked = abi::encode(&abi::kernel::programs::Read::Renames(height));
-        let answer = (self.served.client)
-            .ask(Layer::Confirmed, &programs, asked)
-            .await
-            .map_err(|error| error.to_string())?;
-        let reply: abi::kernel::programs::Reply =
-            abi::decode(&answer).map_err(|refusal| refusal.sentence)?;
-        match reply {
-            abi::kernel::programs::Reply::Renames(renames) => Ok(followed(renames)),
-            _ => Err("the programs role answered Renames with something else".to_owned()),
-        }
+        let renames = renames_at(&self.served.client, &programs, height).await;
+        renames.map_err(|error| error.to_string())
     }
 
     async fn load(
@@ -1343,7 +1372,10 @@ impl Host {
         Unloaded,
     > {
         let Slotted {
-            placement, earlier, ..
+            placement,
+            given,
+            earlier,
+            ..
         } = &slotted;
         let later = |error: String| Unloaded::Later(error);
         let served = &self.served;
@@ -1371,7 +1403,7 @@ impl Host {
         let folder = folder(&self.home, &placement.program, placement.folder.as_deref())
             .map_err(|error| later(error.to_string()))?;
         std::fs::create_dir_all(&folder).map_err(|error| later(error.to_string()))?;
-        let granted_lanes = placement.grants.contains(&Capability::Lane);
+        let granted_lanes = given.has(Capability::Lane);
         let (lanes, arrivals) = match granted_lanes {
             true => {
                 let (lanes, arrivals) = Lanes::unbound(
@@ -1429,7 +1461,7 @@ fn grants_served(
         Capability::Process => ready.runs_none(),
         Capability::Command => ready.starts_none_approved(),
         Capability::Screen | Capability::Input => Some(UNSEEN),
-        Capability::Confined | Capability::Abroad | Capability::Upload => Some(UNTOLD_APART),
+        Capability::Confined => ready.confines_no_shell(),
         _ => None,
     };
     let in_part = |grant: &Capability| match grant {
@@ -1465,6 +1497,24 @@ fn followed(renames: Vec<(ProgramId, ProgramId)>) -> BTreeMap<ProgramId, Program
     renames.into_iter().collect()
 }
 
+/// Each name a program had, with the one it has at `height`.
+async fn renames_at(
+    client: &Client,
+    programs: &str,
+    height: u64,
+) -> node_client::Result<BTreeMap<ProgramId, ProgramId>> {
+    use abi::kernel::programs::{Read, Reply};
+    let asked = abi::encode(&Read::Renames(height));
+    let answer = client.ask(Layer::Confirmed, programs, asked).await?;
+    match abi::decode(&answer).map_err(node_client::Error::Refused)? {
+        Reply::Renames(renames) => Ok(followed(renames)),
+        _ => Err(node_client::Error::Refused(Refusal::new(
+            abi::reason::PROTOCOL,
+            "the programs role answered Renames with something else",
+        ))),
+    }
+}
+
 fn earlier_ids(renames: &BTreeMap<ProgramId, ProgramId>, program: &str) -> Vec<String> {
     (renames.iter())
         .filter(|(_, to)| *to == program)
@@ -1472,8 +1522,9 @@ fn earlier_ids(renames: &BTreeMap<ProgramId, ProgramId>, program: &str) -> Vec<S
         .collect()
 }
 
-fn unaccepted(accepts: &[Capability], placement: &Placement) -> Vec<Capability> {
-    (placement.grants.iter())
+/// What a slot's code can't do without and this computer doesn't do.
+fn unaccepted(accepts: &[Capability], needs: &[Capability]) -> Vec<Capability> {
+    (needs.iter())
         .filter(|grant| !accepts.contains(grant))
         .copied()
         .collect()
@@ -1485,7 +1536,7 @@ fn runs_kept(
     current: bool,
 ) -> Option<BTreeSet<PlacementId>> {
     let accepted = (listed.values())
-        .filter(|slotted| unaccepted(accepts, &slotted.placement).is_empty())
+        .filter(|slotted| unaccepted(accepts, &slotted.needs).is_empty())
         .map(|slotted| slotted.placement.id);
     current.then(|| accepted.collect())
 }
@@ -1494,12 +1545,13 @@ fn judged(
     home: &Path,
     listed: &BTreeMap<String, Slotted>,
 ) -> std::result::Result<Vec<process::Judged>, String> {
-    let judged = listed.values().map(|Slotted { placement, .. }| {
+    let judged = listed.values().map(|slotted| {
+        let placement = &slotted.placement;
         let dir = folder(home, &placement.program, placement.folder.as_deref())?;
         Ok(process::Judged {
             program: placement.program.clone(),
             dir,
-            commands: placement.grants.contains(&Capability::Command),
+            given: slotted.given.clone(),
         })
     });
     (judged.collect::<std::io::Result<_>>()).map_err(|error| error.to_string())
@@ -1528,7 +1580,7 @@ fn placed_folders(
 ) -> std::io::Result<(PathBuf, BTreeSet<PathBuf>)> {
     let root = std::path::absolute(home.join(FOLDERS))?;
     let placed = (listed.values())
-        .filter(|slotted| unaccepted(accepts, &slotted.placement).is_empty())
+        .filter(|slotted| unaccepted(accepts, &slotted.needs).is_empty())
         .map(|slotted| {
             let placement = &slotted.placement;
             folder(home, &placement.program, placement.folder.as_deref())
@@ -1743,7 +1795,10 @@ pub(crate) fn folder(home: &Path, program: &str, named: Option<&str>) -> std::io
 }
 
 pub(crate) fn outside(home: &Path, program: &str, named: Option<&str>) -> std::io::Result<PathBuf> {
-    std::path::absolute(home.join(OUTSIDE).join(named.unwrap_or(program)))
+    std::path::absolute(
+        home.join(node_home::names::OUTSIDE)
+            .join(named.unwrap_or(program)),
+    )
 }
 
 fn slot_key(node: &[u8], id: PlacementId) -> Vec<u8> {
@@ -1758,9 +1813,10 @@ fn grants_key(program: &str) -> Vec<u8> {
 
 pub(crate) struct Slotted {
     pub(crate) placement: Placement,
-    /// What its asks are judged by: the grants its placement names, and those `unnamed` for anyone.
-    pub(crate) allowed: Vec<Capability>,
-    pub(crate) targets: Vec<String>,
+    /// The powers the vote says its code can't do without.
+    pub(crate) needs: Vec<Capability>,
+    /// What its asks are held to. Its placement names the powers of it that were given to this program.
+    pub(crate) given: Given,
     pub(crate) earlier: Vec<String>,
 }
 
@@ -1935,7 +1991,10 @@ mod current_tests {
             [
                 Capability::Loopback,
                 Capability::Command,
-                Capability::Counts
+                Capability::Counts,
+                Capability::Confined,
+                Capability::Abroad,
+                Capability::Upload,
             ]
         );
         assert_eq!(named_at_first(&told), told);
@@ -2034,8 +2093,11 @@ mod current_tests {
         };
         Slotted {
             placement: slot.running(&code, grants.clone()),
-            allowed: grants,
-            targets: Vec::new(),
+            needs: grants.clone(),
+            given: Given {
+                powers: grants,
+                ..Given::default()
+            },
             earlier: Vec::new(),
         }
     }
@@ -2098,12 +2160,12 @@ mod current_tests {
         };
         let placement = slot.running(&code, code.grants.clone());
         let all = [Capability::Process, Capability::Shell];
-        assert!(unaccepted(&all, &placement).is_empty());
+        assert!(unaccepted(&all, &placement.grants).is_empty());
         assert_eq!(
-            unaccepted(&[Capability::Process], &placement),
+            unaccepted(&[Capability::Process], &placement.grants),
             vec![Capability::Shell]
         );
-        assert_eq!(unaccepted(&[], &placement), code.grants);
+        assert_eq!(unaccepted(&[], &placement.grants), code.grants);
     }
 
     #[test]
@@ -2132,7 +2194,7 @@ mod current_tests {
             since: 9,
         }
         .running(&code, code.granted(&optional, &Capability::BY_DEFAULT));
-        assert!(unaccepted(&Capability::BY_DEFAULT, &placement).is_empty());
+        assert!(unaccepted(&Capability::BY_DEFAULT, &placement.grants).is_empty());
     }
 
     #[test]
@@ -2201,12 +2263,19 @@ mod current_tests {
     }
 
     #[test]
-    fn a_power_this_halo_gives_only_within_another_is_not_accepted_by_its_own_name() {
-        let apart = [Capability::Confined, Capability::Abroad, Capability::Upload];
-        let named = [&apart[..], &[Capability::Lane]].concat();
-        let (accepted, lacked) = grants_served(named, &ready());
-        assert_eq!(accepted, [Capability::Lane]);
-        assert_eq!(lacked, apart.map(|power| (power, UNTOLD_APART.to_owned())));
+    fn a_command_kept_to_its_folder_is_accepted_only_where_this_computer_confines_one() {
+        let named = vec![Capability::Confined, Capability::Abroad, Capability::Upload];
+        assert_eq!(
+            grants_served(named.clone(), &ready()),
+            (named.clone(), Vec::new())
+        );
+        let unconfining = compute::ready::Readiness {
+            runs: Err("an old kernel".to_owned()),
+            shells: Err("an old kernel".to_owned()),
+        };
+        let (accepted, lacked) = grants_served(named, &unconfining);
+        assert_eq!(accepted, [Capability::Abroad, Capability::Upload]);
+        assert_eq!(lacked, [(Capability::Confined, "an old kernel".to_owned())]);
     }
 
     #[test]

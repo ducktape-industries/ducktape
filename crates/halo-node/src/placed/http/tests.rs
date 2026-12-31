@@ -1,19 +1,28 @@
 use std::net::SocketAddr;
 
+use abi::role::halo::Servers;
+
 use super::*;
 use crate::placed::beyond::tests::seen_at;
 use crate::placed::counting::{Counting, Whose};
 use crate::placed::outside::Outside;
 use crate::placed::outside::tests::{MEGABYTE, always_with_left};
 
-const OUTSIDE: Reach = Reach {
-    beyond: true,
-    loopback: false,
-};
-const LOOPBACK: Reach = Reach {
-    beyond: false,
-    loopback: true,
-};
+fn reach(powers: &[Capability], servers: Servers) -> Reach {
+    Reach::of(Arc::new(Given {
+        powers: powers.to_vec(),
+        servers: Open::of(&servers),
+        ..Given::default()
+    }))
+}
+
+fn outside() -> Reach {
+    reach(&[Capability::Http], Servers::Every)
+}
+
+fn loopback() -> Reach {
+    reach(&[Capability::Loopback], Servers::Every)
+}
 
 fn asker() -> Asker {
     Counting::default().asker("model")
@@ -30,7 +39,7 @@ fn unasked() -> Pool {
 #[test]
 fn an_address_this_computer_is_seen_at_is_refused_before_anything_is_sent() {
     let beyond = seen_at(&["8.8.4.4"]);
-    let asked = url_within(OUTSIDE, &beyond, "http://8.8.4.4:8080/admin").unwrap_err();
+    let asked = url_within(&outside(), &beyond, "http://8.8.4.4:8080/admin").unwrap_err();
     assert_eq!(asked.reason, reason::INVALID_INPUT);
     assert_eq!(
         asked.sentence,
@@ -60,10 +69,10 @@ fn a_private_literal_is_refused_before_anything_is_sent() {
         "https://10.0.0.5/",
         "http://168.63.129.16/machine?comp=goalstate",
     ] {
-        let refusal = url_within(OUTSIDE, &beyond, target).unwrap_err();
+        let refusal = url_within(&outside(), &beyond, target).unwrap_err();
         assert_eq!(refusal.reason, reason::INVALID_INPUT, "{target}");
     }
-    assert!(url_within(OUTSIDE, &beyond, "https://api.example.com/v1").is_ok());
+    assert!(url_within(&outside(), &beyond, "https://api.example.com/v1").is_ok());
 }
 
 #[test]
@@ -81,27 +90,52 @@ fn a_server_on_loopback_is_reached_by_the_grant_that_names_it_and_nothing_else_i
         "http://0.0.0.0:8080/",
         "http://[fe80::1]:8080/",
     ];
-    let both = Reach::of(&[Capability::Http, Capability::Loopback]);
+    let both = reach(&[Capability::Http, Capability::Loopback], Servers::Every);
     for target in on_loopback {
-        for reach in [LOOPBACK, both] {
+        for reach in [&loopback(), &both] {
             assert!(url_within(reach, &beyond, target).is_ok(), "{target}");
         }
         let every_other: Vec<Capability> = (Capability::ALL.into_iter())
             .filter(|grant| *grant != Capability::Loopback)
             .collect();
-        let refused = url_within(Reach::of(&every_other), &beyond, target).unwrap_err();
+        let refused =
+            url_within(&reach(&every_other, Servers::Every), &beyond, target).unwrap_err();
         assert_eq!(refused.reason, reason::INVALID_INPUT, "{target}");
     }
     for target in elsewhere {
-        let refused = url_within(LOOPBACK, &beyond, target).unwrap_err();
+        let refused = url_within(&loopback(), &beyond, target).unwrap_err();
         assert_eq!(refused.reason, reason::UNAUTHORIZED, "{target}");
-        let refused = url_within(both, &beyond, target).unwrap_err();
+        let refused = url_within(&both, &beyond, target).unwrap_err();
         assert_eq!(refused.reason, reason::INVALID_INPUT, "{target}");
     }
     for target in ["https://1.1.1.1/", "https://api.example.com/v1"] {
-        let refused = url_within(LOOPBACK, &beyond, target).unwrap_err();
+        let refused = url_within(&loopback(), &beyond, target).unwrap_err();
         assert_eq!(refused.reason, reason::UNAUTHORIZED, "{target}");
-        assert!(url_within(both, &beyond, target).is_ok(), "{target}");
+        assert!(url_within(&both, &beyond, target).is_ok(), "{target}");
+    }
+}
+
+#[test]
+fn a_program_calls_the_servers_its_owner_named_and_none_beside_them() {
+    let beyond = seen_at(&[]);
+    let one = Servers::These(vec!["127.0.0.1:26659".to_owned()]);
+    let named = [Capability::Http, Capability::Loopback];
+    for reach in [reach(&named, one.clone()), reach(&named[1..], one)] {
+        for target in [
+            "http://127.0.0.1:26659/health",
+            "http://[::ffff:127.0.0.1]:26659/",
+        ] {
+            assert!(url_within(&reach, &beyond, target).is_ok(), "{target}");
+        }
+        for target in [
+            "http://127.0.0.1:26657/",
+            "http://127.0.0.2:26659/",
+            "http://[::1]:26659/",
+            "http://127.0.0.1/",
+        ] {
+            let refused = url_within(&reach, &beyond, target).unwrap_err();
+            assert_eq!(refused.reason, reason::UNAUTHORIZED, "{target}");
+        }
     }
 }
 
@@ -120,7 +154,7 @@ async fn a_server_on_loopback_answers_a_placement_granted_it() {
     };
     let ask = abi::encode(&(head, Vec::<u8>::new()));
     let (pool, held) = (unasked(), unbounded());
-    let answered = fetched(&pool, LOOPBACK, &ask, &held).await.unwrap();
+    let answered = fetched(&pool, loopback(), &ask, &held).await.unwrap();
     let answer: http::Response = abi::decode(&answered).unwrap();
     assert_eq!((answer.status, answer.body), (200, b"a model".to_vec()));
     server.abort();
@@ -150,7 +184,7 @@ async fn an_answer_read_whole_ends_its_run_once_it_is_more_than_this_computer_ha
     let (outside, pool) = (Outside::new(computer.clone(), "egress"), unasked());
     let run = async {
         let held = outside.asks();
-        let read = fetched(&pool, LOOPBACK, &ask, &held).await;
+        let read = fetched(&pool, loopback(), &ask, &held).await;
         read.map(drop).map_err(|refusal| refusal.sentence)
     };
     let why = outside.ended_for_room(run).await.unwrap_err();
@@ -185,13 +219,13 @@ async fn a_connection_is_counted_as_it_opens_and_not_for_each_request_it_carries
     let pool = Pool::new(seen_at(&[]), counting.asker("model"));
     let held = unbounded();
     for _ in 0..2 {
-        fetched(&pool, LOOPBACK, &here, &held).await.unwrap();
+        fetched(&pool, loopback(), &here, &held).await.unwrap();
     }
     assert_eq!(connects(&counting), (1, 0, 0));
     let unheard = tokio::net::TcpSocket::new_v4().unwrap();
     unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let nowhere = asking(unheard.local_addr().unwrap());
-    let refused = fetched(&pool, LOOPBACK, &nowhere, &held).await;
+    let refused = fetched(&pool, loopback(), &nowhere, &held).await;
     assert!(refused.is_err());
     assert_eq!(connects(&counting), (2, 1, 0));
     server.abort();
@@ -271,6 +305,31 @@ fn held_by(held: &Held, streams: &Streams, stream: u64) -> Talking {
 }
 
 #[tokio::test]
+async fn a_stream_is_let_go_once_its_computers_owner_lets_the_program_call_its_server_no_more() {
+    use reqwest::ResponseBuilderExt as _;
+    let streams = Streams::default();
+    let (talking, chunks) = futures::channel::mpsc::unbounded::<std::io::Result<bytes::Bytes>>();
+    let here = Url::parse("http://127.0.0.1:26659/events").unwrap();
+    let answer = axum::http::Response::builder().url(here);
+    let answer = answer.body(reqwest::Body::wrap_stream(chunks)).unwrap();
+    streams.keep(&unbounded(), Instant::now(), answer.into(), None);
+    let next = abi::encode(&0u64);
+    let calls = |server: &str| {
+        let named = Servers::These(vec![server.to_owned()]);
+        reach(&[Capability::Http, Capability::Loopback], named)
+    };
+    talking
+        .unbounded_send(Ok(bytes::Bytes::from_static(b"hi")))
+        .unwrap();
+    let hi = next_within(calls("127.0.0.1:26659"), &next, &streams).await;
+    assert_eq!(hi.unwrap(), abi::encode(&Some(b"hi".to_vec())));
+    let gone = next_within(calls("127.0.0.1:8080"), &next, &streams).await;
+    let refusal = gone.unwrap_err().refusal();
+    assert_eq!(refusal.reason, reason::UNAUTHORIZED);
+    assert!(talking.is_closed(), "the request goes with its stream");
+}
+
+#[tokio::test]
 async fn a_request_no_connection_opened_for_is_told_apart_from_one_cut_after_it_was_sent() {
     use tokio::io::AsyncReadExt;
     let asking = |address: SocketAddr| {
@@ -289,12 +348,12 @@ async fn a_request_no_connection_opened_for_is_told_apart_from_one_cut_after_it_
         server.read_u8().await.unwrap();
     };
     let held = unbounded();
-    let (sent, ()) = tokio::join!(opened(&pool, OUTSIDE, &ask, &streams, &held), cut);
+    let (sent, ()) = tokio::join!(opened(&pool, outside(), &ask, &streams, &held), cut);
     assert_eq!(sent.unwrap_err().reason, reason::WRONG_STATE);
     let unheard = tokio::net::TcpSocket::new_v4().unwrap();
     unheard.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let (pool, ask) = asking(unheard.local_addr().unwrap());
-    let refused = opened(&pool, OUTSIDE, &ask, &streams, &held)
+    let refused = opened(&pool, outside(), &ask, &streams, &held)
         .await
         .unwrap_err();
     assert_eq!(refused.reason, reason::NOT_FOUND, "{}", refused.sentence);
@@ -363,7 +422,7 @@ async fn open_for_a_row(streams: &Streams) -> ForARow {
     let (pool, held) = (unasked(), unbounded());
     let opening = opened_while(
         &pool,
-        LOOPBACK,
+        loopback(),
         to(&listener),
         streams,
         &held,
@@ -390,7 +449,7 @@ async fn a_request_whose_server_never_answers_is_let_go_as_its_row_goes() {
     let (pool, streams, held) = (unasked(), Streams::default(), unbounded());
     let opening = opened_while(
         &pool,
-        LOOPBACK,
+        loopback(),
         to(&listener),
         &streams,
         &held,
@@ -647,10 +706,10 @@ async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_respons
     let ask = abi::encode(&(head, Vec::<u8>::new()));
     let pool = resolving(address);
     let held = unbounded();
-    let once = fetched(&pool, OUTSIDE, &ask, &held).await.unwrap();
+    let once = fetched(&pool, outside(), &ask, &held).await.unwrap();
     let first: http::Response = abi::decode(&once).unwrap();
     let run = Streams::default();
-    let again = opened(&pool, OUTSIDE, &ask, &run, &held).await.unwrap();
+    let again = opened(&pool, outside(), &ask, &run, &held).await.unwrap();
     let second: http::Opened = abi::decode(&again).unwrap();
     let id = abi::encode(&second.stream);
     assert!(next_chunk(&id, &Streams::default()).await.is_err());
@@ -661,7 +720,7 @@ async fn only_a_placement_shares_connections_and_only_a_run_can_read_its_respons
         body.extend(bytes);
     }
     assert_eq!(first.body, body);
-    let apart = fetched(&resolving(address), OUTSIDE, &ask, &held)
+    let apart = fetched(&resolving(address), outside(), &ask, &held)
         .await
         .unwrap();
     let other: http::Response = abi::decode(&apart).unwrap();
@@ -679,14 +738,14 @@ async fn both_http_calls_refuse_a_private_target_before_building_a_client() {
     };
     let ask = abi::encode(&(head, Vec::<u8>::new()));
     assert_eq!(
-        fetched(&pool, OUTSIDE, &ask, &held)
+        fetched(&pool, outside(), &ask, &held)
             .await
             .unwrap_err()
             .reason,
         reason::INVALID_INPUT
     );
     assert_eq!(
-        opened(&pool, OUTSIDE, &ask, &Streams::default(), &held)
+        opened(&pool, outside(), &ask, &Streams::default(), &held)
             .await
             .unwrap_err()
             .reason,

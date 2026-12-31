@@ -1,6 +1,7 @@
 //! The files a placed program reads and writes through `workdir`: each path taken inside its
 //! placement's folder, secrets left out, or in what the computer's operator set outside for its first
-//! name; anywhere once it is granted Shell, or by a child of this program a shell's scope confines.
+//! name; anywhere once it is granted Shell, or by a child of this program a shell's scope confines, the one
+//! way a program has whose commands are confined and could put a link in the way of a path the halo takes.
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +14,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use abi::role::halo::{Capability, Contents, Found, Scope, Walked, WorkdirAsk};
+use abi::role::halo::{Capability, Contents, Found, Given, Scope, Walked, WorkdirAsk};
 use abi::{Refusal, reason};
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
@@ -21,22 +22,54 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
 use super::compute::keep;
-use super::env;
+use super::opening::{Opening, PlaceNow};
 use super::secrets::SECRETS;
+use super::{env, process};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Reach {
-    /// The placement's folder, and each name the computer's operator set outside it, in this one.
-    Folder(PathBuf),
+    /// The placement's folder, and each name the computer's operator set outside it, in `outside`.
+    Folder {
+        outside: PathBuf,
+        kept: Kept,
+    },
+    /// Nothing outside the env a file ask names.
+    Envs,
     Anywhere,
 }
 
-impl Reach {
-    pub(crate) fn of(grants: &[Capability], outside: PathBuf) -> Reach {
-        match grants.contains(&Capability::Shell) {
-            true => Reach::Anywhere,
-            false => Reach::Folder(outside),
+/// What the halo keeps in the placement's folder, by its first name there, which the program may not touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    Secrets,
+    /// For a program that runs commands, what the halo keeps of them beside its secrets.
+    Commands,
+}
+
+impl Kept {
+    fn holds(self, name: &OsStr) -> bool {
+        match self {
+            Kept::Secrets => name == SECRETS,
+            Kept::Commands => process::is_the_halos(name),
         }
+    }
+}
+
+impl Reach {
+    pub(crate) fn of(given: &Given, outside: PathBuf) -> Reach {
+        let has = |power| given.has(power);
+        if has(Capability::Shell) {
+            return Reach::Anywhere;
+        }
+        if has(Capability::Confined) {
+            return Reach::Envs;
+        }
+        let runs_commands = has(Capability::Process) || has(Capability::Command);
+        let kept = match runs_commands {
+            true => Kept::Commands,
+            false => Kept::Secrets,
+        };
+        Reach::Folder { outside, kept }
     }
 }
 
@@ -72,6 +105,13 @@ fn refused(path: &str) -> Refusal {
     )
 }
 
+fn unnamed_env() -> Refusal {
+    Refusal::new(
+        reason::UNAUTHORIZED,
+        "a program whose commands are confined reads and writes its files within an env: name its scope",
+    )
+}
+
 fn a_directory(path: &Path) -> Refusal {
     invalid(format!("{} is a directory", path.display()))
 }
@@ -99,7 +139,7 @@ fn set(outside: &Path, first: Option<&OsStr>) -> Result<Option<PathBuf>, Refusal
     }
 }
 
-fn confined(dir: &Path, outside: &Path, path: &str) -> Result<At, Refusal> {
+fn confined(dir: &Path, outside: &Path, kept: Kept, path: &str) -> Result<At, Refusal> {
     let asked = Path::new(path);
     let plain = asked
         .components()
@@ -109,8 +149,8 @@ fn confined(dir: &Path, outside: &Path, path: &str) -> Result<At, Refusal> {
         _ => None,
     });
     let first = names.next();
-    let into_secrets = first.is_some_and(|name| name == SECRETS);
-    if !plain || into_secrets {
+    let into_the_halos = first.is_some_and(|name| kept.holds(name));
+    if !plain || into_the_halos {
         return Err(refused(path));
     }
     let (root, first) = match set(outside, first)? {
@@ -123,9 +163,11 @@ fn confined(dir: &Path, outside: &Path, path: &str) -> Result<At, Refusal> {
         .fold(root.clone(), |joined, name| joined.join(name));
     let real = |path: &Path| fs::canonicalize(path).map_err(|error| io_refused(path, error));
     let found = real(existing(&joined).unwrap_or(&root))?;
-    let secret = found.starts_with(real(dir)?.join(SECRETS));
+    let own = real(dir)?;
+    let mut names = (found.strip_prefix(&own).into_iter()).flat_map(Path::components);
+    let is_the_halos = (names.next()).is_some_and(|first| kept.holds(first.as_os_str()));
     let inside = found.starts_with(real(&root)?);
-    match inside && !secret {
+    match inside && !is_the_halos {
         true => Ok(At { root, path: joined }),
         false => Err(refused(path)),
     }
@@ -133,7 +175,8 @@ fn confined(dir: &Path, outside: &Path, path: &str) -> Result<At, Refusal> {
 
 fn reached(dir: &Path, reach: &Reach, path: &str) -> Result<At, Refusal> {
     match reach {
-        Reach::Folder(outside) => confined(dir, outside, path),
+        Reach::Folder { outside, kept } => confined(dir, outside, *kept, path),
+        Reach::Envs => Err(unnamed_env()),
         Reach::Anywhere => Ok(At {
             root: dir.to_path_buf(),
             path: dir.join(path),
@@ -218,7 +261,8 @@ fn modified_ms(entry: &ignore::DirEntry) -> u64 {
 
 struct Walk<'a> {
     root: PathBuf,
-    skipped: Option<PathBuf>,
+    /// The placement's folder and what the halo keeps in it, which is not told.
+    beside: Option<(PathBuf, Kept)>,
     glob: Option<&'a str>,
     after: u64,
     limit: u64,
@@ -227,7 +271,7 @@ struct Walk<'a> {
 fn walked(walk: Walk<'_>) -> Result<Walked, Refusal> {
     let Walk {
         root,
-        skipped,
+        beside,
         glob,
         after,
         limit,
@@ -240,7 +284,13 @@ fn walked(walk: Walk<'_>) -> Result<Walked, Refusal> {
     }
     let mut builder = WalkBuilder::new(&root);
     builder.sort_by_file_name(|a, b| a.cmp(b));
-    builder.filter_entry(move |entry| skipped.as_deref() != Some(entry.path()));
+    builder.filter_entry(move |entry| {
+        beside.as_ref().is_none_or(|(dir, kept)| {
+            let is_the_halos =
+                entry.path().parent() == Some(dir.as_path()) && kept.holds(entry.file_name());
+            !is_the_halos
+        })
+    });
     if let Some(glob) = glob {
         let unread = |error: ignore::Error| invalid(format!("glob {glob:?}: {error}"));
         let mut over = OverrideBuilder::new(&root);
@@ -292,17 +342,18 @@ fn answered(dir: &Path, reach: &Reach, ask: WorkdirAsk) -> Result<Vec<u8>, Refus
             after,
             limit,
         } => {
+            let beside = match reach {
+                Reach::Folder { kept, .. } => Some((dir.to_owned(), *kept)),
+                Reach::Envs => return Err(unnamed_env()),
+                Reach::Anywhere => None,
+            };
             let root = match path {
                 Some(path) => reached(dir, reach, &path)?.path,
                 None => dir.to_owned(),
             };
-            let skipped = match reach {
-                Reach::Folder(_) => Some(dir.join(SECRETS)),
-                Reach::Anywhere => None,
-            };
             listed(Walk {
                 root,
-                skipped,
+                beside,
                 glob: glob.as_deref(),
                 after: after.unwrap_or(0),
                 limit,
@@ -359,19 +410,26 @@ pub fn answer_confined() -> Result<(), String> {
         .map_err(|error| format!("the file answer was not sent: {error}"))
 }
 
-fn file_child(dir: &Path, logs: &Path, scope: &Scope, verb: &str) -> Result<Command, Refusal> {
+fn file_child(
+    place: &PlaceNow,
+    logs: &Path,
+    scope: &Scope,
+    verb: &str,
+) -> Result<Command, Refusal> {
+    let dir = &place.dir;
     let image = keep::image_shown(dir).map_err(failed)?;
-    env::file_child(dir, logs, scope, &image, verb)
+    let opening = place.now(|place| Opening::of(&place))?;
+    env::file_child(dir, logs, scope, &opening, &image, verb)
 }
 
 async fn confined_asked(
-    dir: PathBuf,
+    place: PlaceNow,
     logs: PathBuf,
     scope: Scope,
     ask: WorkdirAsk,
 ) -> Result<Vec<u8>, Refusal> {
     let made =
-        tokio::task::spawn_blocking(move || file_child(&dir, &logs, &scope, FILE_CHILD)).await;
+        tokio::task::spawn_blocking(move || file_child(&place, &logs, &scope, FILE_CHILD)).await;
     let mut command = made.map_err(|error| failed(error.to_string()))??;
     command
         .stdin(Stdio::piped())
@@ -394,15 +452,17 @@ async fn confined_asked(
         .map_err(|_| failed(format!("the file child answered nothing: {}", said.trim())))?
 }
 
-pub async fn asked(
-    dir: PathBuf,
+pub(crate) async fn asked(
+    place: PlaceNow,
     logs: PathBuf,
-    reach: Reach,
+    outside: PathBuf,
     ask: WorkdirAsk,
 ) -> Result<Vec<u8>, Refusal> {
     match unscoped(ask) {
-        (Some(scope), ask) => confined_asked(dir, logs, scope, ask).await,
+        (Some(scope), ask) => confined_asked(place, logs, scope, ask).await,
         (None, ask) => {
+            let reach = place.now(|place| Reach::of(place.given, outside));
+            let dir = place.dir;
             let done = tokio::task::spawn_blocking(move || answered(&dir, &reach, ask)).await;
             done.map_err(|error| failed(error.to_string()))?
         }

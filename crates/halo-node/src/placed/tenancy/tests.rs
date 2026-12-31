@@ -1,7 +1,7 @@
 // What stays open of the work a slot's runs were handed: a refused run's until one over it ends well,
 // joined however the runs ended, a key's newest write winning, a follow's for whoever asks it; and
 // what an allowance replaces.
-use abi::role::halo::FollowAsk;
+use abi::role::halo::{Capability, FollowAsk};
 
 use super::*;
 
@@ -81,7 +81,7 @@ fn unanswered(since: u64, height: u64, of: &[(&str, Option<&str>)]) -> Event {
 
 #[test]
 fn work_is_handed_again_after_each_refused_run_until_one_over_it_ends_well() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     refused(&tenancy, Event::Placed { id: 4 }, 45);
     for _ in 0..3 {
         let mut works = tenancy.reopened(&[]);
@@ -100,7 +100,7 @@ fn work_is_handed_again_after_each_refused_run_until_one_over_it_ends_well() {
 
 #[test]
 fn work_refused_at_every_head_is_told_in_the_log_only_as_its_refusals_double() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let head = Event::Head {
         since: 44,
         height: 45,
@@ -120,7 +120,7 @@ fn work_refused_at_every_head_is_told_in_the_log_only_as_its_refusals_double() {
 
 #[test]
 fn windows_refused_in_any_order_are_one_window_over_all_of_them() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let head = |since, height| Event::Head { since, height };
     refused(&tenancy, head(48, 50), 50);
     refused(&tenancy, head(40, 45), 51);
@@ -130,7 +130,7 @@ fn windows_refused_in_any_order_are_one_window_over_all_of_them() {
 
 #[test]
 fn a_follows_refused_runs_are_one_window_with_the_newest_write_of_each_key() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     refused_of(&tenancy, queue(), changed(48, 50, &[("a", Some("50"))]));
     refused_of(
         &tenancy,
@@ -153,7 +153,7 @@ fn a_follows_refused_runs_are_one_window_with_the_newest_write_of_each_key() {
 
 #[test]
 fn a_follows_open_work_is_handed_under_the_number_the_slots_code_asks_that_follow_by_now() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let queued = [("q/1", Some("asked"))];
     refused_of(&tenancy, queue(), changed(40, 45, &queued));
     let renumbered = [(2, follow("t/")), (5, queue())];
@@ -172,7 +172,7 @@ fn a_follows_open_work_is_handed_under_the_number_the_slots_code_asks_that_follo
 
 #[test]
 fn the_open_work_of_two_follows_is_never_joined_though_two_codes_gave_them_one_number() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let (queued, terms) = ([("q/1", Some("asked"))], [("t/1", Some("terms"))]);
     refused_of(&tenancy, queue(), changed(40, 45, &queued));
     refused_of(&tenancy, follow("t/"), changed(46, 47, &terms));
@@ -183,7 +183,7 @@ fn the_open_work_of_two_follows_is_never_joined_though_two_codes_gave_them_one_n
 
 #[test]
 fn a_follows_open_work_waits_while_the_slots_code_does_not_ask_that_follow() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     let queued = [("q/1", Some("asked"))];
     refused_of(&tenancy, queue(), changed(40, 45, &queued));
     assert_eq!(reopened_to(&tenancy, &[]), []);
@@ -201,7 +201,7 @@ fn a_seeds_refused_run_leaves_every_row_the_seed_held_from_the_start_when_it_was
         entries: vec![(b"k".to_vec(), b"v".to_vec())],
         after,
     };
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     refused_of(&tenancy, queue(), seeded(Seeding::Load));
     assert_eq!(reopened(&tenancy), [unanswered(0, 44, &[("k", Some("v"))])]);
     refused_of(&tenancy, queue(), seeded(Seeding::Cut));
@@ -222,11 +222,16 @@ fn a_cut_covers_no_blocks_so_its_run_leaves_nothing_open() {
 
 #[test]
 fn what_a_slot_is_allowed_now_is_what_every_run_of_it_is_allowed() {
-    let tenancy = Tenancy::new(
-        &[Capability::Shell, Capability::Submit],
-        &["blobs".to_owned()],
-    );
-    tenancy.allow(&[Capability::Submit], &[]);
-    assert_eq!(tenancy.grants(), [Capability::Submit]);
-    assert_eq!(tenancy.targets(), Vec::<String>::new());
+    let first = Given {
+        powers: vec![Capability::Shell, Capability::Submit],
+        targets: vec!["blobs".to_owned()],
+        ..Given::default()
+    };
+    let tenancy = Tenancy::new(&first);
+    let narrower = Given {
+        powers: vec![Capability::Submit],
+        ..Given::default()
+    };
+    tenancy.allow(&narrower);
+    assert_eq!(*tenancy.given(), narrower);
 }

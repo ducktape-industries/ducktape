@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use abi::protocol::LATEST;
 use abi::role::halo::{
-    COUNTS_BY_NAME, GRANTS, LOG_KEPT, NODES, OPTIONAL, OWNER_GRANTS, SHARES, SLOTS,
+    COUNTS_BY_NAME, GIVEN, GIVEN_BY_NAME, GRANTS, LOG_KEPT, NODES, OPTIONAL, OWNER_GRANTS, SHARES,
+    SLOTS,
 };
 use abi::{Refusal, Roles, reason, role};
 use futures::StreamExt as _;
@@ -469,6 +470,7 @@ fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
     vec![
         keyed(NODES.as_bytes(), me),
         keyed(OWNER_GRANTS.as_bytes(), me),
+        keyed(GIVEN.as_bytes(), me),
         keyed(SHARES.as_bytes(), me),
         keyed(SLOTS.as_bytes(), me),
         keyed(LOG_KEPT.as_bytes(), me),
@@ -477,6 +479,7 @@ fn halo_prefixes(me: &[u8]) -> Vec<Vec<u8>> {
         GRANTS.as_bytes().to_vec(),
         OPTIONAL.as_bytes().to_vec(),
         COUNTS_BY_NAME.as_bytes().to_vec(),
+        GIVEN_BY_NAME.as_bytes().to_vec(),
     ]
 }
 

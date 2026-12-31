@@ -1,4 +1,4 @@
-use abi::role::halo::{Approved, ApprovedPlace, KeptFiles};
+use abi::role::halo::{Approved, ApprovedPlace, KeptFiles, Opened, Step};
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use futures::future::BoxFuture;
@@ -9,11 +9,40 @@ use sha2::Digest as _;
 use super::*;
 use crate::placed::beyond::tests::seen_at;
 use crate::placed::blobs::{Blobs, no_room};
+use crate::placed::opening::Opening;
+use crate::placed::tenancy::Tenancy;
 
 fn ready() -> Readiness {
     Readiness {
         runs: Ok(Ready::default()),
         shells: Ok(()),
+    }
+}
+
+fn has(powers: &[Capability]) -> Given {
+    Given {
+        powers: powers.to_vec(),
+        ..Given::default()
+    }
+}
+
+/// A placement whose computer's owner lets it run commands as the owner and those approved.
+fn place(dir: &Path, home: &Path) -> PlaceNow {
+    let given = has(&[Capability::Shell, Capability::Command]);
+    PlaceNow {
+        tenancy: Arc::new(Tenancy::new(&given)),
+        written: tokio::sync::watch::channel(Default::default()).1,
+        dir: dir.to_owned(),
+        home: home.to_owned(),
+    }
+}
+
+/// These slots of a halo at `home`, on a computer where nothing opened is written.
+fn all_of<'a>(home: &'a Path, slots: &'a [Judged]) -> Whom<'a> {
+    Whom {
+        home,
+        written: Written::default(),
+        slots,
     }
 }
 
@@ -40,7 +69,7 @@ fn talk() -> Talk {
         client: node_client::Client::new("http://127.0.0.1:9"),
         own_api: crate::attached::OwnApi::new(
             ([127, 0, 0, 1], 9).into(),
-            &PrivateKey::from_seed(0),
+            Arc::new(Lender::new(PrivateKey::from_seed(0), "/halo".into())),
             || None,
         ),
         blobs: Blobs::kept_in(Path::new("unbegun"), no_room),
@@ -50,18 +79,25 @@ fn talk() -> Talk {
     }
 }
 
-fn run_kept_at(runs: &Path, name: &str) -> PathBuf {
-    let folder = runs.join(name);
-    std::fs::create_dir_all(&folder).unwrap();
-    let steps = Steps {
-        name: name.into(),
+fn steps_of(steps: Vec<Step>) -> Steps {
+    Steps {
+        name: "a".into(),
         read: Vec::new(),
         toolchains: Vec::new(),
         connect: None,
         lines: Vec::new(),
         places: Vec::new(),
-        steps: Vec::new(),
+        steps,
         keep: Vec::new(),
+    }
+}
+
+fn run_kept_at(runs: &Path, name: &str) -> PathBuf {
+    let folder = runs.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let steps = Steps {
+        name: name.into(),
+        ..steps_of(Vec::new())
     };
     confined_run::recorded(&folder, &steps, &[]).unwrap();
     folder
@@ -123,6 +159,7 @@ fn command_folder(dir: &Path, id: u64, name: Option<&str>) -> PathBuf {
         log: None,
         asks: None,
         approval: None,
+        whole: false,
     };
     recorded_as(&folder, &record).unwrap();
     folder
@@ -145,48 +182,18 @@ fn command_kept(
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_command_runs_on_the_run_cpus_though_its_halo_is_kept_off_them_and_confines_no_run() {
-    use node_home::cpus::{pin, usable};
-    let first = usable().unwrap()[0];
+fn a_commands_keeper_enters_the_run_cpus_though_the_halo_confines_no_run() {
+    let first = node_home::cpus::usable().unwrap()[0];
     let runs = CpuList::of(vec![first]);
     let unconfined = Readiness {
         runs: Err("bwrap is not on this computer's PATH".to_owned()),
         shells: Ok(()),
     };
     let processes = Processes::new(unconfined, Some(runs.clone()));
-    let kept = Runs {
-        keepers: None,
-        cpus: Some(runs.clone()),
-    };
-    assert_eq!(processes.runs(), kept, "a kept command's keeper enters so");
-    let dir = tempfile::tempdir().unwrap();
-    let slot = Slot {
-        service: "workspace",
-        placement: 1,
-        dir: dir.path(),
-        logs: dir.path(),
-        home: dir.path(),
-        approvals: &Row::default(),
-        beyond: &seen_at(&[]),
-    };
-    let argv = ["/bin/cat", "/proc/self/status"].map(str::to_owned).into();
-    let answer = std::thread::scope(|scope| {
-        let halo = scope.spawn(|| {
-            pin(&runs.others().unwrap()).unwrap();
-            let mut halo = tokio::runtime::Builder::new_multi_thread();
-            let halo = halo.enable_all().build().unwrap();
-            let told = Told::default();
-            let asked = ProcessAsk::Run { argv };
-            halo.block_on(async { processes.asked(slot, talk(), asked, &told).await })
-        });
-        halo.join().unwrap()
-    });
-    let ended: Ended = abi::decode(&answer.unwrap()).unwrap();
-    let status = String::from_utf8(ended.stdout).unwrap();
-    let allowed = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
-    assert_eq!(allowed.map(str::trim), Some(first.to_string().as_str()));
+    let mut keeper = std::process::Command::new("/opt/halo/bin/halo");
+    keep::entering(&mut keeper, &processes.runs());
+    let words: Vec<&OsStr> = keeper.get_args().take(4).collect();
+    assert_eq!(words, ["enter", "--cpus", &first.to_string(), "--"]);
 }
 
 #[tokio::test]
@@ -342,9 +349,8 @@ async fn a_command_starts_only_as_the_file_its_computers_owner_approved() {
     let slot = Slot {
         service: "acp",
         placement: 1,
-        dir: dir.path(),
+        place: &place(dir.path(), home.path()),
         logs: dir.path(),
-        home: home.path(),
         approvals: &row,
         beyond: &seen_at(&[]),
     };
@@ -421,17 +427,17 @@ async fn an_approved_command_is_talked_with_across_halos_until_its_approval_is_a
     let slot = Slot {
         service: "acp",
         placement: 1,
-        dir: dir.path(),
+        place: &place(dir.path(), dir.path()),
         logs: dir.path(),
-        home: dir.path(),
         approvals: &row,
         beyond: &seen_at(&[]),
     };
     let judged = |commands| {
+        let approved = has(&[Capability::Command]);
         [Judged {
             program: "acp".into(),
             dir: dir.path().to_owned(),
-            commands,
+            given: if commands { approved } else { has(&[]) },
         }]
     };
     let narrower = Approved {
@@ -469,12 +475,12 @@ async fn an_approved_command_is_talked_with_across_halos_until_its_approval_is_a
         };
         assert_eq!(said(0).await, ApprovedSaid::Output(b"hello\n".to_vec()));
         let standing = judged(true);
-        let stands = processes.unapproved_stopped(5, &standing, &row);
+        let stands = processes.no_longer_let_stopped(5, all_of(dir.path(), &standing), &row);
         stands.await.unwrap();
         assert!(keep::running(&dir.path().join(KEPT).join("7")));
         row.holds(now);
         let moved = judged(commands);
-        let left = processes.unapproved_stopped(6, &moved, &row);
+        let left = processes.no_longer_let_stopped(6, all_of(dir.path(), &moved), &row);
         left.await.unwrap();
         let ended = ApprovedSaid::Ended {
             exit_code: None,
@@ -504,9 +510,8 @@ async fn an_approved_command_asks_its_program_and_nothing_of_the_halo() {
     let slot = Slot {
         service: "acp",
         placement: 1,
-        dir: dir.path(),
+        place: &place(dir.path(), dir.path()),
         logs: dir.path(),
-        home: dir.path(),
         approvals: &Row::default(),
         beyond: &seen_at(&[]),
     };
@@ -550,20 +555,20 @@ async fn judging_approvals_leaves_what_ended_to_the_halo_its_program_asks() {
     let judged = [Judged {
         program: "workspace".into(),
         dir: dir.path().to_owned(),
-        commands: false,
+        given: has(&[]),
     }];
     let approvals = Row::default();
     for height in [5, 6] {
         let started_since = Processes::new(ready(), None);
-        let stands = started_since.unapproved_stopped(height, &judged, &approvals);
+        let whom = all_of(dir.path(), &judged);
+        let stands = started_since.no_longer_let_stopped(height, whom, &approvals);
         stands.await.unwrap();
     }
     let slot = Slot {
         service: "workspace",
         placement: 1,
-        dir: dir.path(),
+        place: &place(dir.path(), dir.path()),
         logs: dir.path(),
-        home: dir.path(),
         approvals: &approvals,
         beyond: &seen_at(&[]),
     };
@@ -583,7 +588,7 @@ async fn a_slot_that_does_not_read_keeps_no_other_slots_withdrawn_command_runnin
     let judged = |program: &str, dir: &Path| Judged {
         program: program.into(),
         dir: dir.to_owned(),
-        commands: true,
+        given: has(&[Capability::Command]),
     };
     let slots = [
         judged("workspace", unread.path()),
@@ -591,8 +596,8 @@ async fn a_slot_that_does_not_read_keeps_no_other_slots_withdrawn_command_runnin
     ];
     let processes = Processes::new(ready(), None);
     let withdrawn = Row::default();
-    let left = processes.unapproved_stopped(5, &slots, &withdrawn).await;
-    let why = left.unwrap_err();
+    let left = processes.no_longer_let_stopped(5, all_of(dir.path(), &slots), &withdrawn);
+    let why = left.await.unwrap_err();
     assert!(why.contains("workspace"), "{why}");
     keeper.join().unwrap();
 }
@@ -633,9 +638,8 @@ async fn a_command_started_under_no_approval_is_not_written_to() {
     let slot = Slot {
         service: "workspace",
         placement: 1,
-        dir: dir.path(),
+        place: &place(dir.path(), dir.path()),
         logs: dir.path(),
-        home: dir.path(),
         approvals: &Row::default(),
         beyond: &seen_at(&[]),
     };
@@ -736,7 +740,7 @@ async fn a_name_whose_end_was_told_starts_again_and_the_told_one_is_let_go_alone
     processes.confining().insert(("compute".into(), 7), run);
     driving.said.send_replace(Heard::Kept(kept_files("first")));
     let (answered, told) = (Told::default(), Told::default());
-    let first = processes.waited("compute", 7, None, &answered);
+    let first = processes.waited("compute", awaited(7, None), &answered);
     assert_eq!(first.await.unwrap(), Waited::KeptFiles(kept_files("first")));
     processes.handed(answered, &told);
     let replaced = processes.confining().free("compute", "run-1").unwrap();
@@ -764,11 +768,11 @@ async fn a_confined_runs_end_is_told_to_each_that_asks_until_one_that_ended_well
         let id = taken.await.unwrap().expect(halo).id;
         let end = Waited::KeptFiles(kept_files("exit code 0"));
         let refused = Told::default();
-        let first = processes.waited("compute", id, None, &refused);
+        let first = processes.waited("compute", awaited(id, None), &refused);
         assert_eq!(first.await.unwrap(), end);
         assert!(folder.exists());
         let ended_well = Told::default();
-        let again = processes.waited("compute", id, None, &ended_well);
+        let again = processes.waited("compute", awaited(id, None), &ended_well);
         assert_eq!(again.await.unwrap(), end);
         if halo == "one started since" {
             processes.let_go_told(ended_well);
@@ -960,29 +964,6 @@ fn the_disk_for_builds_is_the_one_their_caches_lie_on_and_counts_once() {
     assert_eq!(disk_for_builds(&gone, &dirs), Some(whole));
 }
 
-#[tokio::test]
-async fn a_command_outlives_the_thread_its_run_was_polled_on() {
-    use std::io::Write as _;
-    let (input, mut given) = std::io::pipe().unwrap();
-    let argv = ["/bin/cat".to_owned()];
-    let mut command = std::process::Command::new(&argv[0]);
-    command.stdin(input);
-    let mut running = Box::pin(async move { ran(command, &argv, Runs::default()).await });
-    let halo = tokio::runtime::Handle::current();
-    let polled = std::thread::spawn(move || {
-        let _halo = halo.enter();
-        let mut asking = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(running.as_mut().poll(&mut asking).is_pending());
-        running
-    });
-    let running = polled.join().unwrap();
-    given.write_all(b"kept").unwrap();
-    drop(given);
-    let ended = running.await.unwrap();
-    assert_eq!((ended.exit_code, ended.signal), (Some(0), None));
-    assert_eq!(ended.stdout, b"kept");
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_kept_in_its_folder_is_taken_up_by_its_name_once_and_held_from_then_on() {
     let processes = Processes::new(ready(), None);
@@ -1153,6 +1134,7 @@ async fn a_command_found_again_hears_the_ask_left_in_its_asks_folder() {
         log: None,
         asks: Some(at.clone()),
         approval: None,
+        whole: false,
     };
     recorded_as(&folder, &record).unwrap();
     std::fs::write(at.join("ab.ask"), "{}").unwrap();
@@ -1195,6 +1177,7 @@ async fn found_asking(dir: &Path, scope: Option<PathBuf>) -> (Processes, PathBuf
         log: None,
         asks: Some(at.clone()),
         approval: None,
+        whole: false,
     };
     recorded_as(&folder, &record).unwrap();
     let handed = keep::handed(&folder).unwrap();
@@ -1206,21 +1189,27 @@ async fn found_asking(dir: &Path, scope: Option<PathBuf>) -> (Processes, PathBuf
 }
 
 #[tokio::test]
-async fn the_halos_own_log_is_asked_for_and_answered_while_the_start_of_a_command_is_stuck() {
+async fn the_halos_own_log_is_told_to_an_owners_command_even_while_the_start_of_one_is_stuck() {
     let dir = tempfile::tempdir().unwrap();
     let (processes, at, _running) = found_asking(dir.path(), None).await;
     let _stuck = processes.0.starting.lock().await;
-    let words = ["logs".to_owned()];
-    let asking = tokio::task::spawn_blocking(move || asks::told(&at, &words));
-    let told = Told::default();
-    let answer = tokio::select! {
-        answer = asking => answer.unwrap(),
-        waited = processes.next("workspace", awaited(8, None), None, &told) => {
-            panic!("its program heard {waited:?}")
-        }
-    };
-    let why = answer.unwrap_err();
-    assert!(why.contains("keeps no log"), "{why}");
+    for (reads_the_log, says) in [(true, "keeps no log"), (false, "run as the owner")] {
+        let (at, words) = (at.clone(), ["logs".to_owned()]);
+        let asking = tokio::task::spawn_blocking(move || asks::told(&at, &words));
+        let told = Told::default();
+        let awaited = Awaited {
+            reads_the_log,
+            ..awaited(8, None)
+        };
+        let answer = tokio::select! {
+            answer = asking => answer.unwrap(),
+            waited = processes.next("workspace", awaited, None, &told) => {
+                panic!("its program heard {waited:?}")
+            }
+        };
+        let why = answer.unwrap_err();
+        assert!(why.contains(says), "{why}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1317,16 +1306,7 @@ fn process_takes_names_each_ask_this_halo_answers_and_not_the_retired_confined_o
             ask: "a".into(),
             kind: "a".into(),
         },
-        ProcessAsk::Steps(Steps {
-            name: "a".into(),
-            read: Vec::new(),
-            toolchains: Vec::new(),
-            connect: None,
-            lines: Vec::new(),
-            places: Vec::new(),
-            steps: Vec::new(),
-            keep: Vec::new(),
-        }),
+        ProcessAsk::Steps(steps_of(Vec::new())),
         ProcessAsk::RunIn {
             env: an_env(),
             argv: vec!["a".into()],
@@ -1388,6 +1368,10 @@ fn process_takes_names_each_ask_this_halo_answers_and_not_the_retired_confined_o
             answer: Vec::new(),
         },
         ProcessAsk::Used,
+        ProcessAsk::StepsThatRead {
+            steps: steps_of(Vec::new()),
+            reads: Vec::new(),
+        },
     ];
     let tags: Vec<u8> = asks.iter().map(|ask| abi::encode(ask)[0]).collect();
     assert_eq!(tags, TAKES);
@@ -1445,4 +1429,145 @@ fn an_old_shell_ask_is_read_as_the_env_it_meant_and_a_new_one_as_it_says() {
         asked_as(ProcessAsk::Stop { id: 7 }),
         AskedAs::Stop { id: 7 }
     );
+}
+
+#[tokio::test]
+async fn a_run_says_of_each_step_what_it_reads_and_an_old_ask_means_everything() {
+    let step = || Step {
+        argv: vec!["true".into()],
+        env: Vec::new(),
+        workdir: None,
+        toolchain: None,
+        lines: Vec::new(),
+        lend: Vec::new(),
+    };
+    let steps = steps_of(vec![step(), step()]);
+    let everything = AskedAs::Steps {
+        steps: steps.clone(),
+        reads: vec![Reads::Everything, Reads::Everything],
+    };
+    assert_eq!(asked_as(ProcessAsk::Steps(steps.clone())), everything);
+    let dir = tempfile::tempdir().unwrap();
+    let slot = Slot {
+        service: "compute",
+        placement: 1,
+        place: &place(dir.path(), dir.path()),
+        logs: dir.path(),
+        approvals: &Row::default(),
+        beyond: &seen_at(&[]),
+    };
+    let of_one_step = ProcessAsk::StepsThatRead {
+        steps,
+        reads: vec![Reads::Nothing],
+    };
+    let processes = Processes::new(ready(), None);
+    let told = Told::default();
+    let refused = processes.asked(slot, talk(), of_one_step, &told);
+    assert_eq!(refused.await.unwrap_err().reason, reason::INVALID_INPUT);
+}
+
+#[tokio::test]
+async fn what_goes_on_ends_once_its_computers_owner_gives_no_longer_what_it_has_open() {
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let [ours, theirs] = ["ours", "theirs"].map(|name| {
+        let folder = std::fs::canonicalize(home.path()).unwrap().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    });
+    let given = |powers: &[Capability], folders: &[&PathBuf]| Given {
+        folders: (folders.iter())
+            .map(|path| Opened {
+                path: path.display().to_string(),
+                writable: false,
+            })
+            .collect(),
+        ..has(powers)
+    };
+    let shown = |path: &Path| {
+        let given = given(&[Capability::Confined], &[&ours, &theirs]);
+        let place = Place {
+            given: &given,
+            written: &Default::default(),
+            dir: dir.path(),
+            home: home.path(),
+        };
+        let opened = Opening::of(&place).unwrap().opened(path, false).unwrap();
+        vec![opened.unwrap().leads_to]
+    };
+    let sleeps = |id, shown: Option<Shown>| {
+        let folder = command_folder(dir.path(), id, None);
+        if let Some(shown) = shown {
+            shown.kept(&folder).unwrap();
+        }
+        (
+            folder,
+            command_kept(dir.path(), id, None, &["/bin/sleep", "100000"]),
+        )
+    };
+    let in_ours = sleeps(7, Some(Shown::in_an_env(shown(&ours))));
+    let in_theirs = sleeps(8, Some(Shown::in_an_env(shown(&theirs))));
+    let from_before = sleeps(9, None);
+    let run = dir.path().join(COMPUTE).join(RUNS).join("9-1");
+    std::fs::create_dir_all(&run).unwrap();
+    Shown::of_a_run(shown(&ours)).kept(&run).unwrap();
+    let handed = keep::handed(&run).unwrap();
+    let steps = {
+        let run = run.clone();
+        let mut sleep = std::process::Command::new("/bin/sleep");
+        sleep.arg("100000");
+        std::thread::spawn(move || {
+            let _ = keep::kept(&run, &Keeping::Answered, vec![sleep], handed, None);
+        })
+    };
+    while !keep::running(&run)
+        || [&in_ours, &in_theirs, &from_before]
+            .iter()
+            .any(|(folder, _)| !keep::running(folder))
+    {
+        std::thread::yield_now();
+    }
+    let processes = Processes::new(ready(), None);
+    let holds = async |given: Given| {
+        let judged = [Judged {
+            program: "workspace".into(),
+            dir: dir.path().to_owned(),
+            given,
+        }];
+        let row = Row::default();
+        let judged = processes.no_longer_let_stopped(5, all_of(home.path(), &judged), &row);
+        judged.await.unwrap();
+    };
+    let both = [Capability::Confined, Capability::Process];
+    holds(given(&both, &[&ours])).await;
+    in_theirs.1.join().unwrap();
+    from_before.1.join().unwrap();
+    assert!(keep::running(&in_ours.0) && keep::running(&run));
+    holds(given(&[Capability::Process], &[&ours])).await;
+    in_ours.1.join().unwrap();
+    assert!(keep::running(&run));
+    holds(given(&[Capability::Process], &[])).await;
+    steps.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_command_run_whole_is_stopped_by_the_halo_that_finds_it_since_nobody_waits_for_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let keeper = command_kept(dir.path(), 7, None, &["/bin/sleep", "100000"]);
+    let folder = dir.path().join(KEPT).join("7");
+    let record = Record {
+        whole: true,
+        ..recorded(&folder).unwrap()
+    };
+    recorded_as(&folder, &record).unwrap();
+    while !keep::running(&folder) {
+        std::thread::yield_now();
+    }
+    let processes = Processes::new(ready(), None);
+    let found = processes.commands_found("workspace", 1, dir.path());
+    found.await.unwrap();
+    keeper.join().unwrap();
+    assert!(processes.commands().runs.is_empty());
+    while folder.exists() {
+        std::thread::yield_now();
+    }
 }

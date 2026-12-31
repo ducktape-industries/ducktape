@@ -10,7 +10,9 @@ use abi::BlobId;
 use abi::role::halo::{Content, Place, Step, Steps};
 use tokio::sync::watch;
 
+use crate::attached::lent::Lent;
 use crate::attached::way::Way;
+use crate::placed::opening::Toolchain;
 
 use super::decide::{self, Ending, STOPPED};
 use super::wrap::{self, Seen};
@@ -73,7 +75,7 @@ fn step_checked(step: &Step, lines: usize, machine: &Machine) -> Result<(), Stri
         return Err("a step names no command".into());
     }
     if let Some(named) = &step.toolchain
-        && !machine.toolchains.contains_key(named)
+        && !machine.read.toolchains.contains_key(named)
     {
         return Err(format!("this machine holds no toolchain {named}"));
     }
@@ -153,8 +155,8 @@ pub fn toolchains_told_no_cache<'a>(machine: &Machine, steps: &'a [Step]) -> BTr
     (steps.iter())
         .filter_map(|step| step.toolchain.as_deref())
         .filter(|named| {
-            let folder = machine.toolchains.get(*named);
-            folder.is_some_and(|folder| !folder.join(ENV_FILE).exists())
+            let toolchain = machine.read.toolchains.get(*named);
+            toolchain.is_some_and(|toolchain| !toolchain.at.join(ENV_FILE).exists())
         })
         .collect()
 }
@@ -370,7 +372,8 @@ pub fn log_end(log: &Path) -> std::io::Result<(u64, Vec<u8>)> {
 }
 
 /// One run as its steps are launched: its folder, its tree, its lines' folders on the host in the
-/// order the run names them, the way to its steps' node and the network it serves, where known.
+/// order the run names them, the way to its steps' node, the address each step is lent there, none for one that
+/// reads nothing of the network, and the network it serves, where known.
 pub struct Run<'a> {
     pub machine: &'a Machine,
     pub dir: &'a Path,
@@ -378,7 +381,19 @@ pub struct Run<'a> {
     pub steps: &'a Steps,
     pub lines: &'a [PathBuf],
     pub way: &'a Way,
+    pub lent: &'a [Option<Lent>],
     pub network: Option<&'a str>,
+}
+
+impl Run<'_> {
+    fn url(&self, step: usize) -> Option<String> {
+        self.way.url(self.lent[step].as_ref()?)
+    }
+
+    fn loopback_port(&self, step: usize) -> Option<u16> {
+        self.lent[step].as_ref()?;
+        self.way.loopback_port()
+    }
 }
 
 struct Prepared {
@@ -456,7 +471,7 @@ fn launch(
         Wrapping::Bubblewrap { .. } => (lines.iter()).map(|line| line.at.clone()).collect(),
         Wrapping::Bare => (lines.iter()).map(|line| line.from.clone()).collect(),
     };
-    let prepared = prepared(run, &at, step, &ruled, lent.as_ref())?;
+    let prepared = prepared(run, number, &at, &ruled, lent.as_ref())?;
     let Prepared {
         rules,
         program,
@@ -470,7 +485,7 @@ fn launch(
             wrap::env_file(&env_file, &env)?;
             let resolv = run.dir.join("resolv.conf");
             let leads = wrap::Leads::AsItsComputer {
-                loopback: run.way.loopback_port(),
+                loopback: run.loopback_port(number),
             };
             let net = match net {
                 Some((pasta, text)) => {
@@ -506,30 +521,30 @@ fn launch(
 
 fn prepared(
     run: &Run<'_>,
+    number: usize,
     at: &Path,
-    step: &Step,
     lines: &[PathBuf],
     lent: Option<&Lending>,
 ) -> Result<Prepared, String> {
     let machine = run.machine;
+    let step = &run.steps.steps[number];
     let cwd = match &step.workdir {
         Some(path) => inside(at, path)?,
         None => at.to_path_buf(),
     };
     let toolchain = match &step.toolchain {
         Some(named) => Some(
-            machine
-                .toolchains
+            (machine.read.toolchains)
                 .get(named)
-                .ok_or_else(|| format!("this machine holds no toolchain {named}"))?
-                .clone(),
+                .ok_or_else(|| format!("this machine holds no toolchain {named}"))?,
         ),
         None => None,
     };
     let xcode = machine.xcode.as_ref();
     let bin = xcode.map(|xcode| xcode.bin.as_path());
     let names = lent.map(|lent| lent.names.as_path());
-    let mut env = toolchained(toolchain.as_deref(), at, names, bin)?;
+    let holds = toolchain.map(|toolchain| toolchain.at.as_path());
+    let mut env = toolchained(holds, at, names, bin)?;
     let (program, args) = step.argv.split_first().ok_or("a step names no command")?;
     let tmp = at.join("tmp").into_os_string();
     env.push(("HOME".into(), tmp.clone()));
@@ -541,7 +556,7 @@ fn prepared(
         env.push(("DEVELOPER_DIR".into(), xcode.developer.clone().into()));
         env.push(("SDKROOT".into(), xcode.sdk.clone().into()));
     }
-    if let Some(url) = run.way.url() {
+    if let Some(url) = run.url(number) {
         env.push((NODE.into(), url.into()));
     }
     if let Some(network) = run.network {
@@ -558,8 +573,8 @@ fn prepared(
     };
     env.extend((step.env.iter()).map(|(name, value)| (name.clone(), filled(value).into())));
     Ok(Prepared {
-        rules: rules(run, at, lines, lent, toolchain.as_deref()),
-        program: resolved(program, toolchain.as_deref()),
+        rules: rules(run, number, lines, lent, (at, toolchain)),
+        program: resolved(program, holds),
         args: args.to_vec(),
         env,
         cwd,
@@ -568,18 +583,19 @@ fn prepared(
 
 fn rules(
     run: &Run<'_>,
-    at: &Path,
+    number: usize,
     lines: &[PathBuf],
     lent: Option<&Lending>,
-    toolchain: Option<&Path>,
+    (at, toolchain): (&Path, Option<&Toolchain>),
 ) -> sandbox::Rules {
     let machine = run.machine;
-    let mut read = match machine.read.is_empty() {
-        true => sandbox::system().read,
-        false => machine.read.clone(),
-    };
+    let mut read = machine.read.folders.clone();
     read.extend(machine.opened.iter().cloned());
-    read.extend(toolchain.map(Path::to_path_buf));
+    read.extend(
+        toolchain
+            .iter()
+            .flat_map(|toolchain| toolchain.read.clone()),
+    );
     read.extend(machine.xcode.as_ref().map(|xcode| xcode.developer.clone()));
     if let Some(Lending { names, image }) = lent {
         read.extend([names.clone(), image.clone()]);
@@ -591,7 +607,7 @@ fn rules(
     let devices = WRITE_DEVICES.iter().map(PathBuf::from);
     write.extend(devices.filter(|device| device.exists()));
     let mut connect = machine.connect.clone().unwrap_or_default();
-    connect.extend(run.way.loopback_port());
+    connect.extend(run.loopback_port(number));
     sandbox::Rules {
         read,
         write,

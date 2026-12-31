@@ -312,7 +312,7 @@ pub fn env_file(at: &Path, env: &[(String, OsString)]) -> Result<(), String> {
     file.write_all(&bytes).map_err(said)
 }
 
-pub(super) fn env_read(at: &Path) -> Result<Vec<(OsString, OsString)>, String> {
+pub(crate) fn env_read(at: &Path) -> Result<Vec<(OsString, OsString)>, String> {
     use std::os::unix::ffi::OsStrExt as _;
     let bytes =
         std::fs::read(at).map_err(|error| format!("{} is not read: {error}", at.display()))?;

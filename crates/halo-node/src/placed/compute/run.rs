@@ -5,10 +5,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use abi::role::halo::{KeptFile, KeptFiles, Output, Phase, RunOutcome, Steps};
+use abi::ProgramId;
+use abi::role::halo::{KeptFile, KeptFiles, Output, Phase, Reads, RunOutcome, Steps};
 use tokio::sync::watch;
 
+use crate::attached::lent::Lent;
 use crate::attached::way::{Network, Way};
+use crate::placed::opening::{Opening, PlaceNow, Shown};
 
 use super::ask::KeptAsk;
 use super::backend::{self, Wrapping};
@@ -30,6 +33,9 @@ const ENDED: &str = "ended";
 const ENDED_WRITING: &str = "ended.new";
 const ASKING: &str = "asking the node where its members answer";
 const LAYING: &str = "laying the run's lines from the cache";
+const READ_OF_THE_NETWORK: &str = "read as this computer of the network it is in: ";
+const NO_LONGER_LET: &str =
+    "the run was stopped: this computer's owner changed what the program may do here as it started";
 const NO_NODE: &str = "this run is handed no node: the halo's own API does not answer at 127.0.0.1, and no member names a web address on a port the offer's connect lists";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +57,13 @@ pub(crate) struct Asked {
     pub(crate) opened: Vec<PathBuf>,
     pub(crate) xcode: Option<super::ready::Xcode>,
     pub(crate) runs: super::cgroup::Runs,
+}
+
+/// How far a run goes as it starts: what each step reads of the network, by its place among them, and by what stands
+/// it is shown this computer's folders.
+pub(crate) struct Allowed {
+    pub(crate) reads: Vec<Reads>,
+    pub(crate) place: PlaceNow,
 }
 
 /// What a run's folder says of it to the halo that finds it.
@@ -113,12 +126,13 @@ pub(crate) fn recorded(dir: &Path, steps: &Steps, leases: &[Lease]) -> Result<()
 
 pub(crate) async fn driven(
     mut asked: Asked,
+    allowed: Allowed,
     heard: watch::Sender<Heard>,
     mut stop: watch::Receiver<Ending>,
 ) {
     let placing = asked.talk.placing.take();
     let handed = Handed::default();
-    let finished = finished(&asked, &heard, &mut stop, placing, &handed).await;
+    let finished = finished(&asked, &allowed, &heard, &mut stop, placing, &handed).await;
     over(&asked, &heard, &stop, finished, handed).await;
 }
 
@@ -287,37 +301,54 @@ fn let_be(ending: Ending) -> Result<KeptFiles, LetGo> {
     }
 }
 
-async fn node(talk: &Talk, connect: &[u16], log: &Log) -> Result<Reached, String> {
+async fn node(talk: &Talk, connect: &[u16], reads: &[Reads], log: &Log) -> Result<Reached, String> {
     let _ = log.line(ASKING);
     let network = talk.network().await.sentence()?;
     let way = talk.own_api.way(&network, connect);
-    if way.url().is_none() {
+    if way.leads_nowhere() {
         let _ = log.line(NO_NODE);
     }
-    Ok(Reached { way, network })
+    let reads = talk.by_every_name(reads.to_vec()).await.sentence()?;
+    Ok(Reached {
+        way,
+        network,
+        reads,
+    })
 }
 
 struct Reached {
     way: Way,
     network: Network,
+    reads: Vec<Reads>,
 }
 
-fn machine_of(asked: &Asked) -> Machine {
-    let Asked {
-        steps,
-        xcode,
-        opened,
-        ..
-    } = asked;
-    Machine {
-        read: steps.read.iter().map(PathBuf::from).collect(),
-        opened: opened.clone(),
-        connect: steps.connect.clone(),
-        toolchains: (steps.toolchains.iter())
-            .map(|(name, path)| (name.clone(), PathBuf::from(path)))
-            .collect(),
-        xcode: xcode.clone(),
-    }
+async fn machine_of(asked: &Asked, place: &PlaceNow) -> Result<Machine, String> {
+    let (place, steps) = (place.clone(), asked.steps.clone());
+    let opened = asked.opened.clone();
+    let read = move || {
+        let opening = place.now(|place| Opening::of(&place));
+        let read = opening.and_then(|opening| opening.read_by(&steps, &opened));
+        read.map_err(|refusal| refusal.sentence)
+    };
+    Ok(Machine {
+        read: backend::blocking(read).await?,
+        opened: asked.opened.clone(),
+        connect: asked.steps.connect.clone(),
+        xcode: asked.xcode.clone(),
+    })
+}
+
+/// The address each step of the run kept in `dir` is lent.
+fn lent(asked: &Asked, reads: &[Reads], dir: &Path) -> Result<Vec<Option<Lent>>, String> {
+    let lender = &asked.talk.own_api.lender;
+    let began = lender.began(dir)?;
+    let steps = (0u32..).zip(reads);
+    Ok(steps
+        .map(|(step, reads)| match reads {
+            Reads::Nothing => None,
+            reads => Some(lender.lends(&began, Some(step), reads.clone())),
+        })
+        .collect())
 }
 
 fn written_by_a_step(steps: &Steps, line: usize) -> bool {
@@ -471,6 +502,7 @@ async fn let_go(log: Result<Log, String>, leases: Vec<Lease>, cache: Option<Arc<
 
 struct Launching<'a> {
     machine: &'a Machine,
+    reads: &'a [Reads],
     dir: &'a Path,
     tree: &'a Path,
     leases: &'a [Lease],
@@ -486,6 +518,7 @@ async fn started(
 ) -> Result<Vec<std::process::Command>, String> {
     let Launching {
         machine,
+        reads,
         dir,
         tree,
         leases,
@@ -512,6 +545,7 @@ async fn started(
         steps: &asked.steps,
         lines: &lines,
         way,
+        lent: &lent(asked, reads, dir)?,
         network,
     };
     backend::launched(&run, &wrapping, wrap::inner)
@@ -519,6 +553,7 @@ async fn started(
 
 async fn finished(
     asked: &Asked,
+    allowed: &Allowed,
     heard: &watch::Sender<Heard>,
     stop: &mut watch::Receiver<Ending>,
     placing: Option<super::super::retain::Reading>,
@@ -534,7 +569,10 @@ async fn finished(
     if let Err(error) = super::group::private_root(root) {
         return Ok(errored(format!("the run's folder is not private: {error}")));
     }
-    let machine = machine_of(asked);
+    let machine = match machine_of(asked, &allowed.place).await {
+        Ok(machine) => machine,
+        Err(why) => return Ok(errored(format!("this computer does not run it: {why}"))),
+    };
     if let Err(why) = backend::checked(steps, &machine) {
         return Ok(errored(format!("the run does not read: {why}")));
     }
@@ -557,7 +595,7 @@ async fn finished(
         }
     };
     let connect = machine.connect.as_deref().unwrap_or_default();
-    let asking = node(talk, connect, &log);
+    let asking = node(talk, connect, &allowed.reads, &log);
     let reached = match decide::unless_ended(stop, asking).await {
         Ok(Ok(reached)) => reached,
         Ok(Err(why)) => {
@@ -599,6 +637,7 @@ async fn finished(
         Ok(leases) => {
             let launching = Launching {
                 machine: &machine,
+                reads: &reached.reads,
                 dir: &dir,
                 tree: &tree,
                 leases,
@@ -613,6 +652,7 @@ async fn finished(
     drop(placing);
     let leases = leased.unwrap_or_default();
     let launched = launching.and_then(|commands| {
+        machine.read.shown.kept(&dir)?;
         recorded(&dir, steps, &leases)?;
         Ok(commands)
     });
@@ -622,7 +662,9 @@ async fn finished(
     let waited = match launched.and_then(launch) {
         Ok(()) => {
             let _ = heard.send(Heard::Phase(Phase::Running));
-            keep::waited(&dir, stop).await
+            let let_now = still_let(&allowed.place, &machine.read.shown, &dir).await;
+            let (end, ending) = keep::waited(&dir, stop).await;
+            (let_now.map_or_else(End::Unwaited, |()| end), ending)
         }
         Err(error) => {
             let why = format!("the run did not start: {error}");
@@ -633,6 +675,20 @@ async fn finished(
     let kept = kept_end(asked, heard, stop, waited, held, first_closed, handed).await;
     drop(turn);
     kept
+}
+
+/// Stops a run that started as its computer's owner changed what it may be shown, since what stops the runs that go on
+/// then finds only those that run.
+async fn still_let(place: &PlaceNow, shown: &Shown, dir: &Path) -> Result<(), String> {
+    let (place, shown, dir) = (place.clone(), shown.clone(), dir.to_owned());
+    backend::blocking(move || {
+        if place.now(|place| place.lets(&shown)) {
+            return Ok(());
+        }
+        let _ = keep::stop(&dir);
+        Err(NO_LONGER_LET.to_owned())
+    })
+    .await
 }
 
 struct Held {
@@ -664,6 +720,11 @@ async fn kept_end(
         Ending::Running | Ending::Stopped => {}
     }
     let _ = heard.send(Heard::Phase(Phase::Keeping));
+    let read = asked.talk.own_api.lender.told_read(&folder(asked));
+    if let (false, Ok(log)) = (read.is_empty(), &log) {
+        let read: Vec<ProgramId> = read.into_iter().collect();
+        let _ = log.line(&format!("{READ_OF_THE_NETWORK}{}", read.join(", ")));
+    }
     let used = used::of_the_one_in(&folder(asked), None);
     let (outcome, exit_code, line) = decide::ended(&end, ending, used.ran_out_of_memory);
     let seats = seats_of(&leases);
@@ -799,11 +860,13 @@ mod tests {
     use commonware_cryptography::Signer as _;
     use commonware_cryptography::ed25519::PrivateKey;
 
-    use abi::role::halo::{Line, LineUse, Step};
+    use abi::role::halo::{Capability, Given, Line, LineUse, Step};
 
     use super::*;
     use crate::attached::OwnApi;
+    use crate::attached::lent::Lender;
     use crate::placed::blobs::{Blobs, no_room};
+    use crate::placed::tenancy::Tenancy;
 
     #[tokio::test]
     async fn a_keep_its_node_did_not_reach_is_written_again_at_the_nodes_next_head_and_a_refusal_is_said_at_once()
@@ -840,7 +903,7 @@ mod tests {
                 client: node_client::Client::new("http://127.0.0.1:9"),
                 own_api: OwnApi::new(
                     ([127, 0, 0, 1], 9).into(),
-                    &PrivateKey::from_seed(0),
+                    Arc::new(Lender::new(PrivateKey::from_seed(0), root.to_path_buf())),
                     || None,
                 ),
                 blobs: Blobs::kept_in(root, no_room),
@@ -864,6 +927,24 @@ mod tests {
             xcode: None,
             runs: Default::default(),
         }
+    }
+
+    /// `asked`, allowed every folder of this computer and all of the network in each step.
+    async fn driven(asked: Asked, said: watch::Sender<Heard>, stop: watch::Receiver<Ending>) {
+        let given = Given {
+            powers: vec![Capability::Shell, Capability::Process],
+            ..Given::default()
+        };
+        let allowed = Allowed {
+            reads: vec![Reads::Everything; asked.steps.steps.len()],
+            place: PlaceNow {
+                tenancy: Arc::new(Tenancy::new(&given)),
+                written: watch::channel(Default::default()).1,
+                dir: asked.root.clone(),
+                home: asked.root.clone(),
+            },
+        };
+        super::driven(asked, allowed, said, stop).await;
     }
 
     fn ending() -> (watch::Sender<Ending>, watch::Receiver<Ending>) {
@@ -1241,7 +1322,7 @@ mod tests {
         let dir = folder(&asked);
         let log = backend::opened(&dir).await.unwrap();
         tokio::select! {
-            _ = node(&asked.talk, &[], &log) => unreachable!("the node never answers"),
+            _ = node(&asked.talk, &[], &[], &log) => unreachable!("the node never answers"),
             asked = silent.asked.recv() => asked.unwrap(),
         }
         log.closed().await.unwrap();

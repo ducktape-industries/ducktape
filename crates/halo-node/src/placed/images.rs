@@ -58,7 +58,8 @@ mod tests {
     fn a_slot_loaded_again_maps_the_image_its_first_load_left_and_only_what_runs_is_kept() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
-        let [first, again, other] = [(); 3].map(|()| Tenancy::new(&[], &[]));
+        let [first, again, other] =
+            [(); 3].map(|()| Tenancy::new(&abi::role::halo::Given::default()));
         let (code, left) = (id(EMPTY), id(b"a code no slot runs now"));
 
         load(&first.runtime, home, &code, EMPTY).unwrap();

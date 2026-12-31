@@ -89,6 +89,9 @@ pub(crate) trait Reaching: Send + Sync {
     fn peer(&self, key: PublicKey, at: String);
 
     fn keep(&self, peers: Vec<Seat>, coordinators: Vec<Seat>);
+
+    /// Lets go of every key it made reachable.
+    fn let_go(&self);
 }
 
 pub(crate) type Peer = Arc<dyn Reaching>;
@@ -286,6 +289,11 @@ impl<T: Transport> Lanes<T> {
             }
             self.bind_lane(&lane.name);
         }
+    }
+
+    /// Reaches no computer outside the network from now on, nor tells one where this computer is.
+    pub(crate) fn stays_within(&self) {
+        self.peer.let_go();
     }
 
     pub(crate) async fn release(&self) {
@@ -804,6 +812,11 @@ impl Reaching for Through {
     fn keep(&self, peers: Vec<Seat>, coordinators: Vec<Seat>) {
         self.kept.hold(peers, coordinators);
         self.kept.welcome_strangers();
+    }
+
+    fn let_go(&self) {
+        self.opened.let_go();
+        self.kept.let_go();
     }
 }
 

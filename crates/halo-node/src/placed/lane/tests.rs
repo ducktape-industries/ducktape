@@ -39,6 +39,11 @@ impl Reaching for Told {
     fn keep(&self, peers: Vec<Seat>, coordinators: Vec<Seat>) {
         self.kept.lock().unwrap().push((peers, coordinators));
     }
+
+    fn let_go(&self) {
+        self.peered.lock().unwrap().clear();
+        self.kept.lock().unwrap().clear();
+    }
 }
 
 type Peered = Arc<Told>;
@@ -400,8 +405,11 @@ fn a_placement_that_keeps_other_networks_relays_has_its_halo_welcome_strangers_w
         let opened = PrivateKey::from_seed(2).public_key();
         placed.peer(opened, "127.0.0.1:1".to_owned());
         assert!(!welcomes(), "a peer a stream is opened to is no network");
-        placed.keep(Vec::new(), Vec::new());
-        assert!(welcomes(), "a network linked with none yet is met too");
+        for lets_go in [super::Reaching::let_go, |_: &dyn super::Reaching| {}] {
+            placed.keep(Vec::new(), Vec::new());
+            assert!(welcomes(), "a network linked with none yet is met too");
+            lets_go(&*placed);
+        }
         drop(placed);
         assert!(!welcomes());
     });

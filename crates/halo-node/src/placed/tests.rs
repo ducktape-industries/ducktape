@@ -126,8 +126,8 @@ fn a_slots_commands_are_told_of_what_moves_in_its_own_folder_until_it_is_listed_
     let told = |known: &mut BTreeSet<PathBuf>, programs: &[&str], proven| {
         let slotted = |program: &&str| Slotted {
             placement: placed(1, program, b"code"),
-            allowed: Vec::new(),
-            targets: Vec::new(),
+            needs: Vec::new(),
+            given: Given::default(),
             earlier: Vec::new(),
         };
         let listed = programs
@@ -172,7 +172,7 @@ fn a_replacement_is_placed_afresh_from_its_load_and_the_running_one_is_left_alon
     assert!(taking_over(Some(&old), &old, 45, 45).is_none());
     let (swapped, first) = taking_over(Some(&old), &new, 45, 45).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&Given::default());
     assert_eq!(events(&swapped, &tenancy, 46), heads(46, 45));
     let (fresh, first) = taking_over(None, &new, 47, 2).unwrap();
     assert_eq!(first, Event::Placed { id: 4 });

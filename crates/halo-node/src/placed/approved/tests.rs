@@ -1,5 +1,7 @@
 // An approved command judged against the computer: which bytes its checksum covers, and which folder
 // it may write.
+use abi::role::halo::{Given, Opened};
+
 use super::*;
 
 fn at(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PathBuf {
@@ -74,14 +76,23 @@ fn a_command_writes_a_folder_that_holds_neither_itself_nor_anything_of_its_halo(
     let root = fs::canonicalize(dir.path()).unwrap();
     let halo = root.join("halo");
     fs::create_dir_all(halo.join("placed/acp")).unwrap();
-    let judged = |at: &Path| {
+    let judged_beside = |written: &Path, at: &Path| {
         let approved = approved(&file, index.parent(), at);
+        let anothers = Given {
+            folders: vec![Opened {
+                path: written.to_str().unwrap().to_owned(),
+                writable: true,
+            }],
+            ..Given::default()
+        };
         folder(
             &approved,
             &found(&approved).unwrap(),
             std::slice::from_ref(&halo),
+            &Written::of([&anothers].into_iter(), &[]),
         )
     };
+    let judged = |at: &Path| judged_beside(&root.join("anothers"), at);
     assert_eq!(judged(&root.join("neon")).unwrap(), root.join("neon"));
     let kept_out = ["", "bin", "app", "app/data", "halo", "halo/placed/acp"];
     for named in kept_out {
@@ -92,6 +103,14 @@ fn a_command_writes_a_folder_that_holds_neither_itself_nor_anything_of_its_halo(
     std::os::unix::fs::symlink(&halo, &through_a_link).unwrap();
     assert!(judged(&through_a_link).is_err());
     assert!(judged(Path::new("neon")).is_err(), "a path is absolute");
+    // Whoever writes around the folder, the file or its parts could put something else in their place.
+    let neon = root.join("work/neon");
+    for written in ["work", "bin"] {
+        let refused = judged_beside(&root.join(written), &neon).unwrap_err();
+        assert_eq!(refused.reason, reason::INVALID_INPUT, "{written:?}");
+    }
+    assert!(!neon.exists(), "nothing is made where it is refused");
+    assert_eq!(judged_beside(&neon, &neon).unwrap(), neon);
 }
 
 #[test]

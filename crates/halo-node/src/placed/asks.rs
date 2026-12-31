@@ -27,6 +27,7 @@ use crate::verb::NoVerb;
 
 use super::compute::Talk;
 use super::compute::keep::{self, Image, Within};
+use super::process::BLOBS;
 pub(crate) use left::{End, OfHalo, earlier, logged};
 
 pub const NAME: &str = "ducktape";
@@ -41,7 +42,6 @@ const FOLDER: &str = "asks";
 const SEAL: &str = "seal";
 const RELAY: &str = "relay";
 const RUNNING: &str = "running";
-const BLOBS: &str = "blobs";
 const PLACE_DIGITS: usize = 16;
 const USAGE: &str = "ducktape call <program> <op as JSON> | ducktape query <program> <query as JSON> | ducktape blob put <kind> <path> | ducktape seal <program> <node> [<for>] < <the value> | ducktape relay < <lines> | ducktape left | ducktape end <pid> [--now] | ducktape logs [<how many lines>]";
 const LOG_LINES: usize = 200;

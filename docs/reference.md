@@ -2247,8 +2247,8 @@ A halo is a key with no node of its own: the `halo` binary, holding no
 consensus and no state, which reaches the network through a member whose node is
 at the chain's present, checks what it is told against the chain, serves its
 computer's programs the node API (below), and runs the program code placed on it
-within the grants its owner allows (halo's `Allow`, the node's own `w/<node>`
-row, read through its light node; with none, all it accepts but `loopback` and `command`). It exits 75
+within what its owner gave each program there ("What a computer's owner gave each program", below, read through its light node; under a
+halo program that keeps no such rows, the node's own `w/<node>` row, and with none all it accepts but `loopback` and `command`). It exits 75
 (EX_TEMPFAIL) when it loses every endpoint to its network, which starting it
 again mends, and 1 on any other failure. The service `halo service install` writes starts it again after either,
 and `halo join` where it keeps the halo itself after the first alone, or where the next start runs another core.
@@ -2364,6 +2364,22 @@ both at one height. The program also keeps each program's grants row
 the capabilities its slots may hold, and the programs other than its own that
 its slots may submit to. `Slots { node }` answers a node's slots, each with its
 program's grants row.
+
+**What a computer's owner gave each program.** The vote says what a program may ask for, and the owner of
+a computer what it gets there, each program by itself: the halo program keeps a row for each program and
+computer (`abi::role::halo::GIVEN`, then the computer's key and the program's name, an `Open<GivenTo>` with the slot
+it was given for), and only the computer's owner writes it. The row names the powers, the programs it may
+submit to, the folders its commands may be shown and which of them they may write, and the servers on this computer
+it may ask (`Given`). The halo reads it proven, beside the slot, and holds each ask to it and to nothing nearby
+(`crates/halo-node/src/placed/given.rs`): what is in no row is not given, even where another program there has it.
+The halo program says by `GIVEN_BY_NAME`, which holds the code that keeps these rows, that they are to be read. Under any
+other code, one from before the rows or one gone back to, a program has what that code says of the
+computer as a whole (`OWNER_GRANTS`), every server and, for its commands, every folder to read. A halo says that it reads the
+rows as it tells the program what it is (`Runs::reads_given`), since a program can give one power
+to one program alone only where the halo tells them apart.
+Three powers were a part of another before they had a name: `confined` of `shell`, `abroad` of `lane` and `upload` of `submit` and
+`process`. `accepts` in `halo-node.toml` that names the whole names its parts too, and a halo gives them with the whole
+under a halo program that keeps no rows.
 Coordinators: the network's list of coordinators, each a key and the address it answers UDP
 at, with a sequence, which only the validators' vote sets (`Op::Coordinators`) and a founding
 seeds from what follows `Genesis` in halo's params, the founder's `coordinators.toml` or else its pack's, so the
@@ -2564,7 +2580,10 @@ Open work is kept in memory: a halo that starts again loads each placement, whos
 
 What a slot may ask is what the chain and its owner allow it now, not what they
 allowed as a run started: a grant taken back is refused at a run's next ask,
-even while the slot's new code does not load. A slot that leaves this computer
+even while the slot's new code does not load. What it began under one ends with it: the stream of a server its owner names no
+more at its next chunk, the computers outside the network it kept or opened a stream to at once, and commands and runs as below.
+Every ask there is stands on one list, `abi::asks`: whose things it answers, the powers it takes and what of the owner's row it
+has to lie within. A halo answers none that isn't on it, and a test fails on an ask that has no line there. A slot that leaves this computer
 ends its runs, one that is only computing included.
 
 A placed program computes as long as it likes, and nothing it does may keep the
@@ -2604,7 +2623,8 @@ such an IPv4 one, as NAT64, 6to4 and Teredo write them. The router's is known on
 halo, and nothing tells apart another computer beside this one at a public IPv4 address of its own),
 `loopback` (the same requests, sent to a server that listens on this computer and is named by its loopback IP
 address, `http://127.0.0.1:8080/` say: no name leads there, and it opens neither the rest of this computer's network
-nor, without `http`, the internet. A computer can do it unless its operator's settings leave it out, and takes it from
+nor, without `http`, the internet. Of the servers there only those the owner's row names answer, each an address and its
+port, `127.0.0.1:8080` say, or every one where the row says so; any other is refused before anything is sent. A computer can do it unless its operator's settings leave it out, and takes it from
 its owner alone, `is_its_owners_alone`: where the owner's row names it, never by default),
 `command` (one command the computer's owner approved for this program, started, written to, read and answered while it runs,
 as an approved command below; the owner's alone as `loopback` is, and lacked where no `Full` env runs, or on Linux
@@ -2628,8 +2648,11 @@ reads it and answered with its public half),
 folder is refused, whoever made it. The computer's operator sets a name elsewhere, on another disk say,
 with a folder or a link of that name in `<halo home>/outside/<the placement's folder name, or else its
 program>`, where nothing a placement runs writes: a path that begins with the name is taken there and
-stays there, and is refused `wrong_state` while it leads to no folder. A placement granted `shell`
-reaches anywhere), `submit` (a
+stays there, and is refused `wrong_state` while it leads to no folder. For a placement that runs commands
+(`process` or `command`) what the halo keeps of them in its folder is left out as `secrets/` is
+(`process::is_the_halos`), or it could write its own command's record, or the image that confines them. One granted `confined`
+names the env whose files it means and is refused every other path, since its commands could put a link where the halo is about to
+write. One granted `shell` reaches anywhere), `submit` (a
 frame signed with the halo's key at its newest head, addressed to the
 placement's own program, a name a rename moved it from, or a target its grants
 row names, any other refused
@@ -2637,23 +2660,35 @@ row names, any other refused
 blobs the network holds, answered by their ids, for a frame that names them, and
 `land`: such a frame answered once a block applied it, with its output, or with
 its refusal, and `blobs.put`: the same put answered with the bundle that holds
-them as well, for its putter to `Release`),
+them as well, for its putter to `Release`. Bytes are put only where it is granted `upload` too, and so is
+every run of steps, whose log is kept as blobs),
 `lane` (streams and
-datagrams on a halo lane its program registered; a run's streams go when it
+datagrams on a halo lane its program registered, `Open` with an address and `Keep` only where it is granted `abroad` too,
+since they tell a computer outside the network where this one is; a run's streams go when it
 ends, a run handed a peer's stream ends once that peer lets the stream go or
 the link under it is lost; as many of a placement's lane runs compute at once as the computer
 has CPUs, a run that waits giving its turn to another, and a placement holds at most 1024 arrivals
 unfinished: past them a request at its door is answered 503 and a peer's stream `backlog_full`; each
 started one is a run of its own, holding a session to the node and as much memory as its program
 takes, which nothing here bounds, and a halo, as a node, raises the files it may have open to the most
-its system gives it) and `shell` (workdir paths anywhere, and commands in an `Env`: a persistent
-folder, its scope's own under the placement's or, unconfined, the placement's own,
-and how far its commands are confined. `Isolation::Unconfined` runs them as the
+its system gives it), `confined` (commands in an `Env`, each kept to a persistent folder: its scope's own under the
+placement's, of one plain name that is none of the halo's) and `shell` (workdir paths anywhere, commands in an `Env` of
+the placement's own folder that nothing confines, and all that `confined` lets).
+An env says how far its commands are confined. `Isolation::Unconfined` runs them as the
 halo's own user; `Folder` has the sandbox keep them to writing the scope's folder
 and each path it opens writable, reading the computer's system folders and the
 paths it opens read-only, on the computer's own network (Seatbelt included).
+What it opens the owner's row holds to the folders it names, unless the program has `shell`
+(`crates/halo-node/src/placed/opening.rs`). A path a program asks for is judged by where it leads, and that is what the
+sandbox is told, but for the system's own folders, which keep their names. The path in the row is judged as it stands: it
+counts only where no part of it is a link, or a command could move what its owner gave. And what lies in a folder that commands
+may write, which is each one a row of this computer opens for writing, whichever program's, and each its operator opens to runs, is
+opened with the whole of it or not at all, since such a command could put a link in the place of what was judged.
+Whatever folder the owner gives, what a node or a halo keeps on this computer stays out of it: its key, its programs' folders
+(the program's own too, since its secrets lie there, but for what the program itself put in it),
+each workspace of the ducktape home and what the service manager runs (`node_home::kept_here`), the folder around it opened child by child.
 Commands under either are told their node in `DUCKTAPE_NODE`: the halo's own door
-on this computer, and that door's lent path (below) unless the node says, as the command
+on this computer, and that door at an address of the command's own (below) unless the node says, as the command
 starts, that the network answers others than its own accounts and computers too. They are
 told the network they work on in `DUCKTAPE_NETWORK`, its link id as a compute run is told it,
 where the node answered as the command started.
@@ -2664,8 +2699,8 @@ TCP ports it names alone, and Landlock and seccomp inside; on macOS under
 Seatbelt with that network rule. A computer that cannot confine fully (a kernel
 below Linux 6.12, no `bwrap`, no `/proc` of a run's own or no cgroup for runs) refuses a `Full` env
 with its reason and never confines it less. Every confinement is built in
-`crates/halo-node/src/placed/env.rs`, which hands each system folder and opened
-path to the confiner under the name it was given: bubblewrap binds a path at
+`crates/halo-node/src/placed/env.rs`, which hands each system folder to the
+confiner under the name it was given: bubblewrap binds a path at
 that name, so a symlinked one (`/lib64` to `usr/lib`) stays where programs look
 for it. The asks that name a `Scope` or none
 (`Run`, `Start`, `RunWithin`, `StartKept` and their kin) are still read, each as
@@ -3754,7 +3789,8 @@ folders its computer's operator opens to runs, which it also reads:
 `opens` in the halo's `halo-node.toml`, a list of absolute paths the halo
 reads as it starts and adds to the confinement of every run it starts. No
 placed program names them, a file that lists none opens none, and one that
-lists a path that is not absolute stops the halo as it starts. On macOS, runs
+lists a path that is not absolute stops the halo as it starts. They are the operator's own word, written by hand
+on that computer, so neither the owner's row nor what a node keeps there limits them. On macOS, runs
 and the host's other applications have the same OS user temp and cache
 locations (`getconf
 DARWIN_USER_TEMP_DIR` and `DARWIN_USER_CACHE_DIR`). The account fixes them,
@@ -3765,7 +3801,8 @@ them shares them: every run the halo starts reads and writes what the
 account's other programs and other runs keep there, and the halo does not
 clean them at the end of a run. A run reads the offer's `read` folders alone, or, where the offer names
 none, the folders the computer's own programs lie in (`sandbox::system().read`), which core names for
-each platform. On macOS it reads beside either the developer folder its halo found (below). Every run
+each platform. What an offer names, its toolchains too, is held to the folders the computer's owner gave
+compute, as an env's paths are (above), and a run that names another is refused before it starts. On macOS it reads beside either the developer folder its halo found (below). Every run
 it accepts sees them; keep private data out of them.
 
 The host runs each run in a folder of its own under the placement's folder
@@ -3777,7 +3814,7 @@ wait: first, only where another run holds its first line's seat (below), that it
 waits for that run to end, then that it asks its node which chain this is and
 where its members answer, then, where it names lines, that it lays them from the
 cache, which waits for room on a full disk (below). A run handed no node
-(`DUCKTAPE_NODE`, below) says there that it has none and why. The folder holds the run's log, its `steps` and, unless its
+(`DUCKTAPE_NODE`, below) says there that it has none and why. The folder holds the run's log, its `steps`, which of them goes on now (`step`), and, unless its
 first line seats it (below), its tree. The host writes each of the ask's
 `places` into the tree at its path (one blob's bytes, chunk blobs' bytes
 joined in order, or bytes the ask carries, executable where `exec` says), then
@@ -3882,9 +3919,7 @@ into it and writes 1000, the
 kernel's highest, to its `oom_score_adj` before it execs the keeper, so the
 keeper and every process it starts (pasta or bubblewrap, or a shell's command)
 are in that cgroup and are what the kernel takes first when memory runs out, never
-the halo. A command without a keeper, which ends with the halo (a `Run` in an unconfined or `Folder`
-env), has a cgroup in the group too, named `command-` and a count, so the halo's leaf holds the halo
-alone. On its way in each removes the cgroups whose runs have ended,
+the halo. On its way in each removes the cgroups whose runs have ended,
 which the kernel refuses for one that still holds a process, and a lock on the group
 keeps it from one another has made and not entered yet. Where the halo made no
 `keepers`, as where it runs no confined work, every command stays in the halo's own cgroup.
@@ -3918,7 +3953,7 @@ lie on another disk. A halo program that has no such op, or refuses it, is told 
 with no restart of the halo. On macOS there is no cgroup, so only the disk is held to a limit there, and a computer that runs no
 confined work holds to none.
 
-A placed program with `process`, `shell` or `command` may ask what is in use (`Used`, a `process` ask, answered as an
+A placed program with `process`, `shell`, `confined` or `command` may ask what is in use (`Used`, a `process` ask, answered as an
 `Open<halo::InUse>`): the CPU time all that this halo started has taken, the memory it holds with the files
 it read told apart, what the caches keep and what a run could still write; and, of each run and
 named command of the program that asks, the CPU time, the memory and the most memory it held. Each is read
@@ -4047,20 +4082,32 @@ members names an address on the chain needs none for it:
   all the same, over the relayed link.
 
 On a network that answers its own accounts and computers alone, a command that holds no key
-of an account would be answered nothing, so the run is handed the door at its lent path,
-direct or relayed: under it the door asks for a query, a scan, the program list, a program's
-changes, blobs and `/v1/health` as this computer, with the halo's pass and signature in place
-of the caller's (`node_client::Client::asked_for`, `socket_at`). The changes are among them
+of an account would be answered nothing, so each step is handed the door at an address of its own
+(`crates/halo-node/src/attached/lent.rs`), direct or relayed: under it the door asks as this computer, with the halo's
+pass and signature in place
+of the caller's (`node_client::Client::asked_for`, `socket_at`), as far as the step's `Reads` go
+(`ProcessAsk::StepsThatRead`): `Nothing` hands it no address and opens the door's port to it no more than any other;
+`These` answers blobs and the queries, scans and changes of the programs it names, each by the names it had before as well, which no
+other program can take, and what it asks of another goes on as the
+step asked it where it signed with a key of its own, and is refused by the program's name where it did not; `Everything` answers all of them, the
+program list and `/v1/health` too. A code that asks by the older `Steps`, and a command in an env, has `Everything`. Its asker says what a step
+reads, and the halo holds no opinion of it: in compute that is the program's rule, and the run's log ends with the programs its steps
+read, so whoever tightens it can see what they need. A run asks where its members answer before it starts, and its
+places are the halo's to read, so neither is a step's. The changes are among them
 because a push follows the blobs program until its pack is held, and health because an agent
 that looks after a computer starts there, and holds no key of its own in its shell. What is
 asked so is no more
 than any account of the network reads, but for a member's computer under read lists: a member
 reads the node's own records whatever the lists say, so its commands read health there, which
 holds names and times and nothing a program keeps.
-Everything else under the path goes as the caller asked it. The path is a digest of
-what the halo's key signs, so it stands after a restart, and nobody but the commands
-the halo starts is told it: another program on the computer, or a page in its browser,
-finds the plain door, which asks nothing as this computer.
+Everything else under the address goes as the caller asked it. The address says whose it is (the command's folder in the
+halo's home, 16 random bytes also kept in that folder as `address`, a run's step, and what it reads) and is signed with
+the halo's key, so it stands after a restart, no command makes a wider one of its own, and
+nobody but that command is told it: another program on the computer, or a page in its browser,
+finds the plain door, which asks nothing as this computer. It answers while its command's keeper runs, a step's in that step's turn
+alone, so one written into a log, or sent away by a library in a build, opens nothing once the command has ended. A server that a command starts and leaves
+running reads the network by it no longer either. A halo from before told every command one path, for good:
+that one answers for as long as a command such a halo started still runs (one with no `address` in its folder), and never after.
 
 A run is handed its node whatever `connect` lists, since its steps fetch its forge
 inputs from there. `connect` says what else it reaches: a run handed the door may
@@ -4242,8 +4289,8 @@ What a run keeps, and what its kept files mean, is the guest's: compute keeps
 (programs `crates/halo-extension-compute`).
 
 A confined run, and every command a program starts in an env (`KeptIn`,
-`AskingIn`, a fully confined `RunIn`, and the older `Start`, `StartWithin`,
-`StartKept`, `StartAsking`), is kept by a keeper of its own: the halo's running program started
+`AskingIn`, `RunIn`, and the older `Start`, `StartWithin`,
+`StartKept`, `StartAsking`, `Run`, `RunWithin`), is kept by a keeper of its own: the halo's running program started
 as `halo keep` in a session of its own, which holds a folder for the command's
 life, writes its output there or into the log it is given, takes a stop through
 the folder's FIFO and leaves the command's end there. That word is read before anything
@@ -4283,11 +4330,18 @@ kept is its own: once its slot leaves this computer its commands are stopped and
 cleared, and on each reconcile the halo stops and clears what a folder no slot
 places here any more kept (`kept` and `compute/runs`), every such folder on its
 first reconcile, when it also removes each folder of `process-logs` that names
-no folder of a placement (those of the earlier per-placement-id logs included). A whole `RunIn` that is not fully confined is the halo's
-own child and dies with it. The halo lets a confined run go, and stops it, only
-once its slot leaves this computer or asks for grants it doesn't accept. A name
+no folder of a placement (those of the earlier per-placement-id logs included). A whole `RunIn`, which its program waits for in the
+ask itself, is kept so too, and stopped and cleared by the halo that finds it after a restart, since nobody waits for it by then. The halo lets
+a confined run go, and stops it, once its slot leaves this computer, asks for grants it doesn't accept or is no longer given
+what the run has open. A name
 is its own until its end is told: a second `Steps`, `KeptIn` or `AskingIn` under it
 before then is refused.
+
+What a command or a run has open stands beside it (`shown` in its folder: whether nothing confines it, and else each
+folder opened to it, links followed). As the owner's row changes, the halo stops each one that has something open the row gives no more, or
+whose power it gives no more, whichever halo started it, and judges each once more right after it started, since the row may have changed
+meanwhile. The rest go on. A command from before, with nothing beside it, goes on while its program has `shell`.
+Hearing of a command and stopping it ask for no folder, so a program still ends what it started under a wider row.
 
 A shell command started to take asks (`AskingIn`) is kept the same way and
 is given an asks folder, `asks` in its kept folder (a confined command may write
@@ -4313,7 +4367,8 @@ the time it was written; it is the node's log where the halo runs inside one. No
 says as much, since every one at `DUCKTAPE_NODE` that is not of the chain is answered by the
 node the halo goes through, often another computer. A halo inside the app keeps no log of its
 own: the app's holds the lines of every network it has a halo on, so `logs` is refused there,
-saying so. What a placed program logs stands in neither: that is the program's own log, below.
+saying so. A command of a program without `shell` is refused it as well: who reads a computer's log is its owner's to
+say (below), and such a command is held to less than its owner. What a placed program logs stands in neither: that is the program's own log, below.
 `left` lists what the env's earlier commands left running, which a command confined to
 its folder may not signal, and `end` asks one of those to stop, or
 with `--now` stops it at once. A process was left when it carries the env's folder as
@@ -4390,7 +4445,8 @@ At each start the halo reads both rows proven at its newest head, follows the li
 checksum again and compares: a row that is not there answers `Unapproved`, and another checksum, or a row that holds none
 yet, `Another` with the one found, which is how a first approval and one for an updated file learn what
 to name (`crates/halo-node/src/placed/approved.rs`). A file is summed by its bytes; with parts, the sum covers the
-file's, each part's path and sum and where each link leads, and a link out of that folder is refused. The
+file's, each part's path and sum and where each link leads, and a link out of that folder is refused. Where the
+way to the file, its parts or the folder it works in goes through a folder other programs' commands may write, the start is refused. The
 file and its parts may not lie in the folder the command writes, nor may that folder hold or lie in the
 halo's home or the placement's own. The command runs as in a `Full` env with that folder as its home and its one writable place,
 reading the system folders, its file and its parts, except that it is given no way to its node:
@@ -5968,8 +6024,8 @@ know refuses the record by its number.
 
 Four kinds of file and row are outside this. A JSON file is read by its field
 names, so it grows by a field (the peer book but for that table, a kept
-command's record, a run's leases, its keeper's steps, the cache's manifest). A
-bare height, count, position or blob id has no shape to change
+command's record, what it has open (`shown`), a run's leases, its keeper's steps, the cache's manifest). A
+bare height, count, position, blob id or draw (a command's `address`) has no shape to change
 (`core/<version>/node.blob` is one), nor has the digest beside a kept compiled
 module or a file that says in one word how a store was left
 (`<network>-marshal.mark`). What can be made again is: a snapshot that does not

@@ -4,13 +4,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use commonware_cryptography::Signer as _;
 
 use super::*;
+use crate::attached::lent::Lender;
 
 const NAMED: [&str; 1] = ["wss://pond.example:443"];
 const PORTS: [&[u16]; 4] = [&[], &[4873], &[443], &[443, 53]];
 
 fn api(bound: &str, path: Option<Path>) -> OwnApi {
-    let key = PrivateKey::from_seed(1);
-    OwnApi::new(bound.parse().unwrap(), &key, move || path)
+    OwnApi::new(bound.parse().unwrap(), lender(), move || path)
+}
+
+fn lender() -> Arc<Lender> {
+    Arc::new(Lender::new(PrivateKey::from_seed(1), "/halo".into()))
 }
 
 fn here() -> Way {
@@ -58,8 +62,8 @@ fn only_a_door_elsewhere_and_no_member_in_reach_leave_no_way() {
     let named = told::network(&NAMED, false);
     for bound in ["192.168.75.48:9180", "127.0.0.2:9180", "[::1]:9180"] {
         let elsewhere = api(bound, Some(Path::Direct));
-        assert_eq!(elsewhere.way(&unnamed, &[443]), told::NONE, "{bound}");
-        assert_eq!(elsewhere.way(&named, &[4873]), told::NONE, "{bound}");
+        assert_eq!(elsewhere.way(&unnamed, &[443]), Way::NOWHERE, "{bound}");
+        assert_eq!(elsewhere.way(&named, &[4873]), Way::NOWHERE, "{bound}");
         assert_eq!(elsewhere.way(&named, &[443]), pond(), "{bound}");
     }
 }
@@ -69,8 +73,8 @@ fn a_network_that_answers_its_own_alone_is_asked_as_this_computer() {
     let network = told::network(&NAMED, true);
     for path in [Path::Direct, Path::Relayed] {
         let way = api("127.0.0.1:9180", Some(path)).way(&network, &[443]);
-        let url = way.url().unwrap();
-        assert!(url.starts_with("http://127.0.0.1:9180/"), "{url}");
+        let url = way.url(&Lent::told("/command/ab"));
+        assert_eq!(url.unwrap(), "http://127.0.0.1:9180/command/ab");
         assert_eq!(way.loopback_port(), Some(9180));
     }
 }
@@ -79,8 +83,7 @@ fn a_network_that_answers_its_own_alone_is_asked_as_this_computer() {
 fn the_link_in_is_asked_each_time_so_a_command_follows_how_it_stands_now() {
     let direct = Arc::new(AtomicBool::new(false));
     let now = direct.clone();
-    let key = PrivateKey::from_seed(1);
-    let own = OwnApi::new("127.0.0.1:9180".parse().unwrap(), &key, move || {
+    let own = OwnApi::new("127.0.0.1:9180".parse().unwrap(), lender(), move || {
         Some(match now.load(Ordering::Relaxed) {
             true => Path::Direct,
             false => Path::Relayed,

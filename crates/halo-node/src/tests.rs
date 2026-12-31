@@ -13,14 +13,19 @@ use crate::{
 };
 
 #[test]
-fn a_computer_whose_settings_name_any_grant_can_tell_its_counts_too() {
+fn a_computer_whose_settings_name_any_grant_can_tell_its_counts_too_and_does_the_grants_parts() {
     let accepts = |named: &[&str]| {
         let named: Vec<String> = named.iter().map(|name| (*name).to_owned()).collect();
         accepted(Some(&named)).unwrap()
     };
     let written_before = accepts(&["submit", "http"]);
-    let and_counts = [Capability::Submit, Capability::Http, Capability::Counts];
-    assert_eq!(written_before, and_counts);
+    let and_more = [
+        Capability::Http,
+        Capability::Submit,
+        Capability::Upload,
+        Capability::Counts,
+    ];
+    assert_eq!(written_before, and_more);
     assert_eq!(accepts(&["counts"]), [Capability::Counts]);
     assert_eq!(accepts(&[]), Vec::new());
     assert_eq!(accepted(None).unwrap(), Capability::BY_DEFAULT);

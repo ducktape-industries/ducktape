@@ -4,13 +4,16 @@ use std::collections::BTreeMap;
 
 use abi::carrier::{self, valset};
 use abi::kernel::validators::QueryPolicy;
+use abi::role::halo::{Capability, Opened};
 use axum::http::StatusCode;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 
 use super::*;
+use crate::attached::lent::Lender;
 use crate::attached::way::told;
 use crate::placed::blobs::{Blobs, no_room};
+use crate::placed::opening::Place;
 
 fn folder() -> tempfile::TempDir {
     tempfile::tempdir().unwrap()
@@ -38,7 +41,11 @@ fn real(path: &Path) -> PathBuf {
 }
 
 fn located_folder(dir: &Path, logs: &Path, opened: Vec<Opened>) -> Located {
-    located(dir, logs, &env(opened, Isolation::Folder)).unwrap()
+    located(dir, logs, &env(opened, Isolation::Folder), &Opening::Whole).unwrap()
+}
+
+fn lender(key: &PrivateKey) -> std::sync::Arc<Lender> {
+    std::sync::Arc::new(Lender::new(key.clone(), "/halo".into()))
 }
 
 fn argv(words: &[&str]) -> Vec<String> {
@@ -65,7 +72,17 @@ fn a_confined_folder_that_is_not_a_plain_path_inside_the_placements_is_refused()
     let (dir, logs) = (folder(), folder());
     let isolations = [Isolation::Folder, Isolation::Full { connect: vec![443] }];
     for isolation in isolations {
-        for asked in ["", "/abs", "../x", "a/../b", "./a", "secrets", "secrets/a"] {
+        for asked in [
+            "",
+            "/abs",
+            "../x",
+            "a/../b",
+            "./a",
+            "secrets",
+            "secrets/a",
+            "images",
+            "kept/7",
+        ] {
             let asked_env = Env {
                 scope: Scope {
                     folder: asked.into(),
@@ -73,7 +90,8 @@ fn a_confined_folder_that_is_not_a_plain_path_inside_the_placements_is_refused()
                 },
                 isolation: isolation.clone(),
             };
-            let refused = located(dir.path(), logs.path(), &asked_env).unwrap_err();
+            let refused =
+                located(dir.path(), logs.path(), &asked_env, &Opening::Whole).unwrap_err();
             assert_eq!(refused.reason, reason::INVALID_INPUT, "{asked:?}");
         }
     }
@@ -89,19 +107,22 @@ fn an_unconfined_env_naming_no_folder_runs_in_the_placements_own_and_is_kept_as_
         },
         isolation: Isolation::Unconfined,
     };
-    let located = located(dir.path(), logs.path(), &own).unwrap();
+    let located = located(dir.path(), logs.path(), &own, &Opening::Whole).unwrap();
     assert_eq!(located.folder, real(dir.path()));
     assert_eq!(located.kept_as(), None);
     let made = Made {
         located,
         how: How::Unconfined(Told {
-            way: told::NONE,
+            way: Way::NOWHERE,
             network: None,
         }),
     };
-    let command = made.command(&argv(&["true"])).unwrap().unwrap();
+    let image = Path::new("/opt/halo/bin/halo");
+    let given = Given::default();
+    let keeper = (made.keeper(image, dir.path(), &given, &argv(&["true"]))).unwrap();
     let at = real(dir.path());
-    assert_eq!(command.get_current_dir(), Some(at.as_path()));
+    assert_eq!(keeper.keeper.get_current_dir(), Some(at.as_path()));
+    assert_eq!(keeper.within, None);
 }
 
 #[test]
@@ -145,7 +166,7 @@ fn an_opened_path_that_is_not_there_opens_nothing_and_a_relative_one_is_refused(
         writable: false,
     };
     let asked = env(vec![relative], Isolation::Folder);
-    let refused = super::located(dir.path(), logs.path(), &asked).unwrap_err();
+    let refused = super::located(dir.path(), logs.path(), &asked, &Opening::Whole).unwrap_err();
     assert_eq!(refused.reason, reason::INVALID_INPUT);
 }
 
@@ -247,11 +268,11 @@ fn a_full_env_writes_its_folder_and_reaches_the_ports_it_was_given_alone() {
 fn a_full_env_is_told_its_node_whatever_its_ports_and_connects_to_it_beside_them() {
     let key = PrivateKey::from_seed(1);
     let told = |bound: &str, path, members: &[&str], ports: &[u16], closed| {
-        let own = OwnApi::new(bound.parse().unwrap(), &key, move || Some(path));
+        let own = OwnApi::new(bound.parse().unwrap(), lender(&key), move || Some(path));
         let network = told::network(members, closed);
         let mut connect = ports.to_vec();
         let way = way_opened(&own, &network, &mut connect);
-        (way.url(), connect)
+        (way.url(&Lent::told("/command/ab")), connect)
     };
     let named = ["wss://pond.example:443"];
     let here = "127.0.0.1:9180";
@@ -275,8 +296,7 @@ fn a_full_env_is_told_its_node_whatever_its_ports_and_connects_to_it_beside_them
     assert_eq!(told(elsewhere, direct, &[], &[22], false), (None, vec![22]));
     for path in [direct, relayed] {
         let (url, connect) = told(here, path, &named, &[22], true);
-        let url = url.unwrap();
-        assert!(url.starts_with("http://127.0.0.1:9180/"), "{url}");
+        assert_eq!(url.unwrap(), "http://127.0.0.1:9180/command/ab");
         assert_eq!(connect, [22, 9180]);
     }
 }
@@ -296,17 +316,25 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
     let full = Full {
         rules: full_rules(&located.rules, vec![443], false),
         env: kept_env(&located.folder),
+        told: Told {
+            way: told::lent("127.0.0.1:9180"),
+            network: Some("pond-0a1b2c3d".into()),
+        },
         leads: Leads::AsItsComputer { loopback: None },
         wrapper: Wrapper::Seatbelt,
     };
     let made = Made {
         located,
-        how: How::Full(full),
+        how: How::Full(Box::new(full)),
     };
     let image = Path::new("/opt/halo/bin/halo");
     let asked = argv(&["sh", "-c", "true"]);
-    assert!(made.command(&asked).unwrap().is_none());
-    let keeper = made.keeper(image, kept.path(), None, &asked).unwrap();
+    let lent = Lent::told("/command/ab");
+    let given = Given {
+        lent: Some(&lent),
+        ..Given::default()
+    };
+    let keeper = made.keeper(image, kept.path(), &given, &asked).unwrap();
     assert_eq!(keeper.within, None);
     let said: Vec<&OsStr> = keeper.argv.iter().map(OsString::as_os_str).collect();
     assert_eq!(said[0], image.as_os_str());
@@ -319,7 +347,13 @@ fn a_fully_confined_commands_keeper_starts_it_under_confine_with_no_reach_of_its
         .unwrap();
     let command = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new("true")];
     assert_eq!(&said[ends + 1..], command);
-    assert!(kept.path().join(ENV_FILE).exists());
+    let env = wrap::env_read(&kept.path().join(ENV_FILE)).unwrap();
+    let node = (
+        backend::NODE.into(),
+        "http://127.0.0.1:9180/command/ab".into(),
+    );
+    let network = (backend::NETWORK.into(), "pond-0a1b2c3d".into());
+    assert!(env.contains(&node) && env.contains(&network), "{env:?}");
 }
 
 #[test]
@@ -354,7 +388,11 @@ fn an_approved_command_is_confined_to_what_its_approval_names_and_asks_its_progr
     let image = Path::new("/opt/halo/bin/halo");
     let asked = found.argv(&approved).unwrap();
     let asking = Asking::made(dir.path(), kept.path()).unwrap();
-    let keeper = (made.keeper(image, kept.path(), Some(&asking), &asked)).unwrap();
+    let given = Given {
+        asking: Some(&asking),
+        lent: None,
+    };
+    let keeper = (made.keeper(image, kept.path(), &given, &asked)).unwrap();
     let said: Vec<&str> = (keeper.argv.iter())
         .map(|arg| arg.to_str().unwrap())
         .collect();
@@ -426,7 +464,7 @@ fn a_command_led_beyond_is_told_its_one_place_and_where_it_hears_of_a_further_ad
     );
     let image = Path::new("/opt/halo/bin/halo");
     let asked = found.argv(&approved).unwrap();
-    let keeper = made.keeper(image, kept.path(), None, &asked).unwrap();
+    let keeper = (made.keeper(image, kept.path(), &Given::default(), &asked)).unwrap();
     let further = kept.path().join(beyond::FURTHER);
     let said: Vec<&str> = (keeper.argv.iter())
         .map(|arg| arg.to_str().unwrap())
@@ -463,7 +501,7 @@ fn a_command_that_may_reach_one_place_starts_only_where_addresses_are_told_apart
 async fn a_command_is_told_its_network_and_lent_its_computers_reads_unless_that_answers_others_too()
 {
     let key = PrivateKey::from_seed(1);
-    let own_api = OwnApi::new("127.0.0.1:9180".parse().unwrap(), &key, || None);
+    let own_api = OwnApi::new("127.0.0.1:9180".parse().unwrap(), lender(&key), || None);
     let own = told::own("127.0.0.1:9180");
     let lent = own_api.way(&told::network(&[], true), &[]);
     assert_ne!(own, lent);
@@ -516,21 +554,60 @@ fn a_folder_confined_commands_keeper_confines_it_to_the_folders_reach() {
     let made = Made {
         located,
         how: How::Folder(Told {
-            way: told::lent("127.0.0.1:9180", "/lent"),
+            way: told::lent("127.0.0.1:9180"),
             network: Some("pond-0a1b2c3d".into()),
         }),
     };
     let image = Path::new("/opt/halo/bin/halo");
-    let keeper = made
-        .keeper(image, kept.path(), None, &argv(&["true"]))
-        .unwrap();
+    let lent = Lent::told("/command/ab");
+    let given = Given {
+        lent: Some(&lent),
+        ..Given::default()
+    };
+    let keeper = (made.keeper(image, kept.path(), &given, &argv(&["true"]))).unwrap();
     let said = |name: &str| {
         let mut envs = keeper.keeper.get_envs();
         envs.find(|(named, _)| *named == name).unwrap().1
     };
-    let node = OsStr::new("http://127.0.0.1:9180/lent");
+    let node = OsStr::new("http://127.0.0.1:9180/command/ab");
     assert_eq!(said(backend::NODE), Some(node));
     assert_eq!(said(backend::NETWORK), Some(OsStr::new("pond-0a1b2c3d")));
     assert_eq!(keeper.within.unwrap().write, write);
     assert_eq!(keeper.argv, [OsString::from("true")]);
+}
+
+#[test]
+fn a_program_let_run_only_confined_commands_runs_none_as_the_owner_and_each_in_a_folder_of_one_name()
+ {
+    let (dir, logs, given) = (folder(), folder(), folder());
+    let confined = abi::role::halo::Given {
+        powers: vec![Capability::Confined],
+        folders: vec![opened(&real(given.path()), true)],
+        ..Default::default()
+    };
+    let opening = Opening::of(&Place {
+        given: &confined,
+        written: &Default::default(),
+        dir: dir.path(),
+        home: dir.path(),
+    })
+    .unwrap();
+    let asked = |folder: &str, opened: Vec<Opened>, isolation| {
+        let scope = Scope {
+            folder: folder.to_owned(),
+            opened,
+        };
+        located(dir.path(), logs.path(), &Env { scope, isolation }, &opening)
+    };
+    for folder in ["", "21"] {
+        let refused = asked(folder, Vec::new(), Isolation::Unconfined).unwrap_err();
+        assert_eq!(refused.reason, reason::UNAUTHORIZED, "{folder:?}");
+    }
+    let nested = asked("21/deeper", Vec::new(), Isolation::Folder).unwrap_err();
+    assert_eq!(nested.reason, reason::INVALID_INPUT);
+    let owners = asked("21", vec![opened(logs.path(), false)], Isolation::Folder);
+    assert_eq!(owners.unwrap_err().reason, reason::UNAUTHORIZED);
+    let shown = vec![opened(given.path(), true)];
+    let located = asked("21", shown, Isolation::Folder).unwrap();
+    assert!(located.rules.write.contains(&real(given.path())));
 }

@@ -1,29 +1,29 @@
-//! The commands a placed program runs through `process`: a whole run in its own process group that
-//! dies with the halo, or a started command or confined run kept by a keeper of its own, found again
-//! by its name after a code change or a halo's restart, stopped once asked or its slot leaves, and let
-//! go, its end told, once the run it was told to ended well. All of them are held to what the
-//! computer's owner lends its network, and what they use of it is told to a program that asks.
+//! The commands a placed program runs through `process`, each kept by a keeper of its own and found again after a code
+//! change or a halo's restart, by its name where it has one: stopped once asked, once its slot leaves, once it has open
+//! what the computer's owner gives its program no longer or, where it was run whole, once the halo that asked it is
+//! gone, and let go, its end told, once the run it was told to ended well. All of them are held to what the owner lends
+//! the network, and what they use of it is told to a program that asks.
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt as _;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use abi::open::Open;
 use abi::role::halo::{
-    ApprovedAsk, ApprovedSaid, ApprovedStart, Ended, Env, InUse, Isolation, Phase, PlacementId,
-    ProcessAsk, RunInUse, Scope, Share, Started, Steps, Stopped, Waited,
+    ApprovedAsk, ApprovedSaid, ApprovedStart, Capability, Ended, Env, Given, InUse, Isolation,
+    Phase, PlacementId, ProcessAsk, Reads, RunInUse, Scope, Share, Started, Steps, Stopped, Waited,
 };
 use abi::{Refusal, reason};
 use memory::Memory;
 use node_home::CpuList;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
+
+use crate::attached::lent::{BEGAN, Lender};
 
 use super::approved::{self, Approvals, Rows};
 use super::aside::aside;
@@ -34,25 +34,45 @@ use super::compute::backend::{blocking, log_end};
 use super::compute::cache::{Allowance, Cache, Lease, removed};
 use super::compute::cgroup::{self, Runs};
 use super::compute::decide::{Ending, last_line};
-use super::compute::keep::{self, Keeping, Kept, Within};
+use super::compute::keep::{self, IMAGES, Keeping, Kept, Within};
 use super::compute::ready::{Readiness, Ready};
-use super::compute::run::{self as confined_run, Asked, Found, Heard};
+use super::compute::run::{self as confined_run, Allowed, Asked, Found, Heard};
 use super::compute::used::{self, Used};
 use super::dialogue::Dialogue;
 use super::env::{self, Made};
+use super::opening::{Place, PlaceNow, Shown, Written};
+use super::secrets::SECRETS;
 
 const UNCLAIMED: &str = "unclaimed";
 const SEEN: &str = "seen";
 const KEPT: &str = "kept";
 const RECORD: &str = "command";
 const COMPUTE: &str = "compute";
+const RUNS: &str = "runs";
 const CACHE: &str = "cache";
-pub(super) const TAKES: [u8; 29] = [
+/// Where the bytes a program or its command puts as a blob lie on their way.
+pub(super) const BLOBS: &str = "blobs";
+pub(super) const TAKES: [u8; 30] = [
     0, 1, 2, 3, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
-    31, 32, 33, 34,
+    31, 32, 33, 34, 35,
 ];
 const NUMBERED: &str = "numbered";
 const NUMBERED_WRITING: &str = "numbered.new";
+
+/// Whether what has this name in a placement's folder is the halo's: the program's secrets, and what it keeps there of
+/// the program's commands.
+pub(super) fn is_the_halos(name: &OsStr) -> bool {
+    let own = [
+        SECRETS,
+        KEPT,
+        COMPUTE,
+        IMAGES,
+        BLOBS,
+        NUMBERED,
+        NUMBERED_WRITING,
+    ];
+    own.iter().any(|own| name == *own)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
@@ -63,6 +83,9 @@ struct Record {
     asks: Option<PathBuf>,
     #[serde(default)]
     approval: Option<Approval>,
+    /// Whether its program waits for its end in the ask that ran it, and so not past that halo.
+    #[serde(default)]
+    whole: bool,
 }
 
 /// The approval a command was started under: its name, and its rows as the start read them.
@@ -191,24 +214,36 @@ impl Told {
     }
 }
 
-/// The slot a program asks from: its program, its placement and its folders on this computer, the
-/// halo's own home there, where what the computer's owner approved is read, and what lies beyond it.
+/// The slot a program asks from: its program, its placement, what it is judged by and its folders on this
+/// computer, where what the computer's owner approved is read, and what lies beyond it.
 #[derive(Clone, Copy)]
 pub(crate) struct Slot<'a> {
     pub(crate) service: &'a str,
     pub(crate) placement: PlacementId,
-    pub(crate) dir: &'a Path,
+    pub(crate) place: &'a PlaceNow,
     pub(crate) logs: &'a Path,
-    pub(crate) home: &'a Path,
     pub(crate) approvals: &'a dyn Approvals,
     pub(crate) beyond: &'a Beyond,
 }
 
-/// A slot as its approvals are judged: whether its program holds `command` there still.
+/// A slot as what goes on there is judged.
 pub(crate) struct Judged {
     pub(crate) program: String,
     pub(crate) dir: PathBuf,
-    pub(crate) commands: bool,
+    pub(crate) given: Given,
+}
+
+/// All the slots of a halo, as what goes on there is judged.
+pub(crate) struct Whom<'a> {
+    pub(crate) home: &'a Path,
+    pub(crate) written: Written,
+    pub(crate) slots: &'a [Judged],
+}
+
+/// By what a command or a run goes on.
+enum By {
+    Approval(Approval),
+    Shown(Shown),
 }
 
 trait Named {
@@ -370,12 +405,18 @@ struct Starting<'a> {
     argv: &'a [String],
     background: bool,
     approval: Option<Approval>,
+    whole: bool,
+    /// Who lends it the address it finds its node at, none for one that has no way there.
+    lender: Option<&'a Lender>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum AskedAs {
     In(InEnv),
-    Steps(Steps),
+    Steps {
+        steps: Steps,
+        reads: Vec<Reads>,
+    },
     Next {
         id: u64,
         every_ms: Option<u64>,
@@ -449,6 +490,8 @@ struct Awaited {
     id: u64,
     every_ms: Option<u64>,
     held: Vec<String>,
+    /// Whether the halo's own log is told to it: to a program that may read it on this computer's disk.
+    reads_the_log: bool,
 }
 
 fn awaited(id: u64, every_ms: Option<u64>) -> Awaited {
@@ -456,6 +499,7 @@ fn awaited(id: u64, every_ms: Option<u64>) -> Awaited {
         id,
         every_ms,
         held: Vec::new(),
+        reads_the_log: false,
     }
 }
 
@@ -538,7 +582,11 @@ fn asked_as(ask: ProcessAsk) -> AskedAs {
             ask,
             kind,
         } => in_env(env_of(scope), Verb::PutAsked { id, ask, kind }),
-        ProcessAsk::Steps(steps) => AskedAs::Steps(steps),
+        ProcessAsk::Steps(steps) => {
+            let reads = vec![Reads::Everything; steps.steps.len()];
+            AskedAs::Steps { steps, reads }
+        }
+        ProcessAsk::StepsThatRead { steps, reads } => AskedAs::Steps { steps, reads },
         ProcessAsk::RunIn { env, argv } => in_env(env, Verb::Run { argv }),
         ProcessAsk::KeptIn {
             env,
@@ -564,7 +612,10 @@ fn asked_as(ask: ProcessAsk) -> AskedAs {
             id,
             every_ms,
             held,
-        } => in_env(env, Verb::Next(Awaited { id, every_ms, held })),
+        } => {
+            let awaited = awaited(id, every_ms);
+            in_env(env, Verb::Next(Awaited { held, ..awaited }))
+        }
         ProcessAsk::StopIn { env, id } => in_env(env, Verb::Stop { id }),
         ProcessAsk::StartApproved { name, command } => AskedAs::StartApproved { name, command },
         ProcessAsk::WriteApproved { id, bytes } => AskedAs::WriteApproved { id, bytes },
@@ -597,35 +648,6 @@ fn run_in_use(name: String, used: Used) -> RunInUse {
 
 fn failed(why: String) -> Refusal {
     Refusal::new(reason::WRONG_STATE, why)
-}
-
-async fn ran(
-    mut command: std::process::Command,
-    argv: &[String],
-    runs: Runs,
-) -> Result<Ended, Refusal> {
-    super::compute::group::dies_with_parent(&mut command);
-    let unrun = |why: String| failed(format!("{} could not run: {why}", argv[0]));
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = keep::apart(move || {
-        cgroup::onto(runs.cpus.as_ref())?;
-        match runs.keepers {
-            Some(group) => cgroup::output_in(&group, command),
-            None => command.output(),
-        }
-    })
-    .await
-    .map_err(|lost| unrun(lost.to_string()))?
-    .map_err(|error| unrun(error.to_string()))?;
-    Ok(Ended {
-        exit_code: status.code(),
-        signal: status.signal(),
-        stdout,
-        stderr,
-    })
 }
 
 fn log_for(logs: &Path, id: u64) -> std::io::Result<PathBuf> {
@@ -700,11 +722,23 @@ fn keeper_of(
 ) -> Result<Launching, Refusal> {
     recorded_as(folder, record)
         .map_err(|why| failed(format!("the command was not kept in its folder: {why}")))?;
+    if let Some(shown) = starting.made.shown() {
+        shown.kept(folder).map_err(failed)?;
+    }
+    let lends = |lender: &Lender| {
+        let began = lender.began(folder)?;
+        Ok(lender.lends(&began, None, Reads::Everything))
+    };
+    let lent = (starting.lender.map(lends).transpose()).map_err(failed)?;
+    let given = env::Given {
+        asking,
+        lent: lent.as_ref(),
+    };
     let env::Keeper {
         mut keeper,
         within,
         argv,
-    } = starting.made.keeper(image, folder, asking, starting.argv)?;
+    } = starting.made.keeper(image, folder, &given, starting.argv)?;
     keep::entering(&mut keeper, runs);
     let keeping = match (&record.log, &record.approval) {
         (Some(log), _) => Keeping::Logged(log.clone()),
@@ -935,6 +969,12 @@ impl Processes {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The folders this computer's operator opened to every run.
+    pub(crate) fn runs_open(&self) -> Vec<PathBuf> {
+        let ready = self.0.ready.runs.as_ref();
+        ready.map(|ready| ready.opened.clone()).unwrap_or_default()
+    }
+
     fn runs(&self) -> Runs {
         let ready = self.0.ready.runs.as_ref().ok();
         let keepers = ready.and_then(|ready| ready.keepers.clone());
@@ -959,18 +999,23 @@ impl Processes {
         let Slot {
             service,
             placement,
-            dir,
+            place,
             ..
         } = slot;
+        let dir = place.dir.as_path();
         self.commands_found(service, placement, dir).await?;
         match asked_as(ask) {
             AskedAs::In(asked) => self.asked_in(slot, &talk, asked, told).await,
-            AskedAs::Steps(steps) => {
-                let started = self.confined(service, placement, dir, talk, steps).await?;
+            AskedAs::Steps { steps, reads } => {
+                let started = self.confined(slot, talk, steps, reads).await?;
                 Ok(abi::encode(&started))
             }
             AskedAs::Next { id, every_ms } => {
-                let waited = self.waited(service, id, every_ms, told).await?;
+                let awaited = Awaited {
+                    reads_the_log: reads_the_log(place),
+                    ..awaited(id, every_ms)
+                };
+                let waited = self.waited(service, awaited, told).await?;
                 Ok(abi::encode(&waited))
             }
             AskedAs::Stop { id } => {
@@ -1022,19 +1067,14 @@ impl Processes {
         asked: InEnv,
         told: &Told,
     ) -> Result<Vec<u8>, Refusal> {
-        let Slot {
-            service,
-            placement,
-            dir,
-            logs,
-            ..
-        } = slot;
+        let Slot { service, place, .. } = slot;
+        let dir = place.dir.as_path();
         let InEnv { env, verb } = asked;
-        let located = env::located_apart(dir, logs, &env).await?;
+        let started_in = env::started_in_apart(dir, &env);
         match verb {
             Verb::Run { argv } => {
-                let made = env::made(located, env.isolation, &self.0.ready, talk).await?;
-                let ended = self.run_in(service, dir, placement, &made, &argv).await?;
+                let made = self.made(slot, talk, &env).await?;
+                let ended = self.run_in(slot, talk, &made, &argv).await?;
                 Ok(abi::encode(&ended))
             }
             Verb::Kept {
@@ -1043,62 +1083,73 @@ impl Processes {
                 background,
                 carrying,
             } => {
-                let made = env::made(located, env.isolation, &self.0.ready, talk).await?;
+                let made = self.made(slot, talk, &env).await?;
                 let starting = Starting {
-                    placement,
+                    placement: slot.placement,
                     name,
                     made: &made,
                     argv: &argv,
                     background,
                     approval: None,
+                    whole: false,
+                    lender: Some(&talk.own_api.lender),
                 };
-                let started = self.kept_launched(service, dir, starting, carrying);
+                let started = self.kept_launched(slot, starting, carrying);
                 Ok(abi::encode(&started.await?))
             }
             Verb::Answer { id, ask, answer } => {
-                let run = self.kept_command(service, id, located.kept_as())?;
+                let run = self.kept_command(service, id, started_in.await?.as_deref())?;
                 asks::answered(run.hearing.at(id)?, &ask, &answer).await?;
                 Ok(abi::encode(&()))
             }
             Verb::PutAsked { id, ask, kind } => {
-                let run = self.kept_command(service, id, located.kept_as())?;
+                let run = self.kept_command(service, id, started_in.await?.as_deref())?;
                 let put = asks::put(talk, run.hearing.at(id)?, &ask, kind, dir).await?;
                 Ok(abi::encode(&put))
             }
             Verb::Next(awaited) => {
-                let waited = self.next(service, awaited, located.kept_as(), told);
+                let awaited = Awaited {
+                    reads_the_log: reads_the_log(place),
+                    ..awaited
+                };
+                let folder = started_in.await?;
+                let waited = self.next(service, awaited, folder.as_deref(), told);
                 Ok(abi::encode(&waited.await?))
             }
             Verb::Stop { id } => {
-                let stopped = self.stop(service, id, located.kept_as(), told).await;
+                let folder = started_in.await?;
+                let stopped = self.stop(service, id, folder.as_deref(), told).await;
                 Ok(abi::encode(&stopped))
             }
         }
     }
 
+    async fn made(&self, slot: Slot<'_>, talk: &Talk, env: &Env) -> Result<Made, Refusal> {
+        let located = env::located_apart(slot.place, slot.logs, env).await?;
+        env::made(located, env.isolation.clone(), &self.0.ready, talk).await
+    }
+
     async fn run_in(
         &self,
-        service: &str,
-        dir: &Path,
-        placement: PlacementId,
+        slot: Slot<'_>,
+        talk: &Talk,
         made: &Made,
         argv: &[String],
     ) -> Result<Ended, Refusal> {
-        if let Some(command) = made.command(argv)? {
-            return ran(command, argv, self.runs()).await;
-        }
         let starting = Starting {
-            placement,
+            placement: slot.placement,
             name: None,
             made,
             argv,
             background: false,
             approval: None,
+            whole: true,
+            lender: Some(&talk.own_api.lender),
         };
-        let started = self.kept_launched(service, dir, starting, Carrying::Nothing);
+        let started = self.kept_launched(slot, starting, Carrying::Nothing);
         let id = started.await?.id;
         let told = Told::default();
-        let ended = self.next(service, awaited(id, None), made.kept_as(), &told);
+        let ended = self.next(slot.service, awaited(id, None), made.kept_as(), &told);
         let ended = ended.await;
         self.let_go_told(told);
         match ended? {
@@ -1123,7 +1174,10 @@ impl Processes {
             return Ok(ApprovedStart::Unapproved);
         };
         let (approved, place) = rows.read()?;
-        let (dir, home) = (slot.dir.to_owned(), slot.home.to_owned());
+        let PlaceNow {
+            dir, home, written, ..
+        } = slot.place.clone();
+        let written = written.borrow().clone();
         let judging = tokio::task::spawn_blocking(move || {
             let found = approved::found(&approved)?;
             let is_the_approved = approved.sha256 == Some(found.sha256);
@@ -1132,6 +1186,7 @@ impl Processes {
                     &approved,
                     &found,
                     &own_folders(&dir, &home)?,
+                    &written,
                 )?),
                 false => None,
             };
@@ -1145,7 +1200,7 @@ impl Processes {
         };
         let _none_moves = self.0.closing.lock().await;
         let made = env::approved(
-            slot.dir,
+            &slot.place.dir,
             &approved,
             place,
             &found,
@@ -1161,8 +1216,10 @@ impl Processes {
             argv: &argv,
             background: false,
             approval: Some(Approval { command, rows }),
+            whole: false,
+            lender: None,
         };
-        let started = self.kept_launched(slot.service, slot.dir, starting, Carrying::Asks);
+        let started = self.kept_launched(slot, starting, Carrying::Asks);
         started.await.map(ApprovedStart::Started)
     }
 
@@ -1179,7 +1236,7 @@ impl Processes {
         tokio::select! {
             biased;
             _ = over => Ok(None),
-            asked = self.next_asked_of_its_program(service, &run, held) => asked.map(Some),
+            asked = self.next_asked_of_its_program(service, &run, held, false) => asked.map(Some),
         }
     }
 
@@ -1220,23 +1277,29 @@ impl Processes {
         })
     }
 
-    /// Stops each running command whose approval is not, as of `moved`, the one it was started under, or
-    /// whose program holds `command` here no more, whichever halo started it. It reads their folders and
-    /// marks nothing there: that a halo saw a command is said as its program finds it. What it could not
-    /// judge or stop it names, once it is through the others.
-    pub(crate) async fn unapproved_stopped(
+    /// Stops what goes on where it is let no longer, whichever halo started it: a command whose approval is not, as of
+    /// `moved`, the one it was started under, or whose program holds `command` here no more, and any other command or
+    /// run that has open what this computer's owner does not give its program now. It reads their folders and marks
+    /// nothing there: that a halo saw a command is said as its program finds it. What it could not judge or stop it
+    /// names, once it is through the others.
+    pub(crate) async fn no_longer_let_stopped(
         &self,
         moved: u64,
-        slots: &[Judged],
+        whom: Whom<'_>,
         approvals: &dyn Approvals,
     ) -> Result<(), String> {
+        let Whom {
+            home,
+            written,
+            slots,
+        } = whom;
         let mut judged = self.0.judged.lock().await;
         *judged = moved.max(*judged);
         let mut undone = Vec::new();
         for slot in slots {
-            let kept = slot.dir.join(KEPT);
-            let running = match blocking(move || approved_running(&kept)).await {
-                Ok(running) => running,
+            let dir = slot.dir.clone();
+            let going_on = match blocking(move || going_on(&dir)).await {
+                Ok(going_on) => going_on,
                 Err(why) => {
                     undone.push(format!(
                         "the commands of {} were not read: {why}",
@@ -1245,20 +1308,52 @@ impl Processes {
                     continue;
                 }
             };
-            for (folder, Approval { command, rows }) in running {
-                let now = match slot.commands {
-                    true => approvals.read(&slot.program, &command, *judged).await?,
-                    false => None,
+            for (folder, by) in going_on {
+                let is_let = match by {
+                    By::Approval(Approval { command, rows }) => {
+                        let now = match slot.given.has(Capability::Command) {
+                            true => approvals.read(&slot.program, &command, *judged).await?,
+                            false => None,
+                        };
+                        now == Some(rows)
+                    }
+                    By::Shown(shown) => {
+                        let (given, dir) = (slot.given.clone(), slot.dir.clone());
+                        let (home, written) = (home.to_owned(), written.clone());
+                        let lets = move || {
+                            let place = Place {
+                                given: &given,
+                                written: &written,
+                                dir: &dir,
+                                home: &home,
+                            };
+                            Ok(place.lets(&shown))
+                        };
+                        blocking(lets).await?
+                    }
                 };
-                if now == Some(rows) {
+                if is_let {
                     continue;
                 }
-                if let Err(error) = keep::stop(&folder) {
+                if let Err(error) = self.stopped_in(&folder) {
                     undone.push(format!("{} was not stopped: {error}", folder.display()));
                 }
             }
         }
         all_done(undone)
+    }
+
+    /// Stops the command or the run kept in `folder`, which its program hears as if it had stopped it.
+    fn stopped_in(&self, folder: &Path) -> std::io::Result<()> {
+        let confining = self.confining();
+        let run = (confining.runs.values()).find(|run| run.log.parent() == Some(folder));
+        match run {
+            Some(run) => {
+                run.end(Ending::Stopped);
+                Ok(())
+            }
+            None => keep::stop(folder),
+        }
     }
 
     /// Closes the addresses this computer has now to each command that runs led beyond it in the folders of
@@ -1294,11 +1389,12 @@ impl Processes {
 
     async fn kept_launched(
         &self,
-        service: &str,
-        dir: &Path,
+        slot: Slot<'_>,
         starting: Starting<'_>,
         carrying: Carrying,
     ) -> Result<Started, Refusal> {
+        let Slot { service, place, .. } = slot;
+        let dir = place.dir.as_path();
         if starting.argv.is_empty() {
             return Err(Refusal::new(
                 reason::INVALID_INPUT,
@@ -1344,6 +1440,7 @@ impl Processes {
             log,
             asks: asking.as_ref().map(|asking| asking.at().to_owned()),
             approval: starting.approval.clone(),
+            whole: starting.whole,
         };
         let runs = self.runs();
         let launched = match keeper_of(&folder, &record, &image, &starting, &runs, asking.as_ref())
@@ -1363,6 +1460,13 @@ impl Processes {
                 return Err(why);
             }
         };
+        if !still_let(place, starting.made.shown()).await? {
+            drop(cleared(folder));
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                "this computer's owner changed what the program may do here as the command started, so it was stopped",
+            ));
+        }
         let run = commanded(folder, record, starting.placement, pid);
         let started = run.started();
         self.commands().insert((service.to_owned(), id), run);
@@ -1446,12 +1550,28 @@ impl Processes {
 
     async fn confined(
         &self,
-        service: &str,
-        placement: PlacementId,
-        dir: &Path,
+        slot: Slot<'_>,
         talk: Talk,
         steps: Steps,
+        reads: Vec<Reads>,
     ) -> Result<Started, Refusal> {
+        let Slot {
+            service,
+            placement,
+            place,
+            ..
+        } = slot;
+        let dir = place.dir.as_path();
+        if reads.len() != steps.steps.len() {
+            return Err(Refusal::new(
+                reason::INVALID_INPUT,
+                format!(
+                    "a run says of each of its steps what it reads: {} for {} steps",
+                    reads.len(),
+                    steps.steps.len()
+                ),
+            ));
+        }
         let ready = self.0.ready.runs.as_ref();
         let Ready { xcode, opened, .. } = ready
             .cloned()
@@ -1468,7 +1588,7 @@ impl Processes {
             replaced.cleared();
         }
         let id = self.numbered(dir)?;
-        let log = root.join("runs").join(&name).join("log");
+        let log = root.join(RUNS).join(&name).join("log");
         let first = Heard::Phase(Phase::Placing);
         let (run, Driving { said, stopped }) = Confining::began(placement, name, log, first);
         let started = run.started(id);
@@ -1481,7 +1601,12 @@ impl Processes {
             xcode,
             runs: self.runs(),
         };
-        tokio::spawn(aside(confined_run::driven(asked, said, stopped)));
+        let allowed = Allowed {
+            reads,
+            place: place.clone(),
+        };
+        let driven = confined_run::driven(asked, allowed, said, stopped);
+        tokio::spawn(aside(driven));
         confinement.insert((service.to_owned(), id), run);
         Ok(started)
     }
@@ -1489,15 +1614,14 @@ impl Processes {
     async fn waited(
         &self,
         service: &str,
-        id: u64,
-        every_ms: Option<u64>,
+        awaited: Awaited,
         told: &Told,
     ) -> Result<Waited, Refusal> {
-        let key = (service.to_owned(), id);
+        let key = (service.to_owned(), awaited.id);
         let confining = self.confining().get(&key).cloned();
         match confining {
-            Some(run) => self.confined_next(key, &run, every_ms, told).await,
-            None => self.next(service, awaited(id, every_ms), None, told).await,
+            Some(run) => (self.confined_next(key, &run, awaited.every_ms, told)).await,
+            None => self.next(service, awaited, None, told).await,
         }
     }
 
@@ -1539,12 +1663,15 @@ impl Processes {
         service: &str,
         run: &Commanded,
         mut held: Vec<String>,
+        reads_the_log: bool,
     ) -> Result<ApprovedAsk, Refusal> {
         loop {
             match run.hearing.asked(&held).await.map_err(failed)? {
                 asks::Heard::OfProgram(asked) => return Ok(asked),
                 asks::Heard::OfHalo { ask, asked } => {
-                    self.answered_by_the_halo(service, run, &ask, asked).await?;
+                    let answered =
+                        self.answered_by_the_halo(service, run, (&ask, asked), reads_the_log);
+                    answered.await?;
                     held.push(ask);
                 }
             }
@@ -1555,8 +1682,8 @@ impl Processes {
         &self,
         service: &str,
         run: &Commanded,
-        ask: &str,
-        asked: OfHalo,
+        (ask, asked): (&str, OfHalo),
+        reads_the_log: bool,
     ) -> Result<(), Refusal> {
         let answer = match asked {
             _ if run.record.approval.is_some() => {
@@ -1564,6 +1691,9 @@ impl Processes {
             }
             OfHalo::Left => self.of_the_commands_held(service, run, None).await,
             OfHalo::End(end) => self.of_the_commands_held(service, run, Some(end)).await,
+            OfHalo::Logs { .. } if !reads_the_log => Err(
+                "the halo's log is told to the commands of a program its computer's owner lets run as the owner".to_owned(),
+            ),
             OfHalo::Logs { newest } => blocking(move || asks::logged(newest)).await,
         };
         let told = asks::answered_here(run.hearing.at(run.record.id)?, ask, answer).await;
@@ -1598,14 +1728,19 @@ impl Processes {
         scope: Option<&Path>,
         told: &Told,
     ) -> Result<Waited, Refusal> {
-        let Awaited { id, every_ms, held } = awaited;
+        let Awaited {
+            id,
+            every_ms,
+            held,
+            reads_the_log,
+        } = awaited;
         let run = self.kept_command(service, id, scope)?;
         let mut ended = run.ended.clone();
         let waited = ended.wait_for(Option::is_some);
         let heard = tokio::select! {
             biased;
             heard = waited => heard,
-            asked = self.next_asked_of_its_program(service, &run, held) => {
+            asked = self.next_asked_of_its_program(service, &run, held, reads_the_log) => {
                 return asked.map(|ApprovedAsk { ask, body }| Waited::Asked { ask, body });
             }
             () = beat(every_ms) => return Ok(Waited::Beat),
@@ -1706,7 +1841,7 @@ impl Processes {
         let cache = self
             .cache_with_kept_runs(service, &root, Cache::open)
             .await?;
-        let folder = root.join("runs").join(name);
+        let folder = root.join(RUNS).join(name);
         let mut confinement = self.confining();
         if let Some((id, run)) = confinement.named(service, name) {
             return Ok(Some(run.started(id)));
@@ -1778,6 +1913,21 @@ impl Processes {
     }
 }
 
+fn reads_the_log(place: &PlaceNow) -> bool {
+    place.now(|place| place.given.has(Capability::Shell))
+}
+
+/// Whether what a command was shown as it started may stay open to it, since what stops the commands that go on as
+/// their computer's owner changes that finds only those that run.
+async fn still_let(place: &PlaceNow, shown: Option<&Shown>) -> Result<bool, Refusal> {
+    let Some(shown) = shown.cloned() else {
+        return Ok(true);
+    };
+    let place = place.clone();
+    let lets = blocking(move || Ok(place.now(|place| place.lets(&shown)))).await;
+    lets.map_err(failed)
+}
+
 fn own_folders(dir: &Path, home: &Path) -> Result<[PathBuf; 2], Refusal> {
     let canonical = |at: &Path| {
         std::fs::canonicalize(at).map_err(|error| failed(format!("{}: {error}", at.display())))
@@ -1824,26 +1974,51 @@ fn commands_kept(kept: &Path) -> Result<Vec<(PathBuf, Record)>, String> {
     for folder in folders(kept)? {
         match command_kept(&folder) {
             Some(record) => found.push((folder, record)),
-            None => {
-                let _ = keep::stop(&folder);
-                removed(&folder)?;
-            }
+            None if keep::running(&folder) => drop(cleared(folder)),
+            None => removed(&folder)?,
         }
     }
     Ok(found)
 }
 
-/// Each command kept here that an approval started and that runs still. One whose record does not read
-/// is stopped as its program's commands are found.
-fn approved_running(kept: &Path) -> Result<Vec<(PathBuf, Approval)>, String> {
-    let kept = folders(kept)?.into_iter();
-    let approved = kept.filter_map(|folder| {
-        let approval = recorded(&folder).ok()?.approval?;
-        Some((folder, approval))
+/// Each command and run kept in a placement's folder that goes on, and by what. One whose record does not read is
+/// stopped as its program's commands are found.
+fn going_on(dir: &Path) -> Result<Vec<(PathBuf, By)>, String> {
+    let commands = folders(&dir.join(KEPT))?.into_iter().filter_map(|folder| {
+        let by = match recorded(&folder).ok()?.approval {
+            Some(approval) => By::Approval(approval),
+            None => By::Shown(Shown::of(&folder).unwrap_or_else(Shown::unconfined)),
+        };
+        Some((folder, by))
     });
-    Ok(approved
+    let runs = folders(&dir.join(COMPUTE).join(RUNS))?
+        .into_iter()
+        .map(|folder| {
+            let shown = Shown::of(&folder).unwrap_or_else(|| Shown::of_a_run(Vec::new()));
+            (folder, By::Shown(shown))
+        });
+    Ok(commands
+        .chain(runs)
         .filter(|(folder, _)| keep::running(folder))
         .collect())
+}
+
+/// Something a halo from before started in a placement under `root` that goes on and was told no address of its own.
+/// A command its computer's owner approved never has a way to its node.
+pub(crate) fn started_with_no_address(root: &Path) -> Result<Option<PathBuf>, String> {
+    for slot in slot_folders(root)?.iter().filter(|slot| slot.is_dir()) {
+        let commands = folders(&slot.join(KEPT))?.into_iter().filter(|folder| {
+            let approval = recorded(folder).ok().and_then(|record| record.approval);
+            approval.is_none()
+        });
+        let runs = folders(&slot.join(COMPUTE).join(RUNS))?;
+        let mut kept = commands.chain(runs);
+        let told_none = |folder: &PathBuf| !folder.join(BEGAN).exists() && keep::running(folder);
+        if let Some(folder) = kept.find(told_none) {
+            return Ok(Some(folder));
+        }
+    }
+    Ok(None)
 }
 
 fn all_done(undone: Vec<String>) -> Result<(), String> {
@@ -1855,6 +2030,9 @@ fn all_done(undone: Vec<String>) -> Result<(), String> {
 
 fn command_kept(folder: &Path) -> Option<Record> {
     let record = recorded(folder).ok()?;
+    if record.whole {
+        return None;
+    }
     let seen = folder.join(SEEN);
     let running = keep::running(folder);
     if seen.exists() {
@@ -1889,7 +2067,7 @@ fn unplaced(
     let mut unplaced = Vec::new();
     for folder in (left.iter()).filter(|folder| folder.is_dir() && !placed.contains(*folder)) {
         unplaced.extend(folders(&folder.join(KEPT))?);
-        unplaced.extend(folders(&folder.join(COMPUTE).join("runs"))?);
+        unplaced.extend(folders(&folder.join(COMPUTE).join(RUNS))?);
     }
     unplaced.retain(|kept| !held.contains(kept));
     Ok(unplaced)
@@ -1947,7 +2125,7 @@ fn runs_kept_and_opened(
         Found::Running { leases, .. } => Some(leases),
         Found::Ended(_) => Some(Vec::new()),
     };
-    let held: Vec<Lease> = kept_folders(&root.join("runs"), read)
+    let held: Vec<Lease> = kept_folders(&root.join(RUNS), read)
         .map_err(|why| format!("the runs kept here were not read: {why}"))?
         .into_iter()
         .flatten()

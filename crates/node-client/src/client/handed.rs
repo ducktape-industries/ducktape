@@ -22,26 +22,47 @@ struct Question {
     layer: Layer,
     target: ProgramId,
     payload: Vec<u8>,
+    is_signed: bool,
+}
+
+/// The program an ask is put to, and whether whoever made it signed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asks {
+    pub program: ProgramId,
+    pub is_signed: bool,
+}
+
+impl Handed {
+    /// None for an ask of the node itself.
+    pub fn asks(&self) -> std::result::Result<Option<Asks>, Refusal> {
+        let question = Question::of(self)?;
+        Ok(question.map(|asked| Asks {
+            program: asked.target,
+            is_signed: asked.is_signed,
+        }))
+    }
 }
 
 impl Question {
     fn of(handed: &Handed) -> std::result::Result<Option<Question>, Refusal> {
-        let asks_a_program = [route::QUERY, route::SCAN].contains(&handed.at.as_str());
+        let route = handed.at.split('?').next().unwrap_or_default();
+        let asks_a_program = [route::QUERY, route::SCAN].contains(&route);
         if !asks_a_program {
             return Ok(None);
         }
         let Query { layer, ask } = abi::decode(&handed.body)?;
-        let (target, payload) = match ask {
+        let (target, payload, is_signed) = match ask {
             Ask::Signed(frame) => {
                 let body = Frame::decode(&frame)?.body;
-                (body.target, body.payload)
+                (body.target, body.payload, true)
             }
-            Ask::Unsigned { target, payload } => (target, payload),
+            Ask::Unsigned { target, payload } => (target, payload, false),
         };
         Ok(Some(Question {
             layer,
             target,
             payload,
+            is_signed,
         }))
     }
 }

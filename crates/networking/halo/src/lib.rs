@@ -135,12 +135,17 @@ impl<T: Medium> Peers<T> {
     pub fn welcome_strangers(&self) {
         self.members.welcome_strangers(self.holder);
     }
+
+    /// Whom this holder alone made reachable is so no more, as once it is dropped.
+    pub fn let_go(&self) {
+        let gone = self.members.let_go(self.holder);
+        self.links.unpeered(gone);
+    }
 }
 
 impl<T: Medium> Drop for Peers<T> {
     fn drop(&mut self) {
-        let gone = self.members.let_go(self.holder);
-        self.links.unpeered(gone);
+        self.let_go();
     }
 }
 

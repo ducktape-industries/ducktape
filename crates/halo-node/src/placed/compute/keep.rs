@@ -27,8 +27,7 @@ use crate::placed::{asks, beyond, dialogue};
 
 pub const VERB: &str = "keep";
 pub const IMAGE: &str = "image";
-#[cfg(target_os = "linux")]
-const IMAGES: &str = "images";
+pub(in crate::placed) const IMAGES: &str = "images";
 pub const OWN: &str = "halo";
 const LOCK: &str = "keeper.lock";
 const STOP: &str = "stop";
@@ -46,6 +45,8 @@ const READ: &str = "--read";
 const WRITE: &str = "--write";
 const PID: &str = "pid";
 const STEPS: &str = "steps";
+/// Which step of a run goes on now, by its place among them.
+const STEP_NOW: &str = "step";
 const SELF_IMAGE: &str = "/proc/self/exe";
 #[cfg(target_os = "linux")]
 const MAPS: &str = "/proc/self/maps";
@@ -634,9 +635,13 @@ fn ran(
     std::thread::spawn(move || stop_heard(&kept, stop, &at, &heard));
     let mut report = report;
     let mut last = None;
-    for run in runs {
+    for (number, run) in runs.into_iter().enumerate() {
         if stopped.load(Ordering::SeqCst) {
             break;
+        }
+        if *keeping == Keeping::Run {
+            std::fs::write(folder.join(STEP_NOW), number.to_string())
+                .map_err(|error| format!("the run's step was not kept: {error}"))?;
         }
         let status = stepped(folder, keeping, run, (&running, &stopped), report.take())?;
         last = Some(status);
@@ -805,6 +810,11 @@ pub fn running(folder: &Path) -> bool {
         }
         Err(errno) => errno == rustix::io::Errno::WOULDBLOCK,
     }
+}
+
+pub fn step_now(folder: &Path) -> Option<u32> {
+    let step = std::fs::read_to_string(folder.join(STEP_NOW)).ok()?;
+    step.parse().ok()
 }
 
 pub fn answered(folder: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {

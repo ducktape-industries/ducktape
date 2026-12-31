@@ -10,6 +10,7 @@ mod config;
 pub mod cpus;
 mod hold;
 mod inherited;
+mod kept;
 pub mod lifetime;
 mod logout;
 mod logs;
@@ -37,6 +38,7 @@ pub use config::{
 };
 pub use cpus::CpuList;
 pub use hold::{End, Hold, Holder, Keeping, NodeEnded, Phase, Record, Turn};
+pub use kept::kept_here;
 pub use logout::stops_at_logout;
 pub use logs::{Logs, RING};
 pub use names::RUNTIME;

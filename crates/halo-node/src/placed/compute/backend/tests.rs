@@ -5,6 +5,7 @@ use abi::role::halo::{Keep, KeptAs, Line, LineUse};
 
 use super::*;
 use crate::attached::way::told;
+use crate::placed::opening::{Read, Shown};
 
 thread_local! {
     pub(super) static RULED: std::cell::RefCell<Vec<(Vec<PathBuf>, Vec<PathBuf>)>> =
@@ -31,12 +32,30 @@ pub(super) fn shell_machine(_root: &Path) -> Machine {
         .filter(|path| path.exists())
         .collect();
     Machine {
-        read,
+        read: reading(read),
         opened: Vec::new(),
         connect: None,
-        toolchains: BTreeMap::new(),
         xcode: None,
     }
+}
+
+fn reading(folders: Vec<PathBuf>) -> Read {
+    Read {
+        folders,
+        toolchains: BTreeMap::new(),
+        shown: Shown::of_a_run(Vec::new()),
+    }
+}
+
+fn toolchain(at: PathBuf) -> Toolchain {
+    Toolchain {
+        read: vec![at.clone()],
+        at,
+    }
+}
+
+fn lent() -> Option<Lent> {
+    Some(Lent::told("/command/ab"))
 }
 
 pub(super) fn step(argv: &[&str]) -> Step {
@@ -176,6 +195,7 @@ fn a_step_sees_its_tree_and_only_the_lines_it_names_each_its_own_copy_written_wh
             steps: &run,
             lines: &lines,
             way: &told::public("https://node.example"),
+            lent: &[lent(), lent()],
             network: Some("pond-0a1b2c3d"),
         },
         &wrapping,
@@ -252,15 +272,26 @@ fn a_step_handed_the_halos_own_api_reaches_that_port_of_this_computer_beside_its
     made(&tree, &run, &[], true).unwrap();
     let own = told::own("127.0.0.1:9180");
     let public = told::public("https://node.example");
+    let door = told::lent("127.0.0.1:9180");
     let wrapping = Wrapping::Bubblewrap {
         bwrap: Path::new("/opt/bwrap"),
         net: Some((Path::new("/usr/bin/pasta"), "")),
     };
+    let reaches_it = || ("9180", vec!["443", "9180"]);
+    let reaches_none = || ("none", vec!["443"]);
+    let at_the_door = "http://127.0.0.1:9180/command/ab";
     let asked = [
-        (&own, "http://127.0.0.1:9180", "9180", vec!["443", "9180"]),
-        (&public, "https://node.example", "none", vec!["443"]),
+        (&own, lent(), Some("http://127.0.0.1:9180"), reaches_it()),
+        (&door, lent(), Some(at_the_door), reaches_it()),
+        (&door, None, None, reaches_none()),
+        (
+            &public,
+            lent(),
+            Some("https://node.example"),
+            reaches_none(),
+        ),
     ];
-    for (way, url, forwarded, connects) in asked {
+    for (way, lent, url, (forwarded, connects)) in asked {
         let runs = Run {
             machine: &machine,
             dir: &dir,
@@ -268,6 +299,7 @@ fn a_step_handed_the_halos_own_api_reaches_that_port_of_this_computer_beside_its
             steps: &run,
             lines: &[],
             way,
+            lent: &[lent],
             network: None,
         };
         let launched = launched(&runs, &wrapping, wrap::inner).unwrap();
@@ -281,7 +313,8 @@ fn a_step_handed_the_halos_own_api_reaches_that_port_of_this_computer_beside_its
         assert_eq!(after("-T"), [forwarded]);
         assert_eq!(after("--connect"), connects);
         let env = wrap::env_read(&dir.join("env.0")).unwrap();
-        assert!(env.contains(&(NODE.into(), url.into())), "{env:?}");
+        let named = env.iter().find(|(name, _)| name == NODE);
+        assert_eq!(named.and_then(|(_, at)| at.to_str()), url);
     }
 }
 
@@ -293,7 +326,7 @@ fn a_steps_env_names_its_tree_where_it_asks_and_a_toolchain_keeps_its_marks() {
     let lines = "CARGO_HOME=${CACHE}/cargo\nCARGO_TARGET_DIR=${TREE}/cache/target\n";
     std::fs::write(folder.join("env"), lines).unwrap();
     let mut machine = shell_machine(root.path());
-    machine.toolchains.insert("rust".into(), folder.clone());
+    (machine.read.toolchains).insert("rust".into(), toolchain(folder.clone()));
     let dir = root.path().join("runs/r-1");
     let tree = dir.join(TREE);
     let mut cargo = step(&["cargo", "build"]);
@@ -311,7 +344,8 @@ fn a_steps_env_names_its_tree_where_it_asks_and_a_toolchain_keeps_its_marks() {
         tree: &tree,
         steps: &run,
         lines: &[],
-        way: &told::NONE,
+        way: &Way::NOWHERE,
+        lent: &[None],
         network: None,
     };
     let launched = launched(&runs, &Wrapping::Bare, |_, program, args| {
@@ -343,7 +377,7 @@ fn a_toolchain_whose_folder_holds_no_env_is_named_as_one_whose_tools_know_no_cac
     for named in ["installed", "hand-made"] {
         let folder = root.path().join(named);
         std::fs::create_dir_all(&folder).unwrap();
-        machine.toolchains.insert(named.into(), folder);
+        (machine.read.toolchains).insert(named.into(), toolchain(folder));
     }
     std::fs::write(root.path().join("installed").join(ENV_FILE), "").unwrap();
     let with = |named: Option<&str>| Step {
@@ -442,7 +476,8 @@ fn a_bare_run_sees_each_line_through_its_tree_and_reaches_only_the_lines_a_step_
         tree: &tree,
         steps: &run,
         lines: &lines,
-        way: &told::NONE,
+        way: &Way::NOWHERE,
+        lent: &[None],
         network: None,
     };
     launched(&runs, &Wrapping::Bare, ruled).unwrap();
@@ -455,16 +490,16 @@ fn a_bare_run_sees_each_line_through_its_tree_and_reaches_only_the_lines_a_step_
 }
 
 #[test]
-fn a_run_reads_the_folders_its_machine_names_and_the_systems_where_it_names_none() {
+fn a_run_reads_the_folders_its_machine_shows_it_and_no_others() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("runs/r-1");
     let tree = dir.join(TREE);
     let run = steps(vec![step(&["make"])]);
     made(&tree, &run, &[], false).unwrap();
     let offered = root.path().join("toolchains");
-    for named in [Vec::new(), vec![offered.clone()]] {
+    for shown in [Vec::new(), vec![offered.clone()]] {
         let machine = Machine {
-            read: named.clone(),
+            read: reading(shown.clone()),
             ..shell_machine(root.path())
         };
         let runs = Run {
@@ -473,16 +508,14 @@ fn a_run_reads_the_folders_its_machine_names_and_the_systems_where_it_names_none
             tree: &tree,
             steps: &run,
             lines: &[],
-            way: &told::NONE,
+            way: &Way::NOWHERE,
+            lent: &[None],
             network: None,
         };
         launched(&runs, &Wrapping::Bare, ruled).unwrap();
-        let (read, _) = RULED.with(|ruled| ruled.borrow_mut().pop().unwrap());
-        let system = sandbox::system().read;
-        assert!(!system.is_empty());
-        let reads_the_system = system.iter().all(|path| read.contains(path));
-        assert_eq!(reads_the_system, named.is_empty(), "{read:?}");
-        assert_eq!(read.contains(&offered), !named.is_empty());
+        let (mut read, _) = RULED.with(|ruled| ruled.borrow_mut().pop().unwrap());
+        read.retain(|path| !path.starts_with("/dev"));
+        assert_eq!(read, shown);
     }
 }
 
@@ -501,7 +534,7 @@ fn a_run_reads_the_developer_folder_its_env_names_whatever_its_machine_offers() 
     };
     for offered in [Vec::new(), vec![root.path().join("toolchains")]] {
         let machine = Machine {
-            read: offered,
+            read: reading(offered),
             xcode: Some(xcode.clone()),
             ..shell_machine(root.path())
         };
@@ -511,7 +544,8 @@ fn a_run_reads_the_developer_folder_its_env_names_whatever_its_machine_offers() 
             tree: &tree,
             steps: &run,
             lines: &[],
-            way: &told::NONE,
+            way: &Way::NOWHERE,
+            lent: &[None],
             network: None,
         };
         let launched = launched(&runs, &Wrapping::Bare, ruled).unwrap();

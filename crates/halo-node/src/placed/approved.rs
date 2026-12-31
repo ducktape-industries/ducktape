@@ -19,6 +19,7 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::opening::Written;
 use super::run::{Served, held_roles};
 use crate::mesh::vouched::keyed;
 use crate::{Seek, Sought};
@@ -145,12 +146,22 @@ pub(crate) fn found(approved: &Approved) -> Result<Found, Refusal> {
 
 /// The folder an approved command writes, made where it is not there yet. Neither the command nor its
 /// parts may lie where it writes, or it would be what it made of itself at the next start, and none
-/// of `own`, the folders this halo keeps itself and its secrets in.
+/// of `own`, the folders this halo keeps itself and its secrets in. Nor may another command write
+/// where any of them lies (`written`), or it could put something else in its place.
 pub(crate) fn folder(
     approved: &Approved,
     found: &Found,
     own: &[PathBuf],
+    written: &Written,
 ) -> Result<PathBuf, Refusal> {
+    let mut of_it = [&approved.file, &approved.folder]
+        .into_iter()
+        .chain(&approved.parts);
+    if let Some(named) = of_it.find(|named| written.is_on_the_way_to(Path::new(named))) {
+        return Err(invalid(format!(
+            "{named} lies where commands of other programs may write, and so put something else in its place"
+        )));
+    }
     let named = Path::new(&approved.folder);
     if named.is_absolute() {
         fs::create_dir_all(named)

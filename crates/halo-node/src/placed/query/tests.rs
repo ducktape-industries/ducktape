@@ -71,7 +71,7 @@ async fn a_blob_a_query_reads_in_pieces_is_fetched_once() {
 
 #[test]
 fn a_halo_keeps_the_code_a_program_runs_and_none_it_ran_before() {
-    let tenancy = Tenancy::new(&[], &[]);
+    let tenancy = Tenancy::new(&abi::role::halo::Given::default());
     let code = || tenancy.runtime.load(&Module::new().finish()).unwrap();
     let (before, now) = (BlobId::Sha256([1; 32]), BlobId::Sha256([2; 32]));
     let compiled = &tenancy.compiled;

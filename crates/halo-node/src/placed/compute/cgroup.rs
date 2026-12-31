@@ -11,8 +11,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
 
 use abi::role::halo::Share;
 use node_home::adopted::{self, Role};
@@ -554,29 +553,6 @@ fn left_empty_removed(cgroup: &Path, removes: fn(&OsStr) -> bool) -> io::Result<
     Ok(())
 }
 
-/// Runs a command that ends with the halo and has no keeper, in a leaf of its own in `group`.
-pub(crate) fn output_in(group: &Path, mut command: Command) -> io::Result<Output> {
-    static STARTED: AtomicU64 = AtomicU64::new(0);
-    let started = STARTED.fetch_add(1, Ordering::Relaxed);
-    let leaf = group.join(format!("{COMMAND}{started}"));
-    let entrance = held_alone(group)?;
-    left_empty_removed(group, is_a_leaf)?;
-    std::fs::create_dir_all(&leaf)?;
-    let procs = File::create(leaf.join(PROCS))?;
-    // SAFETY: the hook calls only write, which is async-signal-safe.
-    unsafe {
-        command.pre_exec(move || Ok(rustix::io::write(&procs, b"0").map(drop)?));
-    }
-    let piped = (command.stdin(Stdio::null()))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let running = piped.spawn();
-    drop(entrance);
-    let output = running?.wait_with_output();
-    let _still_held = std::fs::remove_dir(&leaf);
-    output
-}
-
 fn in_a_leaf_of_its_own(keepers: &Path, oom: &Path) -> Result<(), String> {
     let unentered = |error: io::Error| {
         format!(
@@ -721,24 +697,6 @@ mod tests {
             disk: None,
         };
         assert_eq!(most(), bounded);
-    }
-
-    #[test]
-    fn a_command_without_a_keeper_runs_in_a_leaf_of_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut command = Command::new("sh");
-        command.args(["-c", "echo said; exit 3"]);
-        let ran = output_in(dir.path(), command).unwrap();
-        assert_eq!(ran.status.code(), Some(3));
-        assert_eq!(ran.stdout, b"said\n");
-        let leaves: Vec<PathBuf> = (std::fs::read_dir(dir.path()).unwrap())
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        let [leaf] = &leaves[..] else {
-            panic!("{leaves:?}");
-        };
-        assert!(is_a_leaf(leaf.file_name().unwrap()));
-        assert_eq!(read(&leaf.join(PROCS)), "0", "it moves itself");
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use borsh::{BorshDeserialize, BorshSchema, BorshSerialize};
 
+pub mod asks;
 pub mod began;
 pub mod bulk;
 pub mod carrier;
@@ -1008,7 +1009,7 @@ pub mod role {
             ];
 
             /// What a computer can do where its operator's settings name nothing.
-            pub const BY_DEFAULT: [Capability; 10] = [
+            pub const BY_DEFAULT: [Capability; 13] = [
                 Capability::Http,
                 Capability::Secrets,
                 Capability::Process,
@@ -1019,6 +1020,9 @@ pub mod role {
                 Capability::Loopback,
                 Capability::Command,
                 Capability::Counts,
+                Capability::Confined,
+                Capability::Abroad,
+                Capability::Upload,
             ];
 
             /// Whether nobody but the computer's owner gives it: a computer whose owner said nothing
@@ -1676,14 +1680,14 @@ pub mod role {
         }
 
         /// A node key a placement keeps, with the halo address it is reached at when known.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct KeptPeer {
             pub key: Vec<u8>,
             pub at: Option<String>,
         }
 
         /// What a placed program granted Lane asks of its lanes.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum LaneAsk {
@@ -1834,7 +1838,7 @@ pub mod role {
         }
 
         /// Tags 4, 5, 6, 7, 8 and 9 (ConfinedWithCacheBound, Admit, Evictable, AdmitCores, Confined, ConfinedWriting) are retired and never reused.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum ProcessAsk {
@@ -1990,6 +1994,26 @@ pub mod role {
             } = 33,
             /// What is in use of this computer: an `Open<InUse>`.
             Used = 34,
+            /// `Steps`, each step held to what it says it `reads` of the network, `reads[i]` for
+            /// `steps.steps[i]`: as many of them as there are steps, or it is refused.
+            StepsThatRead {
+                steps: Steps,
+                reads: Vec<Reads>,
+            } = 35,
+        }
+
+        /// What the address a step finds in DUCKTAPE_NODE answers it of a network whose members alone may
+        /// read it. A network anybody reads answers any of them everything.
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
+        #[borsh(use_discriminant = true)]
+        #[repr(u8)]
+        pub enum Reads {
+            /// It finds no address.
+            Nothing = 0,
+            /// Blobs, where the network stands, and what these programs answer and keep.
+            These(Vec<ProgramId>) = 1,
+            /// All that this computer may read.
+            Everything = 2,
         }
 
         /// What everything this computer's halo started uses of it, and each run and named command of the
@@ -2059,7 +2083,7 @@ pub mod role {
 
         /// A confined run in the placement's folder: its files placed in its tree, its steps run
         /// in turn while each passes, then the folders it names kept beside its log.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Steps {
             pub name: String,
             pub read: Vec<String>,
@@ -2074,14 +2098,14 @@ pub mod role {
         /// A cache line the run leases by its name, seen at `at` in the tree by the steps that
         /// name it. The run builds in its first line: the halo makes and keeps disk room to build that
         /// one alone, and where a machine lends lines in place, the tree sits at its seat.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Line {
             pub name: String,
             pub at: String,
         }
 
         /// A file placed at `path` in the tree before the first step.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Place {
             pub path: String,
             pub content: Content,
@@ -2089,7 +2113,7 @@ pub mod role {
         }
 
         /// A placed file's bytes.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum Content {
@@ -2106,7 +2130,7 @@ pub mod role {
         /// DUCKTAPE_NODE (the node the run reaches), DUCKTAPE_NETWORK (the `<label>-<salt>` link id
         /// of the chain that node serves) and its own, where `${TREE}` and `${DUCKTAPE_NETWORK}` in
         /// a value read as those variables.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Step {
             pub argv: Vec<String>,
             pub env: Vec<(String, String)>,
@@ -2118,21 +2142,23 @@ pub mod role {
 
         /// A line of the run a step sees, by its place in `Steps::lines`: the step writes the run's
         /// own copy of it, and `writes` says whether the line keeps that copy once the run passes.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema,
+        )]
         pub struct LineUse {
             pub line: u32,
             pub writes: bool,
         }
 
         /// A folder of the tree kept at the run's end, named by its path in the tree.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Keep {
             pub folder: String,
             pub kept: KeptAs,
         }
 
         /// How a kept folder's files come back.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum KeptAs {
@@ -2142,21 +2168,21 @@ pub mod role {
             Blobs { kind: String } = 1,
         }
 
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Scope {
             pub folder: String,
             pub opened: Vec<Opened>,
         }
 
         /// Where a persistent command lives (its scope's folder, which outlives each call) and how far it is confined.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         pub struct Env {
             pub scope: Scope,
             pub isolation: Isolation,
         }
 
         /// How far an env's commands are confined; a computer that cannot confine as asked refuses.
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum Isolation {
@@ -2258,7 +2284,7 @@ pub mod role {
             pub signal: Option<i32>,
         }
 
-        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize, BorshSchema)]
         #[borsh(use_discriminant = true)]
         #[repr(u8)]
         pub enum WorkdirAsk {

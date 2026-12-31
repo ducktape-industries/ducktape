@@ -85,7 +85,8 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The grants this computer can do, by its operator's settings. A list that names any has `Counts` too, named
-/// there or not: the halo counts for itself, so what the list keeps of the computer is no part of it.
+/// there or not: the halo counts for itself, so what the list keeps of the computer is no part of it. One that names
+/// a grant has the parts of it that have a name of their own.
 fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
     let Some(named) = named else {
         return Ok(Capability::BY_DEFAULT.to_vec());
@@ -100,7 +101,8 @@ fn accepted(named: Option<&[String]>) -> Result<Vec<Capability>> {
             ))
         })
     };
-    let mut accepts = named.iter().map(grant).collect::<Result<Vec<_>>>()?;
+    let named = named.iter().map(grant).collect::<Result<Vec<_>>>()?;
+    let mut accepts = placed::with_their_parts(named);
     let runs_programs = !accepts.is_empty();
     let left_out = !accepts.contains(&Capability::Counts);
     let is_added = runs_programs && left_out;
@@ -247,7 +249,10 @@ pub async fn serve<E: commonware_runtime::Metrics>(
     };
     let lacks = listing.lacks.clone();
     let claiming = registration.subscribe();
-    let routes = attached::routes(attached.client_of_ways(way_moves.clone())?, &key)
+    let home = std::path::absolute(workspace.dir())?;
+    let lender = Arc::new(attached::lent::Lender::new(key.clone(), home));
+    let own_door = attached.client_of_ways(way_moves.clone())?;
+    let routes = attached::routes(own_door, lender.clone())
         .merge(listed_routes(listing))
         .merge(door_routes(doors.clone()));
     let tunnels = [member, attached];
@@ -307,7 +312,7 @@ pub async fn serve<E: commonware_runtime::Metrics>(
             placed::NodeApi {
                 round_trip: Arc::new(mesh.round_trip_in()),
                 client: client.clone(),
-                own: attached::OwnApi::new(bound, &key, mesh.path_in()),
+                own: attached::OwnApi::new(bound, lender, mesh.path_in()),
                 blobs: placed::blobs::Blobs::kept_in(workspace.dir(), room),
             },
             light,

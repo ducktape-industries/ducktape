@@ -6,18 +6,18 @@ mod tests;
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use abi::role::halo::{Approved, Env, Isolation, Opened, Scope};
+use abi::role::halo::{Approved, Env, Isolation, Scope};
 use abi::{Refusal, reason};
 use sandbox::{Net, Pids, Rules};
 
 use crate::attached::OwnApi;
+use crate::attached::lent::Lent;
 use crate::attached::way::{Network, Told, Way};
 
 use super::approved::Found;
@@ -27,7 +27,8 @@ use super::compute::keep::{self, Image, Within};
 use super::compute::ready::{Readiness, Ready};
 use super::compute::wrap::Leads;
 use super::compute::{Sentence, System, Talk, backend, wrap};
-use super::secrets::SECRETS;
+use super::opening::{Opening, PlaceNow, Shown};
+use super::process;
 
 const KEPT_ENV: [&str; 2] = ["PATH", "LANG"];
 const LOGS: &str = "within";
@@ -42,6 +43,8 @@ pub(crate) struct Located {
     folder: PathBuf,
     logs: PathBuf,
     kept_as: Option<PathBuf>,
+    /// None for a command its computer's owner approved, which its approval alone lets go on.
+    shown: Option<Shown>,
     rules: Rules,
 }
 
@@ -53,12 +56,13 @@ pub(crate) struct Made {
 enum How {
     Unconfined(Told),
     Folder(Told),
-    Full(Full),
+    Full(Box<Full>),
 }
 
 struct Full {
     rules: Rules,
     env: Vec<(String, OsString)>,
+    told: Told,
     leads: Leads,
     wrapper: Wrapper,
 }
@@ -76,6 +80,13 @@ pub(crate) struct Keeper {
     pub(crate) keeper: std::process::Command,
     pub(crate) within: Option<Within>,
     pub(crate) argv: Vec<OsString>,
+}
+
+/// What a command is given as it starts: where its asks go, and the address it finds its node at.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Given<'a> {
+    pub(crate) asking: Option<&'a Asking>,
+    pub(crate) lent: Option<&'a Lent>,
 }
 
 struct Inside<'a> {
@@ -117,8 +128,9 @@ fn folder_of(root: &Path, folder: &str) -> Result<PathBuf, Refusal> {
         .components()
         .all(|part| matches!(part, Component::Normal(_)));
     let first = asked.components().next();
-    let into_secrets = matches!(first, Some(Component::Normal(name)) if name == SECRETS);
-    let plain = first.is_some() && named && !into_secrets;
+    let into_the_halos =
+        matches!(first, Some(Component::Normal(name)) if process::is_the_halos(name));
+    let plain = first.is_some() && named && !into_the_halos;
     if !plain {
         return Err(invalid(format!(
             "a confined env's folder is a plain path inside its placement's folder, not {folder:?}"
@@ -134,25 +146,32 @@ fn folder_of(root: &Path, folder: &str) -> Result<PathBuf, Refusal> {
     }
 }
 
-fn opened_at(opened: &Opened) -> Result<Option<PathBuf>, Refusal> {
-    let asked = Path::new(&opened.path);
-    if !asked.is_absolute() {
-        return Err(invalid(format!(
-            "a path opened to an env is absolute, not {:?}",
-            opened.path
-        )));
-    }
-    match fs::metadata(asked) {
-        Ok(_) => Ok(Some(asked.to_owned())),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(unopened(asked, error)),
+/// The folder of an env something was started in, none for the placement's own.
+fn started_in(dir: &Path, env: &Env) -> Result<Option<PathBuf>, Refusal> {
+    let is_placements_own = env.isolation == Isolation::Unconfined && env.scope.folder.is_empty();
+    match is_placements_own {
+        true => Ok(None),
+        false => folder_of(&canonical(dir)?, &env.scope.folder).map(Some),
     }
 }
 
-pub(crate) fn located(dir: &Path, logs: &Path, env: &Env) -> Result<Located, Refusal> {
+/// Where a command asked for in `env` starts, and what of this computer `opening` lets it be shown.
+pub(crate) fn located(
+    dir: &Path,
+    logs: &Path,
+    env: &Env,
+    opening: &Opening,
+) -> Result<Located, Refusal> {
     let root = canonical(dir)?;
     let is_placements_own = env.scope.folder.is_empty();
     let is_unconfined = env.isolation == Isolation::Unconfined;
+    let runs_as_the_owner = matches!(opening, Opening::Whole);
+    if is_unconfined && !runs_as_the_owner {
+        return Err(Refusal::new(
+            reason::UNAUTHORIZED,
+            "this computer's owner lets the program run no command as the owner, only ones confined to a folder of the program's own: name an env that confines it",
+        ));
+    }
     if is_placements_own {
         return match is_unconfined {
             true => Ok(Located {
@@ -160,6 +179,7 @@ pub(crate) fn located(dir: &Path, logs: &Path, env: &Env) -> Result<Located, Ref
                 folder: root,
                 logs: logs.to_owned(),
                 kept_as: None,
+                shown: Some(Shown::unconfined()),
                 rules: Rules::default(),
             }),
             false => Err(invalid(
@@ -167,21 +187,28 @@ pub(crate) fn located(dir: &Path, logs: &Path, env: &Env) -> Result<Located, Ref
             )),
         };
     }
+    if !opening.names_an_env(Path::new(&env.scope.folder)) {
+        return Err(invalid(format!(
+            "an env's folder has one plain name where every command of the program is confined, and none the halo uses there itself, not {:?}",
+            env.scope.folder
+        )));
+    }
     let folder = folder_of(&root, &env.scope.folder)?;
     let logs = made_folder(&logs.join(LOGS).join(&env.scope.folder))?;
-    let system = sandbox::system();
-    let mut read = system.read;
+    let mut read = opening.system();
     read.push(logs.clone());
-    let mut write = system.write;
+    let mut write = sandbox::system().write;
     write.push(folder.clone());
-    for opened in &env.scope.opened {
-        let Some(path) = opened_at(opened)? else {
+    let mut shown = Vec::new();
+    for asked in &env.scope.opened {
+        let Some(found) = opening.opened(Path::new(&asked.path), asked.writable)? else {
             continue;
         };
-        match opened.writable {
-            true => write.push(path),
-            false => read.push(path),
+        match asked.writable {
+            true => write.extend(found.told),
+            false => read.extend(found.told),
         }
+        shown.push(found.leads_to);
     }
     let rules = Rules {
         read,
@@ -193,13 +220,36 @@ pub(crate) fn located(dir: &Path, logs: &Path, env: &Env) -> Result<Located, Ref
         kept_as: Some(folder.clone()),
         folder,
         logs,
+        shown: Some(match is_unconfined {
+            true => Shown::unconfined(),
+            false => Shown::in_an_env(shown),
+        }),
         rules,
     })
 }
 
-pub(crate) async fn located_apart(dir: &Path, logs: &Path, env: &Env) -> Result<Located, Refusal> {
-    let (dir, logs, env) = (dir.to_owned(), logs.to_owned(), env.clone());
-    let done = tokio::task::spawn_blocking(move || located(&dir, &logs, &env)).await;
+pub(crate) async fn located_apart(
+    place: &PlaceNow,
+    logs: &Path,
+    env: &Env,
+) -> Result<Located, Refusal> {
+    let (place, logs, env) = (place.clone(), logs.to_owned(), env.clone());
+    apart(move || {
+        let opening = place.now(|place| Opening::of(&place))?;
+        located(&place.dir, &logs, &env, &opening)
+    })
+    .await
+}
+
+pub(crate) async fn started_in_apart(dir: &Path, env: &Env) -> Result<Option<PathBuf>, Refusal> {
+    let (dir, env) = (dir.to_owned(), env.clone());
+    apart(move || started_in(&dir, &env)).await
+}
+
+async fn apart<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Refusal> {
+    let done = tokio::task::spawn_blocking(work).await;
     done.map_err(|error| failed(error.to_string()))?
 }
 
@@ -212,7 +262,9 @@ pub(crate) async fn made(
     let how = match isolation {
         Isolation::Unconfined => How::Unconfined(told_here(talk).await),
         Isolation::Folder => How::Folder(told_here(talk).await),
-        Isolation::Full { connect } => How::Full(full(&located, connect, ready, talk).await?),
+        Isolation::Full { connect } => {
+            How::Full(Box::new(full(&located, connect, ready, talk).await?))
+        }
     };
     Ok(Made { located, how })
 }
@@ -286,6 +338,10 @@ fn of_an_approval(
     let full = Full {
         rules: full_rules(&system, opened.collect(), serves_itself),
         env: kept_env(&folder),
+        told: Told {
+            way: Way::NOWHERE,
+            network: None,
+        },
         leads: Leads::beyond(here, ports, place),
         wrapper,
     };
@@ -294,15 +350,18 @@ fn of_an_approval(
         logs: folder.clone(),
         folder,
         kept_as: None,
+        shown: None,
         rules: system,
     };
-    let how = How::Full(full);
+    let how = How::Full(Box::new(full));
     Made { located, how }
 }
 
-fn names(way: &Way, network: Option<&str>) -> impl Iterator<Item = (String, OsString)> {
-    let node = way.url().map(|url| (backend::NODE, url));
-    let network = network.map(|link| (backend::NETWORK, link.to_owned()));
+/// How a command finds its node and names its network.
+fn names(told: &Told, lent: Option<&Lent>) -> impl Iterator<Item = (String, OsString)> {
+    let node = lent.and_then(|lent| told.way.url(lent));
+    let node = node.map(|url| (backend::NODE, url));
+    let network = (told.network.clone()).map(|link| (backend::NETWORK, link));
     let named = node.into_iter().chain(network);
     named.map(|(name, value)| (name.to_owned(), OsString::from(value)))
 }
@@ -320,13 +379,15 @@ async fn full(
         ))
     })?;
     let way = way_opened(&talk.own_api, &network, &mut connect);
-    let mut env = kept_env(&located.folder);
-    env.extend(names(&way, network.link()));
     Ok(Full {
         rules: full_rules(&located.rules, connect, false),
-        env,
+        env: kept_env(&located.folder),
         leads: Leads::AsItsComputer {
             loopback: way.loopback_port(),
+        },
+        told: Told {
+            way,
+            network: network.link().map(str::to_owned),
         },
         wrapper,
     })
@@ -399,6 +460,7 @@ pub(crate) fn file_child(
     dir: &Path,
     logs: &Path,
     scope: &Scope,
+    opening: &Opening,
     image: &Image,
     verb: &str,
 ) -> Result<tokio::process::Command, Refusal> {
@@ -406,19 +468,9 @@ pub(crate) fn file_child(
         scope: scope.clone(),
         isolation: Isolation::Folder,
     };
-    let located = located(dir, logs, &env)?;
+    let located = located(dir, logs, &env, opening)?;
     let rules = answerer(&located.rules, image);
     confined(&rules, &located.folder, &image.program, &[verb]).map(tokio::process::Command::from)
-}
-
-fn unconfined(folder: &Path, program: &Path, args: &[String]) -> Command {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(folder)
-        .stdin(Stdio::null())
-        .process_group(0);
-    command
 }
 
 fn confined<A: AsRef<OsStr>>(
@@ -557,7 +609,7 @@ impl Full {
         located: &Located,
         kept: &Path,
         image: &Path,
-        asking: Option<&Asking>,
+        given: &Given<'_>,
         argv: &[String],
     ) -> Result<Vec<OsString>, String> {
         let (program, args) = argv
@@ -565,7 +617,8 @@ impl Full {
             .ok_or("a command names its program first")?;
         let mut rules = self.rules.clone();
         let mut env = self.env.clone();
-        if let Some(asking) = asking {
+        env.extend(names(&self.told, given.lent));
+        if let Some(asking) = given.asking {
             let within = asking.opened(Within {
                 read: rules.read,
                 write: rules.write,
@@ -596,8 +649,8 @@ impl Full {
     }
 }
 
-fn told(told: &Told, mut command: Command) -> Command {
-    command.envs(names(&told.way, told.network.as_deref()));
+fn told(told: &Told, lent: Option<&Lent>, mut command: Command) -> Command {
+    command.envs(names(told, lent));
     command
 }
 
@@ -610,31 +663,23 @@ impl Made {
         self.located.kept_as()
     }
 
-    pub(crate) fn command(&self, argv: &[String]) -> Result<Option<Command>, Refusal> {
-        let Some((program, args)) = argv.split_first() else {
-            return Err(invalid("a command names its program first".into()));
-        };
-        let (folder, program) = (&self.located.folder, Path::new(program));
-        let command = match &self.how {
-            How::Unconfined(here) => told(here, unconfined(folder, program, args)),
-            How::Folder(here) => told(here, confined(&self.located.rules, folder, program, args)?),
-            How::Full(_) => return Ok(None),
-        };
-        Ok(Some(command))
+    pub(crate) fn shown(&self) -> Option<&Shown> {
+        self.located.shown.as_ref()
     }
 
     pub(crate) fn keeper(
         &self,
         image: &Path,
         kept: &Path,
-        asking: Option<&Asking>,
+        given: &Given<'_>,
         argv: &[String],
     ) -> Result<Keeper, Refusal> {
+        let Given { asking, lent } = *given;
         let folder = &self.located.folder;
         let asked: Vec<OsString> = argv.iter().map(OsString::from).collect();
         match &self.how {
             How::Unconfined(here) => {
-                let mut keeper = told(here, std::process::Command::new(image));
+                let mut keeper = told(here, lent, std::process::Command::new(image));
                 keeper.current_dir(folder);
                 if let Some(asking) = asking {
                     asking.told(&mut keeper);
@@ -647,7 +692,8 @@ impl Made {
             }
             How::Folder(here) => {
                 let image_command = std::process::Command::new(image);
-                let mut keeper = told(here, commanded::<&str>(Ok(image_command), folder, &[])?);
+                let command = commanded::<&str>(Ok(image_command), folder, &[])?;
+                let mut keeper = told(here, lent, command);
                 let within = Within {
                     read: self.located.rules.read.clone(),
                     write: self.located.rules.write.clone(),
@@ -668,7 +714,7 @@ impl Made {
             How::Full(full) => {
                 let image_command = std::process::Command::new(image);
                 let keeper = commanded::<&str>(Ok(image_command), folder, &[])?;
-                let wrapped = full.wrapped(&self.located, kept, image, asking, argv);
+                let wrapped = full.wrapped(&self.located, kept, image, given, argv);
                 Ok(Keeper {
                     keeper,
                     within: None,

@@ -23,16 +23,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use abi::asks::{Asked, STEP, Within};
 use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::open::Open;
 use abi::role::halo::{
     Arrived, BLOBS, BLOBS_PUT, BLOBS_READ, BlobsAsk, BlobsPut, BlobsRead, CATALOG, Capability,
-    Event, FOLLOW, FollowAsk, HALO_COUNTED, HEALTH, HEALTH_COUNTED, HOLD, HTTP, HTTP_NEXT,
-    HTTP_OPEN, HTTP_PACE, HTTP_WHILE, Heads, LAND, LANE, LOCK, LOG, LogLine, MAX_PAGE, PLACEMENT,
-    PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk, QUERY,
-    QUERY_AS, QUERY_AT, QUERY_HERE, Row, Rows, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding, WORKDIR,
-    WorkdirAsk,
+    Event, FOLLOW, FollowAsk, Given, HALO_COUNTED, HEALTH, HEALTH_COUNTED, HOLD, HTTP, HTTP_NEXT,
+    HTTP_OPEN, HTTP_PACE, HTTP_WHILE, Heads, LAND, LANE, LOCK, LOG, LaneAsk, LogLine, MAX_PAGE,
+    PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk,
+    QUERY, QUERY_AS, QUERY_AT, QUERY_HERE, Row, Rows, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding,
+    WORKDIR, WorkdirAsk,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -56,10 +57,10 @@ use super::blobs::Blobs;
 use super::counting::{Asker, Asking, Whose};
 use super::follow::Follow;
 use super::lane::{Arrival, Doors, Held, Lanes, Lived};
+use super::opening::{PlaceNow, Written};
 use super::outside::Outside;
 use super::query::Reader;
 use super::tenancy::{Begun, Left, Tenancy, Work};
-use super::workdir::Reach;
 use super::{
     RoundTrip, Slotted, TARGET, approved, http, locks, process, retain, secrets, state, workdir,
 };
@@ -88,6 +89,7 @@ pub(crate) struct Served {
     pub(crate) counting: super::counting::Counting,
     pub(crate) in_app: bool,
     pub(crate) roles: watch::Sender<Option<abi::Roles>>,
+    pub(crate) written: watch::Sender<Written>,
     pub(crate) reads: Arc<retain::Reads>,
     pub(crate) pins: Pins<Pinning>,
     pub(crate) followed: super::gone::Followed,
@@ -98,7 +100,7 @@ pub(crate) struct Served {
 pub(crate) struct Placed {
     pub(crate) tenancy: Arc<Tenancy>,
     pub(crate) placement: Placement,
-    pub(crate) targets: Vec<String>,
+    pub(crate) given: Given,
     pub(crate) earlier: Vec<String>,
     code: Code,
     heads: Heads,
@@ -126,14 +128,14 @@ impl Placed {
     ) -> Placed {
         let Slotted {
             placement,
-            allowed: _,
-            targets,
+            needs: _,
+            given,
             earlier,
         } = slotted;
         Placed {
             tenancy,
             placement,
-            targets,
+            given,
             earlier,
             code,
             heads,
@@ -148,12 +150,8 @@ impl Placed {
     }
 
     fn reaches(&self, target: &str) -> Result<(), Refusal> {
-        match unreached(
-            &self.placement.program,
-            &self.earlier,
-            &self.tenancy.targets(),
-            target,
-        ) {
+        let (own, given) = (&self.placement.program, self.tenancy.given());
+        match unreached(own, &self.earlier, &given, target) {
             None => Ok(()),
             Some(why) => Err(Refusal::new(reason::UNAUTHORIZED, why)),
         }
@@ -181,6 +179,19 @@ impl Placed {
             return;
         };
         follows.insert(ask.id, (ask, started));
+    }
+
+    /// Holds this code and what it began to what its computer's owner gives it now.
+    pub(crate) fn allow(&self, given: &Given) {
+        self.tenancy.allow(given);
+        self.stays_within_unless_let();
+    }
+
+    fn stays_within_unless_let(&self) {
+        let goes_abroad = self.tenancy.given().has(Capability::Abroad);
+        if let Some(lanes) = self.lanes.as_ref().filter(|_| !goes_abroad) {
+            lanes.stays_within();
+        }
     }
 
     pub(crate) fn reconcile_lanes(&self) {
@@ -566,84 +577,70 @@ pub(super) fn pinned_env(env: &Env, pinned: &Pinned) -> Env {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Needs {
-    Every,
-    AnyOf(&'static [Capability]),
-    AllOf(&'static [Capability]),
+fn granted(given: &Given, any: &[Capability]) -> Result<(), Refusal> {
+    let held = any.iter().any(|capability| given.has(*capability));
+    if held {
+        return Ok(());
+    }
+    let names: Vec<&str> = any.iter().map(|capability| capability.as_str()).collect();
+    Err(Refusal::new(
+        reason::UNAUTHORIZED,
+        format!("the placement grants no {}", names.join(" or ")),
+    ))
 }
 
-fn needed(target: &str, payload: &[u8]) -> Result<Needs, Refusal> {
-    let needs = match target {
-        PLACEMENT | PROCESS_TAKES | PROVE | PROVE_FROM | PROVE_CHANGES | QUERY | QUERY_AT
-        | QUERY_HERE | HOLD | LOCK | LOG | BLOBS_READ | FOLLOW | CATALOG | HEALTH
-        | HEALTH_COUNTED | HALO_COUNTED => Needs::Every,
-        HTTP | HTTP_OPEN | HTTP_WHILE | HTTP_NEXT | HTTP_PACE => {
-            Needs::AnyOf(&[Capability::Http, Capability::Loopback])
-        }
-        SECRETS | QUERY_AS => Needs::AnyOf(&[Capability::Secrets]),
-        PROCESS => process_needs(&abi::decode(payload)?),
-        WORKDIR => workdir_needs(&abi::decode(payload)?),
-        SUBMIT | LAND | BLOBS | BLOBS_PUT => Needs::AnyOf(&[Capability::Submit]),
-        LANE => Needs::AnyOf(&[Capability::Lane]),
-        other => {
-            return Err(Refusal::new(
-                reason::UNSUPPORTED,
-                format!("a placed program's host serves no {other}"),
-            ));
-        }
+/// Whether a program given this may ask it: what the ask's line in `abi::asks` lies within beside its powers is
+/// judged where it is answered.
+fn admitted(given: &Given, ask: &str, payload: &[u8]) -> Result<(), Refusal> {
+    let line = Asked::of(ask, payload).ok_or_else(|| unlisted(ask, payload))?;
+    (line.needs.iter()).try_for_each(|any| granted(given, any))?;
+    match line.within {
+        Within::Address if leads_abroad(payload)? => granted(given, &[Capability::Abroad]),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a lane's ask leads to a computer outside the network, which is told where this one is.
+fn leads_abroad(payload: &[u8]) -> Result<bool, Refusal> {
+    let ask: LaneAsk = abi::decode(payload)?;
+    Ok(matches!(
+        ask,
+        LaneAsk::Open { at: Some(_), .. } | LaneAsk::Keep { .. }
+    ))
+}
+
+/// Why an ask `abi::asks` has no line for is not answered: where a kind of ask has variants, that it reads as none.
+fn unlisted(ask: &str, payload: &[u8]) -> Refusal {
+    let unread = match ask {
+        PROCESS => abi::decode::<ProcessAsk>(payload).err(),
+        WORKDIR => abi::decode::<WorkdirAsk>(payload).err(),
+        LANE => abi::decode::<LaneAsk>(payload).err(),
+        _ => None,
     };
-    Ok(needs)
+    unread.unwrap_or_else(|| {
+        Refusal::new(
+            reason::UNSUPPORTED,
+            format!("a placed program's host serves no {ask}"),
+        )
+    })
 }
 
-fn workdir_needs(ask: &WorkdirAsk) -> Needs {
-    match ask {
-        WorkdirAsk::Read { .. }
-        | WorkdirAsk::Write { .. }
-        | WorkdirAsk::Walk { .. }
-        | WorkdirAsk::Keep { .. }
-        | WorkdirAsk::Delete { .. } => Needs::AnyOf(&[Capability::Workdir]),
-        WorkdirAsk::ReadWithin { .. }
-        | WorkdirAsk::WriteWithin { .. }
-        | WorkdirAsk::WalkWithin { .. } => Needs::AnyOf(&[Capability::Shell]),
-    }
-}
+/// The line of a host op answered within the step that asks it.
+fn step_line(op: &HostOp) -> Option<&'static Asked> {
+    struct First(Option<u8>);
+    impl std::io::Write for First {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.or(bytes.first().copied());
+            Err(std::io::ErrorKind::WriteZero.into())
+        }
 
-fn process_needs(ask: &ProcessAsk) -> Needs {
-    match ask {
-        ProcessAsk::Steps(_) => Needs::AnyOf(&[Capability::Process]),
-        ProcessAsk::Run { .. }
-        | ProcessAsk::Start { .. }
-        | ProcessAsk::RunWithin { .. }
-        | ProcessAsk::StartWithin { .. }
-        | ProcessAsk::StartKept { .. }
-        | ProcessAsk::StartAsking { .. }
-        | ProcessAsk::Answer { .. }
-        | ProcessAsk::NextWithin { .. }
-        | ProcessAsk::StopWithin { .. }
-        | ProcessAsk::RunIn { .. }
-        | ProcessAsk::KeptIn { .. }
-        | ProcessAsk::AskingIn { .. }
-        | ProcessAsk::AnswerIn { .. }
-        | ProcessAsk::NextIn { .. }
-        | ProcessAsk::NextBeside { .. }
-        | ProcessAsk::StopIn { .. } => Needs::AnyOf(&[Capability::Shell]),
-        ProcessAsk::PutAsked { .. } | ProcessAsk::PutAskedIn { .. } => {
-            Needs::AllOf(&[Capability::Shell, Capability::Submit])
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
-        ProcessAsk::Next { .. }
-        | ProcessAsk::NextFiles { .. }
-        | ProcessAsk::Used
-        | ProcessAsk::Stop { .. }
-        | ProcessAsk::Held { .. } => {
-            Needs::AnyOf(&[Capability::Process, Capability::Shell, Capability::Command])
-        }
-        ProcessAsk::StartApproved { .. }
-        | ProcessAsk::WriteApproved { .. }
-        | ProcessAsk::ReadApproved { .. }
-        | ProcessAsk::HearApproved { .. }
-        | ProcessAsk::AnswerApproved { .. } => Needs::AnyOf(&[Capability::Command]),
     }
+    let mut first = First(None);
+    let _ = borsh::to_writer(&mut first, op);
+    Asked::of(STEP, &[first.0?])
 }
 
 fn waits_on_other_than_the_node(target: &str, payload: &[u8]) -> bool {
@@ -668,6 +665,7 @@ fn waits_on_a_process(ask: &ProcessAsk) -> bool {
         | ProcessAsk::ReadApproved { .. }
         | ProcessAsk::HearApproved { .. } => true,
         ProcessAsk::Steps(_)
+        | ProcessAsk::StepsThatRead { .. }
         | ProcessAsk::Start { .. }
         | ProcessAsk::StartWithin { .. }
         | ProcessAsk::StartKept { .. }
@@ -815,28 +813,6 @@ fn held(program: &str, rows: Vec<Row>, found: Vec<Sought>) -> Vec<Row> {
 }
 
 impl Hosted<'_> {
-    fn granted(&self, any: &[Capability]) -> Result<(), Refusal> {
-        let grants = self.tenancy.grants();
-        let held = any.iter().any(|capability| grants.contains(capability));
-        if held {
-            return Ok(());
-        }
-        let names: Vec<&str> = any.iter().map(|capability| capability.as_str()).collect();
-        Err(Refusal::new(
-            reason::UNAUTHORIZED,
-            format!("the placement grants no {}", names.join(" or ")),
-        ))
-    }
-
-    fn admitted(&self, target: &str, payload: &[u8]) -> Result<(), Refusal> {
-        match needed(target, payload)? {
-            Needs::Every => Ok(()),
-            Needs::AnyOf(any) => self.granted(any),
-            Needs::AllOf(all) => (all.iter())
-                .try_for_each(|capability| self.granted(std::slice::from_ref(capability))),
-        }
-    }
-
     async fn query(
         &self,
         pinned: AtPin<'_>,
@@ -851,7 +827,7 @@ impl Hosted<'_> {
     }
 
     fn awaits(&mut self, target: String, payload: Vec<u8>) -> HostReply {
-        if let Err(refusal) = self.admitted(&target, &payload) {
+        if let Err(refusal) = admitted(&self.tenancy.given(), &target, &payload) {
             return HostReply::Refused(refusal);
         }
         if target == LOG
@@ -917,6 +893,15 @@ impl Host for Step<'_, '_> {
     }
 
     async fn call(&mut self, op: HostOp, _fuel: &mut Option<u64>) -> HostReply {
+        let op = match op {
+            HostOp::Await {
+                target, payload, ..
+            } => return self.hosted.awaits(target, payload),
+            op => op,
+        };
+        if step_line(&op).is_none() {
+            return HostReply::Refused(unserved(&op));
+        }
         match op {
             HostOp::Output(_) => HostReply::Done,
             HostOp::Query { program, request } => {
@@ -927,9 +912,6 @@ impl Host for Step<'_, '_> {
                 Ok(blob) => HostReply::Blob(blob),
                 Err(refusal) => HostReply::Refused(refusal),
             },
-            HostOp::Await {
-                target, payload, ..
-            } => self.hosted.awaits(target, payload),
             other => HostReply::Refused(unserved(&other)),
         }
     }
@@ -1339,7 +1321,8 @@ async fn run(
                         Answered::of_a_request(opened)
                     }
                     HTTP_NEXT => {
-                        Answered::of_a_request(http::next_chunk(&payload, own.streams).await)
+                        let next = http::next_within(reach(placed), &payload, own.streams).await;
+                        Answered::of_a_request(next)
                     }
                     _ => Answered {
                         since: since_answered_by(&target),
@@ -1392,7 +1375,7 @@ pub(crate) async fn held_roles(served: &Served) -> Result<abi::Roles, String> {
 }
 
 fn reach(placed: &Placed) -> http::Reach {
-    http::Reach::of(&placed.tenancy.grants())
+    http::Reach::of(placed.tenancy.given())
 }
 
 async fn opened_while(
@@ -1443,7 +1426,14 @@ async fn answered(
         BLOBS => (blobs_put(served, placed, payload).await).map(|(_, ids)| abi::encode(&ids)),
         BLOBS_PUT => (blobs_put(served, placed, payload).await)
             .map(|(bundle, blobs)| abi::encode(&BlobsPut { bundle, blobs })),
-        LANE => lane_asked(own.lanes, payload).await,
+        LANE => {
+            let answered = lane_asked(own.lanes, payload).await;
+            // Its computer's owner may have taken `abroad` back since the ask was let.
+            if leads_abroad(payload)? {
+                placed.stays_within_unless_let();
+            }
+            answered
+        }
         HOLD => {
             placed.handing.held(own.holding).await;
             Ok(abi::encode(&()))
@@ -1465,8 +1455,8 @@ async fn answered(
         HEALTH => health::asked(served, own.node, payload).await,
         HEALTH_COUNTED => health::counted(served, own.node, payload).await,
         HALO_COUNTED => {
-            let grants = placed.tenancy.grants();
-            let whose = Whose::told_to(&placed.placement.program, &grants);
+            let given = placed.tenancy.given();
+            let whose = Whose::told_to(&placed.placement.program, &given.powers);
             let counted = served.counting.told(served, whose)?;
             Ok(abi::encode(&Open::of(&counted)))
         }
@@ -1481,6 +1471,15 @@ async fn answered(
             reason::UNSUPPORTED,
             format!("a placed program's host serves no {other}"),
         )),
+    }
+}
+
+fn place_of(served: &Served, placed: &Placed) -> PlaceNow {
+    PlaceNow {
+        tenancy: placed.tenancy.clone(),
+        written: served.written.subscribe(),
+        dir: placed.folder.clone(),
+        home: served.home.clone(),
     }
 }
 
@@ -1499,7 +1498,7 @@ async fn process_asked(
 ) -> Result<Vec<u8>, Refusal> {
     let ask: ProcessAsk = abi::decode(payload)?;
     let placing = match &ask {
-        ProcessAsk::Steps(_) => placing,
+        ProcessAsk::Steps(_) | ProcessAsk::StepsThatRead { .. } => placing,
         ProcessAsk::Run { .. }
         | ProcessAsk::Start { .. }
         | ProcessAsk::Next { .. }
@@ -1543,12 +1542,12 @@ async fn process_asked(
         heads: served.newest.subscribe(),
     };
     let approvals = approved::Proven(served);
+    let place = place_of(served, placed);
     let slot = process::Slot {
         service: &placement.program,
         placement: placement.id,
-        dir: &placed.folder,
+        place: &place,
         logs: &logs,
-        home: &served.home,
         approvals: &approvals,
         beyond: &served.beyond,
     };
@@ -1682,9 +1681,8 @@ async fn workdir_asked(
         placement.folder.as_deref(),
     )
     .map_err(|error| Refusal::new(reason::WRONG_STATE, error.to_string()))?;
-    let reach = Reach::of(&placed.tenancy.grants(), outside);
-    let (dir, logs) = (placed.folder.clone(), logs_of(served, placed));
-    workdir::asked(dir, logs, reach, ask).await
+    let logs = logs_of(served, placed);
+    workdir::asked(place_of(served, placed), logs, outside, ask).await
 }
 
 async fn blobs_put(
@@ -1701,7 +1699,7 @@ async fn blobs_put(
         placing: None,
         heads: served.newest.subscribe(),
     };
-    let blobs = placed.folder.join("blobs");
+    let blobs = placed.folder.join(process::BLOBS);
     let put = super::compute::out::put_bytes(&talk, &blobs, items).await;
     put.map_err(|unsaid| Refusal::new(reason::WRONG_STATE, unsaid.why()))
 }
@@ -1760,10 +1758,10 @@ async fn landed(served: &Served, node: &Client, placed: &Placed, payload: &[u8])
     Answered::of_landing(landing.await)
 }
 
-fn unreached(own: &str, earlier: &[String], targets: &[String], target: &str) -> Option<String> {
-    let reached = target == own || earlier.iter().chain(targets).any(|named| named == target);
+fn unreached(own: &str, earlier: &[String], given: &Given, target: &str) -> Option<String> {
+    let reached = given.reaches(own, target) || earlier.iter().any(|named| named == target);
     (!reached).then(|| {
-        format!("{own}'s node code signs only for {own}, the names it had before a rename and the programs its grants row names, and {target} is not one")
+        format!("{own}'s node code signs only for {own}, the names it had before a rename and the programs it was given to write to on this computer, and {target} is not one")
     })
 }
 

@@ -5,14 +5,14 @@
 //! counted, how long that took being this computer's own way out.
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use abi::open::Open;
-use abi::role::halo::{Capability, HTTP_CONNECT, http};
+use abi::role::halo::{Capability, Given, HTTP_CONNECT, http};
 use abi::{Refusal, reason};
 use connections::{Held, Promised};
 use futures::FutureExt as _;
@@ -72,6 +72,7 @@ impl Drop for Until {
 /// A response read a chunk at a time, and when its request was asked for.
 struct Stream {
     held: Held,
+    url: Url,
     _unread: Promised,
     asked: Instant,
     pace: Mutex<http::Pace>,
@@ -92,6 +93,7 @@ impl Stream {
         };
         Stream {
             held: held.clone(),
+            url: response.url().clone(),
             _unread: held.promises_a_stream(u64::from(MOST_UNREAD)),
             asked,
             pace: Mutex::new(pace),
@@ -198,19 +200,22 @@ where
     }
 }
 
-/// Where a placement's grants let its requests go.
-#[derive(Clone, Copy)]
-pub(crate) struct Reach {
-    beyond: bool,
-    loopback: bool,
-}
+/// Where what a program was given lets its requests go.
+#[derive(Clone)]
+pub(crate) struct Reach(Arc<Given>);
 
 impl Reach {
-    pub(crate) fn of(grants: &[Capability]) -> Reach {
-        Reach {
-            beyond: grants.contains(&Capability::Http),
-            loopback: grants.contains(&Capability::Loopback),
-        }
+    pub(crate) fn of(given: Arc<Given>) -> Reach {
+        Reach(given)
+    }
+
+    fn goes_beyond(&self) -> bool {
+        self.0.has(Capability::Http)
+    }
+
+    /// Whether its owner lets it call servers on this computer's loopback, and then this one.
+    fn calls_here(&self, server: SocketAddr) -> Option<bool> {
+        (self.0.has(Capability::Loopback)).then(|| self.0.calls(server))
     }
 }
 
@@ -305,25 +310,51 @@ fn with_causes(error: &dyn std::error::Error) -> String {
     told
 }
 
-fn url_within(reach: Reach, beyond: &Beyond, target: &str) -> Result<Url, Refusal> {
+fn url_within(reach: &Reach, beyond: &Beyond, target: &str) -> Result<Url, Refusal> {
     let url = Url::parse(target).map_err(|error| {
         Refusal::new(
             reason::INVALID_INPUT,
             format!("the URL does not parse: {error}"),
         )
     })?;
-    let literal = (url.host_str()).and_then(|host| {
-        host.trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse()
-            .ok()
-    });
-    let on_loopback = literal.is_some_and(|ip: IpAddr| ip.to_canonical().is_loopback());
-    let let_there = reach.loopback && on_loopback;
-    if let_there {
-        return Ok(url);
+    let leads_out = goes_to(reach, &url)?;
+    if leads_out && ip_of(&url).is_some_and(|ip| !beyond.holds(ip)) {
+        return Err(Refusal::new(
+            reason::INVALID_INPUT,
+            format!("{url} is not a public address outside this computer's own network"),
+        ));
     }
-    if !reach.beyond {
+    Ok(url)
+}
+
+fn ip_of(url: &Url) -> Option<IpAddr> {
+    let host = url.host_str()?;
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()
+}
+
+/// Whether `url`, where the program may send a request, leads past this computer: refused where it may not.
+fn goes_to(reach: &Reach, url: &Url) -> Result<bool, Refusal> {
+    let here = ip_of(url)
+        .map(|ip| ip.to_canonical())
+        .filter(IpAddr::is_loopback);
+    let server = (here.zip(url.port_or_known_default())).map(|(ip, port)| (ip, port).into());
+    let its_owner_says = server.and_then(|server| reach.calls_here(server));
+    match its_owner_says {
+        Some(true) => return Ok(false),
+        Some(false) => {
+            return Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                format!(
+                    "{url} is none of the servers this computer's owner lets the program call here"
+                ),
+            ));
+        }
+        None => {}
+    }
+    if !reach.goes_beyond() {
         return Err(Refusal::new(
             reason::UNAUTHORIZED,
             format!(
@@ -332,13 +363,7 @@ fn url_within(reach: Reach, beyond: &Beyond, target: &str) -> Result<Url, Refusa
             ),
         ));
     }
-    if literal.is_some_and(|ip| !beyond.holds(ip)) {
-        return Err(Refusal::new(
-            reason::INVALID_INPUT,
-            format!("{url} is not a public address outside this computer's own network"),
-        ));
-    }
-    Ok(url)
+    Ok(true)
 }
 
 fn method(method: &http::Method) -> Result<reqwest::Method, Refusal> {
@@ -385,7 +410,7 @@ async fn sent(
     (head, body): Request,
 ) -> Result<reqwest::Response, Refusal> {
     head.check()?;
-    let url = url_within(reach, &pool.beyond, &head.target)?;
+    let url = url_within(&reach, &pool.beyond, &head.target)?;
     let client = pool.client().await?;
     let mut request = client.request(method(&head.method)?, url);
     for (name, value) in &head.headers {
@@ -455,7 +480,22 @@ pub(crate) async fn opened_while(
     Ok(streams.keep(held, asked, response, Some(gone)))
 }
 
-pub(crate) async fn next_chunk(payload: &[u8], streams: &Streams) -> Result<Vec<u8>, Failed> {
+/// The next chunk of a stream whose server the program may still call. One it may not is let go.
+pub(crate) async fn next_within(
+    reach: Reach,
+    payload: &[u8],
+    streams: &Streams,
+) -> Result<Vec<u8>, Failed> {
+    let stream: u64 = abi::decode(payload)?;
+    let open = streams.open(stream)?;
+    if let Err(refusal) = goes_to(&reach, &open.url) {
+        locked(&streams.list).remove(&stream);
+        return Err(refusal.into());
+    }
+    next_chunk(payload, streams).await
+}
+
+async fn next_chunk(payload: &[u8], streams: &Streams) -> Result<Vec<u8>, Failed> {
     let stream: u64 = abi::decode(payload)?;
     let open = streams.open(stream)?;
     match open.chunk().await? {

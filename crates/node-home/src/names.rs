@@ -67,3 +67,7 @@ names! {
     TURN = "turn",
     UNLISTED = "unlisted",
 }
+
+/// The folders the computer's owner set programs' files apart in. They are the owner's own, so they stay as a node is
+/// taken off the computer.
+pub const OUTSIDE: &str = "outside";

@@ -5,11 +5,11 @@
 mod tests;
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use abi::role::halo::{Capability, Event, Seeding};
+use abi::role::halo::{Event, Given, Seeding};
 use runtime::{Limits, Runtime};
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -22,14 +22,9 @@ pub(crate) struct Tenancy {
     pub(crate) compiled: super::query::Compiled,
     pub(crate) runs: Runs,
     pub(crate) feeds: Feeds,
-    allowed: Mutex<Allowed>,
+    /// What the slot's code may ask of this halo, and how far.
+    given: Mutex<Arc<Given>>,
     open: Mutex<BTreeMap<Option<Follow>, Open>>,
-}
-
-/// What the slot's code may ask of this halo, and the programs it may sign for.
-struct Allowed {
-    grants: Vec<Capability>,
-    targets: Vec<String>,
 }
 
 /// Work no run ended well over yet, and why the last one did not.
@@ -66,7 +61,7 @@ impl Open {
 }
 
 impl Tenancy {
-    pub(crate) fn new(grants: &[Capability], targets: &[String]) -> Tenancy {
+    pub(crate) fn new(given: &Given) -> Tenancy {
         let unmetered = Limits {
             fuel: None,
             memory_bytes: None,
@@ -76,27 +71,17 @@ impl Tenancy {
             compiled: Default::default(),
             runs: Runs::default(),
             feeds: Feeds::default(),
-            allowed: Mutex::new(Allowed {
-                grants: grants.to_vec(),
-                targets: targets.to_vec(),
-            }),
+            given: Mutex::new(Arc::new(given.clone())),
             open: Mutex::default(),
         }
     }
 
-    pub(crate) fn allow(&self, grants: &[Capability], targets: &[String]) {
-        *self.allowed() = Allowed {
-            grants: grants.to_vec(),
-            targets: targets.to_vec(),
-        };
+    pub(crate) fn allow(&self, given: &Given) {
+        *self.standing() = Arc::new(given.clone());
     }
 
-    pub(crate) fn grants(&self) -> Vec<Capability> {
-        self.allowed().grants.clone()
-    }
-
-    pub(crate) fn targets(&self) -> Vec<String> {
-        self.allowed().targets.clone()
+    pub(crate) fn given(&self) -> Arc<Given> {
+        self.standing().clone()
     }
 
     pub(crate) fn leave(&self, mut left: Left, why: String) {
@@ -126,10 +111,8 @@ impl Tenancy {
         self.feeds.end().await;
     }
 
-    fn allowed(&self) -> std::sync::MutexGuard<'_, Allowed> {
-        self.allowed
-            .lock()
-            .expect("the allowed lock is never poisoned")
+    fn standing(&self) -> std::sync::MutexGuard<'_, Arc<Given>> {
+        self.given.lock().expect("the given lock is never poisoned")
     }
 
     fn open(&self) -> std::sync::MutexGuard<'_, BTreeMap<Option<Follow>, Open>> {

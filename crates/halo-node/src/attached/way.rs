@@ -13,15 +13,16 @@ use node_client::{Client, carrier};
 use seating::endpoint::{Endpoint, Scheme};
 
 use super::OwnApi;
+use super::lent::Lent;
 
 /// A member at its public address, or the halo's own door, which reaches a member over the halo's link.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Node {
     Public(String),
     Own(SocketAddr),
-    /// The door under the path that asks as this computer, so a command with no account of its own
-    /// reads what the network answers its own computers.
-    Lent(SocketAddr, String),
+    /// The door under the path one command is lent, which asks as this computer, so a command with no
+    /// account of its own reads what the network answers its own computers.
+    Lent(SocketAddr),
 }
 
 /// How a command reaches its node, or that it reaches none.
@@ -29,18 +30,25 @@ enum Node {
 pub(crate) struct Way(Option<Node>);
 
 impl Way {
-    pub(crate) fn url(&self) -> Option<String> {
+    pub(crate) const NOWHERE: Way = Way(None);
+
+    /// The address a command that is lent this finds its node at.
+    pub(crate) fn url(&self, lent: &Lent) -> Option<String> {
         self.0.as_ref().map(|node| match node {
             Node::Public(url) => url.clone(),
             Node::Own(at) => crate::reachable_base(*at),
-            Node::Lent(at, path) => format!("{}{path}", crate::reachable_base(*at)),
+            Node::Lent(at) => format!("{}{}", crate::reachable_base(*at), lent.path()),
         })
+    }
+
+    pub(crate) fn leads_nowhere(&self) -> bool {
+        self.0.is_none()
     }
 
     pub(crate) fn loopback_port(&self) -> Option<u16> {
         match self.0.as_ref()? {
             Node::Public(_) => None,
-            Node::Own(at) | Node::Lent(at, _) => Some(at.port()),
+            Node::Own(at) | Node::Lent(at) => Some(at.port()),
         }
     }
 }
@@ -137,15 +145,13 @@ impl OwnApi {
     }
 
     fn lent(&self) -> Option<Node> {
-        self.at.map(|at| Node::Lent(at, self.lent.clone()))
+        self.at.map(Node::Lent)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod told {
     use super::*;
-
-    pub(crate) const NONE: Way = Way(None);
 
     pub(crate) fn public(url: &str) -> Way {
         Way(Some(Node::Public(url.to_owned())))
@@ -155,8 +161,8 @@ pub(crate) mod told {
         Way(Some(Node::Own(at.parse().unwrap())))
     }
 
-    pub(crate) fn lent(at: &str, path: &str) -> Way {
-        Way(Some(Node::Lent(at.parse().unwrap(), path.to_owned())))
+    pub(crate) fn lent(at: &str) -> Way {
+        Way(Some(Node::Lent(at.parse().unwrap())))
     }
 
     pub(crate) fn network(members: &[&str], closed: bool) -> Network {

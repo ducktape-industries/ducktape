@@ -1,7 +1,8 @@
 //! The node API a halo node answers the programs on its own computer, such as git: each call goes as asked
 //! over halo to its relay, at the client class, so it yields to the egress the halo node serves. Under the
-//! path only the commands the halo runs are told, what a program or a blob holds, what a program changes and
-//! the node's health are asked as this computer.
+//! address one command the halo runs was told (`lent`), what a program or a blob holds, what a program changes
+//! and the node's health are asked as this computer, as far as that command may read.
+pub(crate) mod lent;
 #[cfg(test)]
 mod tests;
 pub(crate) mod way;
@@ -9,26 +10,30 @@ pub(crate) mod way;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use axum::Router;
-use axum::body::Body;
+use std::collections::HashMap;
+
+use abi::role::halo::Reads;
+use abi::{Refusal, reason};
+use axum::body::{Body, Bytes};
 use axum::extract::ws::Message;
-use axum::extract::{Request, State};
+use axum::extract::{Path as Named, Request, State};
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, StatusCode, Uri};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
-use commonware_cryptography::Signer as _;
-use commonware_cryptography::ed25519::PrivateKey;
+use axum::{Extension, Router};
 use connections::http::{Socket, Upgrade};
 use futures::{SinkExt as _, StreamExt as _};
 use halo::Path;
 use node_client::wire::{READ_HEADER, SESSION_MESSAGE_BYTES, SOCKET_PROTOCOL, read_pass, route};
 use node_client::{Client, Error, Handed};
-use sha2::{Digest as _, Sha256};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-const LENT: &[u8] = b"ducktape:halo-lent-reads";
+use lent::{Lender, Says, UNDER};
+
 const ASKED_AS_THIS_COMPUTER: [&str; 11] = [
     route::QUERY,
     route::SCAN,
@@ -47,48 +52,104 @@ struct Attached {
     source: Client,
 }
 
-/// This API as the commands the halo confines on this computer ask it.
+/// The door as the commands of this computer reach it.
+struct Lending {
+    /// Asks as this computer.
+    own: Client,
+    attached: Arc<Attached>,
+    lender: Arc<Lender>,
+}
+
+/// This API as the commands the halo runs on this computer ask it.
 #[derive(Clone)]
 pub(crate) struct OwnApi {
     at: Option<SocketAddr>,
-    lent: String,
+    pub(crate) lender: Arc<Lender>,
     path_in: Arc<dyn Fn() -> Option<Path> + Send + Sync>,
 }
 
 impl OwnApi {
     pub(crate) fn new(
         bound: SocketAddr,
-        key: &PrivateKey,
+        lender: Arc<Lender>,
         path_in: impl Fn() -> Option<Path> + Send + Sync + 'static,
     ) -> OwnApi {
         let at = crate::local_socket(bound);
         let on_loopback = at.ip() == Ipv4Addr::LOCALHOST;
         OwnApi {
             at: on_loopback.then_some(at),
-            lent: lent(key),
+            lender,
             path_in: Arc::new(path_in),
         }
     }
 }
 
-fn lent(key: &PrivateKey) -> String {
-    let signed = key.sign(LENT, &[]);
-    let signed: &[u8] = signed.as_ref();
-    format!("/{}", hex::encode(Sha256::digest(signed)))
-}
-
-pub(crate) fn routes(source: Client, key: &PrivateKey) -> Router {
-    let own = source.clone().asking_as(key.clone());
+pub(crate) fn routes(source: Client, lender: Arc<Lender>) -> Router {
+    let own = source.clone().asking_as(lender.computer().clone());
     let changes = format!("{}/{{*program}}", route::CHANGES);
+    let attached = Arc::new(Attached { source });
+    let lending = Arc::new(Lending {
+        own,
+        attached: attached.clone(),
+        lender: lender.clone(),
+    });
     let mut as_this_computer = Router::new().route(&changes, get(socket_as_this_computer));
     for route in ASKED_AS_THIS_COMPUTER {
         as_this_computer = as_this_computer.route(route, any(asked_as_this_computer));
     }
-    let attached = Arc::new(Attached { source });
-    let to_commands = as_asked(attached.clone()).merge(as_this_computer.with_state(own));
+    let to_commands = as_asked(attached.clone()).merge(as_this_computer.with_state(lending));
+    let to_one = (to_commands.clone()).route_layer(from_fn_with_state(lender.clone(), told_to_one));
+    let to_all = to_commands.route_layer(from_fn_with_state(lender.clone(), told_to_all));
     as_asked(attached.clone())
         .route(&changes, get(socket).with_state(attached))
-        .nest(&lent(key), to_commands)
+        .nest(&lender.told_to_all(), to_all)
+        .nest(&format!("{UNDER}/{{told}}"), to_one)
+}
+
+async fn told_to_one(
+    State(lender): State<Arc<Lender>>,
+    Named(named): Named<HashMap<String, String>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let told = named.get("told").cloned().unwrap_or_default();
+    let says = tokio::task::spawn_blocking(move || lender.answers(&told)).await;
+    match says.ok().flatten() {
+        Some(says) => {
+            request.extensions_mut().insert(Some(Arc::new(says)));
+            next.run(request).await
+        }
+        None => over(),
+    }
+}
+
+async fn told_to_all(
+    State(lender): State<Arc<Lender>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let answers = tokio::task::spawn_blocking(move || lender.answers_all()).await;
+    if !answers.unwrap_or_default() {
+        return over();
+    }
+    request.extensions_mut().insert(None::<Arc<Says>>);
+    next.run(request).await
+}
+
+fn over() -> Response {
+    let said = "this address was told to one command, and answers while that runs";
+    unreached(StatusCode::NOT_FOUND, said)
+}
+
+/// What the address a command was told says, none where it was told the one a halo from before told all.
+type Told = Extension<Option<Arc<Says>>>;
+
+fn may_read(says: Option<&Says>, program: &str) -> bool {
+    match says.map(|says| &says.reads) {
+        None | Some(Reads::Everything) => true,
+        Some(Reads::These(programs)) => programs.iter().any(|named| named == program),
+        Some(Reads::Nothing) => false,
+    }
 }
 
 fn as_asked(attached: Arc<Attached>) -> Router {
@@ -105,28 +166,81 @@ async fn proxied(State(attached): State<Arc<Attached>>, request: Request) -> Res
     attached.proxied(request).await
 }
 
-async fn asked_as_this_computer(State(own): State<Client>, request: Request) -> Response {
+async fn asked_as_this_computer(
+    State(lending): State<Arc<Lending>>,
+    Extension(says): Told,
+    request: Request,
+) -> Response {
     let (parts, body) = request.into_parts();
     let body = match axum::body::to_bytes(body, SESSION_MESSAGE_BYTES).await {
         Ok(body) => body,
         Err(error) => return unreached(StatusCode::PAYLOAD_TOO_LARGE, error),
     };
+    let handed = handed(&parts, body);
+    match lending.may_ask(says.as_deref(), &parts, &handed) {
+        Ok(May::AsThisComputer) => {}
+        Ok(May::AsItself) => {
+            let request = Request::from_parts(parts, Body::from(handed.body));
+            return lending.attached.proxied(request).await;
+        }
+        Err(refusal) => return refused(&refusal),
+    }
+    match lending.own.asked_for(&handed).await {
+        Ok(answer) => answered(answer),
+        Err(Error::Refused(refusal)) => refused(&refusal),
+        Err(error) => unanswered(error),
+    }
+}
+
+fn refused(refusal: &Refusal) -> Response {
+    (StatusCode::BAD_REQUEST, abi::encode(refusal)).into_response()
+}
+
+fn handed(parts: &Parts, body: Bytes) -> Handed {
     let its_own = |name: &HeaderName| forwarded(name) && name.as_str() != READ_HEADER;
     let headers = parts.headers.iter().filter(|(name, _)| its_own(name));
-    let handed = Handed {
-        method: parts.method,
+    Handed {
+        method: parts.method.clone(),
         at: asked_at(&parts.uri).to_owned(),
         headers: headers
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect(),
         body,
-    };
-    match own.asked_for(&handed).await {
-        Ok(answer) => answered(answer),
-        Err(Error::Refused(refusal)) => {
-            (StatusCode::BAD_REQUEST, abi::encode(&refusal)).into_response()
+    }
+}
+
+/// As whom a command's ask goes on.
+enum May {
+    AsThisComputer,
+    /// By the key it signed with, as the same ask from anywhere else.
+    AsItself,
+}
+
+impl Lending {
+    fn may_ask(&self, says: Option<&Says>, parts: &Parts, handed: &Handed) -> Result<May, Refusal> {
+        let asks = handed.asks()?;
+        let is_a_blobs = ![route::PROGRAMS, route::HEALTH].contains(&parts.uri.path());
+        let may = match &asks {
+            Some(asked) => may_read(says, &asked.program),
+            None => is_a_blobs || says.is_none_or(|says| says.reads == Reads::Everything),
+        };
+        if may {
+            if let (Some(says), Some(asked)) = (says, &asks) {
+                self.lender.read_by(says, &asked.program);
+            }
+            return Ok(May::AsThisComputer);
         }
-        Err(error) => unanswered(error),
+        let signed = asks.as_ref().is_some_and(|asked| asked.is_signed);
+        match signed || parts.headers.contains_key(READ_HEADER) {
+            true => Ok(May::AsItself),
+            false => Err(Refusal::new(
+                reason::UNAUTHORIZED,
+                format!(
+                    "this step was not let read {} of the network",
+                    asks.map_or_else(|| parts.uri.path().to_owned(), |asked| asked.program)
+                ),
+            )),
+        }
     }
 }
 
@@ -158,11 +272,22 @@ async fn socket(
 }
 
 async fn socket_as_this_computer(
-    State(own): State<Client>,
+    State(lending): State<Arc<Lending>>,
+    Extension(says): Told,
+    Named(named): Named<HashMap<String, String>>,
     uri: Uri,
+    headers: HeaderMap,
     upgrade: Upgrade,
 ) -> Response {
+    let program = named.get("program").cloned().unwrap_or_default();
+    if !may_read(says.as_deref(), &program) {
+        return socket(State(lending.attached.clone()), uri, headers, upgrade).await;
+    }
+    if let Some(says) = says {
+        lending.lender.read_by(&says, &program);
+    }
     let at = asked_at(&uri).to_owned();
+    let own = lending.own.clone();
     relayed(upgrade, async move { own.socket_at(&at).await.ok() })
 }
 

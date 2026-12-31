@@ -1522,7 +1522,7 @@ mod blobs;
 mod handed;
 mod read;
 pub use blobs::Section;
-pub use handed::Handed;
+pub use handed::{Asks, Handed};
 pub use read::Leaf;
 
 mod follows;

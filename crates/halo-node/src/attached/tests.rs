@@ -1,11 +1,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use abi::chain::{Frame, Layer, Preconfirm};
-use abi::reason;
 use axum::extract::OriginalUri;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::http::Request;
 use axum::http::header::CONTENT_TYPE;
+use commonware_cryptography::Signer as _;
+use commonware_cryptography::ed25519::PrivateKey;
 use node_client::wire::{
     Ask, Query, SessionAsk, SessionAsked, SessionRoute, SessionTold, Submit, Submitted, Told,
 };
@@ -13,6 +14,7 @@ use node_client::{Way, sim};
 use tower::ServiceExt as _;
 
 use super::*;
+use crate::placed::keeper;
 
 const DOOR: &str = "http://node";
 
@@ -20,10 +22,44 @@ fn key() -> PrivateKey {
     PrivateKey::from_seed(1)
 }
 
+fn lender() -> Arc<Lender> {
+    Arc::new(Lender::new(key(), "/halo".into()))
+}
+
+/// What the halo runs in a folder of its home, for as long as this is held.
+struct Running {
+    lender: Arc<Lender>,
+    folder: std::path::PathBuf,
+    _home: tempfile::TempDir,
+    _keeper: keeper::Handed,
+}
+
+fn running() -> Running {
+    let home = tempfile::tempdir().unwrap();
+    let folder = home.path().join("placed/compute/runs/9-1");
+    std::fs::create_dir_all(&folder).unwrap();
+    Running {
+        lender: Arc::new(Lender::new(key(), home.path().to_owned())),
+        _keeper: keeper::handed(&folder).unwrap(),
+        folder,
+        _home: home,
+    }
+}
+
+impl Running {
+    /// The address of its first step, which goes on now.
+    fn lent(&self, reads: Reads) -> String {
+        let began = self.lender.began(&self.folder).unwrap();
+        std::fs::write(self.folder.join("step"), "0").unwrap();
+        let lent = self.lender.lends(&began, Some(0), reads);
+        format!("{DOOR}{}", lent.path())
+    }
+}
+
 async fn answered(path: &str) -> StatusCode {
     let source = Client::new("http://source.invalid".to_owned());
     let asked = Request::builder().uri(path).body(Body::empty()).unwrap();
-    let Ok(answer) = routes(source, &key()).oneshot(asked).await;
+    let Ok(answer) = routes(source, lender()).oneshot(asked).await;
     answer.status()
 }
 
@@ -43,7 +79,7 @@ async fn a_relayed_socket_reaches_the_source_with_the_pass_its_reader_carried() 
         async move { up.on_upgrade(|_| async {}) }
     };
     let source = Router::new().route("/v1/watch/chat", get(watched));
-    let door = sim::way(routes(sim::client(source), &key()));
+    let door = sim::way(routes(sim::client(source), lender()));
     let client = Client::by(door.clone(), DOOR);
     let near = format!("{}/v1/watch/chat?keys", DOOR.replacen("http", "ws", 1));
     let headed = client.websocket(near.clone(), Some("ab"), None).await;
@@ -90,7 +126,7 @@ fn door() -> (Client, Arc<AtomicUsize>) {
         pools_an_ask_of_any_length(upgrade)
     };
     let node = Router::new().route(route::SESSION, get(session));
-    (sim::client(routes(sim::client(node), &key())), sessions)
+    (sim::client(routes(sim::client(node), lender())), sessions)
 }
 
 type Heard = Arc<std::sync::Mutex<Vec<(String, Option<Vec<u8>>, Vec<u8>)>>>;
@@ -118,7 +154,7 @@ fn asker(headers: &HeaderMap) -> Option<Vec<u8>> {
     Some(frame.body.signer)
 }
 
-fn hearing() -> (Arc<dyn Way>, Heard) {
+fn hearing(lender: &Arc<Lender>) -> (Arc<dyn Way>, Heard) {
     let heard = Heard::default();
     let kept = heard.clone();
     let answered = move |uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
@@ -129,7 +165,7 @@ fn hearing() -> (Arc<dyn Way>, Heard) {
     let node = Router::new()
         .route(route::STATUS, get(|| async { abi::encode(&status()) }))
         .route("/v1/{*rest}", any(answered));
-    (sim::way(routes(sim::client(node), &key())), heard)
+    (sim::way(routes(sim::client(node), lender.clone())), heard)
 }
 
 fn public(key: &PrivateKey) -> Vec<u8> {
@@ -138,9 +174,10 @@ fn public(key: &PrivateKey) -> Vec<u8> {
 
 #[tokio::test]
 async fn a_command_reads_programs_blobs_and_health_as_this_computer_and_the_rest_as_itself() {
-    let (door, heard) = hearing();
+    let running = running();
+    let (door, heard) = hearing(&running.lender);
     let run = PrivateKey::from_seed(7);
-    let lent = Client::by(door, format!("{DOOR}{}", lent(&key()))).asking_as(run.clone());
+    let lent = Client::by(door, running.lent(Reads::Everything)).asking_as(run.clone());
     let answer = lent.ask(Layer::Confirmed, "forge", b"refs".to_vec()).await;
     assert_eq!(answer.unwrap(), b"read");
     for route in [route::BLOBS, route::BLOBS_SECTIONS, route::BLOCK] {
@@ -192,10 +229,18 @@ async fn a_command_follows_a_programs_changes_as_this_computer_and_any_other_ask
     let node = Router::new()
         .route(route::STATUS, get(|| async { abi::encode(&status()) }))
         .route("/v1/changes/{*program}", get(followed));
-    let door = sim::way(routes(sim::client(node), &key()));
+    let running = running();
+    let door = sim::way(routes(sim::client(node), running.lender.clone()));
     let (computer, run) = (key(), PrivateKey::from_seed(7));
-    for (path, by) in [(lent(&computer), &computer), (String::new(), &run)] {
-        let client = Client::by(door.clone(), format!("{DOOR}{path}")).asking_as(run.clone());
+    let asked_at = [
+        (Some("blobs"), &computer),
+        (Some("forge"), &run),
+        (None, &run),
+    ];
+    for (lets_read, by) in asked_at {
+        let its_own = lets_read.map(|program| running.lent(Reads::These(vec![program.to_owned()])));
+        let path = its_own.unwrap_or_else(|| DOOR.to_owned());
+        let client = Client::by(door.clone(), &path).asking_as(run.clone());
         let _changes = client.changes("blobs").await.unwrap();
         assert_eq!(askers.recv().await.unwrap(), Some(public(by)), "{path:?}");
     }
@@ -209,8 +254,10 @@ async fn a_question_health_can_not_answer_is_told_why_as_the_node_said_it() {
     let node = Router::new()
         .route(route::STATUS, get(|| async { abi::encode(&status()) }))
         .route(route::HEALTH, get(no));
-    let door = sim::client(routes(sim::client(node), &key()));
-    let at = format!("{DOOR}{}{}?since=900", lent(&key()), route::HEALTH);
+    let running = running();
+    let door = sim::client(routes(sim::client(node), running.lender.clone()));
+    let lent = running.lent(Reads::Everything);
+    let at = format!("{lent}{}?since=900", route::HEALTH);
     let asked = door.http().unwrap().get(at);
     let answer = door.send(asked).await.unwrap();
     assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
@@ -220,25 +267,66 @@ async fn a_question_health_can_not_answer_is_told_why_as_the_node_said_it() {
 
 #[tokio::test]
 async fn nothing_that_was_not_told_the_path_asks_as_this_computer() {
-    let (door, heard) = hearing();
+    let running = running();
+    let (door, heard) = hearing(&running.lender);
     let run = PrivateKey::from_seed(7);
     let plain = Client::by(door, DOOR).asking_as(run.clone());
     plain
         .ask(Layer::Confirmed, "forge", Vec::new())
         .await
         .unwrap();
-    let elsewhere = lent(&PrivateKey::from_seed(2));
-    let asked = plain
-        .http()
-        .unwrap()
-        .get(format!("{DOOR}{elsewhere}{}", route::PROGRAMS));
-    assert_eq!(
-        plain.send(asked).await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    let folder = running.folder.parent().unwrap().parent().unwrap();
+    let elsewhere = Lender::new(PrivateKey::from_seed(2), folder.to_owned());
+    let began = elsewhere.began(&running.folder).unwrap();
+    let elsewhere = elsewhere.lends(&began, Some(0), Reads::Everything);
+    let nothing_from_before_runs = running.lender.told_to_all();
+    for path in [elsewhere.path(), &nothing_from_before_runs] {
+        let at = format!("{DOOR}{path}{}", route::PROGRAMS);
+        let asked = plain.http().unwrap().get(at);
+        assert_eq!(
+            plain.send(asked).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
     let heard = heard.lock().unwrap();
     let by: Vec<_> = heard.iter().map(|(_, by, _)| by.clone()).collect();
     assert_eq!(by, [Some(public(&run))]);
+}
+
+#[tokio::test]
+async fn a_step_reads_what_it_was_let_as_this_computer_and_past_it_only_what_it_signs_itself() {
+    let running = running();
+    let (door, heard) = hearing(&running.lender);
+    let let_read_forge = running.lent(Reads::These(vec!["forge".to_owned()]));
+    let step = Client::by(door.clone(), &let_read_forge);
+    let read = |program: &'static str| step.ask(Layer::Confirmed, program, Vec::new());
+    assert_eq!(read("forge").await.unwrap(), b"read");
+    let Err(Error::Refused(refusal)) = read("ducktape-industries/chat").await else {
+        panic!("a step does not read past what its run was let");
+    };
+    assert_eq!(refusal.reason, reason::UNAUTHORIZED);
+    assert!(
+        refusal.sentence.contains("ducktape-industries/chat"),
+        "{refusal}"
+    );
+    let run = PrivateKey::from_seed(7);
+    let signing = Client::by(door, &let_read_forge).asking_as(run.clone());
+    let own = signing.ask(Layer::Confirmed, "ducktape-industries/chat", Vec::new());
+    assert_eq!(own.await.unwrap(), b"read");
+    let signers = |heard: &Heard| -> Vec<Vec<u8>> {
+        let asked = std::mem::take(&mut *heard.lock().unwrap());
+        let signer = |body: &[u8]| {
+            let Ask::Signed(frame) = abi::decode::<Query>(body).unwrap().ask else {
+                panic!("a query of a network that answers its own alone is signed");
+            };
+            Frame::decode(&frame).unwrap().body.signer
+        };
+        asked.iter().map(|(_, _, body)| signer(body)).collect()
+    };
+    assert_eq!(signers(&heard), [public(&key()), public(&run)]);
+    let read = running.lender.told_read(&running.folder);
+    assert_eq!(read, ["forge".to_owned()].into());
+    assert!(running.lender.told_read(&running.folder).is_empty());
 }
 
 fn frame_of(key: &PrivateKey) -> Vec<u8> {
