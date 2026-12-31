@@ -3,7 +3,7 @@
 `motion NEEDS REPOSITORY COMMIT` prints the vote that gives the network the node and halo each platform's job built, short
 of `previous`. `ran NODE CHANNEL COMMIT OUT` passes where that very core is the one the network of NODE voted for last, it has
 signed as it with no validator gone back or away, and the dispatch says (DISPATCH_PAYLOAD) what others need it for, and
-leaves in OUT CHANNEL's release.json, whose pack that core goes out beside, with what people of those networks do by hand added to it (`by_hand`), and the programs commit in it; `beside CHANNEL OFFERED COMMIT TIME OUT` hands on
+leaves in OUT CHANNEL's release.json, whose pack that core goes out beside, with what people of those networks do by hand added to it (`by_hand`, each step with the core it came with), and the programs commit in it; `beside CHANNEL OFFERED COMMIT TIME OUT` hands on
 that very pack, recorded for the core of COMMIT, so a release moves the core or what networks are founded with, never both;
 `same NODE CHANNEL NEEDS` where what each platform's job built again is, byte for byte, what that vote named. Which core a
 network runs is its valset's to say, never one node's. A core CHANNEL offers already passes both where the
@@ -102,7 +102,7 @@ def steps_since(offered, commit, said):
         sys.exit(f"{len(silent)} changes since the core other networks have do not say what people do by hand for them, such as “{silent[-1]}”: read what they ask and say it in the dispatch's payload, on lines that begin `{BY_HAND}`, one a step, or `{BY_HAND} none`")
     today = datetime.now(timezone.utc)
     steps = [line for message in (*messages, said) for line in by_hand(message) if not NOTHING.match(line)]
-    return [f"{today.day} {today:%B %Y}: {step}" for step in steps]
+    return [{"core": commit, "step": f"{today.day} {today:%B %Y}: {step}"} for step in steps]
 
 
 def ran(node, channel, commit, out):

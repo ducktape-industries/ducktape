@@ -40,7 +40,7 @@ NEITHER = "c" * 40
 git(CHECKOUT, "init", "-q")
 git(CHECKOUT, "remote", "add", "origin", f"file://{FORGE.name}")
 checked_out(VOTED)
-EARLIER = "1 May 2026: start the node again."
+EARLIER = {"core": OFFERED, "step": "1 May 2026: start the node again."}
 PACK = b"what networks are founded with"
 PACKED = {"pack": f"programs-{hashlib.sha256(PACK).hexdigest()}.tar.zst", "programs": "d" * 40, "anchors": "e" * 40, "codes": "f" * 40, "page": "0" * 40}
 PACKED |= {"programs_time": 1, "anchors_time": 2, "codes_time": 3, "page_time": 4}
@@ -128,7 +128,8 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, temp
     founds_with.unlink()
     now = datetime.now(timezone.utc)
     today = f"{now.day} {now:%B %Y}: "
-    asks = [EARLIER, today + "a script calls `ducktape reach` where it called `ducktape halo`.", today + "None of the services has to stop."]
+    new = ["a script calls `ducktape reach` where it called `ducktape halo`.", "None of the services has to stop."]
+    asks = [EARLIER, *({"core": VOTED, "step": today + step} for step in new)]
     assert json.loads(offered.read_text())["by_hand"] == asks, "what each change asks goes below what the core before asked"
     handed = root / "programs"
     handed.mkdir()
@@ -139,7 +140,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, temp
     offered.write_text(json.dumps(PACKED | {"pack": "another.tar.zst"}))
     refused(["another.tar.zst"], "beside", at[1], offered, VOTED, "6", handed)
     assert said("ran", *at, VOTED, temp, why="a port was open\nBy hand: open port 9100 yourself.") == (0, "", "")
-    assert json.loads(offered.read_text())["by_hand"] == [*asks, today + "open port 9100 yourself."]
+    assert json.loads(offered.read_text())["by_hand"] == [*asks, {"core": VOTED, "step": today + "open port 9100 yourself."}]
     offered.unlink()
     founds_with.unlink()
     refused(["1 changes", "A port is closed", "By hand: none"], "ran", *at, VOTED, temp, why="a port was open")

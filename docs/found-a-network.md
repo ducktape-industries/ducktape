@@ -56,7 +56,8 @@ account, and the first agent has answered you.
 your own does only what it was written to do. So before you run one with a newer
 release, read what came since: `by-hand.toml` in the programs pack lists what
 each program asks people to do, and `by_hand` in the channel's `release.json`
-what the `ducktape` command and the node do, each step with its day.
+what the `ducktape` command and the node do, each step with its day and the first
+core that asks it.
 
 Now tell the network where the server's UDP port is, so that members dial it
 directly. The node's own key signs this:

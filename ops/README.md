@@ -25,8 +25,9 @@ closes, what is broken for them, or that it is the core called finished. It also
 where every change since the core the channel offers says what people do by hand for it, on
 lines of its body that begin `By hand:` (AGENTS.md § What May Enter Core). For changes that say
 nothing, read what they ask and write such lines into the payload, which then speak for them.
-`ran` adds these steps, each with the day, to `by_hand` in the release's record, below those of the
-releases before, since a network may skip any of them. Before a program is released, tools
+`ran` adds these steps, each with the day and the core it came with, to `by_hand` in the
+release's record, below those of the releases before, since a network may skip any of them, and
+tools' `publish-stable.py core` tells each core's own by it. Before a program is released, tools
 `founds-as-before.py` founds with the release the channel offers and sends the one block of
 `docs/found-a-network.md` that names `$LOST`, so what a script does goes on working or is told;
 keep that block one. A new core goes
