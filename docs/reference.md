@@ -5077,10 +5077,12 @@ the client reads its file by the same piece. On a busy machine such a turn waits
 milliseconds for a processor, so one for every few KiB would hold an upload far
 below what its line and disk carry. What a member gives over halo goes to the disk
 by the same piece, and so does a snapshot, read and written.
-Over HTTP/1 the node keeps an upload's connection only when it read the upload
-to its end. Any answer given before that (a refusal, a part it already holds,
-a part a newer one superseded) says `Connection: close`: the bytes left unread
-end with the connection, and the client's next request opens a new one.
+Over HTTP/1 a node, and a halo whose commands ask through it, keep a connection only when the
+request was read to its end as its answer began (`connections::http::carried`). Any answer given
+before that (a read under a pass that is too old, a refused put, a part the node already holds)
+says `Connection: close`, so the asker's next request opens a new one instead of going into one
+that ends. What of the request still comes is read and dropped, up to the largest thing one may
+ask, so the asker that is still sending gets its answer before the connection ends.
 The program in the blobs role records the put as a numbered bundle. Every
 member gathers every bundle over halo. A validator gathering a bundle not yet
 held asks the member that relayed the put first, the one node that holds it

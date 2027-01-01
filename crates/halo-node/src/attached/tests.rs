@@ -266,6 +266,17 @@ async fn a_question_health_can_not_answer_is_told_why_as_the_node_said_it() {
 }
 
 #[tokio::test]
+async fn whoever_asks_a_node_that_is_not_reached_is_told_the_cause_whole() {
+    let unreached = Client::new("ftp://node".to_owned());
+    let asked = Request::get(route::STATUS).body(Body::empty()).unwrap();
+    let Ok(answer) = routes(unreached, lender()).oneshot(asked).await;
+    assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+    let said = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    let said = String::from_utf8(said.unwrap().to_vec()).unwrap();
+    assert!(said.contains("URL scheme is not allowed"), "{said}");
+}
+
+#[tokio::test]
 async fn nothing_that_was_not_told_the_path_asks_as_this_computer() {
     let running = running();
     let (door, heard) = hearing(&running.lender);

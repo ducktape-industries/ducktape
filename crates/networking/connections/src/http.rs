@@ -18,16 +18,18 @@ use axum::extract::connect_info::Connected;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, FromRequestParts, Request};
+use axum::http::header::CONNECTION;
 use axum::http::request::Parts;
-use axum::http::{Extensions, StatusCode};
+use axum::http::{Extensions, HeaderValue, StatusCode, Version};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use axum::serve::{IncomingStream, Listener};
 use bytes::Bytes;
-use futures::{Sink, Stream};
+use futures::{FutureExt as _, Sink, Stream};
 use http_body::{Body as _, Frame, SizeHint};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 use crate::{Connections, Held, Kept, Moving};
 
@@ -268,8 +270,11 @@ struct Flow {
 }
 
 enum Counting {
-    /// A request's, its connection's until it is taken.
-    Arriving(Caller),
+    /// A request's, its connection's until it is taken. What its handler left of it is handed on.
+    Arriving {
+        caller: Caller,
+        left: Option<oneshot::Sender<Body>>,
+    },
     /// An ask's that is here whole, counted until it is taken.
     Waiting(Option<Kept>),
     /// An answer's that is here whole, counted as long as anybody holds its bytes.
@@ -290,7 +295,7 @@ impl Flow {
 impl Counting {
     fn counted(&mut self, data: Bytes) -> Bytes {
         match self {
-            Counting::Arriving(caller) => {
+            Counting::Arriving { caller, .. } => {
                 caller.took(data.len());
                 data
             }
@@ -307,6 +312,17 @@ impl Counting {
                 answering: Answering(caller),
                 pieces: true,
             } => caller.held.keeps(data.len() as u64).with(data),
+        }
+    }
+}
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        let Counting::Arriving { left, .. } = &mut self.counting else {
+            return;
+        };
+        if let Some(left) = left.take() {
+            let _ = left.send(std::mem::take(&mut self.body));
         }
     }
 }
@@ -335,23 +351,57 @@ impl http_body::Body for Flow {
 }
 
 /// Goes outermost: a request and its answer are its connection's until they are taken. One whose size is
-/// known is here whole, and [`whole`] counts it.
+/// known is here whole, and [`whole`] counts it. Over HTTP/1 an answer given before its request was read
+/// to the end says that the connection ends with it.
 pub async fn carried(request: Request, next: Next) -> Response {
     let Some(caller) = Caller::found(request.extensions()) else {
         return next.run(request).await;
     };
     let answering = caller.begins();
-    let arriving = Counting::Arriving(caller.clone());
+    let one_request_at_a_time = request.version() < Version::HTTP_2;
+    let (left, unread) = oneshot::channel();
+    let arriving = Counting::Arriving {
+        caller: caller.clone(),
+        left: one_request_at_a_time.then_some(left),
+    };
     let request = request.map(|body| Flow::of(body, arriving));
-    let answer = tokio::select! {
+    let mut answer = tokio::select! {
         biased;
         () = caller.held.over() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         answer = next.run(request) => answer,
     };
+    let mut reading_on = Box::pin(read_to_the_end(unread, caller));
+    let ended = reading_on.as_mut().now_or_never();
+    if ended != Some(true) {
+        let close = HeaderValue::from_static("close");
+        answer.headers_mut().insert(CONNECTION, close);
+    }
+    if ended.is_none() {
+        tokio::spawn(reading_on);
+    }
     answer.map(|body| {
         let pieces = body.size_hint().exact().is_none();
         Flow::of(body, Counting::Leaving { answering, pieces })
     })
+}
+
+async fn read_to_the_end(unread: oneshot::Receiver<Body>, caller: Caller) -> bool {
+    let Ok(mut body) = unread.await else {
+        return true;
+    };
+    let mut most = caller.held.largest();
+    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let Ok(frame) = frame else {
+            return false;
+        };
+        let bytes = frame.data_ref().map_or(0, Bytes::len);
+        caller.took(bytes);
+        let Some(less) = most.checked_sub(bytes as u64) else {
+            return false;
+        };
+        most = less;
+    }
+    true
 }
 
 /// Goes over what makes an answer whole, and under what codes it.

@@ -8,6 +8,7 @@ use http_body_util::BodyExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tower::ServiceExt as _;
 
 use super::*;
 use crate::{Left, Owner, Sizes};
@@ -91,6 +92,7 @@ async fn served(whole_left: u64) -> Served {
     };
     let app = Router::new()
         .route("/collect", post(collected))
+        .route("/refuse", post(|| async { "refused" }))
         .route("/answer", get(|| async { vec![b'a'; ANSWER] }))
         .route("/known", get(known))
         .route(
@@ -140,8 +142,8 @@ async fn asked(stream: &mut TcpStream, path: &str) {
     stream.write_all(ask.as_bytes()).await.unwrap();
 }
 
-async fn posted(stream: &mut TcpStream, whole: usize, sent: usize) {
-    let head = format!("POST /collect HTTP/1.1\r\nhost: x\r\ncontent-length: {whole}\r\n\r\n");
+async fn posted(stream: &mut TcpStream, path: &str, whole: usize, sent: usize) {
+    let head = format!("POST {path} HTTP/1.1\r\nhost: x\r\ncontent-length: {whole}\r\n\r\n");
     stream.write_all(head.as_bytes()).await.unwrap();
     stream.write_all(&vec![b'a'; sent]).await.unwrap();
 }
@@ -165,7 +167,7 @@ async fn half_sent_bodies_hold_no_more_than_the_room_and_an_account_is_answered_
     let mut stopped = Vec::new();
     for sent in 1..=100_u64 {
         let mut stream = served.dialed().await;
-        posted(&mut stream, 1 << 20, 900 << 10).await;
+        posted(&mut stream, "/collect", 1 << 20, 900 << 10).await;
         let mut asked = served.asked.clone();
         asked.wait_for(|asked| *asked > sent).await.unwrap();
         stopped.push(stream);
@@ -178,7 +180,7 @@ async fn half_sent_bodies_hold_no_more_than_the_room_and_an_account_is_answered_
     asked(&mut member, "/known").await;
     until(&mut member, "known").await;
     let mut newcomer = served.dialed().await;
-    posted(&mut newcomer, 5, 5).await;
+    posted(&mut newcomer, "/collect", 5, 5).await;
     until(&mut newcomer, "\r\n\r\n5").await;
 }
 
@@ -234,7 +236,7 @@ async fn a_socket_counts_the_largest_message_each_way_for_as_long_as_it_is_open(
 async fn a_connection_let_go_ends_its_request_and_its_socket() {
     let served = served(4 << 20).await;
     let mut stopped = served.dialed().await;
-    posted(&mut stopped, 1 << 20, 900 << 10).await;
+    posted(&mut stopped, "/collect", 1 << 20, 900 << 10).await;
     served.holding(|bytes, _| bytes >= 900 << 10).await;
     let others = served.connections.open(0);
     let _kept = others.keeps(4 << 20);
@@ -255,4 +257,66 @@ async fn a_connection_sends_a_body_without_waiting_for_word_of_its_head() {
     let _asker = TcpStream::connect(at).await.unwrap();
     let (stream, _) = port.accept().await;
     assert!(stream.nodelay().unwrap());
+}
+
+#[tokio::test]
+async fn an_answer_before_the_end_of_its_request_says_over_http1_that_the_connection_ends() {
+    let app = Router::new()
+        .route("/", post(|| async {}))
+        .layer(from_fn(carried));
+    let connections = Connections::measured(SIZES, Left::default);
+    let said = async |version: Version, body: Body| {
+        let caller = Caller::of(connections.open(0), None);
+        let request = Request::post("/")
+            .version(version)
+            .extension(ConnectInfo(caller))
+            .body(body);
+        let answer = app.clone().oneshot(request.unwrap()).await.unwrap();
+        answer.headers().get(CONNECTION).cloned()
+    };
+    let still_coming = || Body::from_stream(futures::stream::pending::<io::Result<Bytes>>());
+    let close = Some(HeaderValue::from_static("close"));
+    assert_eq!(said(Version::HTTP_10, still_coming()).await, close);
+    assert_eq!(said(Version::HTTP_11, still_coming()).await, close);
+    assert_eq!(said(Version::HTTP_2, still_coming()).await, None);
+    assert_eq!(said(Version::HTTP_11, Body::from("here")).await, None);
+    assert_eq!(said(Version::HTTP_11, Body::empty()).await, None);
+}
+
+#[tokio::test]
+async fn whoever_is_refused_while_still_sending_sends_the_rest_before_the_connection_ends() {
+    let served = served(1 << 40).await;
+    let mut stream = served.dialed().await;
+    posted(&mut stream, "/refuse", 900 << 10, 100 << 10).await;
+    let answer = until(&mut stream, "refused").await;
+    assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
+    stream.write_all(&vec![b'a'; 800 << 10]).await.unwrap();
+    let mut after = Vec::new();
+    stream.read_to_end(&mut after).await.unwrap();
+    assert!(after.is_empty());
+    served.holding(|_, files| files == 0).await;
+}
+
+#[tokio::test]
+async fn what_comes_after_a_refusal_is_read_no_further_than_the_largest_ask() {
+    let served = served(1 << 40).await;
+    let mut stream = served.dialed().await;
+    posted(&mut stream, "/refuse", 2 * ANSWER, 0).await;
+    until(&mut stream, "refused").await;
+    let sent = stream.write_all(&vec![b'a'; 2 * ANSWER]).await;
+    assert!(sent.is_err());
+}
+
+#[tokio::test]
+async fn a_request_that_came_whole_keeps_its_connection_though_nobody_read_it() {
+    let served = served(1 << 40).await;
+    let mut stream = served.dialed().await;
+    let whole = "POST /refuse HTTP/1.1\r\nhost: x\r\ncontent-length: 4\r\n\r\nhere";
+    stream.write_all(whole.as_bytes()).await.unwrap();
+    until(&mut stream, "refused").await;
+    let chunked = "GET /known HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
+    stream.write_all(chunked.as_bytes()).await.unwrap();
+    until(&mut stream, "known").await;
+    asked(&mut stream, "/known").await;
+    until(&mut stream, "known").await;
 }

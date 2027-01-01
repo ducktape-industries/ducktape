@@ -25,3 +25,4 @@ connections = { path = ".", features = ["http"] }
 http-body-util = "0.1"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 tokio-tungstenite = { workspace = true }
+tower = { version = "0.5", features = ["util"] }

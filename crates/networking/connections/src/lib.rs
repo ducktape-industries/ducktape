@@ -269,6 +269,11 @@ impl Held {
         self.0.connections.sizes.idle
     }
 
+    /// The largest thing it may ask.
+    pub fn largest(&self) -> u64 {
+        self.0.connections.sizes.largest
+    }
+
     /// Counts one more thing it opened that has said nothing yet.
     pub fn opens(&self) -> Kept {
         self.keeps(self.idle())

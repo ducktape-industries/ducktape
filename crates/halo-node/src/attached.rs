@@ -32,7 +32,7 @@ use node_client::{Client, Error, Handed};
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::placed::renames;
+use crate::placed::{renames, with_causes};
 use lent::{Lender, Says, UNDER};
 
 const ASKED_AS_THIS_COMPUTER: [&str; 10] = [
@@ -196,7 +196,7 @@ async fn asked_as_this_computer(
 fn failed(error: Error) -> Response {
     match error {
         Error::Refused(refusal) => refused(&refusal),
-        error => unanswered(error),
+        error => unanswered(with_causes(&error)),
     }
 }
 
@@ -360,8 +360,8 @@ fn unreached(status: StatusCode, said: impl std::fmt::Display) -> Response {
     (status, said.to_string()).into_response()
 }
 
-fn unanswered(error: impl std::fmt::Display) -> Response {
-    let said = format!("the halo node's source did not answer: {error}");
+fn unanswered(why: impl std::fmt::Display) -> Response {
+    let said = format!("the halo node's source did not answer: {why}");
     unreached(StatusCode::BAD_GATEWAY, said)
 }
 
@@ -398,7 +398,7 @@ impl Attached {
         let body = reqwest::Body::wrap_stream(body.into_data_stream());
         let http = match self.source.http() {
             Ok(http) => http,
-            Err(error) => return unanswered(error),
+            Err(error) => return unanswered(with_causes(&error)),
         };
         let mut asked = http.request(parts.method, url).body(body);
         for (name, value) in parts.headers.iter().filter(|(name, _)| forwarded(name)) {
@@ -406,7 +406,7 @@ impl Attached {
         }
         match self.source.send(asked).await {
             Ok(answer) => answered(answer),
-            Err(error) => unanswered(error),
+            Err(error) => unanswered(with_causes(&error)),
         }
     }
 }

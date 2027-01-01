@@ -29,6 +29,7 @@ pub use compute::wrap::{Namespaces, confine};
 pub use door::routes as door_routes;
 pub(crate) use given::with_their_parts;
 pub(crate) use halo_op::register_invited;
+pub(crate) use http::with_causes;
 pub use lane::Doors;
 pub(crate) use process::started_with_no_address;
 pub use sealing::{sealed_for, value_given};
