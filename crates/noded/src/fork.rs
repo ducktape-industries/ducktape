@@ -9,9 +9,10 @@ use commonware_utils::Acknowledgement as _;
 use commonware_utils::acknowledgement::Exact;
 use host::protocol::Recovery;
 use host::{ForkParent, Host, Tip};
+use inbox::{Asks, Inbox};
 use node::{Block, Steady};
 use state::Storage;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::home::runtime_config;
 use crate::pool::Pooling;
@@ -82,16 +83,13 @@ pub(crate) struct Advance {
 
 #[derive(Clone)]
 pub(crate) struct Solo {
-    advances: mpsc::UnboundedSender<Advance>,
+    advances: Asks<Advance>,
 }
 
 impl Solo {
     pub(crate) async fn advance(&self, height: u64) -> Result<u64> {
-        let (reply, reached) = oneshot::channel();
-        self.advances
-            .send(Advance { height, reply })
-            .map_err(|_| Error::Stopped)?;
-        reached.await.map_err(|_| Error::Stopped)
+        let advance = |reply| Advance { height, reply };
+        self.advances.ask(advance).await.ok_or(Error::Stopped)
     }
 }
 
@@ -100,7 +98,7 @@ pub(crate) struct Driving<E: Context> {
     inbox: futures::channel::mpsc::UnboundedSender<Delivery>,
     parent: Tip,
     last: Option<Arc<Block>>,
-    advances: mpsc::UnboundedReceiver<Advance>,
+    advances: Inbox<Advance>,
 }
 
 pub(crate) fn solo<E: Context>(
@@ -108,7 +106,7 @@ pub(crate) fn solo<E: Context>(
     inbox: futures::channel::mpsc::UnboundedSender<Delivery>,
     parent: Tip,
 ) -> (Solo, Driving<E>) {
-    let (advances, asked) = mpsc::unbounded_channel();
+    let (advances, asked) = inbox::open();
     let driving = Driving {
         pool,
         inbox,
@@ -146,7 +144,7 @@ pub(crate) async fn drive<E: Context>(context: E, daemon: Arc<Daemon<E>>, mut dr
 
 async fn next<E: Context>(
     context: &E,
-    advances: &mut mpsc::UnboundedReceiver<Advance>,
+    advances: &mut Inbox<Advance>,
     block_time: Duration,
 ) -> Heard {
     tokio::select! {

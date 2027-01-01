@@ -1,6 +1,7 @@
 use abi::{BlobId, Refusal, reason};
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
 use tokio::io::DuplexStream;
+use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -32,7 +33,7 @@ async fn opened() -> (Arc<Session>, Node) {
     let (near, far) = tokio::io::duplex(1 << 16);
     let socket = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
     let node = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
-    let (asks, asking) = mpsc::unbounded_channel();
+    let (asks, asking) = inbox::open();
     let driving = tokio::spawn(driven(Box::new(socket), asking)).abort_handle();
     let session = Session {
         open: Mutex::new(Some(Open { asks, driving })),
@@ -41,11 +42,11 @@ async fn opened() -> (Arc<Session>, Node) {
     (Arc::new(session), node)
 }
 
-async fn linked() -> (mpsc::UnboundedSender<Asking>, Node) {
+async fn linked() -> (Asks<Asking>, Node) {
     let (near, far) = tokio::io::duplex(1 << 16);
     let socket = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
     let node = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
-    let (asks, asking) = mpsc::unbounded_channel();
+    let (asks, asking) = inbox::open();
     tokio::spawn(driven(Box::new(socket), asking));
     (asks, node)
 }
@@ -92,8 +93,8 @@ async fn each_ask_hears_what_the_node_tells_under_its_own_id_once_it_is_whole() 
     let (asks, mut node) = linked().await;
     let (first, first_answer) = asking(1);
     let (second, second_answer) = asking(2);
-    assert!(asks.send(first).is_ok());
-    assert!(asks.send(second).is_ok());
+    assert!(asks.tell(first).is_ok());
+    assert!(asks.tell(second).is_ok());
     assert_eq!(heard(&mut node).await.id, 1);
     assert_eq!(heard(&mut node).await.id, 2);
     tell(&mut node, 2, Told::Status(200)).await;
@@ -113,12 +114,12 @@ async fn each_ask_hears_what_the_node_tells_under_its_own_id_once_it_is_whole() 
 async fn the_socket_ending_fails_an_ask_still_waiting_and_closes_the_session() {
     let (asks, mut node) = linked().await;
     let (first, answer) = asking(1);
-    assert!(asks.send(first).is_ok());
+    assert!(asks.tell(first).is_ok());
     heard(&mut node).await;
     tell(&mut node, 1, Told::Status(200)).await;
     drop(node);
     assert!(answer.await.is_err());
-    asks.closed().await;
+    assert!(asks.is_closed());
 }
 
 #[test]
@@ -289,13 +290,13 @@ async fn an_ask_refused_for_its_aged_pass_is_sent_again_with_another() {
 async fn an_ask_the_socket_takes_no_more_of_stops_no_answer_being_heard() {
     let (node, mut taken) = futures::channel::mpsc::channel(0);
     let (tell, told) = futures::channel::mpsc::unbounded::<Result<Message>>();
-    let (asks, asked) = mpsc::unbounded_channel();
+    let (asks, asked) = inbox::open();
     tokio::spawn(over(node, told, asked));
     let (first, first_answer) = asking(1);
-    assert!(asks.send(first).is_ok());
+    assert!(asks.tell(first).is_ok());
     assert!(matches!(taken.next().await, Some(Message::Binary(_))));
     for id in [2, 3] {
-        assert!(asks.send(asking(id).0).is_ok());
+        assert!(asks.tell(asking(id).0).is_ok());
     }
     for told in [Told::Status(200), Told::Ended] {
         let answer = abi::encode(&SessionTold { id: 1, told });
@@ -309,7 +310,7 @@ async fn an_ask_the_socket_takes_no_more_of_stops_no_answer_being_heard() {
 async fn a_cut_answer_fails_its_ask_with_the_cut() {
     let (asks, mut node) = linked().await;
     let (first, answer) = asking(1);
-    assert!(asks.send(first).is_ok());
+    assert!(asks.tell(first).is_ok());
     heard(&mut node).await;
     tell(&mut node, 1, Told::Status(200)).await;
     tell(&mut node, 1, Told::Body(vec![1])).await;

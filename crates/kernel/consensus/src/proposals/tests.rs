@@ -20,6 +20,7 @@ use commonware_p2p::simulated::{self, Control, Manager};
 use commonware_p2p::{CheckedSender, Delivery, Fate, LimitedSender, Refusal, Token};
 use commonware_runtime::{IoBuf, IoBufs, Quota, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::{NZU32, NZUsize};
+use tokio::sync::mpsc;
 
 use super::*;
 use crate::SimMesh;

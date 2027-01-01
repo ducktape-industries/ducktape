@@ -30,13 +30,14 @@ use connections::Held;
 use connections::http::Socket;
 use halo::{Halo, Links, Medium};
 use host::{Applied, Written};
+use inbox::Asks;
 use keyscheme::KeyScheme;
 use live_wire::{
     ALPN, Account, CARRIED_NAMESPACE, Challenge, Code, Control, Hello, IDLE, KEEP_ALIVE, LaneMeta,
     Proof, RequestId, Speaker, carried_preimage,
 };
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::turns::{Asker, Turns};
@@ -128,7 +129,7 @@ pub struct Relay<E: crate::Context, M: Medium = Arc<Links>> {
     identity: PrivateKey,
     me: PublicKey,
     plane: lane::Plane<M>,
-    table: mpsc::UnboundedSender<Event>,
+    table: Asks<Event>,
     links: watch::Sender<()>,
     _tasks: JoinSet<()>,
 }
@@ -157,7 +158,7 @@ impl<E: crate::Context, M: Medium> Relay<E, M> {
         let plane = lane::Plane::open(&halo, &config)?;
         let (begin, begun) = oneshot::channel();
         let relay = Arc::new_cyclic(|weak: &Weak<Relay<E, M>>| {
-            let (table, inbox) = mpsc::unbounded_channel();
+            let (table, inbox) = inbox::open();
             let lanes = lane::Lanes::new(
                 weak.clone(),
                 halo.clone(),
@@ -217,13 +218,11 @@ impl<E: crate::Context, M: Medium> Relay<E, M> {
     }
 
     fn send(&self, event: Event) {
-        let _ = self.table.send(event);
+        let _ = self.table.tell(event);
     }
 
     fn asking<T>(&self, event: impl FnOnce(oneshot::Sender<T>) -> Event) -> oneshot::Receiver<T> {
-        let (reply, answer) = oneshot::channel();
-        self.send(event(reply));
-        answer
+        self.table.asking(event)
     }
 
     pub(crate) async fn gone(&self) {
@@ -242,11 +241,12 @@ impl<E: crate::Context, M: Medium> Relay<E, M> {
         &self,
         look: impl FnOnce(&State) -> T + Send + 'static,
     ) -> Option<T> {
-        let (reply, answer) = oneshot::channel();
-        self.send(Event::Inspect(Box::new(move |state| {
-            let _ = reply.send(look(state));
-        })));
-        answer.await.ok()
+        let inspect = |reply: oneshot::Sender<T>| {
+            Event::Inspect(Box::new(move |state| {
+                let _ = reply.send(look(state));
+            }))
+        };
+        self.table.ask(inspect).await
     }
 
     /// The UDP port of the QUIC door, `None` when the node opened none.

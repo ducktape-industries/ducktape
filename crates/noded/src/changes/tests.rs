@@ -43,7 +43,7 @@ fn wrote(height: u64, program: Option<&str>) -> Wrote<E> {
 }
 
 fn step(fanout: &mut Fanout<E>) {
-    while let Ok(event) = fanout.inbox.try_recv() {
+    while let Some(event) = fanout.inbox.waiting() {
         match event {
             Event::Subscribe(subscriber) => subscribed(fanout, subscriber),
             Event::Wrote(wrote) => written(fanout, wrote),

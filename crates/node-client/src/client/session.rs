@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::{Sink, SinkExt as _, Stream, StreamExt as _};
+use inbox::{Asks, Inbox};
 use reqwest::StatusCode;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -24,7 +25,7 @@ pub(super) struct Session {
 }
 
 struct Open {
-    asks: mpsc::UnboundedSender<Asking>,
+    asks: Asks<Asking>,
     driving: tokio::task::AbortHandle,
 }
 
@@ -48,13 +49,13 @@ struct Heard {
 }
 
 struct Released {
-    asks: mpsc::UnboundedSender<Asking>,
+    asks: Asks<Asking>,
     pinned_by: u64,
 }
 
 impl Drop for Released {
     fn drop(&mut self) {
-        let _ = self.asks.send(Asking::Release(self.pinned_by));
+        let _ = self.asks.tell(Asking::Release(self.pinned_by));
     }
 }
 
@@ -78,13 +79,13 @@ impl Session {
         }
     }
 
-    fn opened(&self, client: &Client) -> mpsc::UnboundedSender<Asking> {
+    fn opened(&self, client: &Client) -> Asks<Asking> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let held = open.as_ref().filter(|held| !held.asks.is_closed());
         if let Some(held) = held {
             return held.asks.clone();
         }
-        let (asks, asking) = mpsc::unbounded_channel();
+        let (asks, asking) = inbox::open();
         let unsessioned = Client {
             session: None,
             ..client.clone()
@@ -109,9 +110,7 @@ impl Session {
         let message = SessionAsk { id, pass, asked }.message();
         let message = message.map_err(Error::Refused)?;
         let asks = self.opened(client);
-        let (asker, answer) = oneshot::channel();
-        let sent = asks.send(Asking::Ask((id, asker), message));
-        sent.map_err(|_| Error::Closed)?;
+        let answer = asks.asking(|asker| Asking::Ask((id, asker), message));
         let pinned_by = id;
         Ok((Released { asks, pinned_by }, answer))
     }
@@ -194,10 +193,10 @@ impl Answering {
     }
 }
 
-async fn connected(client: Client, asks: mpsc::UnboundedReceiver<Asking>) {
+async fn connected(client: Client, asks: Inbox<Asking>) {
     match opening(client).await {
         Ok(socket) => driven(socket, asks).await,
-        Err(why) => unopened(why, asks),
+        Err(why) => unopened(why, asks).await,
     }
 }
 
@@ -212,10 +211,10 @@ async fn opening(client: Client) -> Result<Socket> {
     Ok(client.websocket(url, None, Some(unbounded)).await?)
 }
 
-fn unopened(why: Error, mut asks: mpsc::UnboundedReceiver<Asking>) {
+async fn unopened(why: Error, mut asks: Inbox<Asking>) {
     asks.close();
     let mut why = Some(why);
-    while let Ok(asking) = asks.try_recv() {
+    while let Some(asking) = asks.recv().await {
         let Asking::Ask((_, asker), _) = asking else {
             continue;
         };
@@ -223,17 +222,17 @@ fn unopened(why: Error, mut asks: mpsc::UnboundedReceiver<Asking>) {
     }
 }
 
-async fn driven(socket: Socket, asks: mpsc::UnboundedReceiver<Asking>) {
+async fn driven(socket: Socket, asks: Inbox<Asking>) {
     let (asking, telling) = socket.split();
     over(asking, telling, asks).await;
 }
 
-async fn over<N, T, Failed>(asking: N, telling: T, asks: mpsc::UnboundedReceiver<Asking>)
+async fn over<N, T, Failed>(asking: N, telling: T, asks: Inbox<Asking>)
 where
     N: Sink<Message> + Unpin,
     T: Stream<Item = std::result::Result<Message, Failed>> + Unpin,
 {
-    let (waiting, waited) = mpsc::unbounded_channel();
+    let (waiting, waited) = inbox::open();
     tokio::select! {
         () = sent(asking, asks, waiting) => {}
         () = received(telling, waited) => {}
@@ -242,13 +241,13 @@ where
 
 async fn sent<N: Sink<Message> + Unpin>(
     mut node: N,
-    mut asks: mpsc::UnboundedReceiver<Asking>,
-    waiting: mpsc::UnboundedSender<Waiting>,
+    mut asks: Inbox<Asking>,
+    waiting: Asks<Waiting>,
 ) {
     while let Some(asking) = asks.recv().await {
         let message = match asking {
             Asking::Ask(asked, message) => {
-                if waiting.send(asked).is_err() {
+                if waiting.tell(asked).is_err() {
                     return;
                 }
                 message
@@ -265,7 +264,7 @@ async fn sent<N: Sink<Message> + Unpin>(
     }
 }
 
-async fn received<T, Failed>(mut node: T, mut waited: mpsc::UnboundedReceiver<Waiting>)
+async fn received<T, Failed>(mut node: T, mut waited: Inbox<Waiting>)
 where
     T: Stream<Item = std::result::Result<Message, Failed>> + Unpin,
 {
@@ -277,7 +276,7 @@ where
         let Ok(SessionTold { id, told }) = abi::decode(&bytes) else {
             return;
         };
-        while let Ok((asked, asker)) = waited.try_recv() {
+        while let Some((asked, asker)) = waited.waiting() {
             waiting.insert(asked, Answering::of(asker));
         }
         let answering = waiting

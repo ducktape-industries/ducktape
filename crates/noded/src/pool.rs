@@ -15,9 +15,10 @@ use commonware_cryptography::ed25519::PublicKey;
 use commonware_p2p::{Delivery, Fate};
 use consensus::Arrived;
 use host::{SubmissionId, Tip};
+use inbox::{Asks, Inbox};
 use node::pool::{Order, Weights};
 use node::{Block, Checked, Mempool, Preconfirm, Source, Taken, Verified};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 use crate::changes::{Changes, Shown};
 use crate::mesh::Outbound;
@@ -111,10 +112,10 @@ enum Flow {
 }
 
 pub(crate) struct Pooling<E: Context> {
-    inbox: mpsc::UnboundedSender<Event<E>>,
-    closes: mpsc::UnboundedSender<oneshot::Sender<()>>,
-    builds: mpsc::UnboundedSender<Build>,
-    receipts: mpsc::UnboundedSender<Receipt>,
+    inbox: Asks<Event<E>>,
+    closes: Asks<oneshot::Sender<()>>,
+    builds: Asks<Build>,
+    receipts: Asks<Receipt>,
     applied: Arc<AtomicU64>,
 }
 
@@ -138,8 +139,7 @@ impl<E: Context> Pooling<E> {
         source: Source,
         preconfirm: Preconfirm,
     ) -> Answer {
-        let (reply, answer) = oneshot::channel();
-        let submit = Submit {
+        let submit = |reply| Submit {
             checked,
             from,
             source,
@@ -147,7 +147,7 @@ impl<E: Context> Pooling<E> {
             is_to_be_named: false,
             reply,
         };
-        self.ask(submit, answer).await
+        self.ask(submit).await
     }
 
     /// Submits a frame `member` handed over.
@@ -158,8 +158,7 @@ impl<E: Context> Pooling<E> {
         member: PublicKey,
         hears_who_read_it: bool,
     ) -> Answer {
-        let (reply, answer) = oneshot::channel();
-        let submit = Submit {
+        let submit = |reply| Submit {
             checked,
             from,
             source: Source::Peer(member),
@@ -167,34 +166,32 @@ impl<E: Context> Pooling<E> {
             is_to_be_named: hears_who_read_it,
             reply,
         };
-        self.ask(submit, answer).await
+        self.ask(submit).await
     }
 
-    async fn ask(&self, submit: Submit, answer: oneshot::Receiver<Answer>) -> Answer {
-        self.inbox
-            .send(Event::Submit(submit))
-            .map_err(|_| Error::Stopped)?;
-        answer.await.map_err(|_| Error::Stopped)?
+    async fn ask(&self, submit: impl FnOnce(oneshot::Sender<Answer>) -> Submit) -> Answer {
+        let answer = self.inbox.ask(|reply| Event::Submit(submit(reply))).await;
+        answer.ok_or(Error::Stopped)?
     }
 
     pub(crate) fn seated(&self, validators: Vec<PublicKey>) {
-        let _ = self.inbox.send(Event::Seated(validators));
+        let _ = self.inbox.tell(Event::Seated(validators));
     }
 
     pub(crate) fn relayed(&self, fate: Fate<PublicKey>) {
-        let _ = self.inbox.send(Event::Relayed(fate));
+        let _ = self.inbox.tell(Event::Relayed(fate));
     }
 
     pub(crate) fn heard_of_names(&self, fate: Fate<PublicKey>) {
-        let _ = self.inbox.send(Event::HeardOfNames(fate));
+        let _ = self.inbox.tell(Event::HeardOfNames(fate));
     }
 
     pub(crate) fn named(&self, names: Bytes, delivery: Delivery) {
-        let _ = self.inbox.send(Event::Named(names, delivery));
+        let _ = self.inbox.tell(Event::Named(names, delivery));
     }
 
     pub(crate) fn receipt(&self, receipt: Receipt) {
-        let _ = self.receipts.send(receipt);
+        let _ = self.receipts.tell(receipt);
     }
 
     pub(crate) fn applied(&self) -> u64 {
@@ -207,22 +204,17 @@ impl<E: Context> Pooling<E> {
         unapplied: Vec<Arc<Block>>,
         time: u64,
     ) -> Option<Block> {
-        let (reply, built) = oneshot::channel();
-        let build = Build {
+        let build = |reply| Build {
             parent,
             unapplied,
             time,
             reply,
         };
-        self.builds.send(build).ok()?;
-        built.await.ok()
+        self.builds.ask(build).await
     }
 
     pub(crate) async fn close(&self) {
-        let (reply, closed) = oneshot::channel();
-        if self.closes.send(reply).is_ok() {
-            let _ = closed.await;
-        }
+        self.closes.ask(|reply| reply).await;
     }
 }
 
@@ -261,11 +253,11 @@ enum First {
 }
 
 struct Wakes<E: Context> {
-    closes: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
-    builds: mpsc::UnboundedReceiver<Build>,
-    receipts: mpsc::UnboundedReceiver<Receipt>,
+    closes: Inbox<oneshot::Sender<()>>,
+    builds: Inbox<Build>,
+    receipts: Inbox<Receipt>,
     tips: watch::Receiver<u64>,
-    inbox: mpsc::UnboundedReceiver<Event<E>>,
+    inbox: Inbox<Event<E>>,
 }
 
 pub(crate) const THREAD: &str = "pool";
@@ -298,10 +290,10 @@ pub(crate) fn start<E: Context>(
     published
         .speculative
         .store(Some(Arc::new(speculative(&base, &mempool, 0))));
-    let (inbox, asked) = mpsc::unbounded_channel();
-    let (closes, closing) = mpsc::unbounded_channel();
-    let (builds, building) = mpsc::unbounded_channel();
-    let (receipts, receipting) = mpsc::unbounded_channel();
+    let (inbox, asked) = inbox::open();
+    let (closes, closing) = inbox::open();
+    let (builds, building) = inbox::open();
+    let (receipts, receipting) = inbox::open();
     let pooling = Pooling {
         inbox,
         closes,
@@ -700,7 +692,7 @@ fn speculative<E: Context>(
 #[cfg(test)]
 mod tests {
     use abi::Refusal;
-    use tokio::sync::{mpsc, oneshot, watch};
+    use tokio::sync::{oneshot, watch};
 
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
@@ -804,11 +796,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_writers_receipts_follow_their_block_and_go_before_every_client_submit() {
-        let (inbox, asked) = mpsc::unbounded_channel();
-        let (_builds, building) = mpsc::unbounded_channel();
-        let (receipts, receipting) = mpsc::unbounded_channel();
+        let (inbox, asked) = inbox::open();
+        let (_builds, building) = inbox::open();
+        let (receipts, receipting) = inbox::open();
         let (tips, tipped) = watch::channel(0);
-        let (_closes, closing) = mpsc::unbounded_channel();
+        let (_closes, closing) = inbox::open();
         let mut wakes = Wakes::<Context> {
             closes: closing,
             builds: building,
@@ -817,16 +809,15 @@ mod tests {
             inbox: asked,
         };
         let published = Current::<Context>::new();
-        inbox.send(Event::Seated(Vec::new())).unwrap();
+        assert!(inbox.tell(Event::Seated(Vec::new())).is_ok());
         tips.send_replace(1);
-        receipts
-            .send(Receipt {
-                says: blob::service::Says::Receipt(0),
-                posted: None,
-                fresh: Vec::new(),
-                reseated: false,
-            })
-            .unwrap();
+        let receipt = Receipt {
+            says: blob::service::Says::Receipt(0),
+            posted: None,
+            fresh: Vec::new(),
+            reseated: false,
+        };
+        assert!(receipts.tell(receipt).is_ok());
         let event = next(&published, None, &mut wakes).await;
         assert!(matches!(event, Event::Withdrawn));
         let event = next(&published, None, &mut wakes).await;
@@ -837,10 +828,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_close_goes_before_every_tip_prediction_receipt_and_ask_queued_ahead_of_it() {
-        let (inbox, asked) = mpsc::unbounded_channel();
-        let (_builds, building) = mpsc::unbounded_channel();
-        let (receipts, receipting) = mpsc::unbounded_channel();
-        let (closes, closing) = mpsc::unbounded_channel();
+        let (inbox, asked) = inbox::open();
+        let (_builds, building) = inbox::open();
+        let (receipts, receipting) = inbox::open();
+        let (closes, closing) = inbox::open();
         let (tips, tipped) = watch::channel(0);
         let mut wakes = Wakes::<Context> {
             closes: closing,
@@ -850,29 +841,28 @@ mod tests {
             inbox: asked,
         };
         let published = Current::<Context>::new();
-        inbox.send(Event::Seated(Vec::new())).unwrap();
+        assert!(inbox.tell(Event::Seated(Vec::new())).is_ok());
         tips.send_replace(1);
-        receipts
-            .send(Receipt {
-                says: blob::service::Says::Receipt(0),
-                posted: None,
-                fresh: Vec::new(),
-                reseated: false,
-            })
-            .unwrap();
+        let receipt = Receipt {
+            says: blob::service::Says::Receipt(0),
+            posted: None,
+            fresh: Vec::new(),
+            reseated: false,
+        };
+        assert!(receipts.tell(receipt).is_ok());
         let (closer, _closed) = oneshot::channel();
-        closes.send(closer).unwrap();
+        assert!(closes.tell(closer).is_ok());
         let event = next(&published, Some(First::Prediction), &mut wakes).await;
         assert!(matches!(event, Event::Close(_)));
     }
 
     #[tokio::test]
     async fn an_ask_and_a_prediction_take_turns_while_both_wait() {
-        let (inbox, asked) = mpsc::unbounded_channel();
-        let (_builds, building) = mpsc::unbounded_channel();
-        let (_receipts, receipting) = mpsc::unbounded_channel();
+        let (inbox, asked) = inbox::open();
+        let (_builds, building) = inbox::open();
+        let (_receipts, receipting) = inbox::open();
         let (_tips, tipped) = watch::channel(0);
-        let (_closes, closing) = mpsc::unbounded_channel();
+        let (_closes, closing) = inbox::open();
         let mut wakes = Wakes::<Context> {
             closes: closing,
             builds: building,
@@ -881,7 +871,7 @@ mod tests {
             inbox: asked,
         };
         let published = Current::<Context>::new();
-        inbox.send(Event::Seated(Vec::new())).unwrap();
+        assert!(inbox.tell(Event::Seated(Vec::new())).is_ok());
         let event = next(&published, Some(First::Prediction), &mut wakes).await;
         assert!(matches!(event, Event::Predict));
         let event = next(&published, Some(First::Ask), &mut wakes).await;

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use abi::BlobId;
 use futures::StreamExt as _;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use super::{Flow, Held, Lap, Tally, Unblocked, asked};
 use crate::writer::Inbox;
@@ -31,25 +31,21 @@ struct Ask {
     here: oneshot::Sender<bool>,
 }
 
-pub(super) struct Asks(mpsc::UnboundedReceiver<Ask>);
+pub(super) struct Asks(inbox::Inbox<Ask>);
 
 /// What a block asks its writer through for the blobs it stands at.
-pub(super) struct Bringing(mpsc::UnboundedSender<Ask>);
+pub(super) struct Bringing(inbox::Asks<Ask>);
 
 impl Bringing {
     pub(super) fn new() -> (Arc<Bringing>, Asks) {
-        let (asks, asked) = mpsc::unbounded_channel();
+        let (asks, asked) = inbox::open();
         (Arc::new(Bringing(asks)), Asks(asked))
     }
 }
 
 impl host::Brings for Bringing {
     fn brings(&self, id: BlobId) -> host::Bringing<'_> {
-        Box::pin(async move {
-            let (here, answer) = oneshot::channel();
-            let asked = self.0.send(Ask { id, here }).is_ok();
-            asked && answer.await.unwrap_or(false)
-        })
+        Box::pin(async move { self.0.ask(|here| Ask { id, here }).await.unwrap_or(false) })
     }
 }
 

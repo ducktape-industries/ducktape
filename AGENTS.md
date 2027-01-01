@@ -541,6 +541,10 @@ macros) still applies.
   order. Decide-fns never write; writers never decide — that keeps transitions
   unit-testable without I/O and effect order owned by one place. When the shape is
   load-bearing, guard it with a source-parsing lint test, not a comment.
+- **An ask goes through `inbox`.** A task that another asks, and that answers by a reply in the ask, is
+  asked through `inbox::open`. tokio's own `mpsc` can take a word as its receiver drops and keep it for
+  nobody, so whoever waits for the reply waits for ever. `crates/inbox/tests/askers.rs` holds the sources
+  to it.
 - **Named predicates.** Every non-trivial conditional is a named `let`/`const`
   above the branch (the name is the documentation); compose a complex condition
   from smaller named predicates rather than one giant expression. Never chain

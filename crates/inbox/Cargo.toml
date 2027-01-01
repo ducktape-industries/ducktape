@@ -1,0 +1,9 @@
+[package]
+name = "inbox"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+futures = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }

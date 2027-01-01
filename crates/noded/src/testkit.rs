@@ -2,11 +2,12 @@
 
 use std::sync::Mutex;
 
-use tokio::sync::{mpsc, oneshot};
+use inbox::{Asks, Inbox};
+use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub struct Gate {
-    armed: Mutex<Option<mpsc::UnboundedSender<Parked>>>,
+    armed: Mutex<Option<Asks<Parked>>>,
 }
 
 pub struct Parked {
@@ -15,8 +16,8 @@ pub struct Parked {
 }
 
 impl Gate {
-    pub fn arm(&self) -> mpsc::UnboundedReceiver<Parked> {
-        let (parking, parked) = mpsc::unbounded_channel();
+    pub fn arm(&self) -> Inbox<Parked> {
+        let (parking, parked) = inbox::open();
         *self.armed.lock().expect("the gate lock is never poisoned") = Some(parking);
         parked
     }
@@ -30,12 +31,7 @@ impl Gate {
         let Some(parking) = armed else {
             return;
         };
-        let (release, released) = oneshot::channel();
-        let told = parking.send(Parked { height, release });
-        if told.is_err() {
-            return;
-        }
-        let _ = released.await;
+        parking.ask(|release| Parked { height, release }).await;
     }
 }
 

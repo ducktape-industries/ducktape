@@ -13,8 +13,9 @@ use connections::{Held, Kept};
 use consensus::Network;
 use futures::Stream;
 use futures::channel::{mpsc as queue, oneshot as cut};
+use inbox::Asks;
 use state::Writes;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 use crate::Context;
 use crate::showing::{Heard, Rebuilt, Reconciled, Showing};
@@ -240,7 +241,7 @@ enum Flow {
 }
 
 pub(crate) struct Changes<E: Context> {
-    inbox: mpsc::UnboundedSender<Event<E>>,
+    inbox: Asks<Event<E>>,
     sockets: Arc<AtomicU64>,
     /// Whoever asks for them, and has this node keep what it does not take.
     connection: Option<Held>,
@@ -257,7 +258,7 @@ impl<E: Context> Clone for Changes<E> {
 }
 
 pub(crate) struct Fanout<E: Context> {
-    inbox: mpsc::UnboundedReceiver<Event<E>>,
+    inbox: inbox::Inbox<Event<E>>,
     network: Network,
     head: Option<Head>,
     confirmed: Option<Arc<View<E>>>,
@@ -268,7 +269,7 @@ pub(crate) struct Fanout<E: Context> {
 
 impl<E: Context> Changes<E> {
     pub(crate) fn new(network: Network) -> (Changes<E>, Fanout<E>) {
-        let (inbox, events) = mpsc::unbounded_channel();
+        let (inbox, events) = inbox::open();
         let fanout = Fanout {
             inbox: events,
             network,
@@ -295,7 +296,7 @@ impl<E: Context> Changes<E> {
     }
 
     pub(crate) fn opened(&self, head: Head, confirmed: Option<Arc<View<E>>>) {
-        let _ = self.inbox.send(Event::Opened(head, confirmed));
+        let _ = self.inbox.tell(Event::Opened(head, confirmed));
     }
 
     pub(crate) fn subscribe(&self, follows: Follows) -> Subscription {
@@ -345,12 +346,12 @@ impl<E: Context> Changes<E> {
     }
 
     pub(crate) fn shown(&self, shown: Shown<E>) {
-        let _ = self.inbox.send(Event::Shown(shown));
+        let _ = self.inbox.tell(Event::Shown(shown));
     }
 
     #[cfg(test)]
     pub(crate) fn unheard() -> Changes<E> {
-        let (inbox, _) = mpsc::unbounded_channel();
+        let (inbox, _) = inbox::open();
         Changes {
             inbox,
             sockets: Arc::default(),
@@ -367,8 +368,8 @@ impl<E: Context> Changes<E> {
             writing: writing.clone(),
             cut,
         };
-        if let Err(unsent) = self.inbox.send(Event::Subscribe(subscriber)) {
-            refuse(unsent.0);
+        if let Err(untaken) = self.inbox.tell(Event::Subscribe(subscriber)) {
+            refuse(untaken);
         }
         Seated {
             socket,
@@ -378,33 +379,24 @@ impl<E: Context> Changes<E> {
     }
 
     pub(crate) fn wrote(&self, wrote: Wrote<E>) {
-        let _ = self.inbox.send(Event::Wrote(wrote));
+        let _ = self.inbox.tell(Event::Wrote(wrote));
     }
 
     pub(crate) async fn hang_up(&self) {
-        let (reply, hung_up) = oneshot::channel();
-        if self.inbox.send(Event::HangUp(reply)).is_ok() {
-            let _ = hung_up.await;
-        }
+        self.inbox.ask(Event::HangUp).await;
     }
 
     pub(crate) async fn cut(&self, head: Option<Head>, confirmed: Option<Arc<View<E>>>) {
-        let (reply, cut) = oneshot::channel();
-        if self.inbox.send(Event::Cut(head, confirmed, reply)).is_ok() {
-            let _ = cut.await;
-        }
+        let cut = |reply| Event::Cut(head, confirmed, reply);
+        self.inbox.ask(cut).await;
     }
 }
 
 impl<E: Context> Pull<E> {
     pub(crate) fn next(&self) -> oneshot::Receiver<Merged<E>> {
-        let (reply, merged) = oneshot::channel();
-        let take = Take {
-            socket: self.socket,
-            reply,
-        };
-        let _ = self.changes.inbox.send(Event::Take(take));
-        merged
+        let socket = self.socket;
+        let inbox = &self.changes.inbox;
+        inbox.asking(|reply| Event::Take(Take { socket, reply }))
     }
 }
 
@@ -430,7 +422,7 @@ pub(crate) async fn fan<E: Context>(mut fanout: Fanout<E>) {
         };
         match flow {
             Flow::Fanning => {}
-            Flow::HangingUp(reply) => return hang_up(fanout, reply),
+            Flow::HangingUp(reply) => return hang_up(fanout, reply).await,
             Flow::Closed => return,
         }
     }
@@ -786,12 +778,12 @@ fn taken<E: Context>(fanout: &mut Fanout<E>, take: Take<E>) -> Flow {
     Flow::Fanning
 }
 
-fn hang_up<E: Context>(mut fanout: Fanout<E>, reply: oneshot::Sender<()>) {
+async fn hang_up<E: Context>(mut fanout: Fanout<E>, reply: oneshot::Sender<()>) {
     for subscriber in fanout.subscribers.into_values() {
         let _ = subscriber.cut.send(());
     }
     fanout.inbox.close();
-    while let Ok(event) = fanout.inbox.try_recv() {
+    while let Some(event) = fanout.inbox.recv().await {
         refuse(event);
     }
     let _ = reply.send(());

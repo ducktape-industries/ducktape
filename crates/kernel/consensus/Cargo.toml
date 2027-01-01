@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 arc-swap = { workspace = true }
 abi = { workspace = true }
+inbox = { workspace = true }
 chain-frame = { workspace = true }
 clock = { workspace = true }
 disk = { workspace = true, features = ["logs"] }

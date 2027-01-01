@@ -9,6 +9,7 @@ sim = ["dep:axum", "dep:tower"]
 
 [dependencies]
 abi = { workspace = true }
+inbox = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"], optional = true }
 blob = { workspace = true }
 borsh = { workspace = true }

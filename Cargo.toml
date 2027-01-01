@@ -20,6 +20,8 @@
 #   crates/memory/     — how much memory a process uses, how much more it can
 #                        take below the limits it lies under, and what a cgroup
 #                        holds
+#   crates/inbox/      — how one task asks another that reads its asks from an
+#                        inbox, and hears where that one ended
 #   crates/blob/       — blobs: the content-addressed store, the blobs program's
 #                        contract, and (feature `node`) how a node gathers,
 #                        serves and receipts them over halo
@@ -88,6 +90,7 @@ members = [
     "crates/kernel/light",
     "crates/kernel/fixture-wasm",
     "crates/kernel/session",
+    "crates/inbox",
     "crates/blob",
     "crates/disk",
     "crates/memory",
@@ -258,6 +261,7 @@ stated-delivery = { path = "crates/networking/stated-delivery" }
 # the live wire: what a client and a node say over QUIC or a websocket to
 # publish and subscribe to tracks; a client links this and nothing of the node.
 live-wire = { path = "crates/networking/live-wire" }
+inbox = { path = "crates/inbox" }
 blob = { path = "crates/blob", default-features = false }
 disk = { path = "crates/disk" }
 memory = { path = "crates/memory" }

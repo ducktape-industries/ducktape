@@ -1643,6 +1643,7 @@ dependencies = [
  "consensus",
  "disk",
  "futures",
+ "inbox",
  "rand_core 0.10.1",
  "stated-delivery",
  "tempfile",
@@ -3825,6 +3826,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "inbox"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "tokio",
+]
+
+[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4536,6 +4545,7 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "inbox",
  "keyscheme",
  "light",
  "live-wire",
@@ -4678,6 +4688,7 @@ dependencies = [
  "host",
  "http-body",
  "http-body-util",
+ "inbox",
  "keyscheme",
  "light",
  "live-wire",

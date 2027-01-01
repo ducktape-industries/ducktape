@@ -23,9 +23,10 @@ use axum::routing::get;
 use commonware_cryptography::Signer as _;
 use commonware_cryptography::ed25519::PrivateKey;
 use connections::http::{Caller, Door, Listening, Port};
+use inbox::Inbox;
 use node_seal::SetupCode;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::Workspace;
@@ -90,7 +91,7 @@ pub async fn set_up<E: Context>(
     let identity = workspace.identity_or_create(&mut context)?;
     http.set_nonblocking(true)?;
     let listener = TcpListener::from_std(http)?;
-    let (asks, mut asked) = mpsc::channel::<Asked>(1);
+    let (asks, mut asked) = inbox::open::<Asked>();
     let listed = workspace.coordinators()?.unwrap_or_default();
     let reach = reaching(&context, &identity, &code, &listed)?;
     let (held, coordinators) = watch::channel(listed);
@@ -100,11 +101,7 @@ pub async fn set_up<E: Context>(
     };
     let answer = move |ask| {
         let asks = asks.clone();
-        async move {
-            let (reply, replied) = oneshot::channel();
-            asks.send((ask, reply)).await.ok()?;
-            replied.await.ok()
-        }
+        async move { asks.ask(|reply| (ask, reply)).await }
     };
     let routes = Router::new()
         .route(route::ACCESS, get(access))
@@ -321,7 +318,7 @@ async fn last_on_its_connection(mut answer: Response) -> Response {
 /// request is served: the server waits for each one, and each waits for its answer.
 async fn drained(
     founder: &Founder,
-    mut asked: mpsc::Receiver<Asked>,
+    mut asked: Inbox<Asked>,
     mut serving: JoinHandle<std::io::Result<()>>,
 ) -> Result<()> {
     loop {
@@ -669,8 +666,7 @@ mod tests {
     async fn an_ask_left_as_the_founding_ends_hears_its_state_before_the_server_closes() {
         const FOUNDING: u64 = 7;
         let founder = Founder::new(FOUNDING, super::PROGRAMS_STEP);
-        let (asks, asked) = mpsc::channel(1);
-        let (reply, replied) = oneshot::channel();
+        let (asks, asked) = inbox::open();
         let watching = Watching {
             founding: FOUNDING,
             seen: 0,
@@ -679,7 +675,7 @@ mod tests {
             level: crate::wire::setup::LEVEL,
             watching,
         };
-        asks.send((ask, reply)).await.unwrap();
+        let replied = asks.asking(|reply| (ask, reply));
         founder.close();
         let (heard, hearing) = oneshot::channel();
         let serving = tokio::spawn(async move {

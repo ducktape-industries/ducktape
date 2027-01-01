@@ -10,8 +10,9 @@ use bytes::Bytes;
 use commonware_cryptography::ed25519::PublicKey;
 use commonware_runtime::telemetry::metrics::Counter;
 use halo::Medium;
+use inbox::{Asks, Inbox};
 use live_wire::{Account, Alias, DatagramHeader, Forward, GroupHeader, RequestId, Speaker};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
 
 use super::grants::{Rows, Whose};
 use super::lane::Lanes;
@@ -247,11 +248,9 @@ pub(super) enum Event {
     Inspect(Box<dyn FnOnce(&State) + Send>),
 }
 
-pub(super) async fn heard(table: &mpsc::UnboundedSender<Event>, event: Event) {
-    let (reply, reached) = oneshot::channel();
-    let _ = table.send(event);
-    let _ = table.send(Event::Reached { reply });
-    let _ = reached.await;
+pub(super) async fn heard(table: &Asks<Event>, event: Event) {
+    let _ = table.tell(event);
+    table.ask(|reply| Event::Reached { reply }).await;
 }
 
 pub(super) struct Table<E: crate::Context, M: Medium> {
@@ -279,7 +278,7 @@ impl<E: crate::Context, M: Medium> Table<E, M> {
         }
     }
 
-    pub async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Event>) {
+    pub async fn run(mut self, mut inbox: Inbox<Event>) {
         while let Some(event) = inbox.recv().await {
             self.on(event);
             self.answer_gone();
@@ -709,7 +708,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_goes_on_once_the_table_has_handled_what_it_heard() {
-        let (table, mut inbox) = mpsc::unbounded_channel();
+        let (table, mut inbox) = inbox::open();
         let word = Event::Unpublished { id: 1, request: 1 };
         let mut hearing = Box::pin(heard(&table, word));
         assert!(hearing.as_mut().now_or_never().is_none());
@@ -728,7 +727,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_goes_on_when_the_table_has_ended() {
-        let (table, inbox) = mpsc::unbounded_channel();
+        let (table, inbox) = inbox::open();
         drop(inbox);
         heard(&table, Event::Readopted).await;
     }

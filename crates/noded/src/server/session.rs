@@ -24,8 +24,9 @@ use futures::channel::{mpsc as queue, oneshot};
 use futures::stream::{AbortHandle, BoxStream, SelectAll};
 use futures::{FutureExt as _, Sink, SinkExt as _, Stream, StreamExt as _, pin_mut};
 use http_body_util::BodyExt as _;
+use inbox::{Asks, Inbox};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tower::ServiceExt as _;
 
 use super::{Reply, closing};
@@ -197,7 +198,7 @@ type Answering = Pin<Box<dyn Stream<Item = Said> + Send>>;
 
 /// Where the writer takes its next message, asked for once the last is written, so what the session says is
 /// as new as the moment its client takes it.
-type Room = oneshot::Sender<Message>;
+type Room = tokio::sync::oneshot::Sender<Message>;
 
 enum Left {
     Ended,
@@ -245,7 +246,7 @@ async fn served<C, F, Failed>(
     F: Stream<Item = Result<Message, Failed>> + Unpin,
 {
     let writing = Arc::new(Writing::default());
-    let (asking, rooms) = mpsc::channel(1);
+    let (asking, rooms) = inbox::open();
     let session = Session {
         caller,
         routes,
@@ -270,17 +271,9 @@ async fn served<C, F, Failed>(
     }
 }
 
-async fn sent<C: Sink<Message> + Unpin>(
-    mut client: C,
-    asking: mpsc::Sender<Room>,
-    writing: Arc<Writing>,
-) {
+async fn sent<C: Sink<Message> + Unpin>(mut client: C, asking: Asks<Room>, writing: Arc<Writing>) {
     loop {
-        let (room, told) = oneshot::channel();
-        if asking.send(room).await.is_err() {
-            return;
-        }
-        let Ok(told) = told.await else {
+        let Some(told) = asking.ask(|room| room).await else {
             return;
         };
         writing.begin();
@@ -292,7 +285,7 @@ async fn sent<C: Sink<Message> + Unpin>(
 }
 
 impl<F: Followed> Session<F> {
-    async fn answered<A, Failed>(mut self, mut asks: A, mut rooms: mpsc::Receiver<Room>) -> Left
+    async fn answered<A, Failed>(mut self, mut asks: A, mut rooms: Inbox<Room>) -> Left
     where
         A: Stream<Item = Result<Message, Failed>> + Unpin,
     {

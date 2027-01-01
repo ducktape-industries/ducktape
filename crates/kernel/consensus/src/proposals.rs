@@ -26,7 +26,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::Handle;
 use commonware_utils::channel::oneshot;
 use commonware_utils::ordered::Set;
-use tokio::sync::mpsc;
+use inbox::{Asks, Inbox};
 
 use crate::arrived::Arrived;
 use crate::roster::Roster;
@@ -77,11 +77,11 @@ enum Request {
 }
 
 #[derive(Clone)]
-pub(crate) struct Mailbox(mpsc::UnboundedSender<Request>);
+pub(crate) struct Mailbox(Asks<Request>);
 
 impl Mailbox {
     pub(crate) fn proposed(&self, proposed: Proposed) {
-        let _ = self.0.send(Request::Proposed(proposed));
+        let _ = self.0.tell(Request::Proposed(proposed));
     }
 }
 
@@ -89,9 +89,8 @@ impl Buffer<Standard<Block>> for Mailbox {
     type PublicKey = PublicKey;
 
     async fn find_by_digest(&self, id: Digest) -> Option<Digested<Block>> {
-        let (found, answer) = oneshot::channel();
-        let _ = self.0.send(Request::Find { id, found });
-        answer.await.ok().flatten()
+        let find = |found| Request::Find { id, found };
+        self.0.ask(find).await.flatten()
     }
 
     async fn find_by_commitment(&self, id: Digest) -> Option<Digested<Block>> {
@@ -99,9 +98,7 @@ impl Buffer<Standard<Block>> for Mailbox {
     }
 
     fn subscribe_by_digest(&self, id: Digest) -> Option<oneshot::Receiver<Digested<Block>>> {
-        let (held, waiting) = oneshot::channel();
-        let _ = self.0.send(Request::Wait { id, held });
-        Some(waiting)
+        Some(self.0.asking(|held| Request::Wait { id, held }))
     }
 
     fn subscribe_by_commitment(&self, id: Digest) -> Option<oneshot::Receiver<Digested<Block>>> {
@@ -109,7 +106,7 @@ impl Buffer<Standard<Block>> for Mailbox {
     }
 
     fn send(&self, round: Round, block: Digested<Block>, recipients: Recipients<PublicKey>) {
-        let _ = self.0.send(Request::Send {
+        let _ = self.0.tell(Request::Send {
             round,
             block,
             recipients: Box::new(recipients),
@@ -129,7 +126,7 @@ where
     P: Provider<PublicKey = PublicKey>,
     B: Blocker<PublicKey = PublicKey>,
 {
-    let (mailbox, requests) = mpsc::unbounded_channel();
+    let (mailbox, requests) = inbox::open();
     let Lanes {
         whole: (whole, blocks),
         lists: (listed, heard),
@@ -168,7 +165,7 @@ impl<S: Sender<PublicKey = PublicKey>> Proposals<S> {
     async fn run<E, R, P, B>(
         mut self,
         context: E,
-        mut requests: mpsc::UnboundedReceiver<Request>,
+        mut requests: Inbox<Request>,
         mut provider: P,
         blocker: B,
         blocks: R,
