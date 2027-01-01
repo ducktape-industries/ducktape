@@ -18,7 +18,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use crate::contract::storage::{COPIES, Page, STANDINGS, STORAGES, STOWING};
 use crate::contract::{Bundle, Entry, Op, bundle_of};
-use crate::{Blobs, Error, Named, PIECE_BYTES, SEGMENT_BYTES, names, size_of};
+use crate::{Blobs, Error, LeftStaged, Named, PIECE_BYTES, SEGMENT_BYTES, names, size_of};
 
 mod bundles;
 mod fetching;
@@ -303,7 +303,8 @@ struct Unstaged {
 }
 
 /// The bytes a put brings for one blob, in a file of their own. They stay until no block can land
-/// the put, whatever the store holds: it may let go of the same blob before the put lands.
+/// the put, whatever the store holds: it may let go of the same blob before the put lands. They
+/// outlive the process too: the put was taken, and no one sends them again.
 struct Upload {
     last_landing: u64,
     file: Arc<Temp>,
@@ -331,7 +332,8 @@ impl<M: Medium> Service<M> {
         bundles: impl IntoIterator<Item = (u64, Bundle)>,
         config: Config,
     ) -> crate::Result<Service<M>> {
-        store.clear_staging()?;
+        let left_staged = store.left_staged()?;
+        let uploads_before = left_staged.iter().map(|left| left.upload + 1).max();
         let generations = leftovers(&store, &store.partials()?)?;
         let lane = halo
             .plane()
@@ -349,7 +351,7 @@ impl<M: Medium> Service<M> {
                 generations,
                 ..Pulls::default()
             }),
-            uploads: AtomicU64::new(0),
+            uploads: AtomicU64::new(uploads_before.unwrap_or(0)),
             staged_uploads: Mutex::default(),
             adopting: Adopting::default(),
             parted_puts: Mutex::default(),
@@ -368,6 +370,10 @@ impl<M: Medium> Service<M> {
         inner.state().touched.extend(listed.numbers);
         let tally = inner.state().tally();
         tracing::info!(target: "ducktape::blob", event = "blob_bundles_open", open = tally.open, lacking = tally.lacking, unheld_lacking = tally.unheld, blobs_lacking = tally.blobs, "the bundles this node still gathers or receipts as it starts");
+        if !left_staged.is_empty() {
+            let inner = inner.clone();
+            disk::cpus::spawn_computing(move || inner.stage_again(left_staged));
+        }
         let heard = heard(&inner);
         let mut tasks = vec![
             tokio::spawn(serving(inner.clone(), config.serving)).abort_handle(),
@@ -1094,6 +1100,19 @@ fn seed(partial: &Path, generation: u64, live: &HashSet<u64>) -> std::io::Result
     Ok(mine)
 }
 
+impl<M: Medium> Drop for Inner<M> {
+    fn drop(&mut self) {
+        let staged = self
+            .staged_uploads
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let uploads = std::mem::take(staged);
+        for left_for_the_next_start in uploads.into_values().flat_map(BTreeMap::into_values) {
+            std::mem::forget(left_for_the_next_start);
+        }
+    }
+}
+
 impl<M: Medium> Inner<M> {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state
@@ -1162,6 +1181,26 @@ impl<M: Medium> Inner<M> {
         if ours {
             parted_puts.remove(put);
         }
+    }
+
+    fn stage_again(self: &Arc<Self>, left: Vec<LeftStaged>) {
+        let found = left.len();
+        let mut whole = 0;
+        for LeftStaged {
+            id,
+            last_landing,
+            upload,
+            path,
+        } in left
+        {
+            let file = Temp { path };
+            let Ok(Some(_)) = names(&file.path, &id) else {
+                continue;
+            };
+            whole += 1;
+            self.claim(id, upload, last_landing, file);
+        }
+        tracing::info!(target: "ducktape::blob", event = "blob_uploads_staged_again", found, whole, "the uploads this node had staged as it stopped; each whole one waits for its put again");
     }
 
     fn claim(self: &Arc<Self>, id: BlobId, upload: u64, last_landing: u64, file: Temp) {
@@ -1961,7 +2000,7 @@ impl<M: Medium> Inner<M> {
         last_landing: u64,
     ) -> Result<u64, Refusal> {
         let upload = self.uploads.fetch_add(1, Ordering::Relaxed);
-        let mut filling = Filling::new(&self.store, entry, upload)?;
+        let mut filling = Filling::new(&self.store, entry, last_landing, upload)?;
         while filling.left() > 0 {
             let gathering = gathered(body, piece, filling.left());
             gathering.await.map_err(|_| misnamed(entry))?;
@@ -1988,7 +2027,7 @@ impl<M: Medium> Inner<M> {
                 Some(filling) => filling,
                 None => {
                     let upload = self.uploads.fetch_add(1, Ordering::Relaxed);
-                    match Filling::new(&self.store, entry, upload) {
+                    match Filling::new(&self.store, entry, last_landing, upload) {
                         Ok(filling) => filling,
                         Err(refusal) => return Received::Refused(refusal),
                     }

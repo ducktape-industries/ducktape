@@ -38,8 +38,15 @@ enum Framing {
 }
 
 impl Filling {
-    pub(super) fn new(store: &Blobs, entry: &Entry, upload: u64) -> Result<Filling, Refusal> {
-        let path = store.staging(&entry.id, upload).map_err(unstored)?;
+    pub(super) fn new(
+        store: &Blobs,
+        entry: &Entry,
+        last_landing: u64,
+        upload: u64,
+    ) -> Result<Filling, Refusal> {
+        let path = store
+            .staging(&entry.id, last_landing, upload)
+            .map_err(unstored)?;
         Ok(Filling {
             entry: entry.clone(),
             upload,

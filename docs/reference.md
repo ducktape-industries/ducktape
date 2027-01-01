@@ -5194,7 +5194,10 @@ the host's next open. Three things keep the two apart (`blob::Retention`):
   blobs put brings do not come in the block: they were uploaded before it, and
   the upload stays on disk until the last block that could land its put has
   passed, even while the store holds the same blob, since the store may let go
-  of it before the put lands.
+  of it before the put lands. A restart keeps it too, since its sender was told the
+  node has it and sends it to no one again: a start reads each upload an earlier
+  process left (`blobs/.staging`) beside the blocks, stages again those whose bytes
+  are the blob their name says, and removes the others, cut short as the node stopped.
 - The sweep reads no mark newer than the state it asks, and drops only the mark
   it read. A blob marked again once the sweep has come to it keeps that mark, at the
   same height too, so one that lands as the sweep passes goes with the next sweep.
@@ -6086,8 +6089,9 @@ command's record, what it has open (`shown`), a run's leases, its keeper's steps
 coordinator's `updates.json`). A bare height, count, position, blob id or draw (a command's `address`) has no shape
 to change
 (`core/<version>/node.blob` is one), nor has the digest beside a kept compiled
-module or a file that says in one word how a store was left
-(`<network>-marshal.mark`). What can be made again is: a snapshot that does not
+module, a file that says in one word how a store was left
+(`<network>-marshal.mark`) or the name of a staged upload (its blob, the last block
+that can land its put and its number), which a start removes where it reads otherwise. What can be made again is: a snapshot that does not
 read is left for a new one, the blob index and each commitment's index are
 rebuilt when their `LAYOUT` is another, and the blobs a halo keeps of its reads
 go as it starts. Commonware's own journals are its to

@@ -27,6 +27,7 @@ use crate::{Blobs, Named, PIECE_BYTES, Tidier, frame, id_of};
 
 mod fetching;
 mod recovery;
+mod restarts;
 mod storages;
 mod transfers;
 
@@ -1105,7 +1106,7 @@ fn staged_as_framed(service: &Service, framed: &[Vec<u8>]) -> bool {
 
 fn staging(service: &Service) -> PathBuf {
     let any = Entry::of(&frame("output", b"any").unwrap()).unwrap().id;
-    let staged = service.store().staging(&any, 0).unwrap();
+    let staged = service.store().staging(&any, 0, 0).unwrap();
     staged.parent().unwrap().canonicalize().unwrap()
 }
 

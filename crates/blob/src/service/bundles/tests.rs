@@ -239,7 +239,7 @@ fn the_tally_counts_bundles_lacking_blobs_and_those_the_network_does_not_hold() 
 fn uploaded(store: &Blobs, framed: &[u8], uploads: &[(u64, u64)]) -> BTreeMap<u64, Upload> {
     let id = Entry::of(framed).unwrap().id;
     let staged = uploads.iter().map(|(upload, last_landing)| {
-        let path = store.staging(&id, *upload).unwrap();
+        let path = store.staging(&id, *last_landing, *upload).unwrap();
         std::fs::write(&path, framed).unwrap();
         let staged = Upload {
             last_landing: *last_landing,
@@ -251,7 +251,7 @@ fn uploaded(store: &Blobs, framed: &[u8], uploads: &[(u64, u64)]) -> BTreeMap<u6
 }
 
 fn staged_files(store: &Blobs) -> BTreeSet<String> {
-    let folder = store.staging(&entries(1)[0].id, 0).unwrap();
+    let folder = store.staging(&entries(1)[0].id, 0, 0).unwrap();
     std::fs::read_dir(folder.parent().unwrap())
         .unwrap()
         .map(|file| {
@@ -293,7 +293,7 @@ fn the_block_thread_check_does_not_adopt_a_staged_upload() {
     let store = Blobs::open(dir.path()).unwrap();
     let framed = frame("chunk", b"staged").unwrap();
     let entry = Entry::of(&framed).unwrap();
-    let staged = store.staging(&entry.id, 0).unwrap();
+    let staged = store.staging(&entry.id, 0, 0).unwrap();
     std::fs::write(&staged, &framed).unwrap();
     assert_eq!(held_here(&store, &entry), Local::Absent);
     assert!(!store.has(&entry.id).unwrap(), "the check adopted nothing");

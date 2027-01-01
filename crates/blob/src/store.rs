@@ -1751,14 +1751,24 @@ impl Blobs {
         Ok(())
     }
 
-    pub fn staging(&self, id: &BlobId, upload: u64) -> Result<PathBuf> {
+    pub fn staging(&self, id: &BlobId, last_landing: u64, upload: u64) -> Result<PathBuf> {
         let dir = self.dir().join(STAGING);
         fs::create_dir_all(&dir)?;
-        Ok(dir.join(format!("{}.{upload}", name_of(id))))
+        Ok(dir.join(format!("{}.{last_landing}.{upload}", name_of(id))))
     }
 
-    pub fn clear_staging(&self) -> Result<()> {
-        gone(fs::remove_dir_all(self.dir().join(STAGING)))
+    pub fn left_staged(&self) -> Result<Vec<LeftStaged>> {
+        let dir = self.dir().join(STAGING);
+        fs::create_dir_all(&dir)?;
+        let mut left = Vec::new();
+        for file in fs::read_dir(dir)? {
+            let path = file?.path();
+            match LeftStaged::at(&path) {
+                Some(staged) => left.push(staged),
+                None => gone(fs::remove_file(path))?,
+            }
+        }
+        Ok(left)
     }
 
     pub fn partial(&self, id: &BlobId) -> Result<PathBuf> {
@@ -1932,6 +1942,27 @@ fn remove_left(left: &[Left]) -> Result<()> {
         synced_dir(dir)?;
     }
     Ok(())
+}
+
+/// A file an earlier process staged an upload in, whole or cut short, by what `staging` named it.
+pub struct LeftStaged {
+    pub id: BlobId,
+    pub last_landing: u64,
+    pub upload: u64,
+    pub path: PathBuf,
+}
+
+impl LeftStaged {
+    fn at(path: &Path) -> Option<LeftStaged> {
+        let (rest, upload) = path.file_name()?.to_str()?.rsplit_once('.')?;
+        let (id, last_landing) = rest.rsplit_once('.')?;
+        Some(LeftStaged {
+            id: id_named(id)?,
+            last_landing: last_landing.parse().ok()?,
+            upload: upload.parse().ok()?,
+            path: path.to_path_buf(),
+        })
+    }
 }
 
 fn gone(removed: io::Result<()>) -> Result<()> {
