@@ -102,7 +102,7 @@ A new network holds no model account, so the founding asks for one before it mak
 - A key or code the provider refuses is asked again, saying why. From a page or a key, `--choose` with another AI or way, or with `later`, goes there instead.
 - The network's node makes the account from what was given, seals it to itself and adds it to the network's model pool as the founder.
 
-Once the account answers, nothing more is asked. The founding makes the team on the newest model the account offers: chief, the one the person talks to, with tech and reviewer. Each agent's model is changed later in Agents. `ducktape-found` waits for chief's greeting and ends; `--at` with `--open-desk` leaves without waiting. A recoverable stop prints its choices: `--restart` or `--open-desk`.
+Once the account answers, nothing more is asked. The founding makes the team on the newest model the account offers: chief, the one the person talks to, with tech and reviewer. Each agent's model is changed later in Agents. With the team stands chief's first message in the founders room, a prepared text no model is asked for, so `ducktape-found` waits for none at the end. A recoverable stop prints its choices: `--restart` goes on from where it stopped, `--open-desk` opens the network with what is made so far.
 
 ### Two keys nothing can bring back
 
@@ -124,7 +124,7 @@ ducktape --node "$URL" schema ducktape-industries/conversations --op post_text
 
 The first lists the programs with what each is for; the second gives one op with its fields and an example to edit. `ducktape schema <program>` alone lists a program's ops and queries, and `ducktape encode <program> '<json>'` checks an op against its program without sending it.
 
-chief greets in the network's founders room. Ask chat for the room's id, post the person's first request there as the founder, and follow the conversation for chief's reply:
+chief's first message stands in the network's founders room already. It says nothing of whether the model account answers, which chief's reply to the person does. Ask chat for the room's id, post the person's first request there as the founder, and follow the conversation for chief's reply:
 
 ```sh
 ducktape --workspace "$ROOT/account" --node "$URL" query ducktape-industries/chat '{"channels":{"page":{"limit":20}}}'

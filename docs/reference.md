@@ -1575,8 +1575,8 @@ the running network and that halo key to the pack, the node waits for the same
 listing as `GET /v1/listed` or reports why the halo could not start. A request for
 the founder to own the halo suffices: the pack itself can ask the founder to claim
 it. The pack can ask for `Recover`
-when the network has no model account the team can use yet, or the team model or greeting
-fails on an existing network. Only that stop offers `Restart` (after the founder added an
+when the network has no model account the team can use yet, or a step the network
+stands without fails on an existing network. Only that stop offers `Restart` (after the founder added an
 account through the network's model program) or `OpenDesk` to end setup without the remaining
 steps. A general failure can be restarted but never offers the desk. Neither `Done` nor
 `Recover` is accepted before genesis. `Done` forgets the record and the code. A pack with no
