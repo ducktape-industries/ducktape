@@ -1,10 +1,14 @@
 // A lane's HTTP door: a request to a bound lane knocks with its head and body and streams back
-// what the placement wrote; an unbound lane, a stopped placement and a missing answer are refused.
+// what the placement wrote; a client that leaves midway is told to who answers it; an unbound lane, a
+// stopped placement and a missing answer are refused.
+use std::time::Duration;
+
 use abi::role::halo::{HttpAnswer, HttpAsked};
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, Uri};
 use axum::routing::post;
+use node_client::sim;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::sync::mpsc;
 use tower::ServiceExt as _;
@@ -76,6 +80,27 @@ async fn a_request_to_a_bound_lane_knocks_with_its_head_and_body_and_streams_bac
     let authorization = ("authorization".to_owned(), b"Bearer t".to_vec());
     assert!(asked.headers.contains(&authorization));
     assert_eq!(sent, b"{\"jsonrpc\":\"2.0\"}");
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_before_its_answer_is_gone_however_much_of_its_body_it_sent() {
+    let (doors, mut knocked) = knocked_at(LANE);
+    let halo = sim::way(routes(doors));
+    for sent in [
+        "content-length: 9\r\n\r\n",
+        "content-length: 9\r\n\r\npart",
+        "content-length: 9\r\n\r\nthe whole",
+        "transfer-encoding: chunked\r\n\r\n4\r\npart\r\n",
+        "transfer-encoding: chunked\r\n\r\nno length",
+    ] {
+        let mut client = halo.open(&Uri::from_static("/")).await.unwrap();
+        let head = format!("POST /v1/lane/{LANE}/http HTTP/1.1\r\nhost: here\r\n{sent}");
+        client.write_all(head.as_bytes()).await.unwrap();
+        let knock = knocked.recv().await.unwrap();
+        drop(client);
+        let gone = tokio::time::timeout(Duration::from_secs(10), knock.gone.cancelled());
+        assert!(gone.await.is_ok(), "held for a client that left: {sent:?}");
+    }
 }
 
 #[tokio::test]

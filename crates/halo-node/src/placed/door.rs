@@ -15,13 +15,13 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::oneshot;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::lane::{Doors, Knock, READ_CHUNK};
 
 const LANES: &str = "/v1/lane/";
 
-type Answering = Option<(ReadHalf<DuplexStream>, oneshot::Sender<()>)>;
+type Answering = Option<(ReadHalf<DuplexStream>, DropGuard)>;
 
 pub fn routes<S: Clone + Send + Sync + 'static>(doors: Doors) -> Router<S> {
     Router::new()
@@ -49,11 +49,12 @@ async fn entered(State(doors): State<Doors>, request: Request) -> Response {
             .collect(),
     };
     let (door, stream) = tokio::io::duplex(READ_CHUNK);
-    let (held, gone) = oneshot::channel();
+    let gone = CancellationToken::new();
+    let held = gone.clone().drop_guard();
     let knock = Knock {
         asked,
         stream,
-        gone,
+        gone: gone.clone(),
     };
     if let Err(unheard) = knocks.try_send(knock) {
         let why = match unheard {
@@ -63,17 +64,20 @@ async fn entered(State(doors): State<Doors>, request: Request) -> Response {
         return refused(StatusCode::SERVICE_UNAVAILABLE, why);
     }
     let (mut answer, asking) = tokio::io::split(door);
-    tokio::spawn(sent(body, asking));
+    tokio::spawn(sent(body, asking, gone));
     match answered(&mut answer).await {
         Ok(head) => streamed(head, answer, held),
         Err(why) => refused(StatusCode::BAD_GATEWAY, &why),
     }
 }
 
-async fn sent(body: Body, mut asking: WriteHalf<DuplexStream>) {
+/// A body that breaks off is a client that left, and nothing else says so: hyper then waits for the
+/// answer and never reads the client again.
+async fn sent(body: Body, mut asking: WriteHalf<DuplexStream>, gone: CancellationToken) {
     let mut chunks = body.into_data_stream();
     while let Some(chunk) = chunks.next().await {
         let Ok(chunk) = chunk else {
+            gone.cancel();
             return;
         };
         if asking.write_all(&chunk).await.is_err() {
@@ -98,11 +102,7 @@ async fn answered(answer: &mut ReadHalf<DuplexStream>) -> Result<HttpAnswer, Str
         .map_err(|refusal| format!("the placement's answer head does not read: {refusal}"))
 }
 
-fn streamed(
-    head: HttpAnswer,
-    answer: ReadHalf<DuplexStream>,
-    held: oneshot::Sender<()>,
-) -> Response {
+fn streamed(head: HttpAnswer, answer: ReadHalf<DuplexStream>, held: DropGuard) -> Response {
     let Ok(status) = StatusCode::from_u16(head.status) else {
         let why = format!(
             "the placement answered status {}, which HTTP has not",

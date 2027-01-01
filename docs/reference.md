@@ -6017,7 +6017,8 @@ this halo that binds `<lane>` as `Arrived::Http { stream, asked }`, `asked` bein
 (method, the path after `http`, query, headers). The run reads the body on `stream` with
 `LaneAsk::Read` and answers by writing an `HttpAnswer` (status, headers) framed by its length as
 a little-endian u32, then the body, and finishing; the halo streams that body back as the
-response, and the run ends when the client leaves. A lane no placement on this halo binds answers
+response, and the run ends when the client leaves, which a request body that breaks off says as
+well: a run never takes one for whole. A lane no placement on this halo binds answers
 404: the door never forwards a request to another node, so only the nodes the lane's placement is
 on see what a request carries. A placement that stopped, or that already holds all the requests it
 can, answers 503 at once, and one that finishes without an answer head, or with a status or header

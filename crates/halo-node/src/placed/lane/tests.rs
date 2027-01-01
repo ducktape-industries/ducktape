@@ -12,7 +12,8 @@ use halo::nat::Internet;
 use halo::sim::{SimLink, SimNet};
 use halo::{Class, Error, Lane, LaneId, Members, Pacer, Plane, Refusal, Seat};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use super::{ARRIVALS, Arrival, Custody, Doors, Feeds, Held, Knock, Lanes, Lived, Peer, Reaching};
 use crate::reach::tests::HOME;
@@ -697,11 +698,10 @@ async fn a_knock_at_a_bound_lanes_door_is_handed_as_http_and_its_stream_read_and
         headers: vec![("authorization".into(), b"Bearer t".to_vec())],
     };
     let (mut door, stream) = tokio::io::duplex(64);
-    let (_client_stays, gone) = oneshot::channel();
     let knock = Knock {
         asked: asked.clone(),
         stream,
-        gone,
+        gone: CancellationToken::new(),
     };
     knocks.send(knock).await.unwrap();
     let Arrival {

@@ -51,6 +51,7 @@ stored = { workspace = true }
 tokio-tungstenite = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "net", "io-util", "process", "time"] }
+tokio-util = "0.7"
 tower = "0.5"
 tracing = { workspace = true }
 url = "2"

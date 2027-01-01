@@ -23,8 +23,9 @@ use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, ReadHalf,
     WriteHalf,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use super::TARGET;
 use super::feeds::{Feeds, Saying};
@@ -115,7 +116,7 @@ pub(crate) struct Life(Common<BoxFuture<'static, ()>>);
 pub(crate) struct Knock {
     pub(crate) asked: HttpAsked,
     pub(crate) stream: DuplexStream,
-    pub(crate) gone: oneshot::Receiver<()>,
+    pub(crate) gone: CancellationToken,
 }
 
 /// The door of each lane a placement on this halo binds, by the lane's name.
@@ -165,8 +166,8 @@ impl Life {
         Life(std::future::pending().boxed().shared())
     }
 
-    pub(super) fn door(gone: oneshot::Receiver<()>) -> Life {
-        Life(gone.map(drop).boxed().shared())
+    pub(super) fn door(gone: CancellationToken) -> Life {
+        Life(gone.cancelled_owned().boxed().shared())
     }
 
     pub(crate) async fn lived<T>(self, run: impl Future<Output = T>) -> Lived<T> {

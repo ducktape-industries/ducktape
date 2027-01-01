@@ -2,7 +2,7 @@
 // with the run that says it; what a hearer does not read or a run says too much of touches no other,
 // and nothing of a feed is left once nobody says or hears it.
 use tokio::io::{AsyncReadExt as _, DuplexStream};
-use tokio::sync::oneshot;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::*;
 
@@ -11,7 +11,7 @@ const OTHER: &[u8] = b"answer 8";
 
 struct Listener {
     stream: DuplexStream,
-    stays: oneshot::Sender<()>,
+    stays: DropGuard,
 }
 
 impl Listener {
@@ -24,9 +24,10 @@ impl Listener {
 
 fn listens(feeds: &Feeds, name: &[u8]) -> Listener {
     let (stream, writer) = tokio::io::duplex(1);
-    let (stays, gone) = oneshot::channel();
+    let gone = CancellationToken::new();
     let writer = Arc::new(tokio::sync::Mutex::new(writer));
-    feeds.tell(name.to_vec(), writer, Life::door(gone));
+    feeds.tell(name.to_vec(), writer, Life::door(gone.clone()));
+    let stays = gone.drop_guard();
     Listener { stream, stays }
 }
 
