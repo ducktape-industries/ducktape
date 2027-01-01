@@ -5331,13 +5331,14 @@ sent in parts keeps no file open between them.
   has proved nothing has the windows of one stream (`halo::quic::UNPROVED`) and counts as
   though they were full. They widen the moment it proves whose it is. One stream is as fast
   either way.
-- A run of a placed program counts too, from its first `http`, `http.open` or `http.while` on, as a connection of
-  that program's: its own memory, what its open streams may hold unread, an answer read whole for it as
-  that comes in, and what it sends for as long as that is on its way. A server outside may send without
-  end, or much and then nothing, or take nothing of what it is sent, for each request open. Where a
-  program's runs hold the most, the one that heard of no server for longest is ended with every request
-  it has open, and its work is handed out again as that of any run that ended refused
-  (`crates/halo-node/src/placed/outside.rs`). A run that asks no server is never ended for this.
+- A run of a placed program counts too, from its first `http`, `http.open`, `http.while` or `lane` on, as a
+  connection of that program's: its own memory, what its open streams may hold unread, an answer read whole for it as
+  that comes in, and what it sends for as long as that is on its way. A server outside, or whoever came by a lane, its
+  HTTP door included, may send without end, or much and then nothing, or take nothing of what it is sent. Where a
+  program's runs hold the most, the one whose last such ask, or last chunk from a server, is longest ago is ended
+  with every request and stream it has open. Its work is handed out again as that of any run that ended refused,
+  but for one that began with what came by a lane: whoever came sees the stream end, and comes again
+  (`crates/halo-node/src/placed/outside.rs`). A run that asks neither a server nor a lane is never ended for this.
 - A halo that runs on its own holds its connections and its runs to its own computer the same way.
 
 An asker that is refused decides when to ask again. No client here does so on its own at

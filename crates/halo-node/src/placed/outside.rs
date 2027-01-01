@@ -1,20 +1,21 @@
-//! What a run that asks servers outside has this computer hold: one may send without end, or much and then
-//! nothing, for each request open. So from its first ask a run counts as a connection of its program's does,
-//! and is ended where there is no room, its program holds the most and it heard of no server for longest.
+//! What a run that speaks with others has this computer hold: a server outside, or whoever came by one of its
+//! lanes, may send without end, or much and then nothing. So from its first ask of either a run counts as a
+//! connection of its program's does, and is ended where there is no room, its program holds the most and its last
+//! such ask, or the last chunk a server sent it, is longest ago.
 #[cfg(test)]
 pub(crate) mod tests;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use abi::role::halo::{HTTP, HTTP_OPEN, HTTP_WHILE, LAND, SUBMIT};
+use abi::role::halo::{HTTP, HTTP_OPEN, HTTP_WHILE, LAND, LANE, SUBMIT};
 use connections::{Connections, Held, Kept, Owner};
 use tokio::sync::watch;
 
 use super::run::Awaited;
 
-const NO_ROOM: &str = "this computer had no more room for what servers outside had it hold, so it ended the \
-                       run this was asked in";
+const NO_ROOM: &str = "this computer had no more room for what others had it hold, so it ended the run this was \
+                       asked in";
 
 pub(crate) struct Outside {
     connections: Arc<Connections>,
@@ -63,8 +64,9 @@ impl Outside {
     }
 
     pub(crate) fn sends(&self, calls: &VecDeque<Awaited>) -> Vec<Option<Kept>> {
-        let goes_outside =
-            |(_, target, _): &Awaited| matches!(target.as_str(), HTTP | HTTP_OPEN | HTTP_WHILE);
+        let goes_outside = |(_, target, _): &Awaited| {
+            matches!(target.as_str(), HTTP | HTTP_OPEN | HTTP_WHILE | LANE)
+        };
         if calls.iter().any(goes_outside) {
             self.asks();
         }

@@ -26,7 +26,7 @@ pub enum Owner {
     Account(u64),
     /// A halo this computer keeps a link to, by its key.
     Node(Vec<u8>),
-    /// The runs here of a program that asks servers outside, each a connection of its own.
+    /// The runs here of a program that ask servers outside or a lane, each a connection of its own.
     Program(String),
     /// Everyone who has proved nothing yet, together.
     Stranger,

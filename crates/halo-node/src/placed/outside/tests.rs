@@ -51,7 +51,7 @@ fn the_program_that_holds_the_most_loses_the_run_that_heard_nothing_for_longest(
 }
 
 #[test]
-fn a_run_that_asked_nobody_outside_is_neither_counted_nor_ended() {
+fn a_run_that_asked_no_server_and_no_lane_is_neither_counted_nor_ended() {
     let computer = always_with_left(MEGABYTE);
     let outside = Outside::new(computer.clone(), "compute");
     outside.holds(100 * MEGABYTE);
@@ -76,8 +76,8 @@ fn what_a_run_held_already_counts_from_its_first_ask_until_it_ended() {
 }
 
 #[test]
-fn a_run_counts_by_whichever_way_it_first_asks_outside() {
-    for target in [HTTP, HTTP_OPEN, HTTP_WHILE] {
+fn a_run_counts_by_whichever_way_it_first_asks_a_server_or_a_lane() {
+    for target in [HTTP, HTTP_OPEN, HTTP_WHILE, LANE] {
         let computer = always_with_left(100 * MEGABYTE);
         let outside = Outside::new(computer.clone(), "egress");
         let _sending = outside.sends(&calls([target]));
@@ -96,4 +96,21 @@ fn what_a_run_sends_counts_from_its_first_ask_outside_until_it_is_sent() {
     assert_eq!(computer.held().0, (4 + 2) * MEGABYTE);
     drop((submit, whole));
     assert_eq!(computer.held().0, 0);
+}
+
+#[test]
+fn what_strangers_send_over_a_door_ends_its_own_programs_runs_and_no_others() {
+    let computer = always_with_left(20 * MEGABYTE);
+    let model = asking(&computer, "model", 7 * MEGABYTE);
+    let strangers = [(); 3].map(|()| {
+        let run = Outside::new(computer.clone(), "email");
+        run.sends(&[(0, LANE.to_owned(), Vec::new())].into());
+        run
+    });
+    for bytes in 1..=100 {
+        strangers.iter().for_each(|run| run.holds(bytes * MEGABYTE));
+    }
+    assert_eq!(stands(&model).now_or_never(), None);
+    let ended = strangers.map(|run| stands(&run).now_or_never());
+    assert!(ended.contains(&Some(Err(NO_ROOM.to_owned()))), "{ended:?}");
 }
