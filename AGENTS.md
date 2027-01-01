@@ -438,8 +438,9 @@ what it does not decide fails by chance, and takes whatever change is staged out
   `crates/halo-node/src/reach/tests.rs`: a coordinator says where it sees a node only over a link it
   holds).
 - A wait has no limit, so one whose event never comes holds the line until somebody looks. A change
-  that adds a test which waits names in its body what in the test itself ends each wait, and is
-  refused without it. Where the code going wrong would keep the event away, assert inside the wait
+  that adds a test which waits names in its body what in the test itself ends each wait. One that has
+  something wait where it answered or failed before names the tests that waited for that answer, which
+  nothing ends any more. Either is refused without it. Where the code going wrong would keep the event away, assert inside the wait
   what must hold meanwhile, so the test fails there (`settled` in
   `crates/networking/connections/tests/files.rs`).
 
