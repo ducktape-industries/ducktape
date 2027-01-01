@@ -18,7 +18,8 @@ def founded(name, asks, env=None):
             [*asks, *told], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env
         )
         print(ran.stdout, end="", file=sys.stderr, flush=True)
-        question = re.search(r"^The founding asks: (.+)$", ran.stdout, re.M)
+        # A `ducktape-found` built before task 3574 heads it `The founding asks:`.
+        question = re.search(r"^(?:Setup|The founding) asks: (.+)$", ran.stdout, re.M)
         at = re.search(r"--at (\S+) --choose ", ran.stdout)
         if ran.returncode != ASKS_ON or not question or not at or question[1] in answered:
             return ran.returncode

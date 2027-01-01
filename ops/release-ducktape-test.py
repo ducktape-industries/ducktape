@@ -35,7 +35,7 @@ APPS = """The founding asks: Let these apps do this on your computer?
   later  None of these yet 
 Answer with:
   ducktape-found --node http://127.0.0.1:1 --at {at} --choose <id>[,<id>...]"""
-AI = """The founding asks: Which AI will you work with?
+AI = """Setup asks: Which AI will you work with?
   claude  Claude  (chosen)
   later  Choose later 
 Answer with:
