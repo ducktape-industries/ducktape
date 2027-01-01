@@ -157,7 +157,7 @@ impl ByLink {
         if introducers.is_empty() {
             let network = self.link.network.authority();
             return Err(Error::Unreached(format!(
-                "the link to {network} names nowhere to look the network up"
+                "the link to {network} names nowhere to look the network up; there, `ducktape invite-computer` prints the line that adds a computer, and `ducktape link --invite` the link that `run --join` takes"
             )));
         }
         let halo = Arc::new(reach::started(context, key, udp, door)?);

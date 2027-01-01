@@ -669,7 +669,7 @@ struct JoinArgs {
         long = "join",
         value_name = "SOURCE",
         help = "a running node by its URL, or its network by the link `ducktape link --invite` \
-                or an app shows, which reaches one behind a router: a workspace that joined no network \
+                or an app's invite, which reaches one behind a router: a workspace that joined no network \
                 enrolls this node there and syncs its state from it, then runs; a joined \
                 workspace runs as it is"
     )]
