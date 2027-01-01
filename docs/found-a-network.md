@@ -190,24 +190,33 @@ The server also called the models for the agents, ran their commands and fetched
 from the web, and nothing does that until this computer is given the work. That
 takes the founder's wallet here, from your backup or from the words as above,
 and `URL` set to this node's address. The first command lists both computers'
-halos: set `HERE` to the key of this one's and `LOST` to the server's. The rest
-hand over what the founding had given the server. The network may then place
-programs on this computer. Models, Egress and Workspace may do here what the founding let
-them do there: Workspace runs your agents' commands, and the other two run for
-everyone, as `crosspond` does. This computer also speaks for the network on its
-links to others. For a program you had switched off on the server, leave out its
-`allow_program` line and what places it: its name in the loop or, for Workspace,
-the `place_for` line. The last one takes the server off the list:
+halos: set `HERE` to the key of this one's and `LOST` to the server's. The second
+lists the apps and what each was given on the server; the ones with something
+under `stands` ran there. From what it says of `ducktape-industries/workspace`,
+set two more: `MAY` to what stands under `may`, as in `MAY='["workdir","shell"]'`,
+and `CALLERS` to the numbers under `listed`, as in `CALLERS='{"named":[2,5]}'`.
+Where `listed` is `null`, everyone could use it there, and that is
+`CALLERS='"everyone"'`.
+
+The rest hand over the work of Models, Egress, Workspace and `crosspond`, which the
+founding had put on the server. Models and Egress may do here what the founding
+let them do there, for everyone, and Workspace what `MAY` and `CALLERS` say. The
+votes after that send this computer the work that names no computer, as each call
+of a model does, and have it speak for the network on its links to others. For a
+program you had switched off on the server, leave out its `place` line, and its
+name in the loop where it stands there. For any other that ran there, such as
+Metrics, add a `place` line with what its own `may` and `listed` say. The last
+command takes the server off the list, and what it was given with it:
 
 ```sh
 ducktape --workspace "$ROOT/account" --node "$URL" query halo '{"nodes":{"limit":20}}'
-ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"attach\":{\"node\":\"$HERE\",\"attached\":true}}" --land
-ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/model\",\"add\":[\"http\",\"secrets\"],\"remove\":[]}}" --land
-ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/egress\",\"add\":[\"http\"],\"remove\":[]}}" --land
-ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"allow_program\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/workspace\",\"add\":[\"workdir\",\"shell\"],\"remove\":[]}}" --land
-ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"place_for\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/workspace\",\"callers\":null}}" --land
-for program in ducktape-industries/model ducktape-industries/egress crosspond; do
-  ducktape --workspace "$ROOT/account" --node "$URL" encode --raw halo "{\"place_on\":{\"node\":\"$HERE\",\"program\":\"$program\"}}" |
+ducktape --workspace "$ROOT/account" --node "$URL" query halo "{\"does\":{\"node\":\"$LOST\",\"limit\":100}}"
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"place\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/model\",\"does\":[\"http\",\"secrets\"],\"callers\":\"everyone\"}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"place\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/egress\",\"does\":[\"http\"],\"callers\":\"everyone\"}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"place\":{\"node\":\"$HERE\",\"program\":\"ducktape-industries/workspace\",\"does\":$MAY,\"callers\":$CALLERS}}" --land
+ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"place\":{\"node\":\"$HERE\",\"program\":\"crosspond\",\"does\":[],\"callers\":{\"named\":[]}}}" --land
+for program in ducktape-industries/model ducktape-industries/egress; do
+  ducktape --workspace "$ROOT/account" --node "$URL" encode --raw halo "{\"send_work\":{\"node\":\"$HERE\",\"program\":\"$program\",\"sends\":true}}" |
     ducktape --workspace "$ROOT/node" vote role halo
 done
 ducktape --workspace "$ROOT/account" --node "$URL" encode --raw crosspond "{\"halos\":{\"halos\":[{\"key\":\"$HERE\",\"at\":\"\"}]}}" |
@@ -217,6 +226,10 @@ ducktape --workspace "$ROOT/account" --node "$URL" op halo "{\"unlist\":{\"node\
 
 The `crosspond` vote replaces the whole list, so any other computer you had named
 there goes in it too.
+
+A network that has taken no new versions of its programs since the end of 2026 has
+no `place` yet, and the first line with it says so. Its commands are those of
+[this page as it was then](https://github.com/ducktape-industries/ducktape/blob/dddaf519dc3e0ac933799142222f98c7a3669327/docs/found-a-network.md#when-the-server-is-lost).
 
 On a network whose files hold `/shared/tools/app_catalog.toml`, the agents read
 which apps can be added from the server. Give that to this computer too:

@@ -232,13 +232,10 @@ class Network:
         return said(*account, verb, program, json.dumps(asked), *more)
 
     def placed_on(self, key):
-        """Each program placed on `key`, with what the computer's owner lets it do there: None where its halo keeps no yes for each program, but one list for them all (`allowed_on`)."""
+        """Each program placed on `key`, with what the computer's owner lets it do there."""
         page = {"does": {"node": key, "after": None, "limit": 100}}
         does = json.loads(self.account("query", "halo", page))["does"]["programs"]
-        return {row["program"]: row.get("may") for row in does if row["stands"]}
-
-    def allowed_on(self, key):
-        return json.loads(self.account("query", "halo", {"hosting": {"key": key}}))["hosting"]["allowed"]
+        return {row["program"]: row["may"] for row in does if row["stands"]}
 
     def stop(self):
         for process in reversed(self.running):
@@ -278,14 +275,8 @@ def measured(release, home, seconds, settle, links):
 
         programs = network.placed_on(theirs)
         network.account("op", "halo", {"claim": {"node": mine}}, "--land")
-        if None in programs.values():
-            allowing = {"change_allowed": {"node": mine, "add": network.allowed_on(theirs), "remove": []}}
-            network.account("op", "halo", allowing, "--land")
         for program, may in programs.items():
-            if may:
-                allowing = {"allow_program": {"node": mine, "program": program, "add": may, "remove": []}}
-                network.account("op", "halo", allowing, "--land")
-            place = {"place_on": {"folder": None, "node": mine, "program": program}}
+            place = {"place": {"node": mine, "program": program, "does": may, "callers": {"named": []}}}
             network.account("op", "halo", place, "--land")
         time.sleep(settle)
         rows[f"halo, {len(programs)} programs just placed"] = over(halo, seconds)

@@ -86,9 +86,20 @@ fn misspoken(verb: Verb) -> Option<String> {
         let (_, after) = rest.split_once(')')?;
         Some(format!("{before}null{after}"))
     });
-    let read = serde_json::from_str::<Value>(ran.as_ref().unwrap_or(&spoken));
+    let filled = variables_filled(ran.as_ref().unwrap_or(&spoken));
+    let read = serde_json::from_str::<Value>(&filled);
     read.err()
         .map(|fault| format!("{spoken} is no JSON: {fault}"))
+}
+
+/// What the shell makes of `spoken` once its reader set each `$NAME` in it, to a whole JSON value or a part of a string.
+fn variables_filled(spoken: &str) -> String {
+    let mut pieces = spoken.split('$');
+    let first = pieces.next().unwrap_or_default().to_owned();
+    pieces.fold(first, |filled, piece| {
+        let named = |letter: char| letter.is_ascii_alphanumeric() || letter == '_';
+        filled + "null" + piece.trim_start_matches(named)
+    })
 }
 
 #[test]

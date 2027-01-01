@@ -92,7 +92,6 @@ class Answered(cost.Network):
 stands, idle = {"program": "o/egress", "stands": {"id": 3}}, {"program": "o/screen", "stands": None}
 yes = {"asks": ["http"], "may": ["http"]}
 assert Answered([{**stands, **yes}, {**idle, **yes}]).placed_on("ab") == {"o/egress": ["http"]}
-assert Answered([stands, idle]).placed_on("ab") == {"o/egress": None}, "a halo from before it kept a yes for each program"
 
 with tempfile.TemporaryDirectory() as folder:
     linked = Answered([])

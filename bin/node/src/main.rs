@@ -1118,7 +1118,7 @@ enum VoteVerb {
     #[command(about = "make enrolling take an invite")]
     Close,
     #[command(
-        about = "send the program bound to a role an op, its bytes in a file or on stdin as `ducktape encode --raw` writes them: `programs` schedules or cancels a program change, `halo` places a program on a node (`place_on`) or opens, sets or closes a lane"
+        about = "send the program bound to a role an op, its bytes in a file or on stdin as `ducktape encode --raw` writes them: `programs` schedules or cancels a program change, `halo` sends a computer the work that names none (`send_work`) or opens, sets or closes a lane"
     )]
     Role {
         role: String,

@@ -2372,10 +2372,10 @@ halo reads each program's grants can narrow them. Neither the reasons it lacks s
 nor how much it can lend change what it starts, so it reports those afterwards. It sends
 `Lacks` only if the network recorded the description, even in part.
 
-Placements: the node's owner, or the validators' vote, places a program on a
-node with `PlaceOn { node, program, folder }`, its grants taken from the
-program's grants row; its owner, the node itself or the vote takes one away
-with `Unplace`. A slot runs its program's
+Placements: the node's owner places a program on a node, and says with that what
+it may do there and whom it answers (`PlaceWithin { node, program, gives,
+callers }`), within the program's grants row; its owner, the node itself or the
+program takes one away with `Unplace`. A slot runs its program's
 live code in the programs roster, the same wasm the kernel runs: the kernel
 calls its `call` export and a halo its `halo_call`, so one programs Set moves
 both at one height. The program also keeps each program's grants row
