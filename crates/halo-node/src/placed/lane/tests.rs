@@ -11,11 +11,13 @@ use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
 use halo::nat::Internet;
 use halo::sim::{SimLink, SimNet};
 use halo::{Class, Error, Lane, LaneId, Members, Pacer, Plane, Refusal, Seat};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::{ARRIVALS, Arrival, Custody, Doors, Feeds, Held, Knock, Lanes, Lived, Peer, Reaching};
+use super::{
+    ARRIVALS, Arrival, Custody, Doors, Feeds, Held, Knock, Lanes, Lived, Peer, Reaching, Whole,
+};
 use crate::reach::tests::HOME;
 
 const LIVE: &str = "huddle/live";
@@ -702,7 +704,9 @@ async fn a_knock_at_a_bound_lanes_door_is_handed_as_http_and_its_stream_read_and
         asked: asked.clone(),
         stream,
         gone: CancellationToken::new(),
+        whole: Whole::default(),
     };
+    let whole = knock.whole.clone();
     knocks.send(knock).await.unwrap();
     let Arrival {
         event,
@@ -722,7 +726,9 @@ async fn a_knock_at_a_bound_lanes_door_is_handed_as_http_and_its_stream_read_and
     door.shutdown().await.unwrap();
     assert_eq!(read(&held, stream).await, b"ping");
     write(&held, stream, b"pong").await;
+    assert!(!whole.said());
     held.asked(LaneAsk::Finish { stream }).await.unwrap();
+    assert!(whole.said());
     let mut answer = Vec::new();
     door.read_to_end(&mut answer).await.unwrap();
     assert_eq!(answer, b"pong");
@@ -737,6 +743,131 @@ async fn a_bound_lane_opens_its_door_and_releasing_the_lanes_closes_it() {
     assert!(doors.entered("tour/live/http").is_none());
     lanes.release().await;
     assert!(doors.entered("huddle/live/http").is_none());
+}
+
+async fn knock(doors: &Doors) -> (DuplexStream, Whole) {
+    let (knocks, path) = doors.entered("huddle/live/http").unwrap();
+    let asked = HttpAsked {
+        method: "POST".into(),
+        path,
+        query: String::new(),
+        headers: Vec::new(),
+    };
+    let (client, stream) = tokio::io::duplex(4);
+    let knock = Knock {
+        asked,
+        stream,
+        gone: CancellationToken::new(),
+        whole: Whole::default(),
+    };
+    let whole = knock.whole.clone();
+    knocks.send(knock).await.unwrap();
+    (client, whole)
+}
+
+fn knocked(event: &Event) -> StreamId {
+    match event {
+        Event::Lane {
+            arrived: Arrived::Http { stream, .. },
+            ..
+        } => *stream,
+        other => panic!("an HTTP request, not {other:?}"),
+    }
+}
+
+fn leave_room_for(lanes: &Lanes<SimLink>, arrivals: usize) -> OwnedSemaphorePermit {
+    let taken = u32::try_from(ARRIVALS - arrivals).unwrap();
+    let room = lanes.shared.unfinished.clone();
+    room.try_acquire_many_owned(taken).unwrap()
+}
+
+async fn settled<T>(mut pending: std::pin::Pin<&mut impl Future<Output = T>>) {
+    for _ in 0..ARRIVALS {
+        assert!(futures::poll!(&mut pending).is_pending());
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn a_full_placement_lets_go_of_the_request_whose_client_it_waits_for_longest() {
+    let net = net(2);
+    let doors = Doors::default();
+    let (lanes, mut arrivals) = bound_at(&net, &doors);
+    let _others = leave_room_for(&lanes, 3);
+    let peer = net.planes[1].streams(LIVE, 4).unwrap();
+    let _quiet = peer.open(&net.keys[0], Class::Client, b"").await.unwrap();
+    let from_a_peer = arrivals.recv().await.unwrap();
+    let _sends_nothing = knock(&doors).await;
+    let first = arrivals.recv().await.unwrap();
+    let (_takes_nothing, answered) = knock(&doors).await;
+    let second = arrivals.recv().await.unwrap();
+
+    let held = lanes.held(&Feeds::default());
+    let (quiet, sends, takes) = (
+        handed_stream(&from_a_peer.event),
+        knocked(&first.event),
+        knocked(&second.event),
+    );
+    let mut of_the_peer = Box::pin(from_a_peer.life.lived(read(&held, quiet)));
+    settled(of_the_peer.as_mut()).await;
+    let mut slow_to_send = Box::pin(first.life.lived(read(&held, sends)));
+    settled(slow_to_send.as_mut()).await;
+    let mut slow_to_take = Box::pin(
+        second
+            .life
+            .lived(write(&held, takes, b"more than it takes")),
+    );
+    settled(slow_to_take.as_mut()).await;
+
+    let _next = knock(&doors).await;
+    assert_eq!(slow_to_send.await, Lived::Outlived);
+    drop((first.custody, first.room));
+    let _third = arrivals.recv().await.unwrap();
+
+    let _another = peer.open(&net.keys[0], Class::Client, b"").await.unwrap();
+    assert_eq!(slow_to_take.await, Lived::Outlived);
+    drop((second.custody, second.room));
+    assert!(
+        !answered.said(),
+        "an answer let go of midway is no whole one"
+    );
+    handed_stream(&arrivals.recv().await.unwrap().event);
+    settled(of_the_peer.as_mut()).await;
+}
+
+#[tokio::test]
+async fn an_answer_is_whole_once_its_run_ended_by_itself_and_not_once_it_was_dropped() {
+    let net = net(1);
+    let doors = Doors::default();
+    let (_lanes, mut arrivals) = bound_at(&net, &doors);
+    let (_client, whole) = knock(&doors).await;
+    arrivals.recv().await.unwrap().custody.ran();
+    assert!(whole.said());
+    let (_client, whole) = knock(&doors).await;
+    drop(arrivals.recv().await.unwrap());
+    assert!(!whole.said());
+}
+
+#[tokio::test]
+async fn a_full_placement_that_waits_for_no_client_keeps_what_it_holds_until_it_waits_for_one() {
+    let net = net(1);
+    let doors = Doors::default();
+    let (lanes, mut arrivals) = bound_at(&net, &doors);
+    let _others = leave_room_for(&lanes, 1);
+    let (mut client, _) = knock(&doors).await;
+    let working = arrivals.recv().await.unwrap();
+    let held = lanes.held(&Feeds::default());
+    let stream = knocked(&working.event);
+    client.write_all(b"body").await.unwrap();
+    assert_eq!(read(&held, stream).await, b"body");
+
+    let _next = knock(&doors).await;
+    let mut next = Box::pin(arrivals.recv());
+    settled(next.as_mut()).await;
+    let read_on = working.life.lived(read(&held, stream)).await;
+    assert_eq!(read_on, Lived::Outlived);
+    drop((working.custody, working.room));
+    assert!(next.await.is_some());
 }
 
 #[tokio::test]

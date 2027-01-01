@@ -8,6 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, Uri};
 use axum::routing::post;
+use futures::StreamExt as _;
 use node_client::sim;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::sync::mpsc;
@@ -55,10 +56,12 @@ async fn a_request_to_a_bound_lane_knocks_with_its_head_and_body_and_streams_bac
             asked,
             mut stream,
             gone: _gone,
+            whole,
         } = knocked.recv().await.unwrap();
         let mut body = Vec::new();
         stream.read_to_end(&mut body).await.unwrap();
         let typed = vec![("content-type".to_owned(), b"application/json".to_vec())];
+        whole.say();
         answer(&mut stream, 201, typed, b"{\"ok\":true}").await;
         (asked, body)
     });
@@ -164,4 +167,19 @@ async fn a_placement_that_finishes_without_an_answer_head_is_a_bad_gateway() {
     let request = posted("/v1/lane/connect/mcp/http/mcp", "{}");
     let response = routes::<()>(doors).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn an_answer_that_broke_off_never_reaches_its_client_as_a_whole_one() {
+    let (doors, mut knocked) = knocked_at(LANE);
+    tokio::spawn(async move {
+        let mut knock = knocked.recv().await.unwrap();
+        answer(&mut knock.stream, 200, Vec::new(), b"half of").await;
+    });
+    let request = posted("/v1/lane/connect/mcp/http/mcp", "{}");
+    let response = routes::<()>(doors).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    assert_eq!(&body.next().await.unwrap().unwrap()[..], b"half of");
+    assert!(body.next().await.unwrap().is_err());
 }

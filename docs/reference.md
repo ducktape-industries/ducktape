@@ -2688,7 +2688,9 @@ since they tell a computer outside the network where this one is; a run's stream
 ends, a run handed a peer's stream ends once that peer lets the stream go or
 the link under it is lost; as many of a placement's lane runs compute at once as the computer
 has CPUs, a run that waits giving its turn to another, and a placement holds at most 1024 arrivals
-unfinished: past them a request at its door is answered 503 and a peer's stream `backlog_full`; each
+unfinished: past them the next takes the place of the request at its door whose client it has waited for
+longest, for the rest of a body or to take the answer, and where it waits for none there, a request at its
+door is answered 503 and a peer's stream `backlog_full`; each
 started one is a run of its own, holding a session to the node and as much memory as its program
 takes, which nothing here bounds, and a halo, as a node, raises the files it may have open to the most
 its system gives it), `confined` (commands in an `Env`, each kept to a persistent folder: its scope's own under the
@@ -6021,8 +6023,11 @@ response, and the run ends when the client leaves, which a request body that bre
 well: a run never takes one for whole. A lane no placement on this halo binds answers
 404: the door never forwards a request to another node, so only the nodes the lane's placement is
 on see what a request carries. A placement that stopped, or that already holds all the requests it
-can, answers 503 at once, and one that finishes without an answer head, or with a status or header
-HTTP cannot carry, 502. `/v1/lane/call` keeps
+can and waits for none of their clients, answers 503 at once, and one that finishes without an answer
+head, or with a status or header HTTP cannot carry, 502. A request it let go for the next is answered
+502 too: clients that send or read slowly keep nobody else out. An answer that had begun as its run
+was dropped, or failed before it finished it, breaks off at the client and never ends as a whole one.
+`/v1/lane/call` keeps
 its own route through the halo to its node.
 
 `POST /v1/blocks/facts` takes a borsh `noded::wire::FactsAsk` (`before`,

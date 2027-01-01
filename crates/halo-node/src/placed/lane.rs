@@ -1,14 +1,15 @@
 //! A placement with Lane binds enabled lanes under the program's current and earlier ids. A peer's
 //! stream is handed to one run with its life and custody, then read by that run's asks; datagrams are
-//! handed on unless a route forwards them. Past so many arrivals unfinished, the next waits.
+//! handed on unless a route forwards them. Past so many arrivals unfinished, the next takes the place
+//! of the request at the door whose client is waited for longest, and waits where none is.
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
@@ -23,7 +24,7 @@ use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf, ReadHalf,
     WriteHalf,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +35,7 @@ const LANE_BACKLOG: usize = 64;
 const PER_SENDER: usize = 256;
 const ARRIVALS: usize = 1024;
 pub(crate) const READ_CHUNK: usize = 64 << 10;
+const NEVER_CLOSED: &str = "a placement's room is never closed";
 
 type Stream<T> = Paced<<T as Transport>::Stream>;
 type Reader<T> = Arc<tokio::sync::Mutex<ReadHalf<Duplex<T>>>>;
@@ -42,7 +44,22 @@ type Writer<T> = Arc<tokio::sync::Mutex<WriteHalf<Duplex<T>>>>;
 /// A stream a run reads and writes: a halo stream, or the local end of a request at a lane's door.
 enum Duplex<T: Transport> {
     Halo(Pin<Box<Stream<T>>>),
-    Door(DuplexStream),
+    Door(DuplexStream, Whole),
+}
+
+/// Whether what a run wrote at a door is its whole answer: said as the answer is finished, or the run
+/// ended by itself. The stream ends the same way for a run that was dropped in the middle of it.
+#[derive(Clone, Default)]
+pub(crate) struct Whole(Arc<AtomicBool>);
+
+impl Whole {
+    pub(crate) fn say(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn said(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 impl<T: Transport> AsyncRead for Duplex<T> {
@@ -53,7 +70,7 @@ impl<T: Transport> AsyncRead for Duplex<T> {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Duplex::Halo(stream) => stream.as_mut().poll_read(cx, buf),
-            Duplex::Door(stream) => Pin::new(stream).poll_read(cx, buf),
+            Duplex::Door(stream, _) => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -66,21 +83,24 @@ impl<T: Transport> AsyncWrite for Duplex<T> {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             Duplex::Halo(stream) => stream.as_mut().poll_write(cx, buf),
-            Duplex::Door(stream) => Pin::new(stream).poll_write(cx, buf),
+            Duplex::Door(stream, _) => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Duplex::Halo(stream) => stream.as_mut().poll_flush(cx),
-            Duplex::Door(stream) => Pin::new(stream).poll_flush(cx),
+            Duplex::Door(stream, _) => Pin::new(stream).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Duplex::Halo(stream) => stream.as_mut().poll_shutdown(cx),
-            Duplex::Door(stream) => Pin::new(stream).poll_shutdown(cx),
+            Duplex::Door(stream, whole) => {
+                whole.say();
+                Pin::new(stream).poll_shutdown(cx)
+            }
         }
     }
 }
@@ -106,17 +126,22 @@ pub(crate) struct Arrival {
 }
 
 /// A handed stream's halves in this halo's maps, taken out when its custody drops.
-pub(crate) struct Custody(Option<Box<dyn FnOnce() + Send>>);
+pub(crate) struct Custody {
+    forget: Option<Box<dyn FnOnce() + Send>>,
+    whole: Whole,
+}
 
 /// What an arrival's run lives for: a stream until it has ended, a batch for its placement.
 #[derive(Clone)]
 pub(crate) struct Life(Common<BoxFuture<'static, ()>>);
 
-/// A plain HTTP request at a lane's door: its head, the run's end of its stream, and its client's leaving.
+/// A plain HTTP request at a lane's door: its head, the run's end of its stream, its client's leaving,
+/// and whether its answer is whole.
 pub(crate) struct Knock {
     pub(crate) asked: HttpAsked,
     pub(crate) stream: DuplexStream,
     pub(crate) gone: CancellationToken,
+    pub(crate) whole: Whole,
 }
 
 /// The door of each lane a placement on this halo binds, by the lane's name.
@@ -179,23 +204,35 @@ impl Life {
 }
 
 impl Custody {
-    fn of<T: Transport>(shared: &Arc<Shared<T>>, stream: StreamId) -> Custody {
+    fn of<T: Transport>(shared: &Arc<Shared<T>>, stream: StreamId, whole: Whole) -> Custody {
         let shared = Arc::downgrade(shared);
-        Custody(Some(Box::new(move || {
+        let forget = move || {
             if let Some(shared) = shared.upgrade() {
                 shared.forget(stream);
             }
-        })))
+        };
+        Custody {
+            forget: Some(Box::new(forget)),
+            whole,
+        }
     }
 
     fn nothing() -> Custody {
-        Custody(None)
+        Custody {
+            forget: None,
+            whole: Whole::default(),
+        }
+    }
+
+    /// The run ended by itself: what it wrote is all it had to say.
+    pub(crate) fn ran(&self) {
+        self.whole.say();
     }
 }
 
 impl Drop for Custody {
     fn drop(&mut self) {
-        if let Some(forget) = self.0.take() {
+        if let Some(forget) = self.forget.take() {
             forget();
         }
     }
@@ -215,11 +252,27 @@ struct Shared<T: Transport> {
     readers: Mutex<HashMap<StreamId, Reader<T>>>,
     writers: Mutex<HashMap<StreamId, Writer<T>>>,
     lives: Mutex<HashMap<StreamId, Life>>,
+    clients: Mutex<HashMap<StreamId, CancellationToken>>,
+    waits: Mutex<BTreeMap<u64, CancellationToken>>,
+    waited: Notify,
     routes: Mutex<HashMap<String, Vec<Route>>>,
     next: AtomicU64,
     arrivals: mpsc::UnboundedSender<Arrival>,
     unfinished: Arc<Semaphore>,
+    making_room: tokio::sync::Mutex<()>,
     tasks: Mutex<JoinSet<()>>,
+}
+
+/// A run that waits for a client at the door, for the rest of its body or to take the answer.
+struct Waiting<'a, T: Transport> {
+    shared: &'a Shared<T>,
+    since: u64,
+}
+
+impl<T: Transport> Drop for Waiting<'_, T> {
+    fn drop(&mut self) {
+        self.shared.waits().remove(&self.since);
+    }
 }
 
 struct Bound<T: Transport> {
@@ -255,10 +308,14 @@ impl<T: Transport> Lanes<T> {
             readers: Mutex::default(),
             writers: Mutex::default(),
             lives: Mutex::default(),
+            clients: Mutex::default(),
+            waits: Mutex::default(),
+            waited: Notify::new(),
             routes: Mutex::default(),
             next: AtomicU64::new(0),
             arrivals,
             unfinished: Arc::new(Semaphore::new(ARRIVALS)),
+            making_room: tokio::sync::Mutex::default(),
             tasks: Mutex::new(JoinSet::new()),
         });
         let lanes = Lanes {
@@ -305,6 +362,7 @@ impl<T: Transport> Lanes<T> {
         self.shared.readers().clear();
         self.shared.writers().clear();
         self.shared.lives().clear();
+        self.shared.clients().clear();
         self.shared.routes().clear();
     }
 
@@ -380,6 +438,7 @@ impl<T: Transport> Lanes<T> {
 
     async fn read(&self, stream: StreamId) -> Result<Vec<u8>, Refusal> {
         let reader = self.shared.reader(stream)?;
+        let _waiting = self.shared.waiting(stream);
         let mut buffer = vec![0; READ_CHUNK];
         let count = reader
             .lock()
@@ -397,6 +456,7 @@ impl<T: Transport> Lanes<T> {
 
     async fn write(&self, stream: StreamId, bytes: &[u8]) -> Result<Vec<u8>, Refusal> {
         let writer = self.shared.writer(stream)?;
+        let _waiting = self.shared.waiting(stream);
         writer
             .lock()
             .await
@@ -603,6 +663,16 @@ impl<T: Transport> Shared<T> {
         self.lives.lock().expect("the lives lock is never poisoned")
     }
 
+    fn clients(&self) -> MutexGuard<'_, HashMap<StreamId, CancellationToken>> {
+        self.clients
+            .lock()
+            .expect("the clients lock is never poisoned")
+    }
+
+    fn waits(&self) -> MutexGuard<'_, BTreeMap<u64, CancellationToken>> {
+        self.waits.lock().expect("the waits lock is never poisoned")
+    }
+
     fn routes(&self) -> MutexGuard<'_, HashMap<String, Vec<Route>>> {
         self.routes
             .lock()
@@ -637,6 +707,7 @@ impl<T: Transport> Shared<T> {
         self.readers().remove(&stream);
         self.writers().remove(&stream);
         self.lives().remove(&stream);
+        self.clients().remove(&stream);
     }
 
     fn adopt(&self, stream: Duplex<T>, life: Life) -> StreamId {
@@ -658,9 +729,40 @@ impl<T: Transport> Shared<T> {
             .cloned()
     }
 
+    fn waiting(&self, stream: StreamId) -> Option<Waiting<'_, T>> {
+        let gone = self.clients().get(&stream)?.clone();
+        let since = self.next.fetch_add(1, Ordering::Relaxed);
+        self.waits().insert(since, gone);
+        self.waited.notify_one();
+        Some(Waiting {
+            shared: self,
+            since,
+        })
+    }
+
+    async fn waited_for_longest(&self) -> CancellationToken {
+        loop {
+            let longest = self.waits().pop_first();
+            if let Some((_, gone)) = longest {
+                return gone;
+            }
+            self.waited.notified().await;
+        }
+    }
+
+    /// Room for one more arrival. Whoever reaches the door names itself to nobody, so once all is
+    /// taken a request there gives way, and never a stream a peer opened.
     async fn room(&self) -> OwnedSemaphorePermit {
-        let room = self.unfinished.clone().acquire_owned().await;
-        room.expect("a placement's room is never closed")
+        let _one_at_a_time = self.making_room.lock().await;
+        let mut room = pin!(self.unfinished.clone().acquire_owned());
+        let longest = pin!(self.waited_for_longest());
+        let gone = match futures::future::select(room.as_mut(), longest).await {
+            Either::Left((room, _)) => return room.expect(NEVER_CLOSED),
+            Either::Right((gone, _)) => gone,
+        };
+        tracing::info!(target: TARGET, event = "placed_request_let_go", "a request at a lane's door was let go for the next: the placement held all it can, and waited for this client longest");
+        gone.cancel();
+        room.await.expect(NEVER_CLOSED)
     }
 
     fn hand(
@@ -687,10 +789,10 @@ impl<T: Transport> Shared<T> {
 
 async fn accepting<T: Transport>(shared: Arc<Shared<T>>, lane: String, streams: Arc<Streams<T>>) {
     loop {
-        let room = shared.room().await;
         let Some(inbound) = streams.accept().await else {
             return;
         };
+        let room = shared.room().await;
         let from = match inbound.relayed {
             true => Vec::new(),
             false => inbound.from.as_ref().to_vec(),
@@ -698,7 +800,7 @@ async fn accepting<T: Transport>(shared: Arc<Shared<T>>, lane: String, streams: 
         let meta = inbound.meta;
         let life = Life::stream(&inbound.stream);
         let stream = shared.adopt(Duplex::Halo(Box::pin(inbound.stream)), life.clone());
-        let custody = Custody::of(&shared, stream);
+        let custody = Custody::of(&shared, stream, Whole::default());
         let opened = Arrived::Opened { stream, from, meta };
         if !shared.hand(&lane, opened, life, custody, room) {
             return;
@@ -711,19 +813,18 @@ async fn knocked<T: Transport>(
     lane: String,
     mut knocks: mpsc::Receiver<Knock>,
 ) {
-    loop {
+    while let Some(knock) = knocks.recv().await {
         let room = shared.room().await;
-        let Some(knock) = knocks.recv().await else {
-            return;
-        };
         let Knock {
             asked,
             stream,
             gone,
+            whole,
         } = knock;
-        let life = Life::door(gone);
-        let stream = shared.adopt(Duplex::Door(stream), life.clone());
-        let custody = Custody::of(&shared, stream);
+        let life = Life::door(gone.clone());
+        let stream = shared.adopt(Duplex::Door(stream, whole.clone()), life.clone());
+        shared.clients().insert(stream, gone);
+        let custody = Custody::of(&shared, stream, whole);
         let http = Arrived::Http { stream, asked };
         if !shared.hand(&lane, http, life, custody, room) {
             return;

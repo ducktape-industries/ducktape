@@ -1594,6 +1594,9 @@ pub(crate) fn serve_lanes(
                         Err("the stream it was handed ended first".to_owned())
                     }
                 };
+                if ended.is_ok() {
+                    arrival.custody.ran();
+                }
                 drop(arrival.custody);
                 drop(arrival.room);
                 let finished = Finished {

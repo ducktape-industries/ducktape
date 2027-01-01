@@ -17,11 +17,16 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf, W
 use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::lane::{Doors, Knock, READ_CHUNK};
+use super::lane::{Doors, Knock, READ_CHUNK, Whole};
 
 const LANES: &str = "/v1/lane/";
 
-type Answering = Option<(ReadHalf<DuplexStream>, DropGuard)>;
+/// What a run writes for a client, and the client's hold on that run.
+struct Answering {
+    answer: ReadHalf<DuplexStream>,
+    whole: Whole,
+    _held: DropGuard,
+}
 
 pub fn routes<S: Clone + Send + Sync + 'static>(doors: Doors) -> Router<S> {
     Router::new()
@@ -51,10 +56,12 @@ async fn entered(State(doors): State<Doors>, request: Request) -> Response {
     let (door, stream) = tokio::io::duplex(READ_CHUNK);
     let gone = CancellationToken::new();
     let held = gone.clone().drop_guard();
+    let whole = Whole::default();
     let knock = Knock {
         asked,
         stream,
         gone: gone.clone(),
+        whole: whole.clone(),
     };
     if let Err(unheard) = knocks.try_send(knock) {
         let why = match unheard {
@@ -65,8 +72,14 @@ async fn entered(State(doors): State<Doors>, request: Request) -> Response {
     }
     let (mut answer, asking) = tokio::io::split(door);
     tokio::spawn(sent(body, asking, gone));
-    match answered(&mut answer).await {
-        Ok(head) => streamed(head, answer, held),
+    let head = answered(&mut answer).await;
+    let answering = Answering {
+        answer,
+        whole,
+        _held: held,
+    };
+    match head {
+        Ok(head) => streamed(head, answering),
         Err(why) => refused(StatusCode::BAD_GATEWAY, &why),
     }
 }
@@ -102,7 +115,7 @@ async fn answered(answer: &mut ReadHalf<DuplexStream>) -> Result<HttpAnswer, Str
         .map_err(|refusal| format!("the placement's answer head does not read: {refusal}"))
 }
 
-fn streamed(head: HttpAnswer, answer: ReadHalf<DuplexStream>, held: DropGuard) -> Response {
+fn streamed(head: HttpAnswer, answering: Answering) -> Response {
     let Ok(status) = StatusCode::from_u16(head.status) else {
         let why = format!(
             "the placement answered status {}, which HTTP has not",
@@ -122,20 +135,24 @@ fn streamed(head: HttpAnswer, answer: ReadHalf<DuplexStream>, held: DropGuard) -
         };
         response = response.header(name, value);
     }
-    let body = futures::stream::unfold(Some((answer, held)), read_on);
+    let body = futures::stream::unfold(Some(answering), read_on);
     response
         .body(Body::from_stream(body))
         .unwrap_or_else(|error| refused(StatusCode::BAD_GATEWAY, &error.to_string()))
 }
 
-async fn read_on(answering: Answering) -> Option<(std::io::Result<Bytes>, Answering)> {
-    let (mut answer, held) = answering?;
+/// The next of an answer. One whose run was dropped in the middle breaks off at its client as well.
+async fn read_on(
+    answering: Option<Answering>,
+) -> Option<(std::io::Result<Bytes>, Option<Answering>)> {
+    let mut answering = answering?;
     let mut chunk = vec![0; READ_CHUNK];
-    match answer.read(&mut chunk).await {
-        Ok(0) => None,
+    match answering.answer.read(&mut chunk).await {
+        Ok(0) if answering.whole.said() => None,
+        Ok(0) => Some((Err(std::io::ErrorKind::UnexpectedEof.into()), None)),
         Ok(count) => {
             chunk.truncate(count);
-            Some((Ok(Bytes::from(chunk)), Some((answer, held))))
+            Some((Ok(Bytes::from(chunk)), Some(answering)))
         }
         Err(error) => Some((Err(error), None)),
     }
