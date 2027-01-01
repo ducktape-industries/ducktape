@@ -10,7 +10,7 @@ use std::sync::Arc;
 use abi::{BlobHeader, BlobId};
 use borsh::{BorshDeserialize, BorshSerialize};
 
-use super::{Decoded, Error, Piece, Result, framed_len, read_at, stored, window};
+use super::{Decoded, Error, Piece, Result, framed_len, stored, window};
 use crate::{Hasher, parse_header};
 
 #[cfg(feature = "testkit")]
@@ -75,7 +75,7 @@ pub(super) fn write(
         .open(path)?;
     let mut hasher = Hasher::new(id.kind());
     let mut frames = Vec::new();
-    let mut chunk = vec![0u8; frame as usize];
+    let mut chunk = disk::touched(frame as usize);
     let mut head = None;
     let mut at = 0u64;
     let mut left = framed;
@@ -158,8 +158,7 @@ impl Frames {
         if len < TAIL {
             return Err(corrupt("is missing"));
         }
-        let mut tail = [0u8; TAIL as usize];
-        stored(id, read_at(&file, &mut tail, len - TAIL))?;
+        let tail = stored(id, disk::read_at(&file, TAIL as usize, len - TAIL))?;
         let marked = tail[8..] == MAGIC;
         if !marked {
             return Err(corrupt("is missing"));
@@ -170,8 +169,8 @@ impl Frames {
         if !fits {
             return Err(corrupt("runs past the file"));
         }
-        let mut bytes = vec![0u8; index_len as usize];
-        stored(id, read_at(&file, &mut bytes, len - TAIL - index_len))?;
+        let index_at = len - TAIL - index_len;
+        let bytes = stored(id, disk::read_at(&file, index_len as usize, index_at))?;
         let intact = crc32fast::hash(&bytes) == crc;
         if !intact {
             return Err(corrupt("disagrees with its checksum"));
@@ -196,8 +195,8 @@ impl Frames {
     fn decode(&self, n: usize) -> Result<Vec<u8>> {
         let id = self.index.id;
         let frame = self.index.frames[n];
-        let mut encoded = vec![0u8; frame.encoded as usize];
-        stored(&id, read_at(&self.file, &mut encoded, frame.at))?;
+        let read = disk::read_at(&self.file, frame.encoded as usize, frame.at);
+        let encoded = stored(&id, read)?;
         let start = n as u64 * self.index.frame;
         let want = (self.framed_len() - start).min(self.index.frame);
         let decoded = zstd::bulk::decompress(&encoded, want as usize)

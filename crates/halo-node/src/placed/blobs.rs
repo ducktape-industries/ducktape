@@ -222,7 +222,7 @@ impl Kept {
         if !is_kept {
             return None;
         }
-        let framed = fs::read(self.file(id)).map_err(|error| error.to_string());
+        let framed = disk::read_whole(&self.file(id)).map_err(|error| error.to_string());
         let why = match framed.and_then(|framed| named(id, &framed)) {
             Ok(blob) => return Some(blob),
             Err(why) => why,

@@ -562,11 +562,10 @@ impl Log {
                     continue;
                 }
                 Ok(Scanned::Short) => {
-                    let mut rest = vec![0u8; (len - at) as usize];
-                    match read_at(&file, &mut rest, at) {
+                    let rest = match disk::read_at(&file, (len - at) as usize, at) {
                         Err(error) if unreadable(&error) => return self.cut_off(n, at, len),
                         read => read?,
-                    }
+                    };
                     let Some(skip) = next_whole(&rest) else {
                         break;
                     };

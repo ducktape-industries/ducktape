@@ -1454,7 +1454,7 @@ impl Blobs {
         let Some(base) = logged.base() else {
             return segments::framed(file, id, logged, kind, false);
         };
-        let body = segments::delta_body(file, id, logged)?;
+        let body = segments::checked_body(file, id, logged)?;
         let base_framed = self.based_on(id, base, chain)?;
         segments::undelta(id, kind, logged, &body, &base_framed)
     }
@@ -1797,7 +1797,8 @@ impl Blobs {
                 self.publish_framed(&mut self.log(), *id, &partial)?;
             }
             false => {
-                let record = segments::record(*id, &fs::read(from)?, self.shared.sizes.frame)?;
+                let framed = disk::read_whole(from)?;
+                let record = segments::record(*id, &framed, self.shared.sizes.frame)?;
                 self.log().log(&record)?;
             }
         }
@@ -1942,27 +1943,8 @@ fn gone(removed: io::Result<()>) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn read_at(file: &fs::File, bytes: &mut [u8], at: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, bytes, at)
-}
-
-#[cfg(unix)]
 fn write_at(file: &fs::File, bytes: &[u8], at: u64) -> io::Result<()> {
     disk::cpus::storing(|| std::os::unix::fs::FileExt::write_all_at(file, bytes, at))
-}
-
-#[cfg(windows)]
-fn read_at(file: &fs::File, mut bytes: &mut [u8], mut at: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt as _;
-    while !bytes.is_empty() {
-        let read = file.seek_read(bytes, at)?;
-        if read == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        bytes = &mut std::mem::take(&mut bytes)[read..];
-        at += read as u64;
-    }
-    Ok(())
 }
 
 #[cfg(windows)]

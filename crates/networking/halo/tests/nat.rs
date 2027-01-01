@@ -626,6 +626,14 @@ struct Met {
     _coordinator: Coordinator,
 }
 
+/// A home its coordinator sees, and that no phone has called yet.
+struct Awaiting {
+    home: Member,
+    homes_door: Arc<Host>,
+    meeting: PublicKey,
+    coordinator: Coordinator,
+}
+
 type Opened = watch::Receiver<Option<SocketAddr>>;
 
 fn meets_at(member: &Member, meeting: &PublicKey) {
@@ -656,13 +664,12 @@ fn calling(
     (phone, host)
 }
 
-async fn met(
+async fn awaiting(
     context: &Context,
-    phone: &Arc<Router>,
     home: &Arc<Router>,
     opened: Option<Opened>,
     web: &Web,
-) -> Met {
+) -> Awaiting {
     let coordinating = PrivateKey::from_seed(9);
     let meeting = coordinating.public_key();
     let met_at = Router::new(Kind::Open, MEETING, &web.internet);
@@ -692,6 +699,27 @@ async fn met(
         .wait_for(|at| at.iter().any(|at| at.ip() == outside))
         .await
         .unwrap();
+    Awaiting {
+        home,
+        homes_door,
+        meeting,
+        coordinator,
+    }
+}
+
+async fn met(
+    context: &Context,
+    phone: &Arc<Router>,
+    home: &Arc<Router>,
+    opened: Option<Opened>,
+    web: &Web,
+) -> Met {
+    let Awaiting {
+        home,
+        homes_door,
+        meeting,
+        coordinator,
+    } = awaiting(context, home, opened, web).await;
     let (phone, phones_door) = calling(&context.child("phone"), phone, &meeting, &home.key, web);
     Met {
         phone,
@@ -714,19 +742,18 @@ async fn links(met: &Met) {
 fn a_phone_whose_carrier_loses_its_answer_to_a_stranger_reaches_home_where_it_knew_home_to_be() {
     runtime::Runner::default().start(|context| async move {
         let web = Web::new();
-        let elsewhere = Router::new(Kind::Cone, OTHER_BOX, &web.internet);
-        let home = Router::new(Kind::Cone, NODE, &web.internet);
-        let met = met(&context, &elsewhere, &home, None, &web).await;
+        let router = Router::new(Kind::Cone, NODE, &web.internet);
+        let awaiting = awaiting(&context, &router, None, &web).await;
+        let home = &awaiting.home;
         let carrier = Router::new(Kind::Carrier, BOX, &web.internet);
-        let phone = placed(&context.child("carried"), 3, &carrier, None, None, &web);
-        phone
-            .halo
-            .peer_at(&met.home.key, vec![met.home.at.to_string()]);
-        meets_at(&phone, &met.meeting);
-        let sought = phone.halo.sought(&met.home.key).await;
+        let phone = placed(&context.child("phone"), 2, &carrier, None, None, &web);
+        phone.halo.peer_at(&home.key, vec![home.at.to_string()]);
+        dropped_some(&router).await;
+        meets_at(&phone, &awaiting.meeting);
+        let sought = phone.halo.sought(&home.key).await;
         assert!(sought.is_ok(), "{sought:?}");
-        assert_eq!(phone.halo.path(&met.home.key), Some(Path::Direct));
-        assert_eq!(pulled(&phone, &met.home.key).await, PULLED);
+        assert_eq!(phone.halo.path(&home.key), Some(Path::Direct));
+        assert_eq!(pulled(&phone, &home.key).await, PULLED);
     });
 }
 

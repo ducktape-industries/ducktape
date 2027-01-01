@@ -15,8 +15,8 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 use super::rows::Shared;
 use super::{
-    Decoded, Error, Piece, Result, Usage, framed_len, gone, landing, not_kept, read_at, stored,
-    synced, synced_dir, unreadable, window, write_at,
+    Decoded, Error, Piece, Result, Usage, framed_len, gone, landing, not_kept, stored, synced,
+    synced_dir, unreadable, window, write_at,
 };
 use crate::parse;
 
@@ -218,17 +218,9 @@ pub(super) fn framed(
     kind: &str,
     once: bool,
 ) -> Result<Vec<u8>> {
-    let mut body = vec![0u8; logged.encoded as usize];
-    stored(id, read_at(file, &mut body, logged.body()))?;
+    let body = checked_body(file, id, logged)?;
     if once {
         not_kept(file, logged.body(), logged.encoded)?;
-    }
-    let intact = crc32fast::hash(&body) == logged.crc;
-    if !intact {
-        return Err(Error::Corrupt(
-            *id,
-            "its record's checksum disagrees with the bytes on disk".into(),
-        ));
     }
     inflated_frames(file, id, logged, kind, &body)
 }
@@ -259,8 +251,7 @@ pub(super) fn range(
                 n: n as u64,
             };
             let decoded = kept.piece(id, piece, || {
-                let mut encoded = vec![0u8; frame.encoded as usize];
-                stored(id, read_at(file, &mut encoded, at))?;
+                let encoded = stored(id, disk::read_at(file, frame.encoded as usize, at))?;
                 inflated_frame(id, n, &encoded, hi - lo, frame.crc)
             })?;
             let (first, last) = (from.max(lo) - lo, to.min(hi) - lo);
@@ -271,10 +262,9 @@ pub(super) fn range(
     Ok(bytes)
 }
 
-/// The encoded body of a delta record, checked against its checksum.
-pub(super) fn delta_body(file: &fs::File, id: &BlobId, logged: &Logged) -> Result<Vec<u8>> {
-    let mut body = vec![0u8; logged.encoded as usize];
-    stored(id, read_at(file, &mut body, logged.body()))?;
+pub(super) fn checked_body(file: &fs::File, id: &BlobId, logged: &Logged) -> Result<Vec<u8>> {
+    let read = disk::read_at(file, logged.encoded as usize, logged.body());
+    let body = stored(id, read)?;
     let intact = crc32fast::hash(&body) == logged.crc;
     if !intact {
         return Err(Error::Corrupt(
@@ -364,8 +354,7 @@ fn inflated_frame(id: &BlobId, n: usize, encoded: &[u8], want: u64, crc: u32) ->
 fn frames_of(file: &fs::File, id: &BlobId, logged: &Logged, kind: &str) -> Result<Vec<Frame>> {
     let corrupt = |why: &str| Error::Corrupt(*id, format!("its record's frame index {why}"));
     let laid = 4 + logged.head as usize;
-    let mut bytes = vec![0u8; laid + 4];
-    stored(id, read_at(file, &mut bytes, logged.at))?;
+    let bytes = stored(id, disk::read_at(file, laid + 4, logged.at))?;
     let crc = u32::from_le_bytes([
         bytes[laid],
         bytes[laid + 1],
@@ -566,17 +555,14 @@ impl Plan {
     pub(super) fn copy(self, copier: &mut Copier, round: &mut Round) -> Result<()> {
         round.sources.push(self.segment);
         for (id, logged, kind) in self.records {
-            let mut body = vec![0u8; logged.encoded as usize];
-            let read = stored(&id, read_at(&self.file, &mut body, logged.body()));
-            let intact = match read {
-                Ok(()) => crc32fast::hash(&body) == logged.crc,
-                Err(Error::Corrupt(..)) => false,
+            let body = match checked_body(&self.file, &id, &logged) {
+                Ok(body) => body,
+                Err(Error::Corrupt(..)) => {
+                    round.spoiled.push((id, logged));
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
-            if !intact {
-                round.spoiled.push((id, logged));
-                continue;
-            }
             if let Some(base) = logged.base {
                 let head = borsh::to_vec(&Head::DeltaCopy {
                     id,
@@ -963,7 +949,7 @@ fn next(reader: &mut BufReader<&fs::File>, at: u64, len: u64, newest: bool) -> R
     }
     match newest {
         true => {
-            let mut body = vec![0u8; encoded as usize];
+            let mut body = disk::touched(encoded as usize);
             if !filled(reader, &mut body)? {
                 return Ok(Scanned::Short);
             }

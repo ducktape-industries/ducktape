@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::os::unix::fs::FileExt::read_exact_at", reason = "the store reads by disk::read_at, into memory its own thread touched" },
+    { path = "std::os::unix::fs::FileExt::read_at", reason = "the store reads by disk::read_at, into memory its own thread touched" },
+]

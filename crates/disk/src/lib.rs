@@ -6,6 +6,7 @@ pub mod cpus;
 mod logs;
 #[cfg(feature = "table")]
 mod table;
+mod touched;
 
 use std::fs::File;
 use std::io;
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 pub use logs::log_damage;
 #[cfg(feature = "table")]
 pub use table::{Row, Table, Together, open_database, reopened, table_damage};
+pub use touched::{read_at, read_whole, touched};
 
 /// What a failure says of what the disk holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

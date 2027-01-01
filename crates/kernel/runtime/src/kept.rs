@@ -167,9 +167,8 @@ impl Place<'_> {
             }
         }
         let path = folder.join(&name);
-        let image = fs::read(&path).ok()?;
         let sum = fs::read(folder.join(format!("{name}{SUM}"))).ok()?;
-        let intact = Sha256::digest(&image)[..] == sum[..];
+        let intact = sum_of(&path).ok()? == sum[..];
         intact.then_some(Kept::Image(path))
     }
 
@@ -228,6 +227,12 @@ impl Place<'_> {
             tracing::warn!(target: "ducktape::runtime", event = "module_unkept", root = %self.root.display(), %error, "what this node made of a code could not be kept on disk; the next start makes it again");
         }
     }
+}
+
+fn sum_of(path: &Path) -> io::Result<[u8; 32]> {
+    let mut sum = Sha256::new();
+    io::copy(&mut fs::File::open(path)?, &mut sum)?;
+    Ok(sum.finalize().into())
 }
 
 fn replace(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
