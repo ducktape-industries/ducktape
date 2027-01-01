@@ -9,6 +9,7 @@ members = [
     "commonware-resolver",
     "commonware-runtime",
     "commonware-storage",
+    "quinn",
     "quinn-proto",
 ]
 
@@ -18,6 +19,7 @@ commonware-p2p = { path = "commonware-p2p" }
 commonware-resolver = { path = "commonware-resolver" }
 commonware-runtime = { path = "commonware-runtime" }
 commonware-storage = { path = "commonware-storage" }
+quinn-proto = { path = "quinn-proto" }
 
 # The consensus tests play out whole networks with their signatures, minutes of work in unoptimized code. The
 # units are as many as a build without incremental sessions has, for the reason the root's Cargo.toml gives.

@@ -14,13 +14,14 @@
 # disk to confirm a write (ops/unsynced.c) and run as each is built, eight at once, until one fails, but for one that
 # passed before with all it looks at as it is now (ops/beside.py, ops/looks.c).
 # Where a landing itself touches one, and not where one tested ahead of it does, it runs the own tests of the
-# commonware crates and of quinn-proto as core patches them too: they are in vendor/, a workspace of its own whose
+# commonware crates, of quinn and of quinn-proto as core patches them too: they are in vendor/, a workspace of its own whose
 # crates no test of this one's reaches. It runs those of the crates the landing touches and of every one built on
-# them (ops/vendored.py), and builds no other: all six from nothing take a machine of the merge line for as long as
+# them (ops/vendored.py), and builds no other: all seven from nothing take a machine of the merge line for as long as
 # four other landings. That step leaves their tests out by name and never picks them so: a renamed one
 # runs. Left out are those commonware marks slow, which take hours; the io_uring storage, which core does not build and
 # the sandbox refuses; what is played out again with BLS signatures, where core signs with ed25519, two thirds of the
-# whole time; and the three that open sockets of their own, which hang in the sandbox. One more runs by itself once the
+# whole time; the three that open sockets of their own, which hang in the sandbox; and quinn's three that hold a
+# handshake to a tenth of a second, or a timeout to half of one, which a busy machine doesn't keep. One more runs by itself once the
 # others have passed: it takes every file descriptor from its own process for a moment, and a test beside it that opens
 # a file then fails. The macOS clippy is lint.toml's, which runs on a change's heads and on main, and in the merge line
 # only where the head's run said nothing. The check that every target compiles is compile.toml's, which runs on a
@@ -68,7 +69,7 @@ if [ -z "$reached" ]; then
 else
     alone=test_direct_open_retries_after_descriptor_limit
     vendored="target-used cargo test --manifest-path vendor/Cargo.toml --locked $reached --lib"
-    $vendored --no-fail-fast -- --skip _slow_ --skip iouring --skip bls12381 --skip tokio_connectivity --skip test_telemetry --skip $alone \\
+    $vendored --no-fail-fast -- --skip _slow_ --skip iouring --skip bls12381 --skip tokio_connectivity --skip test_telemetry --skip handshake_timeout --skip stream_stopped --skip $alone \\
         && $vendored -- $alone
 fi
 """, "target-used sweep"]

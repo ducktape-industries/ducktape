@@ -507,8 +507,8 @@ A network's move to a new core follows `node-roll/README.md`: what is published,
   landing, prints the arguments with which cargo tests the crates of `vendor/` that differ between the two
   commits and every one built on them, and nothing where none does. Their units are in no cache line for long,
   since `target-used sweep` drops what the landing after leaves unused, so each crate it names is compiled from
-  nothing: all six are 472 units and hold a machine that tests merges for over twenty minutes, `quinn-proto`
-  alone is 127.
+  nothing: all seven are 488 units and hold a machine that tests merges for about ten minutes, `quinn` and the
+  `quinn-proto` it is built on are 198.
   What it answers of a graph of crates, `vendored-test.py` holds.
 
 ## Worktrees
