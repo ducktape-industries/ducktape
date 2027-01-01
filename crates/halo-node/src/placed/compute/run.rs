@@ -15,7 +15,7 @@ use crate::placed::opening::{Opening, PlaceNow, Shown};
 
 use super::ask::KeptAsk;
 use super::backend::{self, Wrapping};
-use super::cache::{Allowance, Cache, Lease, Leasing, Released, Unadded, removed};
+use super::cache::{Allowance, Cache, Lease, Leasing, Released, Unadded, removed, tree_in};
 use super::decide::{self, End, Ending, Outcome, Unsaid};
 use super::end::KeptEnd;
 use super::handed::{self, Handed};
@@ -257,7 +257,7 @@ fn folder(asked: &Asked) -> PathBuf {
 
 fn tree_of(leases: &[Lease], dir: &Path) -> PathBuf {
     let seat = leases.first().and_then(|lease| lease.seat.as_deref());
-    seat.unwrap_or(dir).join(backend::TREE)
+    tree_in(seat, dir)
 }
 
 fn seats_of(leases: &[Lease]) -> Vec<PathBuf> {
@@ -357,12 +357,12 @@ fn written_by_a_step(steps: &Steps, line: usize) -> bool {
         .any(|used| used.writes)
 }
 
-fn leasings(steps: &Steps) -> Vec<Leasing> {
+fn leasings(steps: &Steps, dir: &Path) -> Vec<Leasing> {
     (steps.lines.iter().enumerate())
         .map(|(index, line)| Leasing {
             line: line.name.clone(),
             writes: written_by_a_step(steps, index),
-            builds: index == 0,
+            builds_from: (index == 0).then(|| dir.to_owned()),
         })
         .collect()
 }
@@ -370,10 +370,11 @@ fn leasings(steps: &Steps) -> Vec<Leasing> {
 async fn first_line_in_turn(
     cache: Option<&Arc<Cache>>,
     steps: &Steps,
+    dir: &Path,
     log: &Log,
     stop: &mut watch::Receiver<Ending>,
 ) -> Result<Option<Turn>, Ending> {
-    let first = leasings(steps).into_iter().next();
+    let first = leasings(steps, dir).into_iter().next();
     let Some((leasing, cache)) = first.zip(cache) else {
         return Ok(None);
     };
@@ -390,14 +391,18 @@ async fn first_line_in_turn(
     Ok(turn.ok())
 }
 
-async fn leased(cache: Option<&Arc<Cache>>, steps: &Steps) -> Result<Vec<Lease>, String> {
+async fn leased(
+    cache: Option<&Arc<Cache>>,
+    steps: &Steps,
+    dir: &Path,
+) -> Result<Vec<Lease>, String> {
     if steps.lines.is_empty() {
         return Ok(Vec::new());
     }
     let cache = cache
         .cloned()
         .ok_or("this halo keeps no cache for the run's lines")?;
-    let leasings = leasings(steps);
+    let leasings = leasings(steps, dir);
     backend::blocking(move || {
         let mut leases = Vec::new();
         for leasing in &leasings {
@@ -581,7 +586,7 @@ async fn finished(
         Ok(log) => log,
         Err(why) => return Ok(errored(format!("the run's log was not opened: {why}"))),
     };
-    let turn = match first_line_in_turn(cache.as_ref(), steps, &log, stop).await {
+    let turn = match first_line_in_turn(cache.as_ref(), steps, &dir, &log, stop).await {
         Ok(turn) => turn,
         Err(ending) => {
             let closed = log.closed().await;
@@ -610,11 +615,11 @@ async fn finished(
     if !steps.lines.is_empty() {
         let _ = log.line(LAYING);
     }
-    let leased = leased(cache.as_ref(), steps).await;
+    let leased = leased(cache.as_ref(), steps, &dir).await;
     let emptied: usize = leased.iter().flatten().map(|lease| lease.emptied).sum();
     if emptied > 0 {
         let _ = log.line(&format!(
-            "this run builds from nothing; lines emptied to make the disk room for it: {emptied}"
+            "lines emptied to make the disk room for this run: {emptied}"
         ));
     }
     for named in backend::toolchains_told_no_cache(&machine, &steps.steps) {
@@ -1283,7 +1288,7 @@ mod tests {
             }],
             lend: Vec::new(),
         }];
-        let line = leasings(&asked.steps).remove(0);
+        let line = leasings(&asked.steps, &folder(&asked)).remove(0);
         let Place::Seated(another) = cache.turn(&line) else {
             panic!("no run is at the line's path yet");
         };

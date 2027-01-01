@@ -4257,23 +4257,24 @@ carry (a socket, FIFO or device, or a file or folder its owner cannot read),
 which the run's log says. The run's end is told before any of these folders is removed,
 since that takes minutes on a busy disk and nobody waits for it: they go right after,
 and a halo that starts again clears what was left. Only a run short of room waits for
-them to go, and after them for the layers kept before the present ones, the least
-recently leased line's first. One that builds from nothing does before any line empties for it. One
-that starts from a layer does while the free space covers less than the runs now
-building, itself included, would write if each built its line anew: otherwise runs
-that end faster than their folders go would fill the disk. It waits until there is
-that room or nothing is left to go, and empties no line, since it seldom writes
-that much. Each line's
-manifest records the bytes its last build from nothing left, counted in the
-run's own folder and never by the disk's free space, which every other run moves
-too. A run builds in its first line; what it names beside it, such as a store of
-fetched sources, asks for no room, however new that line is. A run that builds
-from nothing (no layer on its first line) starts only once the
-free space of the cache's filesystem (statvfs) covers what each run now building
-from nothing, itself included, has still to write: its line's record less what
-its folder already holds. Whether a run builds from nothing is what its lease
-says, so one whose line gained a layer meanwhile still counts until it ends. A
-line without a record counts as the largest on the machine, and a machine with
+them to go, then for the layers kept before the present ones, the least
+recently leased line's first, and only then empties lines. A run starts only once
+the free space of the cache's filesystem (statvfs) covers what each run now
+building, itself included, has still to write: its line's record less what it wrote
+so far, which is read from its folders only where the disk doesn't hold all their
+records. Where nothing is left to go, it starts with the room there is. Each line's
+manifest records the most a passed run of it wrote since one built it from nothing,
+that one included: in its copy of the line every file it made or changed after the
+copy was laid, by ctime, and its whole tree where that lies on the cache's disk, since a
+build may keep its target folder there as well. So a run that starts from a layer
+asks for as much as one that builds from nothing. A clone of the layer costs it nothing,
+but what changed since may have all of it built anew, and its tree is no smaller for
+the layer. What a run wrote is counted in its own folders as it ends, and never by the
+disk's free space, which every other run moves too. What it removed before it ended
+is therefore not counted, so a step that needs much room leaves its work in `TMPDIR`, which
+goes with the run. A failed run records nothing. A run builds in its first line; what
+it names beside it, such as a store of fetched sources, asks for no room, however new
+that line is. A line without a record counts as the largest on the machine, and a machine with
 none empties nothing. A line an earlier halo kept has no record: that halo saw
 only how far the disk's free space fell while a first run went, which every other
 run moves too. Until such a line builds from nothing once it asks for that fall,
@@ -4292,7 +4293,8 @@ still hold empties nothing. One run makes room at a time, so runs
 that begin together each read the free space the one before it left. Short of
 room, lines empty whole. An emptied line costs its next run one build
 from nothing however much it held, so the line that holds the most builds goes
-first (its bytes over the largest record, whole ones counted): one whose runs
+first (its bytes over the most a build from nothing left in the folder of any line,
+which each manifest keeps beside the record, whole ones counted): one whose runs
 sweep nothing gathers a build of every commit, and emptied last, as the line in
 most use, it would push out every other. Among lines that hold one build the
 least recently leased goes first, in the lease order each manifest keeps across a

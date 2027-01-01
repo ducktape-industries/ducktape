@@ -102,9 +102,13 @@ one mktemp folder under `TMPDIR` (named in its template: macOS's bare `mktemp -d
 ignores `TMPDIR` for the user temp folder) before any step runs, points `CARGO_TARGET_DIR` and
 `ZIG_GLOBAL_CACHE_DIR` into it and uses Forge's checkouts under `$WORK`,
 so every release compiles cold and rests on no build another check left in the
-compute machine's build cache, which keeps one line per requester. It removes
-that folder when it exits, passed or failed, so no step leaves its build in the
-machine's `TMPDIR`; only `<out>` keeps what it made.
+compute machine's build cache, which keeps one line per requester. In a compute run
+(`TREE` is set) it leaves that folder in the run's tree: the halo counts there what the
+run wrote, so that the next release finds as much room, and then removes the tree. Such a
+run begins by removing the git checkouts that earlier releases left in its
+`CARGO_HOME`, which nothing that outlives a release was built from, so that they don't
+gather in its line. Anywhere else the script removes the folder when it exits, passed or
+failed. Only `<out>` keeps what it made.
 Each platform step builds `ducktape-found`, the founding CLI (app
 `crates/found`), and `ducktape-screens`, which draws an app's screens to files for
 whoever builds one (app `crates/screens`), from the app commit Forge pinned for the

@@ -1,6 +1,6 @@
 //! A machine's build cache in lines: a run starts from a private copy of its line's layer, the folder of the
-//! last passed run at the line's stable path. Lines are emptied where the disk lacks the room a run needs, or
-//! where they keep more than the computer's owner lends. How each is laid and goes: docs/reference.md.
+//! last passed run at the line's stable path. Lines are emptied where the disk lacks the room that runs have yet
+//! to take, or where they keep more than the computer's owner lends. How each is laid and goes: docs/reference.md.
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+use super::backend::TREE;
 use super::seats::{Place, Seats, Turn};
 
 mod allowance;
@@ -31,6 +32,10 @@ const SEAT: &str = "seat";
 const SEAT_CACHE: &str = "cache";
 const PROBE: &str = "probe";
 const FILES_AT_ONCE: usize = 8;
+
+pub(crate) fn tree_in(seat: Option<&Path>, folder: &Path) -> PathBuf {
+    seat.unwrap_or(folder).join(TREE)
+}
 
 /// Lays a folder as a copy of another: anew, or in the one that other was itself laid from.
 type Cloner = fn(&Path, &Path, Option<&Laid>) -> io::Result<Option<Laid>>;
@@ -66,14 +71,40 @@ type Building = BTreeMap<PathBuf, Build>;
 #[derive(Clone)]
 struct Build {
     line: LineKey,
-    from_nothing: bool,
+    own: Option<Own>,
 }
 
 impl Build {
-    fn bytes(&self, lines: &[Weighed]) -> u64 {
+    fn takes(&self, lines: &[Weighed]) -> u64 {
         let line = lines.iter().find(|line| line.key == self.line);
         let record = line.and_then(|line| line.manifest.own_record());
-        record.unwrap_or_else(|| largest_build(lines))
+        record.unwrap_or_else(|| largest(lines, Manifest::record))
+    }
+
+    fn left(&self, cache: &Path, lines: &[Weighed]) -> u64 {
+        let written = self.own.as_ref().map_or(0, |own| own.written(cache));
+        self.takes(lines).saturating_sub(written)
+    }
+}
+
+/// What a run wrote itself: in its copy of the line since that was laid, all of it where it began with nothing, and
+/// in the tree it works in.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Own {
+    since: Option<Stamp>,
+    tree: PathBuf,
+}
+
+impl Own {
+    fn written(&self, cache: &Path) -> u64 {
+        let Ok(disk) = fs::metadata(cache).map(|cache| cache.dev()) else {
+            return 0;
+        };
+        let on_the_disk = |meta: &fs::Metadata| meta.dev() == disk;
+        let since_it_was_laid = |meta: &fs::Metadata| self.since < Some(touched_at(meta));
+        let mut seen = BTreeSet::new();
+        let in_its_cache = bytes_where(cache, &since_it_was_laid, &mut seen);
+        in_its_cache.saturating_add(bytes_where(&self.tree, &on_the_disk, &mut seen))
     }
 }
 
@@ -124,12 +155,13 @@ impl Lending {
     };
 }
 
-/// The line a run leases by its name: the run writes its own copy, the line keeps it only where `writes`, and the run builds in it only where `builds`.
+/// The line a run leases by its name: the run writes its own copy and the line keeps it only where `writes`; a run
+/// that builds in it names its own folder, where its tree lies unless the line lends it a seat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leasing {
     pub line: String,
     pub writes: bool,
-    pub builds: bool,
+    pub builds_from: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,12 +177,23 @@ struct Manifest {
     #[serde(default)]
     build_from_nothing: Option<u64>,
     #[serde(default)]
+    most_a_run_wrote: Option<u64>,
+    #[serde(default)]
     room_a_first_run_took: u64,
 }
 
 impl Manifest {
+    fn record(&self) -> Option<u64> {
+        self.most_a_run_wrote.or(self.build_from_nothing)
+    }
+
     fn own_record(&self) -> Option<u64> {
-        (self.build_from_nothing).or_else(|| self.earlier_record())
+        self.record().or_else(|| self.earlier_record())
+    }
+
+    fn record_with(&self, wrote: Option<u64>) -> Option<u64> {
+        let wrote = wrote.unwrap_or_default();
+        self.record().map(|most| most.max(wrote))
     }
 
     fn earlier_record(&self) -> Option<u64> {
@@ -176,6 +219,8 @@ pub struct Lease {
     writes: bool,
     #[serde(default = "every_line_did")]
     builds: bool,
+    #[serde(default)]
+    own: Option<Own>,
     layer: Option<u64>,
     run: PathBuf,
     lent: Lent,
@@ -248,8 +293,8 @@ impl Weighed {
     }
 }
 
-fn largest_build(lines: &[Weighed]) -> u64 {
-    let recorded = (lines.iter()).filter_map(|line| line.manifest.build_from_nothing);
+fn largest(lines: &[Weighed], recorded: fn(&Manifest) -> Option<u64>) -> u64 {
+    let recorded = (lines.iter()).filter_map(|line| recorded(&line.manifest));
     recorded.max().unwrap_or_default()
 }
 
@@ -286,8 +331,11 @@ fn weighed(lines: &Lines) -> Result<Vec<Weighed>, String> {
 
 /// The order in which lines give way: those that gathered many builds, then the stalest.
 fn in_turn(mut lines: Vec<Weighed>) -> Vec<Weighed> {
-    let largest = largest_build(&lines);
-    lines.sort_by_key(|line| (Reverse(line.builds(largest)), line.manifest.last_leased));
+    let largest_build = largest(&lines, |manifest| manifest.build_from_nothing);
+    lines.sort_by_key(|line| {
+        let builds = line.builds(largest_build);
+        (Reverse(builds), line.manifest.last_leased)
+    });
     lines
 }
 
@@ -457,6 +505,18 @@ impl Line {
         self.leases -= 1;
     }
 
+    fn wrote(&mut self, wrote: Option<u64>) -> Result<(), String> {
+        let manifest = Manifest {
+            most_a_run_wrote: self.manifest.record_with(wrote),
+            ..self.manifest.clone()
+        };
+        if manifest != self.manifest {
+            self.written(&manifest)?;
+            self.manifest = manifest;
+        }
+        Ok(())
+    }
+
     fn written(&self, manifest: &Manifest) -> Result<(), String> {
         let writing = self.dir.join(MANIFEST_WRITING);
         let at = self.dir.join(MANIFEST);
@@ -609,7 +669,7 @@ impl Cache {
             .map(|lease| {
                 let build = Build {
                     line: lease.line.clone(),
-                    from_nothing: lease.layer.is_none(),
+                    own: lease.own.clone(),
                 };
                 (lease.cache.clone(), build)
             })
@@ -698,7 +758,7 @@ impl Cache {
         let key = LineKey {
             line: leasing.line.clone(),
         };
-        let Leasing { writes, builds, .. } = *leasing;
+        let writes = leasing.writes;
         let line = self.line(&key)?;
         let number = self.allowance.leased();
         let run = self.run_dir(number);
@@ -737,17 +797,24 @@ impl Cache {
             Err(error) => return given_up(&line, &run, None, error),
         };
         let seat = (lent == Lent::Line).then_some(seat);
-        if builds {
-            let build = Build {
-                line: key.clone(),
-                from_nothing: layer.is_none(),
-            };
-            self.building()?.insert(cache.clone(), build);
-        }
-        let room = match (layer, builds) {
-            (None, true) => self.room_made(|| self.left_to_build(), free),
-            (Some(_), true) => self.room_awaited(free).map(|()| 0),
-            (_, false) => Ok(0),
+        let since = match laid_at(layer, laid.as_ref(), &cache) {
+            Ok(since) => since,
+            Err(error) => return given_up(&line, &run, seat.as_deref(), said(&cache)(error)),
+        };
+        let own = leasing.builds_from.as_deref().map(|dir| Own {
+            since,
+            tree: tree_in(seat.as_deref(), dir),
+        });
+        let room = match &own {
+            None => Ok(0),
+            Some(own) => {
+                let build = Build {
+                    line: key.clone(),
+                    own: Some(own.clone()),
+                };
+                self.building()?.insert(cache.clone(), build);
+                self.room_made(|| self.left_to_build(&free), &free)
+            }
         };
         let emptied = match room {
             Ok(emptied) => to_copy.emptied + emptied,
@@ -759,7 +826,8 @@ impl Cache {
         Ok(Lease {
             line: key,
             writes,
-            builds,
+            builds: own.is_some(),
+            own,
             layer,
             run,
             lent,
@@ -784,13 +852,15 @@ impl Cache {
                 Err(error) => Err(said(&cache)(error)),
             },
         };
+        let own = lease.own.as_ref().filter(|_| passed);
+        let wrote = own.map(|own| own.written(&cache));
         let mut held = line.lock().map_err(poisoned)?;
         let mut to_remove = Vec::new();
         let released = match take {
             Err(error) => Err(error),
-            Ok(Take::Skip(why)) => Ok(Released::Unadded(why)),
+            Ok(Take::Skip(why)) => held.wrote(wrote).map(|()| Released::Unadded(why)),
             Ok(Take::Add(bytes)) => {
-                added(&mut held, &mut lease, bytes, &mut to_remove).map(Released::Added)
+                added(&mut held, &mut lease, (bytes, wrote), &mut to_remove).map(Released::Added)
             }
         };
         let returned = match (lease.lent, &released) {
@@ -886,31 +956,16 @@ impl Cache {
         Ok(None)
     }
 
-    fn room_awaited(&self, free: impl Fn() -> Result<u64, String>) -> Result<(), String> {
-        while free()? < self.built_anew()? {
-            let went = self.one_given_back()?;
-            if !went {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn built_anew(&self) -> Result<u64, String> {
-        let lines = weighed(&self.lines)?;
-        let building = self.building()?;
-        let builds = building.values().map(|build| build.bytes(&lines));
-        Ok(builds.fold(0, u64::saturating_add))
-    }
-
-    fn left_to_build(&self) -> Result<u64, String> {
+    fn left_to_build(&self, room: impl Fn() -> Result<u64, String>) -> Result<u64, String> {
         let going = self.building()?.clone();
         let lines = weighed(&self.lines)?;
-        let from_nothing = going.iter().filter(|(_, build)| build.from_nothing);
-        let left = from_nothing.map(|(folder, build)| {
-            let written = written_so_far(folder, &mut BTreeSet::new());
-            build.bytes(&lines).saturating_sub(written)
-        });
+        let all = going.values().map(|build| build.takes(&lines));
+        let all = all.fold(0, u64::saturating_add);
+        let has_room_for_all = room()? >= all;
+        if has_room_for_all {
+            return Ok(all);
+        }
+        let left = (going.iter()).map(|(cache, build)| build.left(cache, &lines));
         Ok(left.fold(0, u64::saturating_add))
     }
 
@@ -928,7 +983,7 @@ impl Cache {
     ) -> Result<Room, String> {
         self.lines_emptied_for(|| {
             let layer = line.lock().map_err(poisoned)?.layered_bytes();
-            let left_to_build = self.left_to_build()?;
+            let left_to_build = self.left_to_build(|| Ok(free()?.saturating_sub(layer)))?;
             let need = match layer {
                 0 => 0,
                 layer => layer.saturating_add(left_to_build),
@@ -999,7 +1054,7 @@ impl Cache {
 fn added(
     held: &mut Line,
     lease: &mut Lease,
-    bytes: u64,
+    (bytes, wrote): (u64, Option<u64>),
     to_remove: &mut Vec<PathBuf>,
 ) -> Result<u64, String> {
     let number = held.manifest.next;
@@ -1007,8 +1062,12 @@ fn added(
     fs::rename(&lease.cache, &layer).map_err(said(&layer))?;
     let mut manifest = held.manifest.clone();
     manifest.next = number + 1;
-    if lease.layer.is_none() {
-        manifest.build_from_nothing = Some(bytes);
+    match lease.layer {
+        None => {
+            manifest.build_from_nothing = Some(bytes);
+            manifest.most_a_run_wrote = wrote.or(Some(bytes));
+        }
+        Some(_) => manifest.most_a_run_wrote = manifest.record_with(wrote),
     }
     let replaced = manifest.layer.replace(Layer {
         number,
@@ -1206,6 +1265,14 @@ fn walked(from: &Path, into: &Path, before: Option<&Laid>, file: &FileClone) -> 
     Ok(Laid { at, folders })
 }
 
+fn laid_at(layer: Option<u64>, laid: Option<&Laid>, copy: &Path) -> io::Result<Option<Stamp>> {
+    match (layer, laid) {
+        (None, _) => Ok(None),
+        (Some(_), Some(laid)) => Ok(Some(laid.at)),
+        (Some(_), None) => now_on_the_disk_of(copy).map(Some),
+    }
+}
+
 fn now_on_the_disk_of(folder: &Path) -> io::Result<Stamp> {
     let mark = folder.with_extension("laid");
     let made = fs::File::create(&mark)?.metadata()?;
@@ -1346,7 +1413,11 @@ fn measured(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> io::Result<Option<u6
     Ok(Some(bytes))
 }
 
-fn written_so_far(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> u64 {
+fn bytes_where(
+    dir: &Path,
+    counts: &dyn Fn(&fs::Metadata) -> bool,
+    seen: &mut BTreeSet<(u64, u64)>,
+) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
@@ -1354,9 +1425,9 @@ fn written_so_far(dir: &Path, seen: &mut BTreeSet<(u64, u64)>) -> u64 {
     for entry in entries.flatten() {
         let path = entry.path();
         bytes += match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => written_so_far(&path, seen),
-            Ok(meta) => bytes_of(&meta, seen),
-            Err(_) => 0,
+            Ok(meta) if meta.is_dir() => bytes_where(&path, counts, seen),
+            Ok(meta) if counts(&meta) => bytes_of(&meta, seen),
+            Ok(_) | Err(_) => 0,
         };
     }
     bytes

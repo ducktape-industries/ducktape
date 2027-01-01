@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A ducktape release's builds: `ops/release-ducktape.sh core-<platform> <out>` builds the node and halo for one platform and nothing else, for the network that takes them before any other, `web <out>` packs the web app from the app checkout Forge pinned for this run, `codes <out>` fetches the released codes the file CODES lists with the script CARRIED, from the network this run reaches, `founding <out>` builds the programs a founding unpacks, offering the networks the file ANCHORS names and founding those codes, `programs <out>` builds nothing and packs what `founding` and `web` made, with the file COORDINATORS as the pack's `coordinators.toml`, recording the commit that holds ANCHORS and COORDINATORS, the one that holds CODES and the app commit of the web app (where `ran` left the channel's release, ops/next.py, `codes` and `founding` make nothing and `programs` hands on the pack that release names), and `<target> <out>` builds the node and halo for one target (ops/build-core.sh, which leaves source.json beside them), git-remote-duck alone, ducktape-found, the founding CLI, and ducktape-screens, which draws an app's screens for whoever builds one, from the same app checkout, and ducktape-sealed, a person's encrypted conversations and folders from a terminal, from the programs checkout, their paths neutral (ops/neutral-paths.sh) and checked in each binary. `founds <out>` founds a network with the node, the programs and the ducktape-found this release built and fails when the founding does not finish. `cost <out>` measures what that same release spends while nobody uses it (ops/cost.py) and adds it, with what that network spent on its programs by what its node told (ops/used.py), to the releases measured before, and fails where a kind of run or query that matters cost twice its cheapest on both of the last two days that are over. `source <out>` makes a copy of core's and app's `main` as this release has them and of programs at the pack's commit, each under the name `main`, in the files git reads from any static server. Whatever is made of programs is made at the commit `ran` left, the one in the release's pack, which `main` or a branch `stable/*` of programs holds.
-# The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published.
+# The release workflows run each in a check of its own; ops/README.md § A ducktape release says where the outputs are published. In such a run (TREE) what a build writes stays, so that the computer counts it before it removes it, and the cargo home passes on only the git checkouts this release built from, since no built unit that outlives the run names them.
 set -euo pipefail
 what=${1:?core-<platform>, web, codes, founding, programs, founds, cost, source, or the target triple to build for}
 out=${2:?the folder the check keeps}
@@ -9,7 +9,11 @@ mkdir -p "$out"
 PATH="$PATH:${CARGO_HOME:-$HOME/.cargo}/bin"
 export PATH
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/release-ducktape.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT
+if [[ -n "${TREE:-}" ]]; then
+  rm -rf "${CARGO_HOME:-$TREE/cache/cargo}/git/checkouts"
+else
+  trap 'rm -rf "$scratch"' EXIT
+fi
 export CARGO_TARGET_DIR="$scratch/target" ZIG_GLOBAL_CACHE_DIR="$scratch/zig"
 digest() {
   if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
