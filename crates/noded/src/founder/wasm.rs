@@ -12,8 +12,8 @@ use super::words::{Both, Phrase, phrase, unread};
 use super::{Procedure, unfinished};
 
 const BEFORE_NEWER_KEYS: Both<&str> = Both::new(
-    "This node's programs are from before a founder's key could be of a newer kind. Update the programs, then found again.",
-    "이 노드의 프로그램은 새 종류의 창립자 키를 모르는 예전 버전입니다. 프로그램을 업데이트한 뒤 다시 만드세요.",
+    "These programs cannot use this kind of account key. Update the programs and try again.",
+    "이 버전에서는 이 계정 키를 쓸 수 없습니다. 프로그램을 업데이트한 뒤 다시 시도하세요.",
 );
 
 /// What an earlier pack gives back, its steps in the shape they had then.
@@ -202,10 +202,10 @@ impl Wasm {
         if newer_than_this_node {
             return Err(phrase(
                 format!(
-                    "the pack's founding.wasm speaks founding level {level} and this node at most {LEVEL}: update the node"
+                    "The setup files require version {level}, but this computer supports up to {LEVEL}. Update Ducktape on this computer."
                 ),
                 format!(
-                    "받은 프로그램이 이 노드보다 새 버전입니다(프로그램 {level}, 노드 {LEVEL}). 노드를 업데이트하세요."
+                    "설정 파일에는 버전 {level}이 필요하지만 이 컴퓨터는 {LEVEL}까지만 지원합니다. 이 컴퓨터의 Ducktape를 업데이트하세요."
                 ),
             ));
         }
@@ -264,10 +264,10 @@ impl Procedure for Wasm {
                 let speaks = self.level;
                 return Err(phrase(
                     format!(
-                        "The app speaks founding level {level}, but the pack speaks {speaks}. Update the app or node before founding."
+                        "The app and setup files use different versions ({level} and {speaks}). Update the app or Ducktape on the computer running the workspace."
                     ),
                     format!(
-                        "앱의 버전({level})과 받은 프로그램의 버전({speaks})이 서로 맞지 않습니다. 앱이나 노드를 업데이트한 뒤 네트워크를 만드세요."
+                        "앱과 설정 파일의 버전이 맞지 않습니다({level}, {speaks}). 앱이나 워크스페이스를 실행할 컴퓨터의 Ducktape를 업데이트하세요."
                     ),
                 ));
             }

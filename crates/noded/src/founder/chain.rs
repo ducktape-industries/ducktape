@@ -132,7 +132,7 @@ impl<E: Context> Node<E> {
     ) -> Result<Node<E>, String> {
         let folder = std::fs::canonicalize(folder).map_err(|error| {
             format!(
-                "the pack's founding folder {} does not open: {error}",
+                "the setup folder {} does not open: {error}",
                 folder.display()
             )
         })?;
@@ -164,7 +164,7 @@ impl<E: Context> Node<E> {
     fn chain(&self) -> Result<&Chain, String> {
         self.chain
             .as_ref()
-            .ok_or_else(|| "this node has founded no network yet".to_owned())
+            .ok_or_else(|| "there is no workspace here yet".to_owned())
     }
 
     fn inside(&self, path: &str) -> Result<Option<PathBuf>, String> {
@@ -176,7 +176,7 @@ impl<E: Context> Node<E> {
         };
         let in_the_folder = file.starts_with(&self.folder);
         if !in_the_folder {
-            return Err(format!("{path} lies outside the pack's founding folder"));
+            return Err(format!("{path} lies outside the setup folder"));
         }
         Ok(Some(named))
     }
@@ -186,7 +186,7 @@ fn blobs_of(folder: &Path) -> Result<String, String> {
     let manifest = crate::catalog::manifest(folder).map_err(|error| error.to_string())?;
     let listed = Listed::read(&manifest).map_err(|error| error.to_string())?;
     let bound = listed.filling(abi::role::BLOBS).map(str::to_owned);
-    bound.ok_or_else(|| "the pack's founding names no program for the blobs role".to_owned())
+    bound.ok_or_else(|| "the setup files do not specify a program to store files".to_owned())
 }
 
 impl<E: Context> Host for Node<E> {
@@ -200,10 +200,10 @@ impl<E: Context> Host for Node<E> {
                 let missing = abi::founding::FILE;
                 return Err(phrase(
                     format!(
-                        "this node's pack is too old to found a network: it holds no {missing}"
+                        "The setup files are too old to create a workspace: {missing} is missing."
                     ),
                     format!(
-                        "받은 프로그램이 너무 오래되어 네트워크를 만들 수 없습니다: {missing} 파일이 없습니다"
+                        "설정 파일이 너무 오래되어 워크스페이스를 만들 수 없습니다. {missing} 파일이 없습니다."
                     ),
                 ));
             }
@@ -269,7 +269,7 @@ impl<E: Context> Host for Node<E> {
     ) -> Result<Option<String>, String> {
         let founded_already = self.chain.is_some();
         if founded_already {
-            return Err("this node founded its network already".to_owned());
+            return Err("a workspace has already been created here".to_owned());
         }
         let said = |error: crate::Error| error.to_string();
         let node = self.key.public_key().as_ref().to_vec();
@@ -307,15 +307,14 @@ impl<E: Context> Host for Node<E> {
         query: Vec<u8>,
     ) -> Result<Result<Vec<u8>, Refusal>, String> {
         let Some(chain) = &self.chain else {
-            let unfounded =
-                Refusal::new(reason::WRONG_STATE, "this node has founded no network yet");
+            let unfounded = Refusal::new(reason::WRONG_STATE, "there is no workspace here yet");
             return Ok(Err(unfounded));
         };
         match chain.client.ask(Layer::Confirmed, program, query).await {
             Ok(reply) => Ok(Ok(reply)),
             Err(node_client::Error::Refused(refusal)) => Ok(Err(refusal)),
             Err(error) => Err(format!(
-                "this node did not answer a query of {program}: {error}"
+                "the workspace did not answer a request to {program}: {error}"
             )),
         }
     }
@@ -349,7 +348,7 @@ impl<E: Context> Host for Node<E> {
         match client.held(&self.blobs, bundle, &self.key).await {
             Ok(_) => Ok(()),
             Err(error) => Err(format!(
-                "this node stopped hearing whether the network holds the founding's blobs: {error}"
+                "lost the connection while checking for the setup files: {error}"
             )),
         }
     }
@@ -360,7 +359,7 @@ impl<E: Context> Host for Node<E> {
             .client
             .status()
             .await
-            .map_err(|error| format!("this node did not say its tip: {error}"))?;
+            .map_err(|error| format!("could not read the latest workspace state: {error}"))?;
         Ok(Body {
             scheme: founder.scheme,
             signer: founder.founder.clone(),
@@ -384,9 +383,7 @@ impl<E: Context> Host for Node<E> {
             Ok((_, receipt)) => Ok(Landed::Outcome(receipt.outcome)),
             Err(node_client::Error::Unlanded) => Ok(Landed::Stale),
             Err(node_client::Error::Refused(refusal)) => Ok(refused(refusal)),
-            Err(error) => Err(format!(
-                "this node did not land the founder's frame: {error}"
-            )),
+            Err(error) => Err(format!("could not save your change: {error}")),
         }
     }
 }
@@ -422,7 +419,7 @@ fn salt() -> u64 {
 impl Chain {
     async fn open(base: String, key: PrivateKey, network: String) -> Result<Chain, String> {
         let client = Client::new(base).asking_as(key);
-        let said = |error: node_client::Error| format!("this node did not answer: {error}");
+        let said = |error: node_client::Error| format!("the computer did not answer: {error}");
         let programs: Vec<String> = client.programs().await.map_err(said)?.into_keys().collect();
         let written = Arc::new(Written::new(&programs));
         let mut heard = Vec::new();
@@ -447,8 +444,8 @@ async fn hear(
     let lost = loop {
         match changes.next().await {
             Some(Ok(change)) => heard(&written, &program, &change),
-            Some(Err(error)) => break format!("this node's changes of {program} stopped: {error}"),
-            None => break format!("this node's changes of {program} ended"),
+            Some(Err(error)) => break format!("updates from {program} stopped: {error}"),
+            None => break format!("updates from {program} ended"),
         }
     };
     written.lose(lost);
@@ -510,7 +507,7 @@ impl Written {
             moved
                 .changed()
                 .await
-                .map_err(|_| "this node stopped watching its programs' writes".to_owned())?;
+                .map_err(|_| "stopped receiving updates from workspace apps".to_owned())?;
         }
     }
 
@@ -522,7 +519,7 @@ impl Written {
         let heights = heard
             .heights
             .get(program)
-            .ok_or_else(|| format!("this node runs no program {program}"))?;
+            .ok_or_else(|| format!("the workspace does not run {program}"))?;
         let mut above = heights.range((Bound::Excluded(after), Bound::Unbounded));
         Ok(above.next().copied())
     }
@@ -533,21 +530,19 @@ impl Written {
 }
 
 const NETWORK_STEP: Naming = (
-    Both::new("Your network", "내 네트워크"),
+    Both::new("Your workspace", "내 워크스페이스"),
     Both::new(
-        "Starting it again on this node to go on with the founding",
-        "이어서 만들려고 이 노드에서 다시 켜는 중",
+        "Restarting it on this computer to finish setup",
+        "설정을 마치기 위해 이 컴퓨터에서 다시 시작하는 중",
     ),
 );
 
-const REGISTERING: Both<&str> = Both::new("Registering this node", "이 노드를 등록하는 중");
+const REGISTERING: Both<&str> = Both::new("Adding this computer", "이 컴퓨터를 추가하는 중");
 
 const FOUNDED_ONCE: Both<&str> = Both::new(
-    "This network already has its first block.",
-    "이 네트워크에는 이미 첫 블록이 있습니다.",
+    "This workspace has already been created.",
+    "이미 만든 워크스페이스입니다.",
 );
-
-const FOUNDED: &str = "this node is founded";
 
 /// A founding the running node goes on with: its founder's state and the setup code the founder's
 /// asks are taken under.
@@ -591,7 +586,10 @@ impl Open {
                     Some(refused) => Some(refused),
                     None => open.founder.answer(ask).await,
                 };
-                Some(answer.unwrap_or_else(|| SetupAnswer::Refused(FOUNDED.to_owned())))
+                Some(
+                    answer
+                        .unwrap_or_else(|| SetupAnswer::Refused(super::ALREADY_CREATED.to_owned())),
+                )
             }
         };
         super::channel::routes(self.code.clone(), answer)
@@ -629,7 +627,7 @@ impl Open {
             let (node, genesis) = match self.founder.first_step(opening).await {
                 Ok(opened) => opened,
                 Err(why) => {
-                    let why = fault("만든 네트워크를 이 노드에서 다시 켜지 못했습니다", why);
+                    let why = fault("이 컴퓨터에서 워크스페이스를 다시 시작하지 못했습니다", why);
                     self.founder.restarted(why).await;
                     crate::node_halo::start_again(&node_halo);
                     continue;

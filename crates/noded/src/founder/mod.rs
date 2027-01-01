@@ -196,32 +196,34 @@ impl Shared {
 fn name(said: &Said) -> Both<&'static str> {
     match said {
         Said::Reply(_) => Both::new("answer", "답"),
-        Said::Keyed { .. } => Both::new("key", "키"),
-        Said::Signed(_) => Both::new("signature", "서명"),
+        Said::Keyed { .. } => Both::new("account key", "계정 키"),
+        Said::Signed(_) => Both::new("approval", "승인"),
         Said::Restart => Both::new("restart", "다시 시작"),
-        Said::Name(_) => Both::new("founding names", "네트워크와 창립자 이름"),
+        Said::Name(_) => Both::new("names", "워크스페이스 이름과 내 이름"),
         Said::OpenDesk => Both::new("request to open the desk", "데스크 열기"),
     }
 }
 
+pub(crate) const ALREADY_CREATED: &str = "A workspace has already been created here.";
+
 const OLDER_APP: Both<&str> = Both::new(
-    "Update the app to continue founding.",
-    "네트워크를 계속 만들려면 앱을 업데이트하세요.",
+    "Update the app to continue setup.",
+    "설정을 계속하려면 앱을 업데이트하세요.",
 );
 
 const PASSED: Both<&str> = Both::new(
-    "This founding has gone on from the step this answers. Its present step takes its own answer.",
+    "Setup has moved on. Please answer the current question.",
     "이 답을 묻던 단계는 이미 지나갔습니다. 지금 묻는 것에 답해 주세요.",
 );
 
 const OLDER_PACK: Both<&str> = Both::new(
-    "This pack is older than this node. Install the matching node and pack before starting a new network.",
-    "받은 프로그램이 이 노드보다 오래된 버전입니다. 서로 맞는 노드와 프로그램을 설치한 뒤 네트워크를 만드세요.",
+    "The setup files are too old. Install the files that came with this version of Ducktape.",
+    "설정 파일이 너무 오래되었습니다. 이 버전의 Ducktape와 함께 나온 파일을 설치하세요.",
 );
 
 const ONE_QUESTION_AT_A_TIME: Both<&str> = Both::new(
-    "This pack asks for a network one question at a time, which this node no longer founds.",
-    "받은 프로그램은 질문을 하나씩 하며 네트워크를 만드는 예전 버전이라, 이 노드에서는 만들 수 없습니다.",
+    "These files use an older setup process. Install the files that came with this version of Ducktape.",
+    "받은 파일은 예전 설정 방식으로만 작동합니다. 이 버전의 Ducktape와 함께 나온 파일을 설치하세요.",
 );
 
 /// Whether a new founding starts from a pack whose procedure speaks `level`. One newer than this node
@@ -314,7 +316,7 @@ impl Founder {
         };
         let Heard { said, languages } = self.asking(Both::as_is(waiting)).await?;
         let Said::Name(named) = said else {
-            return Err("the founder did not send the founding names".to_owned());
+            return Err("the app did not send the workspace name and your name".to_owned());
         };
         Ok((shown::named(named), languages))
     }
@@ -324,7 +326,7 @@ impl Founder {
             Said::Restart => Ok(Some(Action::Retry)),
             Said::OpenDesk => Ok(None),
             Said::Reply(_) | Said::Keyed { .. } | Said::Signed(_) | Said::Name(_) => {
-                Err("the founder did not choose how to continue".to_owned())
+                Err("no choice was made about how to continue".to_owned())
             }
         }
     }
@@ -357,24 +359,27 @@ impl Founder {
         takes(shared.waiting.of(tongue), &heard.said)?;
         let asked = shared.asked.take().ok_or_else(|| {
             phrase(
-                "this founding is not waiting on the founder now",
-                "지금은 창립자에게 묻는 것이 없습니다",
+                "Setup is not waiting for an answer.",
+                "지금은 답을 기다리는 질문이 없습니다.",
             )
         })?;
         let doing = match &heard.said {
             Said::Reply(_) => Doing::new(
                 Both::new("Your answer", "내 답"),
-                Both::new("The founding goes on with it", "이 답으로 이어 가는 중"),
+                Both::new(
+                    "Continuing setup with your answer",
+                    "이 답으로 설정을 계속하는 중",
+                ),
             ),
             Said::Keyed { .. } => Doing::new(
-                Both::new("Your key", "내 키"),
-                Both::new("The founding goes on with it", "이 키로 이어 가는 중"),
+                Both::new("Your account key", "내 계정 키"),
+                Both::new("Using it to finish setup", "이 키로 설정을 계속하는 중"),
             ),
             Said::Signed(_) => Doing::new(
-                Both::new("Sending to the network", "네트워크에 보내는 중"),
+                Both::new("Saving changes", "변경 사항을 저장하는 중"),
                 Both::new(
-                    "Your signed op, until a block carries it",
-                    "서명한 작업이 블록에 실리기를 기다리는 중",
+                    "Waiting for the workspace to save your change",
+                    "워크스페이스에 변경 사항이 저장될 때까지 기다리는 중",
                 ),
             ),
             Said::OpenDesk => Doing::new(
@@ -442,7 +447,7 @@ impl Founder {
         }
         heard
             .await
-            .map_err(|_| "the founder's answer was dropped".to_owned())
+            .map_err(|_| "setup stopped waiting before your answer arrived".to_owned())
     }
 
     fn moved(&self, shared: &mut Shared) {
@@ -473,11 +478,11 @@ fn takes_names(waiting: &Waiting, said: &Said) -> Result<(), Phrase> {
     let Said::Name(named) = said else {
         return refused(waiting, said);
     };
-    ducklink::network_label(&named.network).map_err(|refused| {
+    ducklink::network_label(&named.network).map_err(|_| {
         phrase(
-            refused.sentence,
+            format!("Enter a workspace name using only lowercase letters (a–z), digits and hyphens. You entered `{}`.", named.network),
             format!(
-                "네트워크 이름은 영문 소문자, 숫자, -로만 짓습니다: `{}`",
+                "워크스페이스 이름에는 영문 소문자, 숫자, -만 쓸 수 있습니다: `{}`",
                 named.network
             ),
         )
@@ -508,8 +513,8 @@ fn takes_key(waiting: &Waiting, said: &Said) -> Result<(), Phrase> {
         KeyScheme::from_scheme(*scheme).is_some_and(|scheme| scheme.pubkey_wellformed(key));
     if !is_a_key_of_its_scheme {
         return Err(phrase(
-            "the founder's key is no public key of the scheme it names",
-            "창립자의 키가 함께 보낸 서명 방식의 공개 키가 아닙니다",
+            "The account key does not match its format.",
+            "계정 키가 지정된 형식에 맞지 않습니다.",
         ));
     }
     Ok(())
@@ -532,25 +537,21 @@ fn takes_restart(waiting: &Waiting, said: &Said) -> Result<(), Phrase> {
 fn refused(waiting: &Waiting, said: &Said) -> Result<(), Phrase> {
     let doing = match waiting {
         Waiting::Working => Both::new("working", "일하는 중"),
-        Waiting::Input(_) => Both::new("asking the founder a question", "질문의 답을 기다리는 중"),
-        Waiting::Key { .. } => {
-            Both::new("waiting on the founder's key", "창립자의 키를 기다리는 중")
-        }
+        Waiting::Input(_) => Both::new("waiting for an answer", "질문의 답을 기다리는 중"),
+        Waiting::Key { .. } => Both::new("waiting for your account key", "계정 키를 기다리는 중"),
         Waiting::Sign { .. } => Both::new(
-            "waiting on the founder's signature",
-            "창립자의 서명을 기다리는 중",
+            "waiting for your device to approve a change",
+            "기기에서 승인을 기다리는 중",
         ),
         Waiting::Done => Both::new("done", "다 끝난 상태"),
         Waiting::Failed(_) | Waiting::Stopped { .. } => Both::new("stopped", "멈춘 상태"),
-        Waiting::Details { .. } => {
-            Both::new("waiting for the founding details", "이름을 기다리는 중")
-        }
+        Waiting::Details { .. } => Both::new("waiting for the names", "이름을 기다리는 중"),
     };
     let taken = name(said);
     let (english, korean) = (Tongue::English, Tongue::Korean);
     Err(phrase(
         format!(
-            "this founding is {} and takes no {}",
+            "Setup is {} and cannot accept this response ({}).",
             doing.of(english),
             taken.of(english)
         ),
@@ -572,13 +573,13 @@ pub(crate) enum Opening {
 }
 
 pub(crate) const NO_NETWORK: Both<&str> = Both::new(
-    "The procedure finished without creating a network.",
-    "네트워크가 만들어지지 않은 채 끝났습니다.",
+    "Setup ended without creating a workspace.",
+    "워크스페이스를 만들지 못한 채 설정이 끝났습니다.",
 );
 
 /// Words from inside the node or the procedure, which a founder can only pass on.
 fn unfinished(why: String) -> Phrase {
-    fault("노드가 이 단계를 마치지 못했습니다", why)
+    fault("이 단계를 마치지 못했습니다", why)
 }
 
 pub(crate) async fn run<H: Host>(
@@ -647,49 +648,46 @@ pub(crate) async fn run_with<H: Host>(
 fn doing_of(request: &Request) -> Doing {
     match request {
         Request::Query { program, .. } => Doing::new(
-            Both::new("Reading the network", "네트워크에서 읽는 중"),
+            Both::new("Checking the workspace", "워크스페이스를 확인하는 중"),
             phrase(
-                format!("A query to {program}"),
+                format!("Reading from {program}"),
                 format!("{program}에 묻는 중"),
             ),
         ),
         Request::Send { program, .. } => Doing::new(
-            Both::new("Sending to the network", "네트워크에 보내는 중"),
+            Both::new("Saving changes", "변경 사항을 저장하는 중"),
             phrase(
-                format!("An op to {program}"),
-                format!("{program}에 보내는 작업"),
+                format!("Sending a change to {program}"),
+                format!("{program}에 변경 사항을 보내는 중"),
             ),
         ),
         Request::Put { kind, .. } => Doing::new(
-            Both::new("Holding blobs", "네트워크에 파일을 맡기는 중"),
+            Both::new("Saving files", "파일을 저장하는 중"),
             phrase(
-                format!("The {kind} blobs this founding puts"),
-                format!("이 네트워크를 만들며 올리는 {kind}"),
+                format!("Saving setup files ({kind})"),
+                format!("설정에 필요한 파일({kind})을 저장하는 중"),
             ),
         ),
         Request::Found(_) | Request::Create { .. } => Doing::new(
-            Both::new("Founding the network", "네트워크를 만드는 중"),
-            Both::new("Writing the first block", "첫 블록을 쓰는 중"),
+            Both::new("Creating your workspace", "워크스페이스를 만드는 중"),
+            Both::new("Saving the initial settings", "처음 설정을 저장하는 중"),
         ),
         Request::Written { program, .. } => Doing::new(
-            Both::new("Waiting on the network", "네트워크를 기다리는 중"),
+            Both::new("Waiting for changes", "변경을 기다리는 중"),
             phrase(
-                format!("The next write of {program}"),
-                format!("{program}의 다음 기록"),
+                format!("Waiting for {program} to save changes"),
+                format!("{program}에서 변경 사항을 저장할 때까지 기다리는 중"),
             ),
         ),
         Request::Read { path, .. } => Doing::new(
-            Both::new("Reading the founding folder", "만들 때 쓰는 파일을 읽는 중"),
-            phrase(
-                format!("{path} in this release's programs"),
-                format!("이 릴리스의 프로그램에 든 {path}"),
-            ),
+            Both::new("Reading setup files", "설정 파일을 읽는 중"),
+            phrase(format!("Reading {path}"), format!("{path} 읽는 중")),
         ),
         Request::NodeConsent { .. } => Doing::new(
-            Both::new("This node's consent", "이 노드의 동의"),
+            Both::new("Connecting the computer", "컴퓨터를 연결하는 중"),
             Both::new(
-                "Signing for your account with this node's key",
-                "이 노드의 키로 내 계정에 서명하는 중",
+                "Confirming this computer can be linked to your account",
+                "이 컴퓨터를 내 계정에 연결할 수 있는지 확인하는 중",
             ),
         ),
         Request::Ask(input) => Doing::new(
@@ -697,30 +695,27 @@ fn doing_of(request: &Request) -> Doing {
             Both::as_is(input.caption.clone()),
         ),
         Request::FounderKey { network } => Doing::new(
-            Both::new("Your key", "내 키"),
+            Both::new("Your account key", "내 계정 키"),
             phrase(
-                format!("The founder's key for {network}"),
-                format!("{network}의 창립자 키"),
+                format!("Getting your account key for {network}"),
+                format!("{network}에서 쓸 계정 키를 준비하는 중"),
             ),
         ),
         Request::Done => Doing::new(
-            Both::new("Founding done", "네트워크를 다 만들었습니다"),
-            Both::new("The founding has no step left", "남은 단계가 없습니다"),
+            Both::new("Workspace ready", "워크스페이스가 준비되었습니다"),
+            Both::new("Setup is complete", "설정을 마쳤습니다"),
         ),
         Request::Failed(_) | Request::Recover(_) => Doing::new(
-            Both::new("The founding's procedure", "네트워크를 만드는 절차"),
-            Both::new("It stopped the founding", "절차가 만들기를 멈췄습니다"),
+            Both::new("Workspace setup", "워크스페이스 설정"),
+            Both::new("Setup stopped", "설정이 중단되었습니다"),
         ),
         Request::Random { .. } => Doing::new(
-            Both::new("Drawing random bytes", "난수를 뽑는 중"),
-            Both::new("Secrets a step seals", "단계가 봉인해 쓰는 비밀 값"),
+            Both::new("Protecting private data", "비공개 정보를 보호하는 중"),
+            Both::new("Preparing to encrypt it", "암호화를 준비하는 중"),
         ),
         Request::Lane { lane, .. } => Doing::new(
-            Both::new("Asking a node", "노드에 묻는 중"),
-            phrase(
-                format!("A call on the lane {lane}"),
-                format!("레인 {lane}에 건 호출"),
-            ),
+            Both::new("Contacting a computer", "컴퓨터에 연결하는 중"),
+            phrase(format!("Using {lane}"), format!("{lane} 사용 중")),
         ),
     }
 }
@@ -822,13 +817,13 @@ impl<H: Host> Run<'_, H> {
         framed: Vec<Vec<u8>>,
     ) -> Result<Outcome, String> {
         let founder = self.key.as_ref().ok_or_else(|| {
-            "the procedure sent an op before the founder's key was made".to_owned()
+            "setup tried to save a change before creating your account key".to_owned()
         })?;
         loop {
             let body = self.host.body(program, op.clone(), founder).await?;
             let shown = abi::encode(&body);
             let Said::Signed(proof) = self.founder.ask(Waiting::Sign { body: shown }).await? else {
-                return Err("the founder answered a signature with something else".to_owned());
+                return Err("the app did not send the requested approval".to_owned());
             };
             let frame = Frame { body, proof };
             match self.host.land(frame, framed.clone()).await? {
@@ -841,7 +836,7 @@ impl<H: Host> Run<'_, H> {
     async fn asked(&self, input: Input) -> Result<Turn, String> {
         let waiting = Waiting::Input(shown::input(input));
         let Said::Reply(reply) = self.founder.ask(waiting).await? else {
-            return Err("the founder answered a question with something else".to_owned());
+            return Err("the app did not answer the question".to_owned());
         };
         Ok(Turn::Answer(Answer::Answered(shown::reply(reply))))
     }
@@ -852,7 +847,7 @@ impl<H: Host> Run<'_, H> {
             .as_ref()
             .is_some_and(|(named, _)| named.network != network);
         if mismatched {
-            return Err("the procedure requested a key for another network".to_owned());
+            return Err("setup requested an account key for another workspace".to_owned());
         }
         let founded = self.host.now();
         let Said::Keyed {
@@ -860,7 +855,7 @@ impl<H: Host> Run<'_, H> {
             key: founder,
         } = self.founder.ask(Waiting::Key { network, founded }).await?
         else {
-            return Err("the founder answered the key with something else".to_owned());
+            return Err("the app did not send the requested account key".to_owned());
         };
         let key = Key {
             founded,
@@ -876,11 +871,11 @@ impl<H: Host> Run<'_, H> {
         picked: &[String],
         params: Vec<(String, Vec<u8>)>,
     ) -> Result<Turn, String> {
-        let (named, languages) = self.begun.as_ref().ok_or("the founding needs its names")?;
-        let key = self
-            .key
+        let (named, languages) = self
+            .begun
             .as_ref()
-            .ok_or("the founding needs the founder's key")?;
+            .ok_or("setup needs the workspace name and your name")?;
+        let key = self.key.as_ref().ok_or("setup needs your account key")?;
         let created = self
             .host
             .create(named.clone(), languages, key.clone(), picked, params);

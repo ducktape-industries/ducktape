@@ -6,7 +6,11 @@ Everything here comes from the stable release channel, `https://dl.ducktape.indu
 
 ## From the app
 
-A person with the desktop app needs none of the steps below. Put `ducktape` on the computer that will host the network and run `ducktape --workspace DIR run` on a workspace that founded and joined nothing. It prints a setup code, the address it answers at, and a link that opens setup in a browser. In the app, "Set up a new node" and then "Another computer" takes that address and code. The steps below are the same founding with no app, answered by `ducktape-found` (app's `crates/found`), which runs the founding library the app runs.
+To keep the workspace on the computer running the desktop app, choose **Start a workspace** there. You need none of the commands below.
+
+To use a different computer, run `ducktape --workspace DIR run` on the computer that will keep it, with an empty directory for `DIR`. In the app choose **Start a workspace → Another computer** and enter the address and code it prints, or open the printed link in a browser. Keep the code and link private: either lets somebody set up the workspace. Leave Ducktape running on that computer. The terminal prints these directions in Korean for a Korean locale and English otherwise; redirected output stays in English.
+
+The steps below create the same workspace without the app. `ducktape-found` (app's `crates/found`) runs the same setup library as the app.
 
 ## 1. Download the release
 

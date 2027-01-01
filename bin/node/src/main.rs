@@ -13,6 +13,7 @@ mod mcp;
 mod sealed;
 #[cfg(unix)]
 mod service;
+mod setup;
 mod told;
 mod typed;
 mod under_way;
@@ -85,8 +86,8 @@ const CLIENT: &str = concat!("ducktape-cli/", env!("CARGO_PKG_VERSION"));
     ),
     after_help = concat!(
         "To start:\n",
-        "  ducktape run                          a new node, waiting to be set up: it prints the address\n",
-        "                                        and code the app or ducktape-found founds a network with\n",
+        "  ducktape run                          print the address and code to create a workspace\n",
+        "                                        in the app or with ducktape-found\n",
         "  ducktape run --join <url>             join a running network and run its node\n",
         "  ducktape service install              keep this workspace's node running\n",
         "  ducktape nodes                        every node on this computer, down ones too\n",
@@ -199,7 +200,7 @@ enum Verb {
         )]
         invite: Option<String>,
     },
-    #[command(about = "run the node; a flag overrides the workspace's node.toml")]
+    #[command(about = "run a workspace on this computer; a flag overrides node.toml")]
     Run(Box<RunArgs>),
     #[command(
         subcommand,
@@ -705,8 +706,7 @@ struct RunArgs {
     join: JoinArgs,
     #[arg(
         long,
-        help = "on a workspace that founded and joined no network, the programs folder setup \
-                founds from (its agent-ready.toml, else founding.toml); left out, `programs` \
+        help = "for a new workspace, the folder of setup files (its agent-ready.toml, else founding.toml); left out, `programs` \
                 beside this binary, else the programs archive this build names, downloaded"
     )]
     programs: Option<PathBuf>,
@@ -2927,6 +2927,7 @@ fn set_up_first(
     let at = http.local_addr().sentence()?;
     workspace.write_http(at).sentence()?;
     let ink = Ink::of_stdout();
+    let words = setup::Words::for_stdout();
     let address = format!("http://{}", reached_from_another_computer(at));
     let settings = workspace.settings().sentence()?;
     let log = flags.log.clone().or(settings.log);
@@ -2935,7 +2936,7 @@ fn set_up_first(
         let mut signalled = Box::pin(signalled().sentence()?);
         let web = noded::Web::start(workspace, page, pairing);
         let code_shown = code.to_string();
-        print!("{}", waiting_to_be_set_up(&ink, &address, &code_shown));
+        print!("{}", words.waiting(&ink, &address, &code_shown));
         hold.serving().sentence()?;
         let setting_up = noded::set_up(
             Steady::new(context),
@@ -2958,7 +2959,7 @@ fn set_up_first(
                     workspace.forget_setup_code().sentence()?;
                 }
                 let key = workspace.identity_path();
-                print!("{}", set_up_here(&ink, &set_up, &key));
+                print!("{}", words.ready(&ink, &set_up, &key));
                 Ok::<Option<noded::SetUp>, String>(Some(set_up))
             }
             None => {
@@ -3022,25 +3023,6 @@ fn reached_from_another_computer(bound: SocketAddr) -> SocketAddr {
     )
 }
 
-fn waiting_to_be_set_up(ink: &Ink, address: &str, code: &str) -> String {
-    let opened = format!(
-        "  {}     {}\n\n  {}\n  {}\n",
-        ink.dim("Open"),
-        ink.bold(&format!("{address}/#setup={code}")),
-        "Open the link in a browser, or in the Ducktape app choose",
-        "Set up a new node → Another computer and enter the address and the code.",
-    );
-    format!(
-        "\n  {}\n\n  {}  {}\n  {}     {}\n{opened}  {}\n\n",
-        ink.bold("ducktape · a new node, waiting to be set up"),
-        ink.dim("Address"),
-        ink.bold(address),
-        ink.dim("Code"),
-        ink.bold(code),
-        ink.dim("Leave this running. Running it again keeps the same address."),
-    )
-}
-
 fn own_page(web: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
     if web.is_some() {
         return Ok(web);
@@ -3049,28 +3031,6 @@ fn own_page(web: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
     let beside = binary.parent().ok_or("the binary sits in no folder")?;
     let beside = beside.join("web");
     Ok(beside.is_dir().then_some(beside))
-}
-
-fn set_up_here(ink: &Ink, set_up: &noded::SetUp, key: &std::path::Path) -> String {
-    let (said, reached) = match set_up {
-        noded::SetUp::Founded { network, halo } => (
-            format!("{network} is founded. This computer is its node."),
-            match halo {
-                Some(at) => format!("Members reach it at {at}"),
-                None => "No direct address is published for this node.".to_owned(),
-            },
-        ),
-    };
-    format!(
-        "  {} {}\n    {}\n\n  {}\n    {}\n    {}\n    {}\n\n",
-        ink.done("✓"),
-        ink.bold(&said),
-        ink.dim(&reached),
-        ink.bold("Back up this node's key now:"),
-        key.display(),
-        "It is the network's only validator key. If it is lost, the network stops for good.",
-        "Whoever holds a copy can decide for the network, so keep it private.",
-    )
 }
 
 fn at_most(within: std::time::Duration) -> String {
@@ -3422,9 +3382,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        ArtifactSettings, Cli, ConsensusSettings, CpuList, Ink, LoadSettings, Place, ProgramsVote,
-        Settings, Verb, VoteVerb, WalletVerb, client, halo_bound, op_bytes, set_up_here,
-        withdrawal,
+        ArtifactSettings, Cli, ConsensusSettings, CpuList, LoadSettings, Place, ProgramsVote,
+        Settings, Verb, VoteVerb, WalletVerb, client, halo_bound, op_bytes, withdrawal,
     };
 
     #[test]
@@ -3474,19 +3433,6 @@ mod tests {
             assert!(refused.contains(told), "{refused}");
         }
         assert!(!refused.contains("os error"), "{refused}");
-    }
-
-    #[test]
-    fn a_founded_node_names_its_key_and_what_losing_it_means() {
-        let set_up = noded::SetUp::Founded {
-            network: "pond".into(),
-            halo: None,
-        };
-        let key = noded::Workspace::at("/srv/pond").identity_path();
-        let said = set_up_here(&Ink { styled: false }, &set_up, &key);
-        assert!(said.contains("/srv/pond/identity.key"), "{said}");
-        assert!(said.contains("only validator key"), "{said}");
-        assert!(said.contains("stops for good"), "{said}");
     }
 
     fn receipt(program: &str, outcome: abi::Outcome, nested: Vec<abi::Receipt>) -> abi::Receipt {

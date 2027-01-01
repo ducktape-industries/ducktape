@@ -666,7 +666,10 @@ async fn a_name_the_genesis_would_refuse_is_refused_when_it_is_sent() {
             ..names()
         };
         let refused = said(&founder, Said::Name(sent)).await;
-        assert!(matches!(refused, SetupAnswer::Refused(_)), "{network}");
+        assert!(
+            matches!(refused, SetupAnswer::Refused(why) if why.contains("workspace name")),
+            "{network}"
+        );
         assert_eq!(heard_now(&founder).await.waiting, asked);
     }
     said(&founder, Said::Name(names())).await;
@@ -1014,15 +1017,15 @@ async fn work_the_procedure_leaves_unnamed_is_named_by_the_node_and_fails_where_
         }
     };
     let sending = (
-        "Sending to the network".to_owned(),
-        "An op to chat".to_owned(),
+        "Saving changes".to_owned(),
+        "Sending a change to chat".to_owned(),
         Progress::Running,
     );
     assert_eq!(named(&signing), vec![sending]);
     said(&founder, Said::Signed(vec![6])).await;
     let failed = stopped(&founder, &mut seen).await;
     let stopping = (
-        "The founding's procedure".to_owned(),
+        "Workspace setup".to_owned(),
         String::new(),
         Progress::Failed,
     );
@@ -1117,8 +1120,16 @@ fn a_pack_newer_than_this_node_says_to_update_it_in_the_founders_language() {
         Err(why) => why,
     };
     let newer = refused(LEVEL + 1);
-    assert!(newer.of(Tongue::English).ends_with("update the node"));
-    assert!(newer.of(Tongue::Korean).ends_with("노드를 업데이트하세요."));
+    assert!(
+        newer
+            .of(Tongue::English)
+            .ends_with("Update Ducktape on this computer.")
+    );
+    assert!(
+        newer
+            .of(Tongue::Korean)
+            .ends_with("이 컴퓨터의 Ducktape를 업데이트하세요.")
+    );
     let broken = refused(LEVEL);
     let why = "the pack's founding.wasm exports no memory";
     assert_eq!(broken, super::words::unread(why));
@@ -1200,7 +1211,7 @@ async fn a_pack_refused_is_a_readable_refusal_not_a_restart_of_the_same_pack() {
     let following = watch(FOUNDING, 0);
     assert!(founder.follows(&following));
     assert!(
-        matches!(asked(&founder, following).await, SetupAnswer::Refused(why) if why.contains("older"))
+        matches!(asked(&founder, following).await, SetupAnswer::Refused(why) if why.contains("too old"))
     );
     assert!(!founder.follows(&watch(0, 0)));
 }
@@ -1564,7 +1575,7 @@ async fn each_asker_reads_the_nodes_own_words_in_their_language_and_the_packs_as
         (
             vec![],
             "the script ran out",
-            "노드가 이 단계를 마치지 못했습니다: the script ran out",
+            "이 단계를 마치지 못했습니다: the script ran out",
         ),
     ];
     let mut seen = founder.locked().standing.seen;

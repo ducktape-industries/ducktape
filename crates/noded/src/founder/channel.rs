@@ -13,7 +13,7 @@ use node_seal::channel::{Answering, Untaken};
 
 use crate::wire::{SetupAnswer, SetupAsk, route};
 
-pub(crate) const EARLIER: &str = "Update the app to found a network on this node.";
+pub(crate) const EARLIER: &str = "Update the app to create a workspace on this computer.";
 
 /// The channel's routes; `answer` says what one ask comes to, or none once the node is founded.
 pub(crate) fn routes<S, Answered>(
@@ -55,7 +55,7 @@ async fn answered<Answered: Future<Output = Option<SetupAnswer>>>(
         return said(StatusCode::BAD_REQUEST, "the ask is not a setup ask");
     };
     let Some(answered) = answer(ask).await else {
-        return said(StatusCode::GONE, "this node is founded");
+        return said(StatusCode::GONE, super::ALREADY_CREATED);
     };
     match owed.close(&abi::encode(&answered)) {
         Some(closed) => (StatusCode::OK, closed),

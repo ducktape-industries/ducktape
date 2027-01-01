@@ -216,7 +216,8 @@ pub async fn set_up<E: Context>(
                 let founder = founder.clone();
                 tokio::spawn(async move {
                     let answer = founder.answer(ask).await;
-                    let refused = || SetupAnswer::Refused("this ask is not a founder's".to_owned());
+                    let refused =
+                        || SetupAnswer::Refused("this request is not part of setup".to_owned());
                     reply.send(answer.unwrap_or_else(refused)).ok();
                 });
                 continue;
@@ -233,7 +234,7 @@ pub async fn set_up<E: Context>(
     drop(reach);
     drained(&founder, asked, serving).await?;
     set_up.ok_or_else(|| {
-        Error::Setup("setup ended before a network was founded or joined".to_owned())
+        Error::Setup("setup ended before you created or joined a workspace".to_owned())
     })
 }
 
@@ -255,7 +256,7 @@ async fn page_of(web: node_home::Web, page: String, programs: Programs, online: 
 /// that waits for the page is answered now: the network's node starts after it.
 fn page_given_up(web: &node_home::Web, placing: JoinSet<()>) {
     drop(placing);
-    web.gives_up("this node's network was founded before it arrived");
+    web.gives_up("the workspace was created before the web app was ready");
 }
 
 /// The setup server on the port the network's node serves next.
@@ -335,7 +336,7 @@ async fn drained(
             Some(refusal) => Some(refusal),
             None => founder.answer(ask).await,
         };
-        let refused = || SetupAnswer::Refused("this node is founded".to_owned());
+        let refused = || SetupAnswer::Refused(crate::founder::ALREADY_CREATED.to_owned());
         reply.send(answer.unwrap_or_else(refused)).ok();
     }
 }
@@ -348,27 +349,24 @@ async fn founded(founding: &mut Option<Running<'_>>) -> std::result::Result<SetU
 }
 
 const PROGRAMS_STEP: Naming = (
-    Both::new("This release's programs", "이 릴리스의 프로그램"),
-    Both::new(
-        "Asking the release channel which pack this release runs",
-        "어떤 프로그램을 쓰는지 릴리스 채널에 묻는 중",
-    ),
+    Both::new("Workspace apps", "워크스페이스 앱"),
+    Both::new("Checking which apps to install", "설치할 앱을 확인하는 중"),
 );
 
 const UNPACKING: Both<&str> = Both::new(
-    "Checked against its published sha256, unpacking it",
-    "공개된 sha256과 맞는 것을 확인하고 푸는 중",
+    "Download verified. Unpacking the apps",
+    "내려받은 파일을 확인하고 압축을 푸는 중",
 );
 
 fn told(fetch: Fetch) -> Phrase {
     match fetch {
         Fetch::Reading => PROGRAMS_STEP.1.into(),
         Fetch::Downloading { got, of: Some(of) } => phrase(
-            format!("Downloading the pack: {got} of {of} MB"),
+            format!("Downloading apps: {got} of {of} MB"),
             format!("내려받는 중: {of}MB 중 {got}MB"),
         ),
         Fetch::Downloading { got, of: None } => phrase(
-            format!("Downloading the pack: {got} MB"),
+            format!("Downloading apps: {got} MB"),
             format!("내려받는 중: {got}MB"),
         ),
         Fetch::Unpacking => UNPACKING.into(),
@@ -397,7 +395,7 @@ async fn run_founding<E: Context>(
         let fetching = async {
             fetched(programs, online.newest())
                 .await
-                .map_err(|error| fault("이 릴리스의 프로그램을 받지 못했습니다", error))
+                .map_err(|error| fault("워크스페이스 앱을 내려받지 못했습니다", error))
         };
         let telling = telling(&founder, online.fetch());
         let fetching = async {
@@ -428,11 +426,11 @@ async fn run_founding<E: Context>(
         };
         crate::founder::starts(procedure.level())?;
         let recipient = model_node(context, workspace)
-            .map_err(|error| fault("이 노드의 키를 만들지 못했습니다", error))?;
+            .map_err(|error| fault("이 컴퓨터의 키를 만들지 못했습니다", error))?;
         let (named, languages) = founder
             .named(recipient)
             .await
-            .map_err(|why| fault("노드가 이름을 받지 못했습니다", why))?;
+            .map_err(|why| fault("이름을 받지 못했습니다", why))?;
         let created = None;
         let opening = Opening::Opened {
             opened: Opened { named, created },
@@ -600,7 +598,7 @@ mod tests {
         let mut answered = String::new();
         waiting.read_to_string(&mut answered).await.unwrap();
         assert!(answered.starts_with("HTTP/1.1 503"), "{answered}");
-        assert!(answered.contains("was founded before"), "{answered}");
+        assert!(answered.contains("was created before"), "{answered}");
     }
 
     fn unbounded(listener: TcpListener) -> super::Port<TcpListener> {
@@ -708,13 +706,13 @@ mod tests {
         };
         says(
             downloading,
-            "Downloading the pack: 3 of 9 MB",
+            "Downloading apps: 3 of 9 MB",
             "내려받는 중: 9MB 중 3MB",
         );
         let unsized_download = Fetch::Downloading { got: 3, of: None };
         says(
             unsized_download,
-            "Downloading the pack: 3 MB",
+            "Downloading apps: 3 MB",
             "내려받는 중: 3MB",
         );
     }
