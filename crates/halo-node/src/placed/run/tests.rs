@@ -443,6 +443,9 @@ fn a_held_send_is_landed_an_aged_anchor_is_signed_again_and_any_other_refusal_en
     assert_eq!(ended.reason, reason::WRONG_STATE);
 }
 
+/// The last block that may hold a frame signed at the first.
+const UNTIL: u64 = 1 + ANCHOR_WINDOW;
+
 fn the_node_stopped() -> node_client::Error {
     node_client::Error::Failed {
         status: 500,
@@ -453,7 +456,7 @@ fn the_node_stopped() -> node_client::Error {
 #[tokio::test]
 async fn a_send_the_stopping_node_failed_waits_for_its_next_head_and_lands_without_refusing_the_run()
  {
-    let (newest, mut heads) = watch::channel(Some(1u64));
+    let (newest, mut heads) = watch::channel(at(1));
     let sends = AtomicU64::new(0);
     let send = || {
         let send = sends.fetch_add(1, Ordering::SeqCst);
@@ -464,28 +467,58 @@ async fn a_send_the_stopping_node_failed_waits_for_its_next_head_and_lands_witho
             }
         }
     };
-    let mut sending = Box::pin(state::posted(send, &mut heads));
+    let mut sending = Box::pin(state::posted(UNTIL, send, &mut heads));
     assert!(futures::poll!(&mut sending).is_pending());
     assert_eq!(
         sends.load(Ordering::SeqCst),
         1,
         "nothing is sent again before a head"
     );
-    newest.send_replace(Some(2));
+    newest.send_replace(at(2));
     assert!(matches!(sent(sending.await), Sent::Landed));
     assert_eq!(sends.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
 async fn a_send_whose_own_anchor_aged_out_comes_back_to_be_signed_again_without_a_new_head() {
-    let (_newest, mut heads) = watch::channel(Some(1u64));
-    let sending = state::posted(|| async { refused(reason::ANCHOR) }, &mut heads);
+    let (_newest, mut heads) = watch::channel(at(UNTIL));
+    let sending = state::posted(UNTIL, || async { refused(reason::ANCHOR) }, &mut heads);
     assert!(matches!(sent(sending.await), Sent::AgedOut));
 }
 
 #[tokio::test]
+async fn a_send_signed_past_where_its_node_stands_is_sent_again_until_that_node_comes_so_far() {
+    let signed_at = 9;
+    let (newest, mut heads) = watch::channel(at(signed_at));
+    let (stands, sends) = (AtomicU64::new(0), AtomicU64::new(0));
+    let send = || {
+        sends.fetch_add(1, Ordering::SeqCst);
+        let knows_the_anchor = stands.load(Ordering::SeqCst) >= signed_at;
+        async move {
+            match knows_the_anchor {
+                true => Ok(()),
+                false => refused(reason::ANCHOR),
+            }
+        }
+    };
+    let until = signed_at + ANCHOR_WINDOW;
+    let mut sending = Box::pin(state::posted(until, send, &mut heads));
+    assert!(futures::poll!(&mut sending).is_pending());
+    for (height, sent) in [(1, 2), (8, 3)] {
+        stands.store(height, Ordering::SeqCst);
+        newest.send_replace(at(height));
+        assert!(futures::poll!(&mut sending).is_pending());
+        assert_eq!(sends.load(Ordering::SeqCst), sent);
+    }
+    stands.store(signed_at, Ordering::SeqCst);
+    newest.send_replace(at(signed_at));
+    assert!(matches!(sent(sending.await), Sent::Landed));
+    assert_eq!(sends.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
 async fn a_send_cut_off_once_its_node_took_it_is_held_when_sent_again_and_is_looked_up() {
-    let (newest, mut heads) = watch::channel(Some(1u64));
+    let (newest, mut heads) = watch::channel(at(1));
     let sends = AtomicU64::new(0);
     let send = || {
         let send = sends.fetch_add(1, Ordering::SeqCst);
@@ -496,9 +529,9 @@ async fn a_send_cut_off_once_its_node_took_it_is_held_when_sent_again_and_is_loo
             }
         }
     };
-    let mut sending = Box::pin(state::posted(send, &mut heads));
+    let mut sending = Box::pin(state::posted(UNTIL, send, &mut heads));
     assert!(futures::poll!(&mut sending).is_pending());
-    newest.send_replace(Some(2));
+    newest.send_replace(at(2));
     assert_eq!(pooled(sending.await), Ok(()));
     assert_eq!(sends.load(Ordering::SeqCst), 2);
 }
@@ -805,7 +838,7 @@ async fn landing(
     let (mut heads, mut rejoins) = (newest.subscribe(), rejoined.subscribe());
     let post = || async {
         let send = || node.submit(vec![7], Preconfirm::Off);
-        state::posted(send, &mut newest.subscribe()).await
+        state::posted(UNTIL, send, &mut newest.subscribe()).await
     };
     let find = || async {
         let (hash, most) = ([7; 32], 0);

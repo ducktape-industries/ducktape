@@ -1,7 +1,7 @@
 use abi::protocol::LATEST;
 use abi::role::HALO;
 use abi::{Refusal, Roles, Root, reason};
-use node_client::wire::Pushed;
+use node_client::wire::{Head, Pushed};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -216,11 +216,21 @@ async fn a_follow_refused_to_a_computer_is_asked_again_only_once_its_row_is_read
     assert_eq!(times.load(Ordering::SeqCst), 2);
 }
 
+fn head(height: u64) -> Option<Head> {
+    Some(Head {
+        height,
+        id: [0; 32],
+        time: height * 10,
+    })
+}
+
 #[tokio::test]
-async fn a_post_refused_for_any_reason_its_own_anchor_included_is_answered_at_once() {
-    let (_newest, mut heads) = watch::channel(Some(1u64));
-    for why in [reason::ANCHOR, reason::UNAUTHORIZED] {
-        let answered = posted(|| async move { Err::<(), _>(refused(why)) }, &mut heads).await;
+async fn a_post_refused_for_any_reason_its_own_aged_anchor_included_is_answered_at_once() {
+    let until = 9;
+    for (why, height) in [(reason::ANCHOR, until), (reason::UNAUTHORIZED, 1)] {
+        let (_newest, mut heads) = watch::channel(head(height));
+        let post = || async move { Err::<(), _>(refused(why)) };
+        let answered = posted(until, post, &mut heads).await;
         assert!(
             matches!(answered, Err(node_client::Error::Refused(refusal)) if refusal.reason == why)
         );

@@ -4541,11 +4541,15 @@ What the halo itself reads and puts for such a call is asked again so too: the
 files a confined run starts with, the way to the node that such a run and a
 fully confined command are told, and the blobs a run or a program leaves. So a
 run that starts while the link is down starts once it is back.
-A frame it sends again that the node already holds counts as sent; one refused
-because its anchor aged out counts as sent if the chain carried it, and is
-signed again at a newer head if not. A frame the node took is carried until a
-block holds it: at each head the halo asks its node where each frame it carries
-landed (`/v1/tx/find`), and a halo that carries none asks nothing. It lets go of
+A frame it sends again that the node already holds counts as sent. One whose
+anchor its node does not know while a block may still hold it was signed past
+where that node stands, as just after the halo went through another member. That
+node did not take it, so the halo sends it the same one again at each head until
+it comes so far. One refused because its anchor aged out counts as sent if the
+chain carried it, and is signed again at a newer head if not. A frame the node
+took is carried until a block holds it: at each head the halo asks its node where
+each frame it carries landed (`/v1/tx/find`), and a halo that carries none asks
+nothing. It lets go of
 a frame a block holds, and signs again only one whose whole anchor window the
 node shows without it. A frame whose window the node no longer shows whole, or
 whose node is one from before the route, is never signed again: whether it

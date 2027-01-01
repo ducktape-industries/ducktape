@@ -12,7 +12,7 @@ use abi::role::halo::{
 use abi::{Refusal, Roles, reason, role};
 use futures::StreamExt as _;
 use host::ROLES;
-use node_client::wire::{Pushed, capabilities};
+use node_client::wire::{Head, Pushed, capabilities};
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
@@ -202,14 +202,22 @@ where
     }
 }
 
-pub(crate) async fn posted<T, F, H>(
+/// Sends a frame a block up to `until` may still hold. A node that does not know its anchor before that
+/// block stands behind it and holds no such frame, so it is sent the same one again at the next head.
+pub(crate) async fn posted<T, F>(
+    until: u64,
     post: impl Fn() -> F,
-    heads: &mut watch::Receiver<H>,
+    heads: &mut watch::Receiver<Option<Head>>,
 ) -> node_client::Result<T>
 where
     F: Future<Output = node_client::Result<T>>,
 {
-    until_served(post, heads, "submit", post_failed).await
+    let newest = heads.clone();
+    let judged = |error: &node_client::Error| {
+        let may_land = newest.borrow().is_none_or(|head| head.height < until);
+        post_failed(error, may_land)
+    };
+    until_served(post, heads, "submit", judged).await
 }
 
 /// As `asked`, of a member the halo need not hear: one whose node refuses may serve it at a later head, once it knows
@@ -341,10 +349,10 @@ pub(crate) fn untold(error: &node_client::Error) -> bool {
     matches!(error, node_client::Error::Refused(refusal) if refusal.reason == reason::UNAUTHORIZED)
 }
 
-fn post_failed(error: &node_client::Error) -> Failed {
+fn post_failed(error: &node_client::Error, may_land: bool) -> Failed {
     match error {
-        node_client::Error::Refused(_) => Failed::Refused,
-        unrefused => failed(unrefused),
+        node_client::Error::Refused(_) if !may_land => Failed::Refused,
+        error => failed(error),
     }
 }
 

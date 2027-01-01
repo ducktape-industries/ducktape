@@ -45,7 +45,7 @@ use connections::Connections;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use halo::{Links, Plane};
-use node_client::wire::{Head, Located, Pinned, TxFind, TxFound};
+use node_client::wire::{self, Head, Located, Pinned, TxFind, TxFound};
 use node_client::{Client, PinnedHead};
 use node_home::program_logs::By;
 use runtime::{Code, Host, Ran};
@@ -1837,8 +1837,7 @@ impl Served {
         loop {
             let head = signable(&mut newest)?;
             let frame = self.signed(head, program, op.clone());
-            let send = || node.submit(frame.encode(), Preconfirm::Off);
-            match sent(self.posted(send).await) {
+            match sent(self.posted(node, &frame).await) {
                 Sent::Landed => {
                     let run = submitted.another();
                     let submitter = carry::Submitter { run, landing };
@@ -1875,8 +1874,7 @@ impl Served {
         loop {
             let head = signable(&mut newest).map_err(Unlanded::Unknown)?;
             let frame = self.signed(head, program, op.clone());
-            let send = || node.submit(frame.encode(), Preconfirm::Off);
-            pooled(self.posted(send).await).map_err(Unlanded::Unpooled)?;
+            pooled(self.posted(node, &frame).await).map_err(Unlanded::Unpooled)?;
             let located = self.located(node, &frame, &mut newest, &mut rejoins);
             if let Some(located) = located.await.map_err(Unlanded::Unknown)? {
                 return Ok(located);
@@ -1892,7 +1890,7 @@ impl Served {
         rejoins: &mut watch::Receiver<u64>,
     ) -> Result<Option<Located>, Refusal> {
         let locating = located_by(newest, |at| self.placed(node, frame, at));
-        let post = || self.posted(|| node.submit(frame.encode(), Preconfirm::Off));
+        let post = || self.posted(node, frame);
         posted_until(locating, rejoins, post).await
     }
 
@@ -2022,12 +2020,11 @@ impl Served {
         state::asked(ask, &mut heads, asking).await
     }
 
-    async fn posted<T, F>(&self, post: impl Fn() -> F) -> node_client::Result<T>
-    where
-        F: std::future::Future<Output = node_client::Result<T>>,
-    {
+    async fn posted(&self, node: &Client, frame: &Frame) -> node_client::Result<wire::Submitted> {
         let mut heads = self.newest.subscribe();
-        state::posted(post, &mut heads).await
+        let until = frame.body.submission().anchor.until();
+        let post = || node.submit(frame.encode(), Preconfirm::Off);
+        state::posted(until, post, &mut heads).await
     }
 
     fn carried_from(

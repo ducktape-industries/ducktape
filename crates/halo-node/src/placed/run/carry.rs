@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use abi::Refusal;
-use abi::chain::{Preconfirm, SubmissionId};
+use abi::chain::SubmissionId;
 use chain_frame::frame::Frame;
 use node_client::wire::Head;
 use tokio::sync::{oneshot, watch};
@@ -166,8 +166,7 @@ fn kept(sent: Sent) -> Kept {
 
 async fn resend(served: &Served) {
     for held in served.carrying.every() {
-        let send = || served.client.submit(held.frame.encode(), Preconfirm::Off);
-        match kept(sent(served.posted(send).await)) {
+        match kept(sent(served.posted(&served.client, &held.frame).await)) {
             Kept::Carrying => resent(&held),
             Kept::Dropped(refusal) => dropped(&served.carrying, &held, &refusal),
         }
@@ -209,8 +208,7 @@ where
 
 async fn resign(served: &Served, held: Carried, head: Head) {
     let frame = served.signed(head, &held.program, held.op.clone());
-    let send = || served.client.submit(frame.encode(), Preconfirm::Off);
-    match kept(sent(served.posted(send).await)) {
+    match kept(sent(served.posted(&served.client, &frame).await)) {
         Kept::Carrying => signed_again(&served.carrying, held, frame),
         Kept::Dropped(refusal) => dropped(&served.carrying, &held, &refusal),
     }
