@@ -366,6 +366,15 @@ async fn a_wake_carries_the_head_and_holding_it_lets_the_next_head_land() {
     drop(feed);
 }
 
+#[test]
+fn the_service_does_not_carry_the_placement_loop_inline() {
+    fn run_size<F>(_: fn(Host) -> F) -> usize {
+        size_of::<F>()
+    }
+
+    assert!(size_of_val(&hosted(None)) < run_size(Host::run));
+}
+
 #[tokio::test]
 async fn a_head_is_handed_to_what_runs_while_a_read_of_the_placements_is_unanswered() {
     let (newest, mut heads) = watch::channel(None);

@@ -360,7 +360,7 @@ pub(crate) async fn hosted(host: Option<Host>) -> Result<()> {
         );
         return std::future::pending().await;
     };
-    host.run().await
+    Box::pin(host.run()).await
 }
 
 impl Host {

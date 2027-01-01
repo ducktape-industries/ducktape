@@ -2788,7 +2788,12 @@ runs the query itself as the kernel runs it, over the roster's code and rows
 proven at the head it pins, one ask of its node for each row.
 The halo hands each head to the placements it runs
 beside its own reads of its listing and its slots, so a read its node has not
-answered keeps a head from no placement. Whether a placement is handed heads is
+answered keeps a head from no placement. The halo keeps the placement loop
+(`Host::run`) on the heap for the life of the host. Otherwise the service loop
+carries all the placement work inline, and in a debug build its temporary
+copies can fill the worker's stack while it reads the slots.
+
+Whether a placement is handed heads is
 its code's to say: a custom section `ducktape.halo.heads` holding one borsh
 `halo::Heads`, read once as the code loads. `None` is handed no head, so quiet
 blocks start no run of it and pin nothing at its node, and `Each` is handed each
