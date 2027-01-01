@@ -26,6 +26,7 @@ zstd-sys = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]
+disk = { workspace = true, features = ["table"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 fixture-probe = { path = "../fixtures/probe" }
 fixture-awaiter = { path = "../fixtures/awaiter" }

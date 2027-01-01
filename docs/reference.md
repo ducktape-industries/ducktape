@@ -3078,7 +3078,9 @@ need the very CPU that asked for it. So the database's commit threads and
 its file syncs take the block CPUs. When a worker keeps a large blob, it
 hashes and compresses the bytes on the other cores and uses the block CPUs
 to write each frame and sync the file. It returns to its own CPUs after
-the job. Without `block_cpus` the node leaves those threads where they start.
+the job. So does a thread that maps a module the node kept: it hashes the file
+on the other cores first. Without `block_cpus` the node leaves those threads
+where they start.
 
 A core with two threads is two CPUs to Linux, and what runs on one of them slows
 the other. `/sys/devices/system/cpu/cpu0/topology/thread_siblings_list` names

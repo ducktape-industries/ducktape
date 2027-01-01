@@ -229,10 +229,13 @@ impl Place<'_> {
     }
 }
 
+/// An image is as large as its program's code made it, so hashing one is long computing.
 fn sum_of(path: &Path) -> io::Result<[u8; 32]> {
-    let mut sum = Sha256::new();
-    io::copy(&mut fs::File::open(path)?, &mut sum)?;
-    Ok(sum.finalize().into())
+    disk::cpus::computing(|| {
+        let mut sum = Sha256::new();
+        io::copy(&mut fs::File::open(path)?, &mut sum)?;
+        Ok(sum.finalize().into())
+    })
 }
 
 fn replace(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
