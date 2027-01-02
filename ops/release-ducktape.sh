@@ -171,8 +171,8 @@ fi
 app=${WORK:?the workflow inputs}/app
 app_commit=$(git -C "$app" rev-parse HEAD)
 if [[ "$what" == web ]]; then
-  "$app/ops/web/build.sh" "$scratch/page"
-  "$app/ops/web/pack.sh" "$scratch/page" "$out/web.tar.zst"
+  "$app/web/ops/build.sh" "$scratch/page"
+  "$app/web/ops/pack.sh" "$scratch/page" "$out/web.tar.zst"
   dated=$(git -C "$app" show -s --format=%ct HEAD)
   sha=$(digest "$out/web.tar.zst" | cut -d' ' -f1)
   mv "$out/web.tar.zst" "$out/web-$sha.tar.zst"

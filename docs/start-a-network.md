@@ -10,7 +10,7 @@ To keep the workspace on the computer running the desktop app, choose **Start a 
 
 To use a different computer, run `ducktape --workspace DIR run` on the computer that will keep it, with an empty directory for `DIR`. In the app choose **Start a workspace → Another computer** and enter the setup code it prints, and nothing else: the two can be in different houses. Each makes the same key of the code, and the release's coordinator tells them where the other is reached. It sees that key and both addresses, never the code, and nothing they say to each other goes through it. Some networks let no direct path open between two computers, and the app then says so. Put both on one private network, such as Tailscale, start the computer with `--http <its address there>:9100`, and enter the link it prints in place of the code. A browser opens that link too. Keep the code and the link private until the workspace is created: whoever has one can set the computer up, or pose as it to you. Leave Ducktape running on that computer. The terminal prints these directions in Korean for a Korean locale and English otherwise; redirected output stays in English.
 
-The steps below create the same workspace without the app. `ducktape-found` (app's `crates/found`) runs the same setup library as the app.
+The steps below create the same workspace without the app. `ducktape-found` (app's `commands/found`) runs the same setup library as the app.
 
 ## 1. Download the release
 
