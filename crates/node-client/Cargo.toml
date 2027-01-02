@@ -39,6 +39,8 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 node-client = { workspace = true, features = ["sim"] }
+# As whoever links halo-node has it, where an ask that says nothing about it goes over HTTP/2.
+reqwest = { workspace = true, features = ["http2"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 

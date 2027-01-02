@@ -10,15 +10,18 @@ use axum::body::{Body, Bytes};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse as _, Response};
 use futures::{StreamExt as _, TryStreamExt as _};
+use node_client::pieces::PIECE;
 use node_client::wire::{Served, route};
 use node_client::{Client, Error, Leaf, sim};
 
 /// How the node treats one request; past the last turn it answers whole.
 enum Turn {
     Cut(usize),
+    Crawls(usize),
     Released,
     Refuses,
     OtherBytes,
+    Whole,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,12 +66,17 @@ impl Node {
 fn answer(held: &HashMap<BlobId, Vec<u8>>, ask: &Asked, turn: Option<Turn>) -> Response {
     let mut records = records_of(held, ask);
     match turn {
-        None => records.into_response(),
+        None | Some(Turn::Whole) => records.into_response(),
         Some(Turn::Cut(sent)) => {
             records.truncate(sent);
             let gone = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
             let sent = futures::stream::iter([Ok(records), Err(gone)]);
             Body::from_stream(sent).into_response()
+        }
+        Some(Turn::Crawls(sent)) => {
+            records.truncate(sent);
+            let sent = futures::stream::iter([Ok::<_, std::io::Error>(records)]);
+            Body::from_stream(sent.chain(futures::stream::pending())).into_response()
         }
         Some(Turn::Released) => records_of(&HashMap::new(), ask).into_response(),
         Some(Turn::Refuses) => {
@@ -147,6 +155,26 @@ async fn a_blob_cut_midway_is_gone_on_from_the_byte_held() {
     assert_eq!(node.asked(), vec![Asked::Whole(vec![id]), rest]);
     let node = Node::holding(std::slice::from_ref(&whole), vec![Turn::Cut(700_000)]);
     assert!(node.client.blob(id).await.unwrap() == Some(whole));
+}
+
+#[tokio::test]
+async fn a_blob_longer_than_a_piece_is_read_whole_though_one_connection_crawls() {
+    let len = 3 * PIECE as usize + 9;
+    let whole = framed(len, 12);
+    let id = id_of(&whole);
+    for crawling in 0..3 {
+        let mut turns: Vec<Turn> = (0..crawling).map(|_| Turn::Whole).collect();
+        turns.push(Turn::Crawls(1000));
+        let node = Node::holding(std::slice::from_ref(&whole), turns);
+        assert!(node.client.blob(id).await.unwrap() == Some(whole.clone()));
+        let asked = node.asked();
+        assert_eq!(asked[0], Asked::Whole(vec![id]));
+        let pieces = [
+            Asked::Ranges(vec![(id, PIECE, PIECE)]),
+            Asked::Ranges(vec![(id, 2 * PIECE, PIECE)]),
+        ];
+        assert_eq!(asked[1..3], pieces);
+    }
 }
 
 #[tokio::test]
@@ -305,4 +333,48 @@ async fn a_read_of_no_blobs_asks_the_node_nothing() {
     let mut answers = Box::pin(node.client.blob_stream(Vec::new()).await.unwrap());
     assert!(answers.next().await.is_none());
     assert_eq!(node.asked(), Vec::new());
+}
+
+/// The protocols that the first connection of whoever `asks` offers the node to speak.
+async fn offered<T>(asks: impl AsyncFnOnce(Client) -> node_client::Result<T>) -> Vec<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(format!("https://{}", listener.local_addr().unwrap()));
+    let hears = tokio::task::spawn_blocking(move || {
+        let (mut connection, _) = listener.accept().unwrap();
+        let mut hello = rustls::server::Acceptor::default();
+        loop {
+            hello.read_tls(&mut connection).unwrap();
+            if let Some(hello) = hello.accept().ok().unwrap() {
+                let hello = hello.client_hello();
+                let named = |name: &[u8]| String::from_utf8(name.to_vec()).unwrap();
+                return hello.alpn().unwrap().map(named).collect();
+            }
+        }
+    });
+    let (offered, answered) = tokio::join!(hears, asks(client));
+    assert!(answered.is_err(), "the node only hears");
+    offered.unwrap()
+}
+
+#[tokio::test]
+async fn a_read_in_pieces_gives_each_ask_a_connection_of_its_own() {
+    let id = BlobId::Sha256([7; 32]);
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("read");
+    let leaf = Leaf {
+        id,
+        offset: 0,
+        len: 1,
+    };
+    let streams = NonZeroUsize::new(2).unwrap();
+    assert_eq!(
+        offered(async |node| node.status().await).await,
+        ["h2", "http/1.1"]
+    );
+    assert_eq!(
+        offered(async |node| node.blob(id).await).await,
+        ["http/1.1"]
+    );
+    let leaves = async |node: Client| node.read_leaves(vec![leaf], to, streams).await;
+    assert_eq!(offered(leaves).await, ["http/1.1"]);
 }

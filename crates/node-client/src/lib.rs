@@ -2,6 +2,7 @@
 pub mod carrier;
 mod client;
 mod hold;
+pub mod pieces;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod wire;
@@ -57,6 +58,12 @@ impl Error {
 impl From<tokio_tungstenite::tungstenite::Error> for Error {
     fn from(error: tokio_tungstenite::tungstenite::Error) -> Error {
         Error::Ws(Box::new(error))
+    }
+}
+
+impl From<pieces::Short> for Error {
+    fn from(_: pieces::Short) -> Error {
+        Error::Short
     }
 }
 

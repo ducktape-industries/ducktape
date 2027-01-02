@@ -38,7 +38,7 @@ impl Source {
             Some(Kept::Member(_)) | None => None,
         };
         let joined_at = joined_at
-            .map(|base| Client::using(reqwest::Client::builder(), base, Keepalive::CHROMIUM))
+            .map(|base| Client::using(reqwest::Client::builder, base, Keepalive::CHROMIUM))
             .transpose()?
             .map(|client| client.asking_as(key.clone()));
         let through = members.client()?.asking_as(key.clone());

@@ -35,22 +35,16 @@ pub(crate) async fn downloaded(
     url: &str,
     mut told: impl FnMut(u64, Option<u64>),
 ) -> std::result::Result<Vec<u8>, String> {
-    let failed = |what: &str, error: reqwest::Error| format!("{what}: {}", error.without_url());
-    let answer = from
-        .answer(url)
-        .await
-        .map_err(|error| failed("not reached", error))?;
-    let mut answer = answer
-        .error_for_status()
-        .map_err(|error| failed("refused", error))?;
-    let of = answer.content_length();
+    let mut download = from.download(url).await.map_err(|why| why.to_string())?;
+    let of = download.of;
     let mut bytes = Vec::new();
-    let cut_short = |error: reqwest::Error| failed("cut short", error);
-    while let Some(chunk) = answer.chunk().await.map_err(cut_short)? {
-        bytes.extend_from_slice(&chunk);
-        told(bytes.len() as u64, of);
+    loop {
+        let next = download.next(|got| told(got, of)).await;
+        match next.map_err(|why| why.to_string())? {
+            Some(next) => bytes.extend_from_slice(&next),
+            None => return Ok(bytes),
+        }
     }
-    Ok(bytes)
 }
 
 pub fn unpacked(dir: &Path, name: &str) -> Option<String> {

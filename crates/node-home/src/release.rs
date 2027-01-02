@@ -11,6 +11,7 @@ use node_client::{Tcp, Way};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
+use crate::download::{Download, Undelivered};
 use crate::{Error, On as _, adopted, archive, whole};
 
 pub mod signed;
@@ -138,10 +139,8 @@ impl Channel {
         format!("{}/{FILE}", self.at)
     }
 
-    pub(crate) async fn answer(&self, url: &str) -> reqwest::Result<reqwest::Response> {
-        let http = reqwest::Client::builder().build()?;
-        let asked = http.get(url).build()?;
-        self.way.ask(&http, asked).await
+    pub(crate) async fn download(&self, url: &str) -> Result<Download, Undelivered> {
+        Download::open(self.way.clone(), url, 0).await
     }
 
     pub async fn signed(&self) -> Result<Signed, Refused> {

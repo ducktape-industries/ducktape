@@ -1,8 +1,10 @@
 // Blobs read as one run of records, whole blobs or ranges of their bodies, however many answers
 // carry them: an answer that ends part way is gone on from the byte held, by asking for the rest
-// alone, and ends the read only when it brought nothing.
+// alone, and ends the read only when it brought nothing. One blob asked for alone is read in pieces
+// over several connections (`pieces`).
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use abi::{BlobId, Refusal, reason};
 use futures::{Stream, StreamExt as _, TryStreamExt as _};
@@ -12,10 +14,11 @@ use zstd::stream::raw::{Decoder, InBuffer, Operation as _, OutBuffer};
 
 use super::read::named_body;
 use super::{Client, unanswered};
+use crate::pieces::Pieces;
 use crate::wire::{OUTCOMES_HEADER, Served, route};
 use crate::{Error, Result};
 
-type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>;
+type Chunks = crate::pieces::Chunks<Error>;
 
 /// The form a read asks for its whole blobs in: records as they are, or packed as one zstd stream.
 #[derive(Clone, Copy)]
@@ -55,9 +58,38 @@ impl Section {
 
 impl Client {
     pub async fn blob(&self, id: BlobId) -> Result<Option<Vec<u8>>> {
-        let mut answers = std::pin::pin!(self.blob_stream(vec![id]).await?);
-        let served = answers.next().await.ok_or(Error::Short)??;
-        served.held().map_err(Error::Refused)
+        match self.framed(id).await {
+            Err(Error::Missing(_)) => Ok(None),
+            framed => framed.map(Some),
+        }
+    }
+
+    /// Asks for the whole blob first, since that answer alone says its kind and length, and reads it as far as the
+    /// first piece goes.
+    async fn framed(&self, id: BlobId) -> Result<Vec<u8>> {
+        let client = self.asking_apart();
+        let sent = client.chunks(route::BLOBS, abi::encode(&vec![id])).await?;
+        let (mut framed, rest) = begun(sent, Wanted::Whole(id)).await?;
+        let (header, body) = blob::begun(&framed).ok_or(Error::Misnamed(id))?;
+        let (len, head) = (header.len, framed.len() - body.len());
+        let opening = going_on(framed.split_off(head), rest);
+        let mut pieces = Pieces::new(0..len, opening, move |part| {
+            let opened = client.clone().part_of(id, part);
+            Box::pin(futures::stream::once(opened).try_flatten())
+        });
+        while let Some(piece) = pieces.next(|_| {}).await? {
+            framed.extend_from_slice(&piece);
+        }
+        named_body(id, &framed)?;
+        Ok(framed)
+    }
+
+    async fn part_of(self, id: BlobId, part: Range<u64>) -> Result<Chunks> {
+        let (offset, len) = (part.start, part.end - part.start);
+        let asked = abi::encode(&vec![(id, offset, len)]);
+        let sent = self.chunks(route::BLOBS_RANGES, asked).await?;
+        let (first, rest) = begun(sent, Wanted::Range { id, offset, len }).await?;
+        Ok(going_on(first, rest))
     }
 
     pub async fn blobs(&self, ids: &[BlobId]) -> Result<Vec<Served>> {
@@ -233,6 +265,28 @@ impl Wanted {
         }
         Ok(got)
     }
+}
+
+/// The bytes of the one record `sent` carries, as far as they came when they began, and what brings the rest.
+async fn begun(sent: Chunks, of: Wanted) -> Result<(Vec<u8>, Chunks)> {
+    let mut answer = Answer::counted(sent, 1).await?;
+    let (Wanted::Whole(id) | Wanted::Range { id, .. }) = of;
+    loop {
+        let part = answer.part(of);
+        if !part.is_empty() {
+            return Ok((part.to_vec(), answer.chunks));
+        }
+        match answer.taken(of)? {
+            None => answer.more().await?,
+            Some(Served::Absent) => return Err(Error::Missing(vec![id])),
+            Some(Served::Failed(refusal)) => return Err(Error::Refused(refusal)),
+            Some(Served::Held(_)) => return Err(Error::Misnamed(id)),
+        }
+    }
+}
+
+fn going_on(first: Vec<u8>, rest: Chunks) -> Chunks {
+    Box::pin(futures::stream::iter([Ok(first.into())]).chain(rest))
 }
 
 struct Reading {

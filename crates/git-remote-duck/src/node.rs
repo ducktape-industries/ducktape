@@ -365,7 +365,7 @@ impl Streamed {
 }
 
 pub fn client(base: impl Into<String>) -> Result<Client, String> {
-    let http = reqwest::Client::builder().user_agent(CLIENT);
+    let http = || reqwest::Client::builder().user_agent(CLIENT);
     Client::using(http, base, Keepalive::CHROMIUM)
         .map_err(|error| format!("an HTTP client: {error}"))
 }

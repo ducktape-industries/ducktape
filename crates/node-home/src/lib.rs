@@ -8,6 +8,7 @@ mod built;
 pub mod codings;
 mod config;
 pub mod cpus;
+pub mod download;
 mod firewall;
 mod hold;
 mod inherited;

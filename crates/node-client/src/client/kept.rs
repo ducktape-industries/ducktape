@@ -13,15 +13,18 @@ mod tests;
 #[derive(Clone)]
 pub(super) struct Kept {
     pub(super) http: reqwest::Client,
+    /// Gives each ask under way a connection of its own, by HTTP/1.1. Over HTTP/2 those of `http` share one.
+    pub(super) apart: reqwest::Client,
     pub(super) follows: Arc<follows::Shared>,
 }
 
 impl Kept {
-    pub(super) fn over(http: reqwest::Client) -> Kept {
-        Kept {
-            http,
+    pub(super) fn over(http: impl Fn() -> reqwest::ClientBuilder) -> Result<Kept> {
+        Ok(Kept {
+            http: http().build()?,
+            apart: http().http1_only().build()?,
             follows: Arc::default(),
-        }
+        })
     }
 }
 
@@ -58,14 +61,14 @@ impl UntilMoved {
         path: std::path::PathBuf,
         moves: tokio::sync::watch::Receiver<u64>,
     ) -> Result<UntilMoved> {
-        let kept = Kept::over(over_unix(&path)?);
+        let kept = over_unix(&path)?;
         Ok(UntilMoved { path, moves, kept })
     }
 
     fn kept(&mut self) -> Result<Kept> {
         let moved = self.moves.has_changed().unwrap_or(false);
         if moved {
-            self.kept = Kept::over(over_unix(&self.path)?);
+            self.kept = over_unix(&self.path)?;
             self.moves.mark_unchanged();
         }
         Ok(self.kept.clone())
@@ -73,6 +76,6 @@ impl UntilMoved {
 }
 
 #[cfg(unix)]
-pub(super) fn over_unix(path: &std::path::Path) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder().unix_socket(path).build()?)
+pub(super) fn over_unix(path: &std::path::Path) -> Result<Kept> {
+    Kept::over(|| reqwest::Client::builder().unix_socket(path))
 }

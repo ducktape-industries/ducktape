@@ -4560,7 +4560,8 @@ Every `ducktape` command asks the node once: a refused, reset or cut
 connection, a cut answer and every error status, a 502 or 503 included, reach
 the command as its failure, and nothing asks the node again on a timer. Only a
 blob read goes on past a cut answer, from the byte it holds, for as long as each
-answer brings more (`/v1/blobs/ranges`, below).
+answer brings more (`/v1/blobs/ranges`, below), and one of a long blob is asked over
+several connections at once.
 
 A halo's placed runs ask their node again at its next head when it did not
 answer or did not know the block the ask was signed at, so a run whose call a
@@ -4635,7 +4636,7 @@ ducktape mcp                            # the Model Context Protocol on stdio fo
 ducktape programs                       # every program and its code blob
 ducktape blob get sha256:…              # a blob's framed bytes
 ducktape blob put code.wasm --kind program --wait  # put a bundle, print its ids, wait until it is held
-ducktape blob read sha256:… out.tar     # a files file object (files stat's node.file) into a local file, its chunks over --streams streams [default: CPU count], each checked against its id
+ducktape blob read sha256:… out.tar     # a files file object (files stat's node.file) into a local file, its chunks over --streams streams [default: CPU count], each taking the next 2 MiB and each chunk checked against its id
 ```
 
 A program is named as `ducktape schema` lists it: the ones a network can't do
@@ -5615,7 +5616,29 @@ for ranges itself does so only where it trusts the node for the returned bytes.
 An answer of sections is short, and one that is cut fails the call.
 A session's answer (`/v1/session`) is not gone on from: a halo's run whose answer
 broke asks again at its node's next head.
- A blob's roster row
+
+A way through the internet can lose so many packets that a connection on it crawls for as long
+as it lasts, while one opened beside it goes another way and does not. So a long read never waits
+for one connection (`node_client::pieces`). It is cut into pieces of 2 MiB, at most three
+connections each take the next, and one that comes free when all are asked for asks again for a
+piece still missing, from the bytes that are here; whoever brings its last byte ends the other ask.
+Its asks go over HTTP/1.1, where each under way has a connection of its own; over HTTP/2 those to
+one server would share one connection, and so one way.
+Nothing is timed there either. An ask that brought no byte is not asked again, and the read ends
+with its error once no other ask is under way. At most 16 pieces are held until those before them
+are here, and the last two of a read may come twice.
+
+`blob` and `blob_body` of `node_client::Client` read so, however the client was made: the first ask
+is for the whole blob, whose answer alone says its kind and length, and is let go of after the first
+piece; the others are for ranges. `read_leaves` takes runs of leaves as long as a piece, over as many
+streams as it is told. A release's files come so too (`node_home::download`): the release channel,
+the programs pack, a node's next core, and what `ducktape get` puts on a computer. Each ask names
+its bytes with `Range` and, from the second on, the file by the first answer's `ETag` with
+`If-Range`. A server that answers with the whole file instead is read over that one connection. A
+blob list (`blobs`, `blob_stream`), and with it git's objects and what a node fetches from another,
+is one answer at a time.
+
+A blob's roster row
 names the programs that hold it. A put holds its blob on a line the program
 names (`BlobPut { hash, kind, body, line }`: a path, a slot, or for a one-off
 the blob's own id) until a newer put by that program on the same line, or

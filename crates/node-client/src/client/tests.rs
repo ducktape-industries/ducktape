@@ -396,7 +396,7 @@ async fn a_kept_alive_client_has_the_os_probe_both_its_http_and_its_websocket_so
         interval: Duration::from_secs(43),
     };
     let client = Client::using(
-        reqwest::Client::builder(),
+        reqwest::Client::builder,
         format!("http://{peer}"),
         keepalive,
     )

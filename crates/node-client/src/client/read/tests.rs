@@ -130,23 +130,27 @@ fn a_leaf_laid_at_another_length_than_its_body_is_refused() {
 }
 
 #[test]
-fn the_leaves_are_cut_into_one_contiguous_range_a_stream() {
-    let (_, leaves) = laid(&[b"a", b"b", b"c", b"d", b"e"]);
-    let cut = |streams: usize| -> Vec<usize> {
-        ranges(&leaves, NonZeroUsize::new(streams).unwrap())
-            .map(<[Leaf]>::len)
-            .collect()
+fn the_leaves_are_cut_into_runs_of_a_piece_as_they_follow_each_other() {
+    let leaf = |len| Leaf {
+        id: BlobId::Sha256([0; 32]),
+        offset: 0,
+        len,
     };
-    assert_eq!(cut(1), vec![5]);
-    assert_eq!(cut(2), vec![3, 2]);
-    assert_eq!(cut(5), vec![1, 1, 1, 1, 1]);
-    assert_eq!(cut(8), vec![1, 1, 1, 1, 1]);
-    assert_eq!(ranges(&[], ONE).count(), 0);
+    let cut = |lens: &[u64]| -> Vec<usize> {
+        let leaves: Vec<Leaf> = lens.iter().copied().map(leaf).collect();
+        runs(&leaves).into_iter().map(<[Leaf]>::len).collect()
+    };
+    let half = PIECE / 2;
+    assert_eq!(cut(&[half, half, half, half, 7]), vec![2, 2, 1]);
+    assert_eq!(cut(&[1, 2, 3]), vec![3]);
+    assert_eq!(cut(&[PIECE + 1, 1]), vec![1, 1]);
+    assert_eq!(cut(&[]), Vec::<usize>::new());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn several_streams_each_land_their_range_and_together_name_every_lacking_leaf() {
-    let bodies: Vec<Vec<u8>> = (0..7u8).map(|n| vec![n; 3 + n as usize]).collect();
+async fn several_streams_each_land_their_runs_and_together_name_every_lacking_leaf() {
+    let len = |n: u8| (PIECE / 2) as usize + usize::from(n);
+    let bodies: Vec<Vec<u8>> = (0..7u8).map(|n| vec![n; len(n)]).collect();
     let borrowed: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
     let (framed, leaves) = laid(&borrowed);
     let lacking = [1, 5];
@@ -173,14 +177,38 @@ async fn several_streams_each_land_their_range_and_together_name_every_lacking_l
             true => vec![0; leaf.len as usize],
             false => bodies[index].clone(),
         };
-        assert_eq!(written[range], expected[..], "leaf {index}");
+        assert!(written[range] == expected[..], "leaf {index}");
     }
     let whole = serving(framed);
     whole
         .read_leaves(leaves, to.clone(), NonZeroUsize::new(3).unwrap())
         .await
         .unwrap();
-    assert_eq!(std::fs::read(&to).unwrap(), bodies.concat());
+    assert!(std::fs::read(&to).unwrap() == bodies.concat());
+}
+
+#[tokio::test]
+async fn a_run_whose_answer_never_ends_is_read_by_a_stream_that_came_free() {
+    let bodies: Vec<Vec<u8>> = (0..3u8).map(|n| vec![n; PIECE as usize]).collect();
+    let borrowed: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
+    let (framed, leaves) = laid(&borrowed);
+    let crawling = leaves[0].id;
+    let crawls = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let answering = move |body: bytes::Bytes| async move {
+        let ids: Vec<BlobId> = abi::decode(&body).unwrap();
+        if ids == [crawling] && crawls.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
+        let at = leaves.iter().position(|leaf| ids == [leaf.id]).unwrap();
+        wire(&[Some(&framed[at])])
+    };
+    let (_, leaves) = laid(&borrowed);
+    let node = sim::client(Router::new().route(route::BLOBS, post(answering)));
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("read");
+    let streams = NonZeroUsize::new(2).unwrap();
+    node.read_leaves(leaves, to.clone(), streams).await.unwrap();
+    assert!(std::fs::read(&to).unwrap() == bodies.concat());
 }
 
 #[tokio::test]
