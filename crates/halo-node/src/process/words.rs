@@ -140,6 +140,11 @@ pub fn words(
     lines
 }
 
+/// What the person at a Mac is told before its firewall asks them about `program`, which its window calls so.
+pub fn press_allow(program: &str) -> String {
+    format!("If macOS asks whether \"{program}\" can accept incoming connections, press Allow.")
+}
+
 /// What a computer says while its join waits for whoever the invite is for.
 pub fn asks(network: &str, computer: &str, key: &[u8]) -> Vec<String> {
     let key = short(key);

@@ -23,7 +23,7 @@ use crate::{HaloStands, Taken};
 mod words;
 
 use words::asks;
-pub use words::{ByHand, KeptBy, Lent, words};
+pub use words::{ByHand, KeptBy, Lent, press_allow, words};
 
 #[derive(Clone, Debug, Default)]
 pub struct Bootstrap {

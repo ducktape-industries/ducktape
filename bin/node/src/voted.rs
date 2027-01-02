@@ -19,6 +19,9 @@ use program_client::asks;
 use serde_json::{Value, json};
 
 use crate::{Put, Sentence as _, blob_id, blob_json};
+use unsigned::{Beside, beside};
+
+mod unsigned;
 
 const PAGE: u32 = 100;
 const GIT_REMOTE: &str = "git-remote-duck";
@@ -42,6 +45,7 @@ pub enum CoreVerb {
     #[command(
         about = "build the voted core again from the commit and the inputs its vote names, and \
                  print for each platform's node and halo whether the file is the voted one (same), \
+                 that program under another code signature, whose this does not check (signed), \
                  another (different), or not one this computer builds (unbuilt). It checks the \
                  cores still voted on, or the adopted one while none is. The build runs that \
                  commit's own code as you, and reads of the vote only the inputs that code \
@@ -55,6 +59,12 @@ pub enum CoreVerb {
         )]
         toolchain: Option<PathBuf>,
     },
+    #[command(
+        about = "say whether two files of a node or halo are one and the same (same), a Mac's that \
+                 differ in their code signature alone (signed), or different, which fails. It asks \
+                 no network"
+    )]
+    Compare { built: PathBuf, other: PathBuf },
     #[command(
         about = "put on the network the node and halo of each platform that the connected node's \
                  release channel offers, and print the motion that names them, as JSON for the \
@@ -207,12 +217,12 @@ pub async fn talk(
                 cores.push(adopted);
             }
             let scratch = workspace.dir().join(node_home::names::CORE_CHECK);
-            let check = |core: &Value| {
-                let checked = checked(&scratch, core, toolchain.as_deref());
+            let check = async |core: &Value| {
+                let checked = checked(&scratch, core, toolchain.as_deref(), client).await;
                 std::fs::remove_dir_all(&scratch).ok();
                 checked
             };
-            each_checked(&cores, check, printed)
+            each_checked(&cores, check, printed).await
         }
         Some(CoreVerb::Put { commit }) => {
             let tried = adopted::commit(&commit).ok_or("a core is named by its whole commit id")?;
@@ -227,6 +237,22 @@ pub async fn talk(
             }
             printed(&motion)
         }
+        Some(CoreVerb::Compare { .. }) => unreachable!("handled before the client is built"),
+    }
+}
+
+pub fn compare(built: &Path, other: &Path) -> Result<(), String> {
+    let read =
+        |file: &Path| std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()));
+    let told = beside(&read(built)?, &read(other)?);
+    println!("{}", told.word());
+    match told {
+        Beside::Same | Beside::Signed => Ok(()),
+        Beside::Different => Err(format!(
+            "{} is not the program {} is",
+            other.display(),
+            built.display()
+        )),
     }
 }
 
@@ -290,14 +316,14 @@ async fn put(workspace: &Workspace, client: &Client, binary: &CoreBinary) -> Res
     put.held(client, Put::bundle(receipt)?).await.map(drop)
 }
 
-fn each_checked(
+async fn each_checked(
     cores: &[Value],
-    check: impl Fn(&Value) -> Result<Checked, String>,
+    check: impl AsyncFn(&Value) -> Result<Checked, String>,
     mut tell: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let (mut differ, mut unchecked) = (0, 0);
     for core in cores {
-        match check(core) {
+        match check(core).await {
             Ok(checked) => {
                 differ += usize::from(checked.differs);
                 tell(&checked.report)?;
@@ -353,7 +379,12 @@ struct Checked {
     differs: bool,
 }
 
-fn checked(scratch: &Path, core: &Value, toolchain: Option<&Path>) -> Result<Checked, String> {
+async fn checked(
+    scratch: &Path,
+    core: &Value,
+    toolchain: Option<&Path>,
+    client: &Client,
+) -> Result<Checked, String> {
     let source = &core["source"];
     if source.is_null() {
         return Err(
@@ -367,44 +398,70 @@ fn checked(scratch: &Path, core: &Value, toolchain: Option<&Path>) -> Result<Che
     let said = said.map_or(Value::Null, |said| {
         serde_json::from_slice(&said).unwrap_or_default()
     });
-    Ok(compared(core, &built, &said))
+    let voted = async |voted: BlobId| {
+        let framed = client.blob(voted).await.sentence()?;
+        framed.ok_or(format!(
+            "the network holds no file {}",
+            blob::name_of(&voted)
+        ))
+    };
+    compared(core, &built, &said, voted).await
 }
 
-fn compared(core: &Value, built: &Path, said: &Value) -> Checked {
+async fn compared(
+    core: &Value,
+    built: &Path,
+    said: &Value,
+    voted: impl AsyncFn(BlobId) -> Result<Vec<u8>, String>,
+) -> Result<Checked, String> {
     let mut differs = false;
-    let platforms = core["platforms"].as_array().into_iter().flatten();
-    let platforms: Vec<Value> = platforms
-        .map(|platform| {
-            let name = platform["name"].as_str().unwrap_or_default();
-            let mut told = json!({ "name": name });
-            for (role, program) in [(Role::Node, "ducktape"), (Role::Halo, "halo")] {
-                let file = built.join(format!("{program}-{name}"));
-                let same = kept_as(&file).map(|own| Ok(own) == blob_of(platform, role));
-                differs |= same == Some(false);
-                told[field(role)] = match same {
-                    Some(true) => "same".into(),
-                    Some(false) => "different".into(),
-                    None => "unbuilt".into(),
-                };
-            }
-            told
-        })
-        .collect();
-    let voted = &core["source"]["executes"];
+    let mut platforms = Vec::new();
+    for platform in core["platforms"].as_array().into_iter().flatten() {
+        let name = platform["name"].as_str().unwrap_or_default();
+        let mut told = json!({ "name": name });
+        for (role, program) in [(Role::Node, "ducktape"), (Role::Halo, "halo")] {
+            let file = std::fs::read(built.join(format!("{program}-{name}")));
+            told[field(role)] = match file {
+                Err(_) => "unbuilt".into(),
+                Ok(file) => {
+                    let held = held_against(&file, blob_of(platform, role)?, &voted).await?;
+                    differs |= held == Beside::Different;
+                    held.word().into()
+                }
+            };
+        }
+        platforms.push(told);
+    }
     let executes = match said["executes"].is_null() {
         true => "unbuilt",
-        false if said["executes"] == *voted => "same",
+        false if said["executes"] == core["source"]["executes"] => "same",
         false => "different",
     };
     differs |= executes == "different";
     let source = &core["source"];
     let report = json!({ "source": source, "executes": executes, "platforms": platforms });
-    Checked { report, differs }
+    Ok(Checked { report, differs })
 }
 
-fn kept_as(file: &Path) -> Option<BlobId> {
-    let body = std::fs::read(file).ok()?;
-    let framed = blob::frame(CORE_KIND, &body).ok()?;
+/// A vote names a file by its hash, which tells the same one. Only a Mac's has to be read to tell its signature from it.
+async fn held_against(
+    built: &[u8],
+    named: BlobId,
+    voted: impl AsyncFn(BlobId) -> Result<Vec<u8>, String>,
+) -> Result<Beside, String> {
+    if kept_as(built) == Some(named) {
+        return Ok(Beside::Same);
+    }
+    if !unsigned::is_of_a_mac(built) {
+        return Ok(Beside::Different);
+    }
+    let framed = voted(named).await?;
+    let (_, file) = blob::parse(&framed).ok_or("the voted file is no framed blob")?;
+    Ok(beside(built, file))
+}
+
+fn kept_as(file: &[u8]) -> Option<BlobId> {
+    let framed = blob::frame(CORE_KIND, file).ok()?;
     blob::id_of(HashKind::Sha256, &framed).ok()
 }
 
@@ -504,9 +561,14 @@ mod tests {
     use abi::open::Later;
     use abi::protocol::{Binary, Input, Platform};
     use borsh::schema::BorshSchemaContainer;
+    use futures::executor::block_on;
     use noded::wire::CorePlatform;
 
     use super::*;
+
+    async fn unread(_: BlobId) -> Result<Vec<u8>, String> {
+        panic!("a file is read only where the vote may name it signed")
+    }
 
     fn voted(node: &BlobId, halo: &BlobId, name: &str) -> Value {
         json!({
@@ -522,14 +584,13 @@ mod tests {
         for (file, body) in [("ducktape-here", "node"), ("halo-here", "halo")] {
             std::fs::write(dir.path().join(file), body).unwrap();
         }
-        let id = |file: &str| kept_as(&dir.path().join(file)).unwrap();
-        let (node, halo) = (id("ducktape-here"), id("halo-here"));
+        let (node, halo) = (kept_as(b"node").unwrap(), kept_as(b"halo").unwrap());
         let source = json!({ "executes": 12 });
         let core = json!({
             "platforms": [voted(&node, &halo, "here"), voted(&node, &halo, "elsewhere")],
             "source": source,
         });
-        let told = compared(&core, dir.path(), &source);
+        let told = block_on(compared(&core, dir.path(), &source, unread)).unwrap();
         assert!(!told.differs);
         assert_eq!(
             told.report["platforms"],
@@ -539,13 +600,45 @@ mod tests {
             ])
         );
         let core = json!({ "platforms": [voted(&node, &node, "here")], "source": source });
-        let told = compared(&core, dir.path(), &json!({ "executes": 13 }));
+        let newer = json!({ "executes": 13 });
+        let told = block_on(compared(&core, dir.path(), &newer, unread)).unwrap();
         assert!(told.differs);
         assert_eq!(told.report["executes"], "different");
         let platform = &told.report["platforms"][0];
         assert_eq!(
             (&platform["node"], &platform["halo"]),
             (&json!("same"), &json!("different"))
+        );
+    }
+
+    #[test]
+    fn a_macs_voted_file_is_read_to_tell_its_publishers_signature_from_another_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |code: &[u8], signature: &[u8]| unsigned::tests::program(code, signature);
+        for (file, code) in [("ducktape-here", b"node"), ("halo-here", b"halo")] {
+            std::fs::write(dir.path().join(file), of(code, b"a hash")).unwrap();
+        }
+        let signed = [of(b"node", &[7; 64]), of(b"hal0", &[7; 64])];
+        let ids = signed.each_ref().map(|file| kept_as(file).unwrap());
+        let source = json!({ "executes": 12 });
+        let core = json!({ "platforms": [voted(&ids[0], &ids[1], "here")], "source": source });
+        let held = async |id: BlobId| -> Result<Vec<u8>, String> {
+            let file = signed.iter().zip(ids).find(|(_, named)| *named == id);
+            Ok(blob::frame(CORE_KIND, file.unwrap().0).unwrap())
+        };
+        let told = block_on(compared(&core, dir.path(), &source, held)).unwrap();
+        assert!(told.differs, "the halo is another program");
+        assert_eq!(
+            told.report["platforms"],
+            json!([{ "name": "here", "node": "signed", "halo": "different" }])
+        );
+        let gone = async |_: BlobId| -> Result<Vec<u8>, String> {
+            Err("the network holds it no more".to_owned())
+        };
+        let told = block_on(compared(&core, dir.path(), &source, gone));
+        assert!(
+            told.is_err(),
+            "a file nobody could read is no other program"
         );
     }
 
@@ -558,14 +651,14 @@ mod tests {
         let cores = [json!({ "source": null }), json!({ "source": 1 })];
         let run = |differs| {
             let mut reports = Vec::new();
-            let check = |core: &Value| match core["source"].is_null() {
+            let check = async |core: &Value| match core["source"].is_null() {
                 true => Err("no source".to_owned()),
                 false => Ok(told(differs)),
             };
-            let ended = each_checked(&cores, check, |report| {
+            let ended = block_on(each_checked(&cores, check, |report| {
                 reports.push(report.clone());
                 Ok(())
-            });
+            }));
             assert_eq!(reports[0]["unchecked"], "no source");
             assert_eq!(reports[1]["executes"], "same");
             ended.unwrap_err()

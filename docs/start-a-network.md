@@ -58,6 +58,8 @@ ducktape --workspace "$ROOT/node" service install
 
 On a Mac, macOS then asks once whether `Ducktape node` may find devices on the local network. Have the person allow it at that Mac's screen: until then their other devices at home reach this node only by way of the internet. If they said no, or nobody was at the screen, `status` says so on its `beside` line, and System Settings, Privacy & Security, Local Network is where they allow it later.
 
+A Mac whose firewall is on may ask one thing more: whether `ducktape` can accept incoming network connections. They press Allow there. That firewall lets a release's node in without asking, by the signature on it, unless somebody turned this off in its options, and it asks about a node you built yourself.
+
 Where no user service manager answers, such as a container with no user session, start it apart from your shell instead:
 
 ```sh

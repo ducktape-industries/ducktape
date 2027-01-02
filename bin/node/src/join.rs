@@ -139,6 +139,9 @@ fn lent(
 fn kept_running(workspace: &Workspace) -> Result<(Option<ByHand>, Settled), String> {
     let dir = service::workspace_dir(workspace.dir())?;
     let program = this_program()?;
+    if node_home::firewall_asks_about(&program) {
+        println!("{}", process::press_allow("ducktape"));
+    }
     let installed = service::stop(&service::service_id(&dir))
         .map_err(Refused::from)
         .and_then(|()| lifetime::install(workspace, &program));

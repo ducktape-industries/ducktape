@@ -786,7 +786,8 @@ given. A service already running as install would define it is left running. Eac
 with the binary install ran as where there is none, starts it
 again at each login and after every end that was not asked for, however often it
 fails (ten seconds apart), and appends its output to the workspace's
-`service.log`. A node that `start` or a terminal runs ends only once its service is
+`service.log`. The LaunchAgent names the desktop app as the one it belongs to, for the list of Login
+Items in System Settings, where macOS would name a signed `ducktape` by its publisher alone. A node that `start` or a terminal runs ends only once its service is
 defined, and `start` runs it again where the service manager then does not take it.
 `node_home::service::registered` reads the definitions back as
 the nodes kept so, which is how `ducktape nodes` and the desktop app find a node
@@ -1196,7 +1197,12 @@ protocol version they execute, out of the `source` the release names. A vote
 carries it, so any validator's owner can hold the voted files against the code:
 `ducktape core check` builds them again with the voted commit's own
 `ops/build-core.sh` and prints for each platform whether a file is the same,
-different, or not one this computer builds. That build gets of this computer's
+different, or not one this computer builds. A Mac's voted files carry their publisher's
+signature, which no build makes again (`ops/README.md` § A ducktape release): `signed`
+says that the file is the one built but for its signature, which the check reads the voted file for. It
+does not look at whose signature that is: `codesign -dvv --entitlements - <file>` on a Mac says who signed
+the voted file and what it asks macOS for.
+`ducktape core compare <built> <other>` says the same of any two files. That build gets of this computer's
 environment its `PATH`, `HOME`, `TMPDIR` and `DEVELOPER_DIR`, and of the vote only
 the inputs the commit's own script declares (`ops/build-core.sh --inputs`), so a
 vote cannot run or change anything its commit does not hold. A vote that names another input, no source, or one that

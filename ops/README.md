@@ -10,9 +10,21 @@ A core goes first to the network that publishes it, and to others once that
 network runs it. `.forge/workflows/release-ducktape-next.toml` runs on a forge
 `Dispatch` of `next` at a core commit, builds that commit's node and halo for each
 platform as a release does (`ops/release-ducktape.sh core-<platform>`) and publishes
-nothing. What each platform's check leaves stays on the network as blobs of kind
-`core`, and its `motion` check prints the vote that names them
-([`node-roll/README.md`](node-roll/README.md)).
+nothing. Its `macos-sign` check has the signer put the publisher's Developer ID
+signature on the Mac's two files (app `ops/signer/ducktape-sign.sh`), and `motion`
+takes them only where nothing but the signature is another than in the build. What the
+Linux checks leave, and the signed files that `motion` leaves, stay on the network as
+blobs of kind `core`, and `motion` prints the vote that names them
+([`node-roll/README.md`](node-roll/README.md)). The signer signs commits of `main` alone.
+
+A Mac's node and halo are signed because its firewall lets a program with such a
+signature take connections by itself, and asks the person about any other: a build
+of ours has a signature that is no more than its hash, so the question would come back
+with every core. They are signed here, before the vote, since each Mac runs the
+very file its network voted for. A signature can't be made again from the commit, so
+whoever builds the core again holds a Mac's file to the voted one without it: `ducktape core
+compare`, which cuts a file where its signature begins (`bin/node/src/voted/unsigned.rs`)
+and which `motion`, `same` and `ducktape core check` all go by.
 
 `.forge/workflows/release-ducktape-stable.toml` runs on a `Dispatch` of
 `stable` at a core `main` commit and offers that core to every network that reads the
@@ -52,7 +64,8 @@ channel's pack, which `ran` leaves as `programs.commit` (`programs_of_this_relea
 `ops/release-ducktape.sh`).
 `same` then holds each node and halo built again to the files
 that vote named, or to those the channel names, since a file that came out otherwise is
-one nobody has run (`ops/next.py`).
+one nobody has run (`ops/next.py`). A Mac's it holds to them without their signature, and it hands on
+the named, signed ones, which go out in place of the ones built.
 
 This channel is a page of files, which a network's owner sees only on the Software page. A
 network that takes its updates over a link is asked for the core by one approval request,
@@ -150,12 +163,12 @@ changing what is built.
 | `linux-x86_64` | a compute machine, linked by the toolchain's zig against glibc 2.28 (`<toolchain>/bin/x86_64-linux-gnu.2.28-cc`, `toolchain/install`), so it runs on any glibc from 2.28 on | `ducktape-linux-x86_64` and `halo-linux-x86_64` (the halo binary, `halo-bin`), each with its `.sha256`, either of which runs as git-remote-duck when called by that name; `source.json`; `ducktape-found-linux-x86_64` (the founding CLI, app `crates/found`), `ducktape-screens-linux-x86_64` (app `crates/screens`) and `git-remote-duck-linux-x86_64` (git's helper for `duck://` links alone, `crates/git-remote-duck`), and `ducktape-sealed-linux-x86_64` (programs `crates/lib/encryption/ducktape-sealed`), each with its `.sha256` |
 | `linux-aarch64` | a compute machine, built the same way against glibc 2.28 (`<toolchain>/bin/aarch64-linux-gnu.2.28-cc`) | `ducktape-linux-aarch64`, `halo-linux-aarch64`, `ducktape-found-linux-aarch64`, `ducktape-screens-linux-aarch64`, `git-remote-duck-linux-aarch64` and `ducktape-sealed-linux-aarch64`, each with its `.sha256` |
 | `macos-aarch64` | a Mac: a compute run confined by Seatbelt, wanting `mac-release`, which the app's development builds never want, so none of them holds a release up | `ducktape-macos-aarch64`, `halo-macos-aarch64`, `ducktape-found-macos-aarch64`, `ducktape-screens-macos-aarch64`, `git-remote-duck-macos-aarch64` and `ducktape-sealed-macos-aarch64`, each with its `.sha256` |
-| `same` | a compute machine, building nothing | none: it passes when each platform's `ducktape` and `halo` is the file that the network the run reached voted for, or that the channel names |
+| `same` | a compute machine, building nothing | `ducktape-macos-aarch64` and `halo-macos-aarch64` as they were voted, signed, each with its `.sha256`, for `mirror`; it passes when each platform's `ducktape` and `halo` is the file that the network the run reached voted for, or that the channel names, a Mac's but for its signature |
 | `founds` | a compute slot labelled `udp`, whose sandbox gives a run UDP and Unix sockets of its own, and `after-landing` | none: it passes when `linux-x86_64`'s `ducktape` and `ducktape-found` found a network from the pack of `programs` to its end, answering the model account with `later`, and `all` where an earlier pack asks which apps may work on the computer (`ops/founding.py`; `ducktape-found` ends 0) |
 | `told` | a compute machine, building nothing | `told.json`, what the node of the network the run reached tells at `/v1/health` (`used.py told`), which only `cost` reads |
 | `cost` | a compute slot labelled `udp` and `after-landing`, so no landing waits behind it | `out/costs.json` beside its log in files: what each stable release so far spends while nobody uses it and what the network the run reached had spent on its programs by then (`told.json`), this one last (§ What a release costs, § What a network's programs cost). `mirror` does not need it, so it never holds a release back |
 | `source` | a compute machine, with the host's git | `core/`, `programs/` and `app/`: core's and app's `main` as far as the commit this release is of, and programs' commit in the pack, on `main` or on a branch `stable/*`, each with its history and under the name `main`, as the files git reads from any static server (`HEAD`, `info/refs`, `objects/info/packs` and one pack) |
-| `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256`, `release.signed.json`, then `release.json` |
+| `mirror` | the signer (63), app `ops/signer/ducktape-mirror.sh` | uploads to R2 what `source` made under `source/`, then under `ducktape/`: both packs, each binary and its `.sha256` (the Mac's node and halo from `same`, which are signed), `release.signed.json`, then `release.json` |
 
 A check reads of the network what every compute run may there (compute's `allow_reads`), and one whose job says `reads` in its `with` reads what that names and nothing else, so it names forge too where its steps fetch from it. forge-ci passes `with` on for a commit on `main` alone. `ran` reads the vote and forge, which its `git` fetches core's history from, `same` the vote, `told` everything, since a node answers `/v1/health` to nothing less, and `cost` what earlier releases kept. No check that builds names more than every run reads, since the libraries it builds with could read it too. Where runs may read less than everything, `allow_reads` lets forge-ci's account read this much, or compute refuses `ran` and the release ends there.
 

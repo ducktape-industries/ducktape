@@ -1574,6 +1574,10 @@ fn execute(cli: Cli) -> Result<(), String> {
             anyway,
         } => lifetime::remove(&workspace, ends_network, anyway),
         Verb::Founded => founded(&workspace),
+        #[cfg(unix)]
+        Verb::Core {
+            verb: Some(voted::CoreVerb::Compare { built, other }),
+        } => voted::compare(&built, &other),
         Verb::Fork(ForkVerb::New { from }) => {
             let log = workspace.settings().sentence()?.log;
             Logs::install(log.as_deref())?;
@@ -2931,12 +2935,16 @@ fn set_up_first(
     let address = format!("http://{}", reached_from_another_computer(at));
     let settings = workspace.settings().sentence()?;
     let log = flags.log.clone().or(settings.log);
+    let firewall_asks = node_home::firewall_asks_about(&adopted::own_program().sentence()?);
     let ended = Runner::new(runtime_config(workspace)).start(|context| async move {
         Logs::install(log.as_deref())?;
         let mut signalled = Box::pin(signalled().sentence()?);
         let web = noded::Web::start(workspace, page, pairing);
         let code_shown = code.to_string();
         print!("{}", words.waiting(&ink, &address, &code_shown));
+        if firewall_asks {
+            print!("{}", words.press_allow());
+        }
         hold.serving().sentence()?;
         let setting_up = noded::set_up(
             Steady::new(context),

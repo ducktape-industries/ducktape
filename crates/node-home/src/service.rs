@@ -474,6 +474,10 @@ fn said(error: impl std::fmt::Display) -> String {
 
 #[cfg(any(target_os = "macos", test))]
 const LAUNCHD_FILES: (&str, &str) = ("industries.ducktape.node.", ".plist");
+/// The desktop app, whose name System Settings then gives a node or halo its publisher signed
+/// (launchd.plist(5), `AssociatedBundleIdentifiers`).
+#[cfg(any(target_os = "macos", test))]
+const DESKTOP_APP: &str = "industries.ducktape.mobile";
 
 #[cfg(any(target_os = "macos", test))]
 fn launchd_label(id: &str) -> String {
@@ -501,6 +505,7 @@ fn plist(unit: &Unit) -> String {
          \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\"><dict>\n\
          <key>Label</key><string>{label}</string>\n\
+         <key>AssociatedBundleIdentifiers</key><string>{DESKTOP_APP}</string>\n\
          <key>ProgramArguments</key><array>{arguments}</array>\n\
          <key>RunAtLoad</key><true/>\n\
          <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
@@ -1470,6 +1475,9 @@ mod tests {
         let plist = plist(&unit());
         let label = "<key>Label</key><string>industries.ducktape.node.1a2b3c4d</string>";
         assert!(plist.contains(label), "{plist}");
+        let app =
+            "<key>AssociatedBundleIdentifiers</key><string>industries.ducktape.mobile</string>";
+        assert!(plist.contains(app), "{plist}");
         let arguments = "<array><string>/Users/a b/.local/bin/ducktape</string>\
                          <string>--workspace</string><string>/Users/a b/.ducktape</string>\
                          <string>run</string></array>";

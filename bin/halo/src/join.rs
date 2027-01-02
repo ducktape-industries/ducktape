@@ -97,6 +97,10 @@ fn kept_running(
     let bootstrap = Bootstrap::default();
     let unit = unit(workspace, flags, &bootstrap, None, None, &dir, id.clone());
     let (unit, http) = unit.map_err(not_started)?;
+    let program = std::env::current_exe().map_err(|error| not_started(error.to_string()))?;
+    if node_home::firewall_asks_about(&program) {
+        println!("{}", process::press_allow("halo"));
+    }
     match install(workspace, &unit) {
         Ok(()) => {}
         Err(Refused::NoManager(none)) => {

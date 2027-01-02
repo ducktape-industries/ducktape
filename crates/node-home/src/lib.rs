@@ -8,6 +8,7 @@ mod built;
 pub mod codings;
 mod config;
 pub mod cpus;
+mod firewall;
 mod hold;
 mod inherited;
 mod kept;
@@ -37,6 +38,7 @@ pub use config::{
     LoadSettings, Settings, permits,
 };
 pub use cpus::CpuList;
+pub use firewall::firewall_asks_about;
 pub use hold::{End, Hold, Holder, Keeping, NodeEnded, Phase, Record, Turn};
 pub use kept::kept_here;
 pub use logout::stops_at_logout;

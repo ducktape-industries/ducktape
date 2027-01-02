@@ -243,8 +243,8 @@ makes_of_programs = lambda job: any(given["path"] == "programs" for given in job
 unread = [job["id"] for job in stable if makes_of_programs(job) and "ran" not in needs[job["id"]]]
 assert not unread, f"{unread} make something of programs and are not handed the release `ran` left"
 assert {"same", "founds"} <= set(needs["mirror"]) and "founds" in needs["told"] and "told" in needs["cost"]
-kinds = {job["id"]: job.get("outputs") for job in first if job["id"] != "motion"}
-assert set(kinds.values()) == {"core"}, f"a network runs a node or halo from a blob of kind core alone: {kinds}"
+kept = {job["id"] for job in first if job.get("outputs") == "core"}
+assert kept == {"linux-x86_64", "linux-aarch64", "motion"}, f"a network runs a node or halo from a blob of kind core alone, a Mac's from the signed one that motion leaves: {kept}"
 reads_more = {job["id"]: job for job in stable + first if "with" in job}
 builds = [job for job, of in reads_more.items() if of.get("inputs") or "image" in of and of["with"]["reads"] == "everything"]
 assert not builds, f"{builds} run what others wrote, which could then read what the network's members did"

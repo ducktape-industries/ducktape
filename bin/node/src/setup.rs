@@ -66,6 +66,17 @@ impl Words {
         )
     }
 
+    pub(super) fn press_allow(self) -> String {
+        let said = match self {
+            Self::English => halo_node::process::press_allow("ducktape"),
+            Self::Korean => {
+                "macOS가 “ducktape”에 들어오는 네트워크 연결을 허용할지 물으면 허용을 누르세요."
+                    .to_owned()
+            }
+        };
+        format!("  {said}\n\n")
+    }
+
     pub(super) fn ready(self, ink: &Ink, set_up: &noded::SetUp, key: &Path) -> String {
         let noded::SetUp::Founded { network, halo } = set_up;
         let (said, reached, title, why) = match self {
@@ -147,6 +158,17 @@ mod tests {
             for text in ["pond", "/srv/pond/identity.key", lost, warning, power] {
                 assert!(said.contains(text), "{said}");
             }
+        }
+    }
+
+    #[test]
+    fn a_person_at_a_mac_is_told_the_button_its_firewall_shows_them() {
+        for (words, button) in [
+            (Words::English, "press Allow"),
+            (Words::Korean, "허용을 누르세요"),
+        ] {
+            let said = words.press_allow();
+            assert!(said.contains("ducktape") && said.contains(button), "{said}");
         }
     }
 }

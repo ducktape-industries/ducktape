@@ -1,4 +1,4 @@
-"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already and the dispatch names a commit of programs, and leaves the channel's release, with what people do by hand for the new core, and the programs commit in it for a new core, and that commit alone for the other; `next.py beside` hands on the very pack that release names, recorded for the new core; `next.py same` only the very files that vote or the channel names; and `next.py motion` names every platform's files as the network keeps them and what they were built from."""
+"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already and the dispatch names a commit of programs, and leaves the channel's release, with what people do by hand for the new core, and the programs commit in it for a new core, and that commit alone for the other; `next.py beside` hands on the very pack that release names, recorded for the new core; `next.py same` only the very files that vote or the channel names, a Mac's but for its signature, and leaves the Mac's as they were named; and `next.py motion` names every platform's files as the network keeps them, the Mac's as they came signed, and what they were built from."""
 import hashlib
 import http.server
 import json
@@ -10,7 +10,7 @@ import threading
 from datetime import datetime, timezone
 
 SCRIPT = pathlib.Path(__file__).with_name("next.py")
-FORGE, CHECKOUT = (tempfile.TemporaryDirectory() for _ in range(2))
+FORGE, CHECKOUT, HELD = (tempfile.TemporaryDirectory() for _ in range(3))
 
 
 def git(folder, *asked):
@@ -50,11 +50,33 @@ WHY = "a stranger could stop a node\nBy hand: none"
 DUCKTAPE = b"""#!/bin/sh
 case "$4 $5 $6 $7" in
 "$NODE wallet new reader") ;;
+"$NODE blob get sha256:"*) cat "$HELD/${7#sha256:}" ;;
 "$NODE query valset \\"turns\\"") echo "$TURNS" ;;
 "$NODE query valset {\\"core\\": {\\"version\\": 23}}") echo "$CORE" ;;
 *) exit 1 ;;
 esac
 """
+SIGNATURE = " signed"
+COMPARES = f"""#!/bin/sh
+[ "$1 $2" = "core compare" ] || exit 1
+built=$(cat "$3") other=$(cat "$4")
+case "$other" in
+"$built") echo same ;;
+"$built{SIGNATURE}") echo signed ;;
+*) echo different; exit 1 ;;
+esac
+# """
+
+
+def program(binary, platform, words=""):
+    """What `binary` holds as it is built: the one of the computer that compares the others does so."""
+    compares = (binary, platform) == ("ducktape", "linux-x86_64")
+    return f"{COMPARES if compares else ''}{words}{binary} {platform}"
+
+
+def named_as(binary, platform, words=""):
+    """What a vote or the channel names, which a Mac's signature is part of."""
+    return program(binary, platform, words) + (SIGNATURE if platform == "macos-aarch64" else "")
 
 
 def blob(words):
@@ -66,7 +88,7 @@ def named(words):
 
 
 def platforms(words=""):
-    return [{"name": name, "node": named(f"{words}ducktape {name}"), "halo": named(f"{words}halo {name}")} for name in PLATFORMS]
+    return [{"name": name, "node": named(named_as("ducktape", name, words)), "halo": named(named_as("halo", name, words))} for name in PLATFORMS]
 
 
 def turns(**now):
@@ -76,12 +98,12 @@ def turns(**now):
 
 class Channel(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        at = f"http://{self.headers['host']}/ducktape"
-        own = {"linux-x86_64": {"url": at, "sha256": hashlib.sha256(DUCKTAPE).hexdigest()}}
-        binaries = {name: {"blob": blob(f"old ducktape {name}")} | own.get(name, {}) for name in PLATFORMS}
-        halo = {name: {"blob": blob(f"old halo {name}")} for name in PLATFORMS}
+        at = f"http://{self.headers['host']}"
+        binaries, halo = ({name: {"blob": blob(named_as(binary, name, "old ")), "url": f"{at}/{binary}-{name}"} for name in PLATFORMS} for binary in ("ducktape", "halo"))
+        binaries["linux-x86_64"] |= {"url": f"{at}/ducktape", "sha256": hashlib.sha256(DUCKTAPE).hexdigest()}
         release = {"commit": OFFERED, "time": 5, "by_hand": [EARLIER], **PACKED, "binaries": binaries, "halo": halo}
         files = {"/ducktape": DUCKTAPE, "/release.json": json.dumps(release).encode(), f"/{PACKED['pack']}": PACK, "/another.tar.zst": PACK}
+        files |= {f"/{binary}-macos-aarch64": named_as(binary, "macos-aarch64", "old ").encode() for binary in ("ducktape", "halo")}
         self.send_response(200)
         self.end_headers()
         self.wfile.write(files[self.path])
@@ -91,7 +113,7 @@ class Channel(http.server.BaseHTTPRequestHandler):
 
 
 def said(*asked, why="", turns=turns()):
-    env = {"DISPATCH_PAYLOAD": why, "NODE": "http://node", "TURNS": turns, "CORE": json.dumps({"core": {"version": 23, "platforms": platforms()}})}
+    env = {"DISPATCH_PAYLOAD": why, "NODE": "http://node", "TURNS": turns, "CORE": json.dumps({"core": {"version": 23, "platforms": platforms()}}), "HELD": HELD.name}
     ran = subprocess.run([SCRIPT, *asked], env=os.environ | env, cwd=CHECKOUT.name, capture_output=True, text=True)
     return ran.returncode, ran.stdout, ran.stderr
 
@@ -107,9 +129,28 @@ def built(folder, words="", inputs={}, **other):
         out.mkdir(parents=True)
         for binary in ("ducktape", "halo"):
             name = f"{binary}-{platform}"
-            (out / name).write_text(other.get(name.replace("-", "_"), f"{words}{binary} {platform}"))
+            (out / name).write_text(other.get(name.replace("-", "_"), program(binary, platform, words)))
         (out / "source.json").write_text(json.dumps({"executes": 24, "inputs": CHANNEL | inputs.get(platform, {})}))
     return folder
+
+
+def signed(folder, **other):
+    """What the signer's job hands on of what was built."""
+    out = folder / "macos-sign"
+    out.mkdir()
+    for binary in ("ducktape", "halo"):
+        (out / f"{binary}-macos-aarch64").write_text(other.get(binary, named_as(binary, "macos-aarch64")))
+    return folder
+
+
+def handed_out(out):
+    return {file.name: file.read_text() for file in out.iterdir()}
+
+
+def as_named(words=""):
+    """The Mac's files as `same` leaves them for the signer to send out, each with its sum."""
+    files = {f"{binary}-macos-aarch64": named_as(binary, "macos-aarch64", words) for binary in ("ducktape", "halo")}
+    return files | {f"{name}.sha256": f"{hashlib.sha256(text.encode()).hexdigest()}  {name}\n" for name, text in files.items()}
 
 
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, tempfile.TemporaryDirectory() as temp:
@@ -153,15 +194,30 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, temp
         refused(["still moving"], "ran", *at, VOTED, temp, why=WHY, turns=turns(**moving))
     assert not offered.exists() and not founds_with.exists()
     first = built(root / "first", inputs={"macos-aarch64": {"DUCKTAPE_APPLE_TOOLS": "clang-1"}})
-    assert said("same", *at, first) == (0, "", "")
-    assert said("same", *at, built(root / "offered", "old "), turns=json.dumps({"turns": None})) == (0, "", "")
-    refused(["halo-macos-aarch64 came out"], "same", *at, built(root / "other", halo_macos_aarch64="another halo"))
+    for binary in ("ducktape", "halo"):
+        words = named_as(binary, "macos-aarch64")
+        pathlib.Path(HELD.name, blob(words)).write_text(f"core {len(words)}\0{words}")
+    voted, kept, refused_out = (root / name for name in ("voted", "kept", "refused"))
+    for out in (voted, kept, refused_out):
+        out.mkdir()
+    assert said("same", *at, first, voted) == (0, "", "")
+    assert handed_out(voted) == as_named(), "a Mac's files go out as they were voted, since a build lacks their signature"
+    assert said("same", *at, built(root / "offered", "old "), kept, turns=json.dumps({"turns": None})) == (0, "", "")
+    assert handed_out(kept) == as_named("old ")
+    refused(["halo-linux-aarch64 came out"], "same", *at, built(root / "other", halo_linux_aarch64="another halo"), refused_out)
+    refused(["halo-macos-aarch64 came out"], "same", *at, built(root / "other-mac", halo_macos_aarch64="another halo"), refused_out)
     channel.shutdown()
 
-    ended, printed, told = said("motion", first, "duck://network/forge/core", NEITHER)
+    put, core = root / "put", "duck://network/forge/core"
+    put.mkdir()
+    ended, printed, told = said("motion", signed(first), core, NEITHER, put)
     assert ended == 0, told
+    assert handed_out(put) == {f"{binary}-macos-aarch64": named_as(binary, "macos-aarch64") for binary in ("ducktape", "halo")}, "the files the vote names, for the network to hold"
     inputs = [{"name": "DUCKTAPE_APPLE_TOOLS", "value": "clang-1"}, {"name": "DUCKTAPE_PUBLISHED", "value": "https://channel"}]
-    source = {"repository": "duck://network/forge/core", "commit": {"sha1": NEITHER}, "inputs": inputs, "executes": 24}
+    source = {"repository": core, "commit": {"sha1": NEITHER}, "inputs": inputs, "executes": 24}
     assert json.loads(printed) == {"core_update": {"platforms": platforms(), "source": source}}
-    apart = built(root / "apart", inputs={"macos-aarch64": {"DUCKTAPE_PUBLISHED": "https://another"}})
-    refused(["DUCKTAPE_PUBLISHED"], "motion", apart, "duck://network/forge/core", NEITHER)
+    apart = signed(built(root / "apart", inputs={"macos-aarch64": {"DUCKTAPE_PUBLISHED": "https://another"}}))
+    refused(["DUCKTAPE_PUBLISHED"], "motion", apart, core, NEITHER, put)
+    for came_back in (program("halo", "macos-aarch64"), "another halo" + SIGNATURE):
+        swapped = signed(built(root / f"swapped-{len(came_back)}"), halo=came_back)
+        refused(["the signer's halo-macos-aarch64"], "motion", swapped, core, NEITHER, put)
