@@ -188,7 +188,7 @@ impl<E: Context> Ctx<E> {
             Ok(proven) => proven,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if !self.takes(&asker, &checked.submission().target)? {
+        if !self.takes(&asker, checked.submission())? {
             return Ok(Err(crate::readers::introduced()));
         }
         self.daemon
@@ -206,14 +206,13 @@ impl<E: Context> Ctx<E> {
         asker.submit(taking).await?
     }
 
-    /// Whether a frame to `target` goes on: of whoever an introducer led here only one that may let a key
-    /// in does.
-    fn takes(&self, asker: &Asker, target: &str) -> Result<bool> {
+    /// Whether a frame goes on: of whoever an introducer led here only one that may let a key in does.
+    fn takes(&self, asker: &Asker, asked: &host::Submission) -> Result<bool> {
         if !asker.introduced() {
             return Ok(true);
         }
         let view = self.view()?;
-        Ok(crate::readers::lets_a_key_in(&view, target))
+        Ok(crate::readers::lets_a_key_in(&view, asked))
     }
 
     async fn verified(

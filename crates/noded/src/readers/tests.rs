@@ -571,9 +571,30 @@ fn over_an_introducers_link_a_key_the_network_knows_is_told_whose_it_is_and_no_m
 #[test]
 fn over_an_introducers_link_a_frame_is_taken_that_may_let_a_key_in_and_no_other() {
     founded_on(genesis, |founded| async move {
-        let taken = |program: &str| lets_a_key_in(&founded.next, program);
+        let asked = |target: &str, payload: Vec<u8>| Submission {
+            signer: Vec::new(),
+            anchor: host::Tip {
+                height: 0,
+                id: [0; 32],
+            },
+            salt: None,
+            target: target.to_owned(),
+            payload,
+            client: None,
+        };
+        let taken = |program: &str| lets_a_key_in(&founded.next, &asked(program, Vec::new()));
         assert!(["identity", "halo"].into_iter().all(taken));
         assert!(!["valset", "access", "probe"].into_iter().any(taken));
+        let carried = |act| {
+            let act = abi::encode(&carrier::Act::Valset(act));
+            lets_a_key_in(&founded.next, &asked(carrier::PROGRAM, act))
+        };
+        assert!(carried(valset::Act::Enroll {
+            address: None,
+            halo: String::new(),
+            invite: None,
+        }));
+        assert!(!carried(valset::Act::Declare { speaks: Vec::new() }));
     });
 }
 

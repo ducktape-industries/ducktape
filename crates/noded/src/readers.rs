@@ -25,7 +25,7 @@ use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use host::{Layer, Reached, ReadSet, Source};
+use host::{Layer, Reached, ReadSet, Source, Submission};
 use wasmparser::{Parser, Payload};
 
 use crate::server::{Reply as Answer, failed};
@@ -631,13 +631,22 @@ async fn stands_outside<E: Context>(
     ))
 }
 
-/// Whether a frame to `target` may let a key in: identity's gives it an account or puts it on one, and
-/// halo's registers a computer. Of whoever an introducer led here no other is taken.
-pub(crate) fn lets_a_key_in<E: Context>(view: &View<E>, target: &str) -> bool {
+/// Whether `asked` may let a key in: a frame to identity gives it an account or puts it on one, one to
+/// halo registers a computer, and by one to the carrier a node asks to be enrolled. Of whoever an
+/// introducer led here no other is taken.
+pub(crate) fn lets_a_key_in<E: Context>(view: &View<E>, asked: &Submission) -> bool {
+    if asked.target == carrier::PROGRAM {
+        return enrolls(&asked.payload);
+    }
     let source = view.source();
-    let target = source.id_now(target);
+    let target = source.id_now(&asked.target);
     let mut let_in = [role::IDENTITY, role::HALO].into_iter();
     let_in.any(|role| source.role(role).is_ok_and(|program| program == target))
+}
+
+fn enrolls(act: &[u8]) -> bool {
+    let act = abi::decode::<carrier::Act>(act);
+    matches!(act, Ok(carrier::Act::Valset(valset::Act::Enroll { .. })))
 }
 
 fn asked_by_nobody<E: Context>(view: &View<E>) -> host::Result<Vec<ProgramId>> {

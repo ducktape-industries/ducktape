@@ -2505,8 +2505,9 @@ another computer of their own network or not at all. The first link of a device 
 one thing it carries, so that whoever merely holds a network's link learns no address of somebody's home. An
 introducer cannot tell what it carries, so the computer at the far end keeps to this: over a carried link it answers any key
 what a stranger needs to be let in, tells a key it knows only whose it is besides, by which a device learns that it is in,
-and takes no frame but one to the programs that fill the identity and halo roles (`readers::judged`,
-`readers::lets_a_key_in`). So no client has an introducer for its way to a network it is in already.
+and takes no frame but one to the programs that fill the identity and halo roles, and the one by which a computer
+asks to be enrolled as a node (`readers::judged`, `readers::lets_a_key_in`). So no client has an introducer for its
+way to a network it is in already.
 
 **A page of a network at home, in a browser.** A program can hand somebody with neither the app nor an account a link
 with a key in it, which opens one thing (the identity program's `opens`). The page behind such a link asks a network
