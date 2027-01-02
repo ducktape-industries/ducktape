@@ -20,6 +20,7 @@ commonware-resolver = { path = "commonware-resolver" }
 commonware-runtime = { path = "commonware-runtime" }
 commonware-storage = { path = "commonware-storage" }
 quinn-proto = { path = "quinn-proto" }
+zstd-sys = { path = "zstd-sys" }
 
 # The consensus tests play out whole networks with their signatures, minutes of work in unoptimized code. The
 # units are as many as a build without incremental sessions has, for the reason the root's Cargo.toml gives.
