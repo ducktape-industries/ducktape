@@ -1,12 +1,15 @@
 // What a placed program's host asks of what the program was given before it takes an awaited call: a run of
 // steps needs Process, a command in its own folder Confined, one in none Shell, a plain file ask Workdir,
 // and a target it serves no line for is refused.
+use abi::asks::ASKS;
+use abi::role::halo::WorkdirAsk;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::routing::{get, post};
 use node_client::wire::{SessionAsk, SessionAsked, SessionRoute, SessionTold, Told, route};
 
 use super::super::tenancy::Runs;
+use super::admitted::unlisted;
 use super::*;
 
 const ANY_COMMANDS: [Capability; 4] = [
@@ -335,6 +338,33 @@ async fn a_second_run_holds_once_the_first_ended() {
     drop(first);
     waiting.await;
     assert!(second.lock().await.is_some());
+}
+
+fn admitted(given: &Given, ask: &str, payload: &[u8]) -> Result<(), Refusal> {
+    Admitted::by(given, ask.to_owned(), payload.to_vec()).map(drop)
+}
+
+#[test]
+fn a_program_that_means_harm_is_answered_nothing_it_was_given_no_power_for() {
+    let awaited = ASKS.iter().filter(|line| line.ask != STEP);
+    for line in awaited {
+        let payload: Vec<u8> = line.variant.iter().map(|(tag, _)| *tag).collect();
+        let answer = admitted(&Given::default(), line.ask, &payload);
+        let is_refused = answer.is_err_and(|refusal| refusal.reason == reason::UNAUTHORIZED);
+        assert_eq!(is_refused, !line.needs.is_empty(), "{line:?}");
+        for lacks in line.needs {
+            let others = Capability::ALL
+                .iter()
+                .filter(|power| !lacks.contains(power));
+            let given = of_powers(&others.copied().collect::<Vec<_>>());
+            let refused = admitted(&given, line.ask, &payload).unwrap_err();
+            assert_eq!(
+                refused.reason,
+                reason::UNAUTHORIZED,
+                "{line:?} without {lacks:?}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! One run of a placed program: the event it is handed, its host calls served for what its
 //! placement grants and in flight at once, each answer resuming it at a head its halo's runs share;
 //! an ask waits through the node's away state, and an aged frame is signed again.
+mod admitted;
 mod carry;
 mod catalog;
 mod changes;
@@ -10,6 +11,8 @@ mod pins;
 #[cfg(test)]
 mod tests;
 
+pub(super) use admitted::Admitted;
+use admitted::leads_abroad;
 use carry::Fate;
 pub(crate) use carry::carry_taken;
 use flying::Flying;
@@ -23,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use abi::asks::{Asked, STEP, Within};
+use abi::asks::{Asked, STEP};
 use abi::chain::{ANCHOR_WINDOW, Preconfirm, SubmissionId, Tip};
 use abi::kernel::awaits::Ticket;
 use abi::open::Open;
@@ -33,7 +36,7 @@ use abi::role::halo::{
     HTTP_OPEN, HTTP_PACE, HTTP_WHILE, Heads, LAND, LANE, LOCK, LOG, LaneAsk, LogLine, MAX_PAGE,
     PLACEMENT, PROCESS, PROCESS_TAKES, PROVE, PROVE_CHANGES, PROVE_FROM, Placement, ProcessAsk,
     QUERY, QUERY_AS, QUERY_AT, QUERY_HERE, Row, Rows, SECRETS, SUBMIT, SUBMIT_LANDED, Seeding,
-    WORKDIR, WorkdirAsk,
+    WORKDIR,
 };
 use abi::{
     Blob, BlobId, Cause, Entry, Env, HostOp, HostReply, Invocation, Origin, Outcome, ProgramCall,
@@ -382,8 +385,8 @@ struct Acts {
     told: process::Told,
 }
 
-/// A call a run made of its host and waits for: its ticket, its target and what it says.
-pub(super) type Awaited = (Ticket, String, Vec<u8>);
+/// A call a run made of its host and waits for, by its ticket.
+pub(super) type Awaited = (Ticket, Admitted);
 
 /// The fate still to come of each op a run submitted.
 #[derive(Default)]
@@ -575,55 +578,6 @@ pub(super) fn pinned_env(env: &Env, pinned: &Pinned) -> Env {
         time: pinned.head.time,
         ..env.clone()
     }
-}
-
-fn granted(given: &Given, any: &[Capability]) -> Result<(), Refusal> {
-    let held = any.iter().any(|capability| given.has(*capability));
-    if held {
-        return Ok(());
-    }
-    let names: Vec<&str> = any.iter().map(|capability| capability.as_str()).collect();
-    Err(Refusal::new(
-        reason::UNAUTHORIZED,
-        format!("the placement grants no {}", names.join(" or ")),
-    ))
-}
-
-/// Whether a program given this may ask it: what the ask's line in `abi::asks` lies within beside its powers is
-/// judged where it is answered.
-fn admitted(given: &Given, ask: &str, payload: &[u8]) -> Result<(), Refusal> {
-    let line = Asked::of(ask, payload).ok_or_else(|| unlisted(ask, payload))?;
-    (line.needs.iter()).try_for_each(|any| granted(given, any))?;
-    match line.within {
-        Within::Address if leads_abroad(&abi::decode(payload)?) => {
-            granted(given, &[Capability::Abroad])
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Whether a lane's ask leads to a computer outside the network, which is told where this one is.
-fn leads_abroad(ask: &LaneAsk) -> bool {
-    matches!(
-        ask,
-        LaneAsk::Open { at: Some(_), .. } | LaneAsk::Keep { .. }
-    )
-}
-
-/// Why an ask `abi::asks` has no line for is not answered: where a kind of ask has variants, that it reads as none.
-fn unlisted(ask: &str, payload: &[u8]) -> Refusal {
-    let unread = match ask {
-        PROCESS => abi::decode::<ProcessAsk>(payload).err(),
-        WORKDIR => abi::decode::<WorkdirAsk>(payload).err(),
-        LANE => abi::decode::<LaneAsk>(payload).err(),
-        _ => None,
-    };
-    unread.unwrap_or_else(|| {
-        Refusal::new(
-            reason::UNSUPPORTED,
-            format!("a placed program's host serves no {ask}"),
-        )
-    })
 }
 
 /// The line of a host op answered within the step that asks it.
@@ -828,17 +782,18 @@ impl Hosted<'_> {
     }
 
     fn awaits(&mut self, target: String, payload: Vec<u8>) -> HostReply {
-        if let Err(refusal) = admitted(&self.tenancy.given(), &target, &payload) {
-            return HostReply::Refused(refusal);
-        }
-        if target == LOG
-            && let Err(refusal) = self.logs(&payload)
+        let ask = match Admitted::by(&self.tenancy.given(), target, payload) {
+            Ok(ask) => ask,
+            Err(refusal) => return HostReply::Refused(refusal),
+        };
+        if ask.target() == LOG
+            && let Err(refusal) = self.logs(ask.payload())
         {
             return HostReply::Refused(refusal);
         }
         let ticket = self.tickets;
         self.tickets += 1;
-        self.awaited.push_back((ticket, target, payload));
+        self.awaited.push_back((ticket, ask));
         HostReply::Ticket(ticket)
     }
 
@@ -1302,11 +1257,12 @@ async fn run(
             Err(fault) => return Err(fault.to_string()),
         };
         let sending = outside.sends(&hosted.awaited);
-        for ((ticket, target, payload), sending) in hosted.awaited.drain(..).zip(sending) {
-            let placing = (target == PROCESS).then(|| reading.again());
-            let reads = (!waits_on_other_than_the_node(&target, &payload)).then(|| reading.clone());
-            called(placement, begun, &target);
-            let asking = placed.asker.asks(&target);
+        for ((ticket, ask), sending) in hosted.awaited.drain(..).zip(sending) {
+            let placing = (ask.target() == PROCESS).then(|| reading.again());
+            let reads = (!waits_on_other_than_the_node(ask.target(), ask.payload()))
+                .then(|| reading.clone());
+            called(placement, begun, ask.target());
+            let asking = placed.asker.asks(ask.target());
             flying.push(async move {
                 let _sending = sending;
                 let asked = Instant::now();
@@ -1315,33 +1271,34 @@ async fn run(
                     placing,
                     told: &told,
                 };
-                let answered = match target.as_str() {
-                    LAND => landed(served, own.node, placed, &payload).await,
-                    LANE => lane_asked(placed, own.lanes, &payload).await,
+                let (target, payload) = (ask.target(), ask.payload());
+                let answered = match target {
+                    LAND => landed(served, own.node, placed, payload).await,
+                    LANE => lane_asked(placed, own.lanes, payload).await,
                     HTTP_WHILE => {
-                        let opened = opened_while(served, placed, own, &payload, floor).await;
+                        let opened = opened_while(served, placed, own, payload, floor).await;
                         Answered::of_a_request(opened)
                     }
                     HTTP_NEXT => {
-                        let next = http::next_within(reach(placed), &payload, own.streams).await;
+                        let next = http::next_within(reach(placed), payload, own.streams).await;
                         Answered::of_a_request(next)
                     }
                     _ => Answered {
-                        since: since_answered_by(&target),
-                        answer: answered(served, placed, at, own, &target, &payload, lent).await,
+                        since: since_answered_by(target),
+                        answer: answered(served, placed, at, own, target, payload, lent).await,
                     },
                 };
                 asking.answered(answered.answer.is_err());
-                (ticket, target, asked, answered, reads, told)
+                (ticket, ask, asked, answered, reads, told)
             });
         }
         let in_flight = Arc::downgrade(&reading);
         drop(reading);
-        let Some((ticket, target, asked, answered, reads, told)) = flying.next().await else {
+        let Some((ticket, ask, asked, answered, reads, told)) = flying.next().await else {
             return Err("the program parked with nothing awaited".to_owned());
         };
         let Answered { answer, since } = answered;
-        returned(placement, begun, &target, asked, &answer);
+        returned(placement, begun, ask.target(), asked, &answer);
         let_go.held()?;
         let newest = (*served.newest.borrow()).map_or(floor, |head| head.height);
         reading = served.reads.resumed(reads, &in_flight, newest);

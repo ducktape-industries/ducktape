@@ -64,16 +64,15 @@ impl Outside {
     }
 
     pub(crate) fn sends(&self, calls: &VecDeque<Awaited>) -> Vec<Option<Kept>> {
-        let goes_outside = |(_, target, _): &Awaited| {
-            matches!(target.as_str(), HTTP | HTTP_OPEN | HTTP_WHILE | LANE)
-        };
+        let goes_outside =
+            |(_, ask): &Awaited| matches!(ask.target(), HTTP | HTTP_OPEN | HTTP_WHILE | LANE);
         if calls.iter().any(goes_outside) {
             self.asks();
         }
         let memory = self.memory();
         let counted = memory.counted.as_ref();
-        let sent = |(_, target, says): &Awaited| {
-            let bytes = copies_of(target) * says.len() as u64;
+        let sent = |(_, ask): &Awaited| {
+            let bytes = copies_of(ask.target()) * ask.payload().len() as u64;
             counted.map(|(held, _)| held.keeps(bytes))
         };
         calls.iter().map(sent).collect()

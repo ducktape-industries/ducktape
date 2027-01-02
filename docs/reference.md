@@ -2603,7 +2603,8 @@ allowed as a run started: a grant taken back is refused at a run's next ask,
 even while the slot's new code does not load. What it began under one ends with it: the stream of a server its owner names no
 more at its next chunk, the computers outside the network it kept or opened a stream to at once, and commands and runs as below.
 Every ask there is stands on one list, `abi::asks`: whose things it answers, the powers it takes and what of the owner's row it
-has to lie within. A halo answers none that isn't on it, and a test fails on an ask that has no line there. A slot that leaves this computer
+has to lie within. A halo answers none that isn't on it, and a test fails on an ask that has no line there. A run answers only
+what that line admits, since nothing else makes what it puts in line to answer (`crates/halo-node/src/placed/run/admitted.rs`). A slot that leaves this computer
 ends its runs, one that is only computing included.
 
 A placed program computes as long as it likes, and nothing it does may keep the

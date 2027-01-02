@@ -1,6 +1,7 @@
 use connections::{Left, Sizes};
 use futures::FutureExt as _;
 
+use super::super::run::Admitted;
 use super::*;
 
 pub(crate) const MEGABYTE: u64 = 1 << 20;
@@ -25,7 +26,7 @@ fn asking(computer: &Arc<Connections>, program: &str, bytes: u64) -> Outside {
 
 fn calls<const N: usize>(targets: [&str; N]) -> VecDeque<Awaited> {
     let says = vec![0; MEGABYTE as usize];
-    let call = |target: &str| (0, target.to_owned(), says.clone());
+    let call = |target: &str| (0, Admitted::for_test(target, says.clone()));
     targets.map(call).into()
 }
 
@@ -104,7 +105,7 @@ fn what_strangers_send_over_a_door_ends_its_own_programs_runs_and_no_others() {
     let model = asking(&computer, "model", 7 * MEGABYTE);
     let strangers = [(); 3].map(|()| {
         let run = Outside::new(computer.clone(), "email");
-        run.sends(&[(0, LANE.to_owned(), Vec::new())].into());
+        run.sends(&[(0, Admitted::for_test(LANE, Vec::new()))].into());
         run
     });
     for bytes in 1..=100 {
