@@ -1,4 +1,4 @@
-"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already and the dispatch names a commit of programs, and leaves the channel's release, with what people do by hand for the new core, and the programs commit in it for a new core, and that commit alone for the other; `next.py beside` hands on the very pack that release names, recorded for the new core; `next.py same` only the very files that vote or the channel names, a Mac's but for its signature, and leaves the Mac's as they were named; and `next.py motion` names every platform's files as the network keeps them, the Mac's as they came signed, and what they were built from."""
+"""`next.py ran` lets a core out only where it is the one the network's validators voted for last, they run it with nobody gone back or away and the dispatch says why, or where the channel offers it already and the dispatch names a commit of programs, and leaves the channel's release, with what people do by hand for the new core, and the programs commit in it for a new core, and that commit alone for the other; `next.py beside` hands on the very pack that release names, recorded for the new core; `next.py same` only the very files that vote or the channel names, a Mac's but for its signature, and leaves the Mac's as they were named; and `next.py motion` names every platform's files as the network keeps them, the Mac's as they came signed, and what they were built from, after the workflow's `macos-starts` has started both of those."""
 import hashlib
 import http.server
 import json
@@ -7,9 +7,11 @@ import pathlib
 import subprocess
 import tempfile
 import threading
+import tomllib
 from datetime import datetime, timezone
 
 SCRIPT = pathlib.Path(__file__).with_name("next.py")
+JOBS = {job["id"]: job for job in tomllib.loads(SCRIPT.parent.parent.joinpath(".forge/workflows/release-ducktape-next.toml").read_text())["jobs"]}
 FORGE, CHECKOUT, HELD = (tempfile.TemporaryDirectory() for _ in range(3))
 
 
@@ -221,3 +223,13 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Channel) as channel, temp
     for came_back in (program("halo", "macos-aarch64"), "another halo" + SIGNATURE):
         swapped = signed(built(root / f"swapped-{len(came_back)}"), halo=came_back)
         refused(["the signer's halo-macos-aarch64"], "motion", swapped, core, NEITHER, put)
+
+    assert "macos-starts" in JOBS["motion"]["needs"], "no vote before the signed files were started"
+    (starts,) = JOBS["macos-starts"]["steps"]
+    for number, (ducktape, halo) in enumerate(((0, 0), (0, 9), (9, 0))):
+        ends = {"ducktape": f'#!/bin/sh\n[ "$1" = --version ] && exit {ducktape}\n', "halo": f'#!/bin/sh\n[ "$1" = --version ] && exit {halo}\n'}
+        folder, scratch = root / f"starts-{number}", root / f"scratch-{number}"
+        folder.mkdir()
+        scratch.mkdir()
+        env = os.environ | {"NEEDS": str(signed(folder, **ends)), "TMPDIR": str(scratch)}
+        assert (subprocess.run(["sh", "-c", starts], env=env).returncode == 0) == (ducktape == halo == 0)

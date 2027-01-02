@@ -11,7 +11,8 @@ network runs it. `.forge/workflows/release-ducktape-next.toml` runs on a forge
 `Dispatch` of `next` at a core commit, builds that commit's node and halo for each
 platform as a release does (`ops/release-ducktape.sh core-<platform>`) and publishes
 nothing. Its `macos-sign` check has the signer put the publisher's Developer ID
-signature on the Mac's two files (app `ops/signer/ducktape-sign.sh`), and `motion`
+signature on the Mac's two files (app `ops/signer/ducktape-sign.sh`), which runs neither:
+`macos-starts` starts both as signed, on the Mac that builds them and holds no key. `motion`
 takes them only where nothing but the signature is another than in the build. What the
 Linux checks leave, and the signed files that `motion` leaves, stay on the network as
 blobs of kind `core`, and `motion` prints the vote that names them

@@ -1,5 +1,5 @@
 # A core for this network alone, which runs each one before any other is offered it: a Dispatch of "next" at a commit of core builds its node and halo for every platform and publishes nothing.
-# The files the vote names are blobs of kind core, the kind a network keeps the core it runs as, held here until a later "next" passes: what each Linux job leaves, and the Mac's as macos-sign, the signer's ducktape-sign, signed what macos-aarch64 built, which motion leaves. motion prints that vote (ops/node-roll/README.md). The signer signs commits of main alone.
+# The files the vote names are blobs of kind core, the kind a network keeps the core it runs as, held here until a later "next" passes: what each Linux job leaves, and the Mac's as macos-sign, the signer's ducktape-sign, signed what macos-aarch64 built, which motion leaves. motion prints that vote (ops/node-roll/README.md). The signer signs commits of main alone and starts nothing it signs, since its Mac holds the publisher's keys: macos-starts does, so no vote names a file that doesn't start as signed.
 # release-ducktape-stable.toml offers the same commit to others.
 name = "release-ducktape-next"
 
@@ -45,9 +45,15 @@ needs = ["macos-aarch64"]
 steps = ["ducktape-sign"]
 
 [[jobs]]
+id = "macos-starts"
+runs-on = ["mac-release"]
+needs = ["macos-sign"]
+steps = ["for program in ducktape halo; do install -m 755 \"$NEEDS/macos-sign/$program-macos-aarch64\" \"$TMPDIR/$program\" && \"$TMPDIR/$program\" --version || exit 1; done"]
+
+[[jobs]]
 id = "motion"
 runs-on = ["after-landing"]
-needs = ["linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-sign"]
+needs = ["linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-sign", "macos-starts"]
 outputs = "core"
 steps = ["git config --global --add safe.directory '*'", "ops/next.py motion \"$NEEDS\" \"$SOURCE\" \"$(git rev-parse HEAD)\" \"$OUT\""]
 
