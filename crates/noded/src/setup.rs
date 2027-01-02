@@ -1,14 +1,17 @@
 //! A workspace that has neither founded nor joined a network: the node prints a setup code and
 //! answers only setup asks, each taken once under that code, until a founding makes the genesis with
-//! an app's key as the founder.
+//! an app's key as the founder. They come at its address or over halo, where it links by the key the
+//! code is met by (`SetupCode::met_by`): an app that was given the code alone has a coordinator
+//! introduce them, and reads the node's own key over that link (`/v1/access`).
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{SocketAddr, TcpListener as Bound};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use ::halo::{Class, Halo, Lane};
+use ::halo::{Class, Door as HaloDoor, Halo, Lane, Udp};
 use abi::Refusal;
 use abi::founding::Opened;
 use abi::role::halo::Coordinators;
@@ -25,6 +28,7 @@ use commonware_cryptography::ed25519::PrivateKey;
 use connections::http::{Caller, Door, Listening, Port};
 use inbox::Inbox;
 use node_seal::SetupCode;
+use router_port::RouterPort;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -59,8 +63,16 @@ pub enum SetUp {
 
 type Asked = (SetupAsk, oneshot::Sender<SetupAnswer>);
 
-type Running<'a> = Pin<Box<dyn Future<Output = std::result::Result<SetUp, Phrase>> + 'a>>;
+type Soon<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
+type Running<'a> = Soon<'a, std::result::Result<SetUp, Phrase>>;
+
+const TARGET: &str = "ducktape::setup";
+/// How long after the release channel named nobody it is asked again who introduces this computer.
+const ASKED_AGAIN: Duration = Duration::from_secs(5);
+/// How long the router has to take its port back as setup ends: the network's node, which starts next, asks for one of
+/// its own.
+const GIVEN_BACK: Duration = Duration::from_secs(1);
 const CHAIN: &str = "setup";
 const JOIN_REFUSED: &str = "a node runs its own halo; a computer that runs only a halo joins with `halo --join <member> --owner <account>`";
 
@@ -70,14 +82,26 @@ struct Reached {
     coordinators: watch::Receiver<Coordinators>,
 }
 
+/// How the setup loop ended.
+enum End {
+    Founded(SetUp),
+    /// Nobody is left who could ask.
+    Unasked,
+    Signalled,
+}
+
 /// What the setup loop heard next.
 enum Heard {
     /// An ask an app sent.
     Asked(Asked),
     /// The founding made its genesis.
     Founded(std::result::Result<SetUp, Phrase>),
+    /// The release said who introduces this computer.
+    Introduced(Coordinators),
 }
 
+/// Waits to be set up, and answers the network founded here; none where `signalled` ended the wait. Either way the app's
+/// link is closed and the router asked to take its port back before this returns.
 #[allow(clippy::too_many_arguments)]
 pub async fn set_up<E: Context>(
     mut context: E,
@@ -87,14 +111,18 @@ pub async fn set_up<E: Context>(
     programs: &Programs,
     code: SetupCode,
     web: node_home::Web,
-) -> Result<SetUp> {
+    asks_router: bool,
+    signalled: impl Future<Output = ()>,
+) -> Result<Option<SetUp>> {
+    let mut signalled = std::pin::pin!(signalled);
     let identity = workspace.identity_or_create(&mut context)?;
     http.set_nonblocking(true)?;
     let listener = TcpListener::from_std(http)?;
     let (asks, mut asked) = inbox::open::<Asked>();
-    let listed = workspace.coordinators()?.unwrap_or_default();
-    let reach = reaching(&context, &identity, &code, &listed)?;
-    let (held, coordinators) = watch::channel(listed);
+    let listed = introducers(workspace, programs)?;
+    let known = listed.clone().unwrap_or_default();
+    let (reach, router_port) = reaching(&context, &code, &known, asks_router)?;
+    let (held, coordinators) = watch::channel(known);
     let reached = Reached {
         node: identity.clone(),
         coordinators,
@@ -133,106 +161,129 @@ pub async fn set_up<E: Context>(
     }
     let mut ids = context.child("foundings");
     let mut founder = Arc::new(Founder::new(ids.next_u64(), PROGRAMS_STEP));
-    let mut founding: Option<Running<'_>> = None;
-    let mut set_up = None;
-    loop {
-        let heard = tokio::select! {
-            asked = asked.recv() => match asked {
-                Some(asked) => Heard::Asked(asked),
-                None => break,
-            },
-            founded = founded(&mut founding) => Heard::Founded(founded),
+    let waiting = async {
+        let mut founding: Option<Running<'_>> = None;
+        let mut introduced: Option<Soon<'_, Coordinators>> = match listed {
+            Some(_) => None,
+            None => Some(Box::pin(named_by_the_release(&context, &online))),
         };
-        let (ask, reply) = match heard {
-            Heard::Asked(asked) => asked,
-            Heard::Founded(Ok(done)) => {
-                set_up = Some(done);
-                break;
-            }
-            Heard::Founded(Err(why)) => {
-                founding = None;
-                founder.rejected(why);
-                continue;
-            }
-        };
-        if let Some(refusal) = crate::founder::watch_refusal(&ask) {
-            reply.send(refusal).ok();
-            continue;
-        }
-        let catalog = || async {
-            match &founding {
-                Some(_) => online.listed().await,
-                None => online.newest().await,
-            }
-        };
-        let answer = match ask {
-            SetupAsk::Join(_) => SetupAnswer::Refused(JOIN_REFUSED.to_owned()),
-            SetupAsk::Catalog => match fetched(programs, catalog()).await {
-                Ok(folder) => match crate::catalog::offered_in(&folder) {
-                    Ok(offered) => SetupAnswer::Catalog(offered),
-                    Err(error) => SetupAnswer::Refused(error.to_string()),
+        loop {
+            let heard = tokio::select! {
+                asked = asked.recv() => match asked {
+                    Some(asked) => Heard::Asked(asked),
+                    None => return End::Unasked,
                 },
-                Err(error) => SetupAnswer::Refused(error.to_string()),
-            },
-            SetupAsk::Shapes(asked) => match fetched(programs, catalog()).await {
-                Ok(folder) => match crate::catalog::shapes_in(&folder, &asked) {
-                    Ok(shapes) => SetupAnswer::Shapes(shapes),
-                    Err(error) => SetupAnswer::Refused(error.to_string()),
-                },
-                Err(error) => SetupAnswer::Refused(error.to_string()),
-            },
-            SetupAsk::Onboarding(asked) => {
-                let online = online.clone();
-                tokio::spawn(async move {
-                    let answer = match online.listed().await {
-                        Ok(shelf) => SetupAnswer::Onboarding(shelf.onboarding(&asked)),
-                        Err(refusal) => SetupAnswer::Refused(refusal.sentence),
-                    };
-                    reply.send(answer).ok();
-                });
-                continue;
-            }
-            SetupAsk::Watch { .. }
-            | SetupAsk::Say { .. }
-            | SetupAsk::WatchFor { .. }
-            | SetupAsk::SayFor { .. } => {
-                let watches = matches!(ask, SetupAsk::Watch { .. } | SetupAsk::WatchFor { .. });
-                let starts = watches && founding.is_none() && !founder.follows(&ask);
-                if starts {
-                    founder = Arc::new(Founder::new(ids.next_u64(), PROGRAMS_STEP));
-                    founding = Some(Box::pin(run_founding(
-                        founder.clone(),
-                        &context,
-                        workspace,
-                        programs,
-                        &online,
-                        identity.clone(),
-                        published.clone(),
-                    )));
+                founded = soon(&mut founding) => Heard::Founded(founded),
+                named = soon(&mut introduced) => Heard::Introduced(named),
+            };
+            let (ask, reply) = match heard {
+                Heard::Asked(asked) => asked,
+                Heard::Founded(Ok(done)) => return End::Founded(done),
+                Heard::Founded(Err(why)) => {
+                    founding = None;
+                    founder.rejected(why);
+                    continue;
                 }
-                let founder = founder.clone();
-                tokio::spawn(async move {
-                    let answer = founder.answer(ask).await;
-                    let refused =
-                        || SetupAnswer::Refused("this request is not part of setup".to_owned());
-                    reply.send(answer.unwrap_or_else(refused)).ok();
-                });
+                Heard::Introduced(named) => {
+                    introduced = None;
+                    reach.coordinate(seating::coordinator_seats(&named));
+                    held.send_replace(named);
+                    continue;
+                }
+            };
+            if let Some(refusal) = crate::founder::watch_refusal(&ask) {
+                reply.send(refusal).ok();
                 continue;
             }
-        };
-        reply.send(answer).ok();
-    }
+            let catalog = || async {
+                match &founding {
+                    Some(_) => online.listed().await,
+                    None => online.newest().await,
+                }
+            };
+            let answer = match ask {
+                SetupAsk::Join(_) => SetupAnswer::Refused(JOIN_REFUSED.to_owned()),
+                SetupAsk::Catalog => match fetched(programs, catalog()).await {
+                    Ok(folder) => match crate::catalog::offered_in(&folder) {
+                        Ok(offered) => SetupAnswer::Catalog(offered),
+                        Err(error) => SetupAnswer::Refused(error.to_string()),
+                    },
+                    Err(error) => SetupAnswer::Refused(error.to_string()),
+                },
+                SetupAsk::Shapes(asked) => match fetched(programs, catalog()).await {
+                    Ok(folder) => match crate::catalog::shapes_in(&folder, &asked) {
+                        Ok(shapes) => SetupAnswer::Shapes(shapes),
+                        Err(error) => SetupAnswer::Refused(error.to_string()),
+                    },
+                    Err(error) => SetupAnswer::Refused(error.to_string()),
+                },
+                SetupAsk::Onboarding(asked) => {
+                    let online = online.clone();
+                    tokio::spawn(async move {
+                        let answer = match online.listed().await {
+                            Ok(shelf) => SetupAnswer::Onboarding(shelf.onboarding(&asked)),
+                            Err(refusal) => SetupAnswer::Refused(refusal.sentence),
+                        };
+                        reply.send(answer).ok();
+                    });
+                    continue;
+                }
+                SetupAsk::Watch { .. }
+                | SetupAsk::Say { .. }
+                | SetupAsk::WatchFor { .. }
+                | SetupAsk::SayFor { .. } => {
+                    let watches = matches!(ask, SetupAsk::Watch { .. } | SetupAsk::WatchFor { .. });
+                    let starts = watches && founding.is_none() && !founder.follows(&ask);
+                    if starts {
+                        founder = Arc::new(Founder::new(ids.next_u64(), PROGRAMS_STEP));
+                        founding = Some(Box::pin(run_founding(
+                            founder.clone(),
+                            &context,
+                            workspace,
+                            programs,
+                            &online,
+                            identity.clone(),
+                            published.clone(),
+                        )));
+                    }
+                    let founder = founder.clone();
+                    tokio::spawn(async move {
+                        let answer = founder.answer(ask).await;
+                        let refused =
+                            || SetupAnswer::Refused("this request is not part of setup".to_owned());
+                        reply.send(answer.unwrap_or_else(refused)).ok();
+                    });
+                    continue;
+                }
+            };
+            reply.send(answer).ok();
+        }
+    };
+    let end = tokio::select! {
+        end = waiting => end,
+        () = &mut signalled => End::Signalled,
+    };
+    let giving_back = router_port.map(|port| tokio::spawn(port.given_back()));
     let serving = server.shut().await;
     founder.close();
-    drop(founding);
     page_given_up(&web, placing);
     drop(held);
     lane.abort();
-    drop(reach);
-    drained(&founder, asked, serving).await?;
-    set_up.ok_or_else(|| {
-        Error::Setup("setup ended before you created or joined a workspace".to_owned())
-    })
+    reach.hang_up().await;
+    let set_up = match end {
+        End::Founded(set_up) => tokio::select! {
+            drained = drained(&founder, asked, serving) => drained.map(|()| Some(set_up)),
+            () = &mut signalled => Ok(None),
+        },
+        End::Unasked => Err(Error::Setup(
+            "setup ended before you created or joined a workspace".to_owned(),
+        )),
+        End::Signalled => Ok(None),
+    };
+    if let Some(giving_back) = giving_back {
+        tokio::time::timeout(GIVEN_BACK, giving_back).await.ok();
+    }
+    set_up
 }
 
 fn page_in(programs: &Programs, online: &Online) -> String {
@@ -338,9 +389,9 @@ async fn drained(
     }
 }
 
-async fn founded(founding: &mut Option<Running<'_>>) -> std::result::Result<SetUp, Phrase> {
-    match founding.as_mut() {
-        Some(founding) => founding.as_mut().await,
+async fn soon<T>(awaited: &mut Option<Soon<'_, T>>) -> T {
+    match awaited.as_mut() {
+        Some(awaited) => awaited.as_mut().await,
         None => std::future::pending().await,
     }
 }
@@ -442,21 +493,69 @@ async fn run_founding<E: Context>(
     }
 }
 
+/// Who introduces a computer waiting here, and with it whom the network it founds starts with, as far as this computer
+/// knows; none where its release says.
+fn introducers(workspace: &Workspace, programs: &Programs) -> Result<Option<Coordinators>> {
+    match programs {
+        Programs::Folder(pack) => meeting(workspace, pack).map(Some),
+        Programs::Released => Ok(workspace.coordinators()?),
+    }
+}
+
+/// Whether an app that holds only the code of a computer waiting here finds it. The app asks those its release names, so
+/// not where this workspace lists its own, and not where nobody is named.
+pub fn is_met_by_its_code(workspace: &Workspace, programs: &Programs) -> Result<bool> {
+    let lists_its_own = workspace.coordinators()?.is_some();
+    let named = introducers(workspace, programs)?;
+    Ok(!lists_its_own && named.is_none_or(|named| !named.list.is_empty()))
+}
+
+/// Asked until the release channel names somebody: a computer may start before it is on its network, and nothing tells
+/// it when the channel answers again or when a release that names somebody is out.
+async fn named_by_the_release<E: Context>(context: &E, online: &Online) -> Coordinators {
+    let mut told = false;
+    loop {
+        let unread = match online.coordinators().await {
+            Ok(named) if !named.list.is_empty() => return named,
+            Ok(_) => "the newest release names nobody".to_owned(),
+            Err(unread) => unread.sentence,
+        };
+        if !std::mem::replace(&mut told, true) {
+            tracing::warn!(target: TARGET, event = "setup_introduced_by_nobody", why = unread, "no app finds this computer by its setup code alone until its release says who introduces them; it is asked again every few seconds");
+        }
+        context.sleep(ASKED_AGAIN).await;
+    }
+}
+
 fn reaching<E: Context>(
     context: &E,
-    identity: &PrivateKey,
     code: &SetupCode,
     listed: &Coordinators,
-) -> Result<Arc<Halo>> {
+    asks_router: bool,
+) -> Result<(Arc<Halo>, Option<RouterPort>)> {
     let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
-    let door = ::halo::door::beside(udp.local_addr()?)?.map(::halo::Door::from);
+    let (door, beside) = crate::door::opened(udp.local_addr()?, asks_router)?.unzip();
+    let halo = waiting(context, code, udp.into(), door)?;
+    halo.coordinate(seating::coordinator_seats(listed));
+    let asked = beside.and_then(|beside| beside.asked(&code.met_by(), halo.outside()).1);
+    Ok((Arc::new(halo), asked))
+}
+
+/// The halo a node waits on at `udp`, by the key its code is met by, which lets in whoever proves the code.
+fn waiting<E: commonware_runtime::Metrics>(
+    context: &E,
+    code: &SetupCode,
+    udp: Udp,
+    door: Option<HaloDoor>,
+) -> Result<Halo> {
+    let met_by = code.met_by();
     let admission = crate::admission::Unfounded {
         code: code.clone(),
-        node: identity.public_key().as_ref().to_vec(),
+        node: met_by.public_key().as_ref().to_vec(),
     };
     let config = ::halo::Config {
         egress_bytes_per_sec: None,
-        udp: udp.into(),
+        udp,
         door,
         reach: ::halo::Https::shared(),
         queues: ::halo::Queues::default(),
@@ -471,10 +570,8 @@ fn reaching<E: Context>(
             since: 0,
         }]),
     };
-    let halo = Halo::start(&context.child("setup_halo"), identity.clone(), config)
-        .map_err(|error| Error::Address(format!("the setup halo: {error}")))?;
-    halo.coordinate(seating::coordinator_seats(listed));
-    Ok(Arc::new(halo))
+    Halo::start(&context.child("setup_halo"), met_by, config)
+        .map_err(|error| Error::Address(format!("the setup halo: {error}")))
 }
 
 async fn access(State(reached): State<Reached>, RawQuery(query): RawQuery) -> String {
@@ -553,9 +650,17 @@ async fn fetched(
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
+    use ::halo::nat::{Internet, Kind, Router as HomeRouter};
+    use ::halo::{Carries, Coordinator, Halo, Introducer, Seat, Udp};
     use axum::Router;
     use axum::middleware::map_response;
     use axum::routing::post;
+    use commonware_cryptography::Signer as _;
+    use commonware_cryptography::ed25519::PrivateKey;
+    use commonware_runtime::{Runner as _, Supervisor as _, tokio as runtime};
+    use node_seal::SetupCode;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{Notify, mpsc, oneshot};
@@ -735,6 +840,119 @@ mod tests {
         assert_eq!(met_at(pack.path()), ["own.example:9100"]);
         std::fs::write(&own, "").unwrap();
         assert!(met_at(pack.path()).is_empty());
+    }
+
+    #[test]
+    fn a_code_alone_meets_a_computer_unless_it_lists_its_own_introducers_or_none() {
+        let listing = "[[list]]\nkey = \"07\"\nat = \"meets.example:9100\"\n";
+        let [dir, pack, bare] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let workspace = crate::Workspace::at(dir.path());
+        let named = |folder: &std::path::Path| super::Programs::Folder(folder.to_owned());
+        let met = |programs| super::is_met_by_its_code(&workspace, &programs).unwrap();
+        std::fs::write(pack.path().join("coordinators.toml"), listing).unwrap();
+        assert!(met(super::Programs::Released));
+        assert!(met(named(pack.path())));
+        assert!(!met(named(bare.path())));
+        for own in [listing, ""] {
+            std::fs::write(dir.path().join("coordinators.toml"), own).unwrap();
+            assert!(!met(super::Programs::Released));
+            assert!(!met(named(pack.path())));
+        }
+    }
+
+    #[test]
+    fn a_computer_stopped_while_it_waits_to_be_set_up_gives_up_its_port_whatever_is_asked_there() {
+        let [home, pack] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let workspace = crate::Workspace::at(home.path());
+        let programs = super::Programs::Folder(pack.path().to_owned());
+        runtime::Runner::default().start(|context| async move {
+            let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = port.local_addr().unwrap();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let waiting = super::set_up(
+                node::Steady::new(context),
+                &workspace,
+                port,
+                address,
+                &programs,
+                SetupCode::mint(),
+                node_home::Web::start(&workspace, None, None),
+                false,
+                async {
+                    stopped.await.ok();
+                },
+            );
+            let stops = async {
+                let mut asking = TcpStream::connect(address).await.unwrap();
+                let ask = b"GET /v1/access?after=99 HTTP/1.1\r\nhost: node\r\n\r\n";
+                asking.write_all(ask).await.unwrap();
+                let another = TcpStream::connect(address).await.unwrap();
+                stop.send(()).unwrap();
+                (asking, another)
+            };
+            let (founded, _open) = futures::join!(waiting, stops);
+            assert!(founded.unwrap().is_none());
+            std::net::TcpListener::bind(address).unwrap();
+        });
+    }
+
+    /// The two are behind routers of their own, and each knows the introducer alone.
+    #[test]
+    fn a_device_given_only_the_code_links_with_the_computer_that_waits_under_it() {
+        runtime::Runner::default().start(|context| async move {
+            let internet = Internet::default();
+            let socket = |kind, last| {
+                let router = HomeRouter::new(kind, Ipv4Addr::new(203, 0, 113, last), &internet);
+                Udp::from(router.behind(9100).unwrap())
+            };
+            let introducer = PrivateKey::from_seed(99);
+            let seat = |key, halo| Seat {
+                key,
+                halo,
+                https: None,
+                validator: false,
+            };
+            let introduces = || {
+                let at = "203.0.113.99:9100".to_owned();
+                [seat(introducer.public_key(), Some(at))]
+            };
+            let carries = Carries {
+                at_once: 0,
+                bytes_each: 0,
+                bytes_a_day: 0,
+            };
+            let _introducer = Coordinator::start(
+                &context.child("introducer"),
+                introducer.clone(),
+                socket(Kind::Open, 99),
+                Introducer::unkept(carries),
+            )
+            .unwrap();
+            let code = SetupCode::mint();
+            let waits = super::waiting(&context, &code, socket(Kind::Cone, 1), None).unwrap();
+            waits.coordinate(introduces());
+
+            let typed = SetupCode::parse(&code.to_string().to_lowercase()).unwrap();
+            let met = typed.met_by().public_key();
+            let device = PrivateKey::from_seed(21);
+            let config = ::halo::Config {
+                egress_bytes_per_sec: None,
+                udp: socket(Kind::Cone, 21),
+                door: None,
+                reach: ::halo::Https::shared(),
+                queues: ::halo::Queues::default(),
+                admission: None,
+                connections: Default::default(),
+                lanes: None,
+            };
+            let proof = typed.prove(met.as_ref(), device.public_key().as_ref());
+            let halo = Halo::start(&context.child("device"), device.clone(), config).unwrap();
+            halo.peer([seat(met.clone(), None)]);
+            halo.prove(&met, Some(proof.write()));
+            halo.coordinate(introduces());
+            let linking = device.public_key();
+            tokio::join!(halo.linked(&met), waits.linked(&linking));
+        });
     }
 
     #[test]

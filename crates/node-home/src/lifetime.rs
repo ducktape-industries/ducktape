@@ -13,6 +13,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use node_seal::SetupCode;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 
 use crate::adopted::Role;
@@ -88,7 +89,7 @@ fn started(
                 return Ok(Running {
                     address: address.ok_or_else(unsaid)?,
                     workspace: dir,
-                    setup_code: setup_code(workspace)?,
+                    setup_code: written(workspace.waiting_setup_code())?,
                     pid: record.process(),
                     started: false,
                 });
@@ -212,7 +213,6 @@ pub fn install(workspace: &Workspace, program: &Path) -> Result<Running, service
     let mut arguments = vec![program.display().to_string()];
     arguments.extend(run_arguments(workspace, &dir)?);
     let (http, _) = settle_sockets(workspace, &Settings::default()).map_err(said)?;
-    let setup_code = setup_code(workspace)?;
     let unit = Unit {
         id: service::service_id(&dir),
         arguments,
@@ -248,7 +248,7 @@ pub fn install(workspace: &Workspace, program: &Path) -> Result<Running, service
     Ok(Running {
         workspace: dir,
         address: unit.http,
-        setup_code,
+        setup_code: written(workspace.waiting_setup_code())?,
         pid,
         started: !ran,
     })
@@ -572,13 +572,17 @@ fn ends(workspace: &Workspace, record: &Record) -> Result<(), String> {
 }
 
 /// Has the workspace say what a start or a stop knows and no node says: `end`, or, where there is none, that a node is
-/// awaited. One that is kept says what its keeper does.
+/// awaited, with the setup code it is to wait under there. One that is kept says what its keeper does, and its code stays.
 fn says(workspace: &Workspace, end: Option<End>) -> Result<(), String> {
     let hold = match workspace.hold(Holder::Start) {
         Err(Error::Held(_)) => return Ok(()),
         hold => hold.map_err(said)?,
     };
-    end.map_or(Ok(()), |end| hold.ended(end)).map_err(said)
+    match end {
+        Some(end) => hold.ended(end),
+        None => workspace.starting_setup_code(&hold).map(drop),
+    }
+    .map_err(said)
 }
 
 /// The node that the service manager is asked to run in a workspace, which it hands to none.
@@ -630,7 +634,6 @@ fn served(
 ) -> Result<Running, String> {
     let (http, _) = settle_sockets(workspace, &Settings::default()).map_err(said)?;
     let address = service::kept_http(workspace).unwrap_or(http.at());
-    let setup_code = setup_code(workspace)?;
     let own = workspace.own_program().map(|own| own.display().to_string());
     let another = own.filter(|own| arguments.first() != Some(own));
     let awaited = Awaited::of(workspace);
@@ -659,7 +662,7 @@ fn served(
     Ok(Running {
         workspace: dir,
         address,
-        setup_code,
+        setup_code: written(workspace.waiting_setup_code())?,
         pid,
         started: true,
     })
@@ -673,7 +676,7 @@ fn apart(
     turn: &Turn,
 ) -> Result<Running, String> {
     let program = workspace.own_program().unwrap_or(program.to_owned());
-    let launched = setup_code(workspace).and_then(|setup_code| {
+    let launched = written(workspace.starting_setup_code(&hold)).and_then(|setup_code| {
         let (address, node) = launched(workspace, &dir, &program, &hold)?;
         Ok((address, setup_code, node))
     });
@@ -738,8 +741,8 @@ fn written_to(command: &mut Command, log: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn setup_code(workspace: &Workspace) -> Result<Option<String>, String> {
-    let code = workspace.waiting_setup_code().map_err(said)?;
+fn written(code: crate::Result<Option<SetupCode>>) -> Result<Option<String>, String> {
+    let code = code.map_err(said)?;
     Ok(code.map(|code| code.to_string()))
 }
 
@@ -891,6 +894,22 @@ mod tests {
             Ok(Some(last)),
             "its process is not to be seen from here"
         );
+    }
+
+    #[test]
+    fn a_code_an_earlier_core_left_stays_while_its_node_answers_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let unchecked = "AAAAAAAA".repeat(4);
+        std::fs::write(dir.path().join("setup-code"), &unchecked).unwrap();
+        let waits_under = || workspace.waiting_setup_code().unwrap().unwrap();
+        let before = waits_under();
+        let answering = workspace.hold(Holder::Run).unwrap();
+        Awaited::of(&workspace).says_so().unwrap();
+        assert!(waits_under() == before);
+        drop(answering);
+        Awaited::of(&workspace).says_so().unwrap();
+        assert!(waits_under() != before && waits_under().is_checked());
     }
 
     #[test]

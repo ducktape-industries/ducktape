@@ -1,4 +1,4 @@
-"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from, `founds` passes only when its own node, programs and ducktape-found finish a founding, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, what is made of programs is made at the commit `ran` left, where it left the channel's release too `codes` and `founding` make nothing and `programs` hands on the pack that release names, every job of the release wants a machine that may build what ships, and one that builds reads no more of the network than every run may."""
+"""A release's `codes` step fetches the codes its list names, `founding` hands on what programs' checkout built with them, `programs` packs that with the web app, builds nothing and records the commit of each thing the pack was made from and the coordinators it names, `founds` passes only when its own node, programs and ducktape-found finish a founding, no job of a stable release starts before `ran` let that core out and none puts it out before `same` held its files to the ones that ran, `source` makes copies of the three repositories that plain git clones and takes a pinned commit from over static files, what is made of programs is made at the commit `ran` left, where it left the channel's release too `codes` and `founding` make nothing and `programs` hands on the pack that release names, every job of the release wants a machine that may build what ships, and one that builds reads no more of the network than every run may."""
 import functools
 import hashlib
 import http.server
@@ -205,11 +205,12 @@ released = f"the programs, carried from {REACHED}: the released codes, the coord
 assert (packed, sorted(made)) == (released, ["codes.tar.gz", "founding.tar.gz"]), (packed, made)
 assert (record["programs"], record["page"], record["page_time"]) == ("ab", "cd", 7), record
 assert {made: record[made] for made in commits} == commits and record["codes_time"] == 1792500000, record
+assert record["coordinators"] == "the coordinators, ", record
 packed, *_ = packs(founds_with=commits_on("stable/round"))
 assert packed == released, f"a branch stable/* founds networks while main holds something back: {packed}"
 packed, record, commits, made = packs(offered=CHANNEL)
 assert (packed, made) == (OFFERED, []), f"a new core goes out beside the pack the channel names: {packed}, {made}"
-assert record == {**CHANNEL, "commit": commits["commit"], "time": 1792500000}, record
+assert record == {**CHANNEL, "commit": commits["commit"], "time": 1792500000, "coordinators": "the coordinators, "}, record
 source()
 source(founds_with=lambda earlier, newest: newest)
 nowhere, unmerged = lambda *_: "0" * 40, commits_on("work/unmerged")

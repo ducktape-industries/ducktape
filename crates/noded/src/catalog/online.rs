@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use abi::Refusal;
+use abi::role::halo::Coordinators;
 use arc_swap::ArcSwapOption;
 use node_home::release::{Channel, FILE as RELEASE};
 use serde::Deserialize;
@@ -33,6 +34,10 @@ const MB: u64 = 1_000_000;
 #[derive(Deserialize)]
 struct Release {
     pack: String,
+    /// The text of a `coordinators.toml`, its pack's own. A computer that waits to be set up needs it before a pack is
+    /// here, and a release from before it stood in one names nobody.
+    #[serde(default)]
+    coordinators: String,
     #[serde(flatten)]
     core: offer::Binaries,
 }
@@ -104,6 +109,15 @@ impl Online {
             }
         };
         self.0.settled.get_or_init(settling).await;
+    }
+
+    /// Whom a network founded from the release starts with, read without its pack.
+    pub async fn coordinators(&self) -> Result<Coordinators, Refusal> {
+        let release = self.0.read().await?;
+        node_home::coordinators(&release.coordinators).map_err(|error| {
+            let url = self.release();
+            refused(format!("the coordinators {url} names do not read: {error}"))
+        })
     }
 
     pub async fn newest(&self) -> Result<Arc<Shelf>, Refusal> {

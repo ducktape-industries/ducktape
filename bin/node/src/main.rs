@@ -1732,7 +1732,7 @@ fn run(
     }
     let pairing = noded::Pairing::settled(workspace, &flags).sentence()?;
     let mut set_up_http = handed_http;
-    let waiting = workspace.waiting_setup_code().sentence()?;
+    let waiting = workspace.starting_setup_code(hold).sentence()?;
     if let Some(code) = waiting {
         let set_up = set_up_first(
             workspace,
@@ -2932,21 +2932,23 @@ fn set_up_first(
     workspace.write_http(at).sentence()?;
     let ink = Ink::of_stdout();
     let words = setup::Words::for_stdout();
-    let address = format!("http://{}", reached_from_another_computer(at));
+    let at = reached_from_another_computer(at);
+    let by_code = noded::is_met_by_its_code(workspace, &programs).sentence()?;
     let settings = workspace.settings().sentence()?;
+    let asks_router = noded::asks_router(flags.router_port.or(settings.router_port));
     let log = flags.log.clone().or(settings.log);
     let firewall_asks = node_home::firewall_asks_about(&adopted::own_program().sentence()?);
     let ended = Runner::new(runtime_config(workspace)).start(|context| async move {
         Logs::install(log.as_deref())?;
-        let mut signalled = Box::pin(signalled().sentence()?);
+        let signalled = signalled().sentence()?;
         let web = noded::Web::start(workspace, page, pairing);
         let code_shown = code.to_string();
-        print!("{}", words.waiting(&ink, &address, &code_shown));
+        print!("{}", words.waiting(&ink, at, &code_shown, by_code));
         if firewall_asks {
             print!("{}", words.press_allow());
         }
         hold.serving().sentence()?;
-        let setting_up = noded::set_up(
+        let set_up = noded::set_up(
             Steady::new(context),
             workspace,
             http,
@@ -2954,14 +2956,11 @@ fn set_up_first(
             &programs,
             code,
             web,
+            asks_router,
+            signalled,
         );
-        let ended = tokio::select! {
-            set_up = setting_up => Some(set_up),
-            () = &mut signalled => None,
-        };
-        match ended {
+        match set_up.await.sentence()? {
             Some(set_up) => {
-                let set_up = set_up.sentence()?;
                 let founding_goes_on = workspace.founding_goes_on().sentence()?;
                 if !founding_goes_on {
                     workspace.forget_setup_code().sentence()?;

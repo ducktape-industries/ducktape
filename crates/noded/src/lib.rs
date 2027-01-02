@@ -88,7 +88,7 @@ use tokio::sync::watch;
 pub use ::halo_lane::LANE as HALO_LANE;
 pub use config::{
     ArtifactSettings, ConsensusSettings, CpuList, DEFAULT_HTTP, DEFAULT_LOG, KeepBlocks,
-    LightSettings, LoadSettings, NodeConfig, Place, Resolve, Settings, permits,
+    LightSettings, LoadSettings, NodeConfig, Place, Resolve, Settings, asks_router, permits,
 };
 pub use cores::pin_block_threads;
 pub use fork::{Forked, fork};
@@ -112,7 +112,7 @@ pub use run::{
 };
 pub use seating::endpoint::{Endpoint, Scheme};
 pub use server::HttpTraffic;
-pub use setup::{Programs, SetUp, set_up};
+pub use setup::{Programs, SetUp, is_met_by_its_code, set_up};
 pub use view::{View, Views};
 pub use wire::{NODE_CONTRACT, Status};
 

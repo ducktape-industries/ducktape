@@ -140,6 +140,36 @@ async fn the_release_the_channel_names_is_offered_and_a_newer_one_replaces_it_wh
 }
 
 #[tokio::test]
+async fn a_release_says_who_introduces_a_computer_before_any_pack_is_fetched() {
+    let served = Served::default();
+    let named = |coordinators: &str| {
+        let manifest = serde_json::json!({ "pack": "programs-00.tar.zst" });
+        let mut manifest = manifest.as_object().unwrap().clone();
+        manifest.extend(
+            (!coordinators.is_empty()).then(|| ("coordinators".into(), coordinators.into())),
+        );
+        let manifest = serde_json::Value::from(manifest).to_string();
+        publish(&served, signed(&signer(), RELEASE_NS, &manifest));
+    };
+    let workspace = tempfile::tempdir().unwrap();
+    let online = Online::new(channel(&served), workspace.path());
+    assert!(online.coordinators().await.is_err(), "nothing is out yet");
+    named("sequence = 3\n\n[[list]]\nkey = \"07\"\nat = \"meets.example:9100\"\n");
+    let listed = online.coordinators().await.unwrap();
+    assert_eq!((listed.sequence, listed.list.len()), (3, 1));
+    assert_eq!(listed.list[0].at, "meets.example:9100");
+    named("[[list]]\nkey = 7\n");
+    let refused = online.coordinators().await.unwrap_err();
+    assert!(refused.sentence.contains("line 2"), "{}", refused.sentence);
+    named("");
+    assert!(
+        online.coordinators().await.unwrap().list.is_empty(),
+        "a release from before it"
+    );
+    assert_eq!(*served.asked.lock().unwrap(), [RELEASE; 4]);
+}
+
+#[tokio::test]
 async fn a_founding_reads_the_folder_of_the_pack_the_channel_names_now() {
     let served = Served::default();
     let first = pack("code of chat 1");

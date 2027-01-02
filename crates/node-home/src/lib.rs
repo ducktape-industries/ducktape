@@ -35,7 +35,7 @@ use abi::Refusal;
 pub use built::{build_commit, build_time, build_version};
 pub use config::{
     ArtifactSettings, ConsensusSettings, DEFAULT_HTTP, DEFAULT_LOG, KeepBlocks, LightSettings,
-    LoadSettings, Settings, permits,
+    LoadSettings, Settings, coordinators, permits,
 };
 pub use cpus::CpuList;
 pub use firewall::firewall_asks_about;

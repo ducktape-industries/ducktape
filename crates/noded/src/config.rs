@@ -33,7 +33,6 @@ impl Resolve for Settings {
         let p2p = self.listen.ok_or(Error::NoListen)?;
         let halo = self.halo.ok_or(Error::NoHalo)?;
         let timeouts = timeouts(self.consensus).sound()?;
-        let default = HaloConfig::default();
         Ok(NodeConfig {
             listen: Listen {
                 p2p,
@@ -45,7 +44,7 @@ impl Resolve for Settings {
             log: self.log,
             halo: HaloConfig {
                 own: OwnHalo::of(self.own_halo, self.halo_owner),
-                router_port: self.router_port.unwrap_or(default.router_port),
+                router_port: asks_router(self.router_port),
                 ..halo_config(self.load)
             },
             load: load_config(self.load),
@@ -54,6 +53,11 @@ impl Resolve for Settings {
             unread: self.unread,
         })
     }
+}
+
+/// Whether a node given `said` for `router_port` asks its router for a port.
+pub fn asks_router(said: Option<bool>) -> bool {
+    said.unwrap_or(HaloConfig::default().router_port)
 }
 
 impl NodeConfig {

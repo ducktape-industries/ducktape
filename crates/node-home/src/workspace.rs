@@ -16,7 +16,7 @@ use crate::names::{
     DESCRIPTOR, FOUNDING, HALO, HALO_NODE, HTTP, IDENTITY, INTRODUCED, KNOWN_NETWORK, NODE,
     OLDER_WAYS, OWNER, PROGRAMS, REMEMBERED, RUNTIME, SETUP_CODE, SOURCE, STOOD, UNLISTED, UPDATES,
 };
-use crate::{CpuList, Error, On as _, Place, Result, whole};
+use crate::{CpuList, Error, Hold, On as _, Place, Result, whole};
 
 /// All a coordinator keeps that the next core has to read.
 const OF_A_COORDINATOR: [&str; 5] = [IDENTITY, NODE, REMEMBERED, CARRIED, OLDER_WAYS];
@@ -329,12 +329,25 @@ impl Workspace {
             .map_err(|_| Error::Corrupt(format!("{} holds no setup code", path.display())))
     }
 
+    /// The code this workspace waits to be set up under.
     pub fn waiting_setup_code(&self) -> Result<Option<node_seal::SetupCode>> {
         let waits = !self.joined();
         match waits {
             true => self.setup_code().map(Some),
             false => Ok(None),
         }
+    }
+
+    /// The code a node that starts here now waits under. One that an earlier core minted lacks the check an app reads
+    /// it by, so whoever starts a node mints it again: the hold says that no node answers under it.
+    pub fn starting_setup_code(&self, _: &Hold) -> Result<Option<node_seal::SetupCode>> {
+        let unchecked = self
+            .waiting_setup_code()?
+            .is_some_and(|code| !code.is_checked());
+        if unchecked {
+            self.forget_setup_code()?;
+        }
+        self.waiting_setup_code()
     }
 
     pub fn write_founding<T: Stored>(&self, record: &T) -> Result<()> {
@@ -917,7 +930,7 @@ mod tests {
     use commonware_runtime::Runner as _;
 
     use super::{Coordinator, Coordinators, Descriptor, HALO_NODE, HaloNode, LISTED, Workspace};
-    use crate::{CpuList, Error, LightSettings, Place, Settings};
+    use crate::{CpuList, Error, Holder, LightSettings, Place, Settings};
 
     fn light(network: &str) -> LightSettings {
         LightSettings {
@@ -1187,6 +1200,22 @@ mod tests {
         workspace.forget_setup_code().unwrap();
         assert!(!dir.path().join("setup-code").exists());
         assert!(workspace.setup_code().unwrap() != code);
+    }
+
+    #[test]
+    fn a_code_an_earlier_core_left_without_its_check_is_minted_again_as_a_node_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::at(dir.path());
+        let unchecked = "AAAA-".repeat(8);
+        let unchecked = node_seal::SetupCode::parse(unchecked.trim_end_matches('-')).unwrap();
+        assert!(!unchecked.is_checked());
+        std::fs::write(dir.path().join("setup-code"), unchecked.to_string()).unwrap();
+        assert!(workspace.waiting_setup_code().unwrap() == Some(unchecked));
+        let hold = workspace.hold(Holder::Start).unwrap();
+        let code = workspace.starting_setup_code(&hold).unwrap();
+        assert!(code.as_ref().unwrap().is_checked());
+        assert!(workspace.starting_setup_code(&hold).unwrap() == code);
+        assert!(workspace.waiting_setup_code().unwrap() == code);
     }
 
     #[test]

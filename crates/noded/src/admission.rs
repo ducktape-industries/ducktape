@@ -1,7 +1,7 @@
 //! Whom this node's halo tells where it is and dials, of the keys it keeps no link to, as one is
 //! introduced by a coordinator or links in: once founded, a key an account holds, reads by or signed for, or a
 //! device a standing identity invite vouches for (`seating::introduced`); before founding, a device
-//! proven with the setup code this node printed. A key is refused only on what the chain answered.
+//! proven with the setup code this node printed, over the key that code is met by. A key is refused only on what the chain answered.
 use std::sync::Arc;
 
 use abi::carrier::identity;
@@ -69,6 +69,7 @@ fn answered<E: Context>(views: &Views<E>, asked: Vec<identity::Read>) -> Verdict
 
 pub(crate) struct Unfounded {
     pub(crate) code: SetupCode,
+    /// The key this node links by until it is founded (`SetupCode::met_by`).
     pub(crate) node: Vec<u8>,
 }
 

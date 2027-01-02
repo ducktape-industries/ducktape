@@ -1386,13 +1386,21 @@ joined no network, with no `--join`, sets the node up first. It keeps in
 `node.toml` a socket for each of `listen`, `http` and `halo` that neither a flag
 nor the file names (`listen` and `halo` on every address, `http` on 127.0.0.1,
 each on a port the system picks), prints a setup code (32 of the letters A to
-Z and digits 2 to 7, in groups of four) and the URL it answers at, and answers
+Z and digits 2 to 7, in groups of four, that write 20 bytes, the last a check over the others by which an
+app tells a letter typed wrong) and the URL it answers at, and answers
 nothing but `POST /v1/setup/ask`, `GET /v1/access` and its web app until it is founded; it
 serves the first two over halo as well, on an ephemeral UDP port under the chain label `setup`,
-to an app whose key the setup code proves, introduced by the coordinators its workspace's
+to an app whose key the setup code proves. There it links by a key made of the code alone
+(`SetupCode::met_by`), so an app that was given nothing else works the same key out, is introduced to
+it by a coordinator, and reads the node's own key, which the network will know it by, from that access
+info. The coordinator sees the code's key and both addresses, and can't tell the code by the key.
+Whoever has the code can set the computer up, or answer an app in its place, until the workspace is
+founded. The computer is introduced by the coordinators its workspace's
 `coordinators.toml` lists (`sequence = N`, then `[[list]]` entries of a hex `key` and an `at`
-address). The network it founds starts with that list, an empty file's none included; a workspace
-with no such file starts it with the pack's own `coordinators.toml`, and a pack without one with none. The web app
+address), an empty file's none included, and the network it founds starts with that list. A workspace
+with no such file takes the pack's own `coordinators.toml` for both, and a pack without one names none;
+where the pack is the release channel's, it arrives only later, so the node reads that file's text from the release itself
+(`coordinators` in `release.json`), asking every few seconds until the channel names somebody. The web app
 is served under `/app/`, where `/` and `/app` send with their query, before and
 after founding, in
 brotli, gzip or as it is, as its reader takes it: a path beneath `/app` that names no file reads
@@ -1425,9 +1433,12 @@ under the Content-Security-Policy in that folder's `policy`, which the web app's
 writes; a page with no such file has nothing of its loader served, and `GET /v1/artifact` answers the pairing
 (borsh `Option<Artifact>`), which the page reads to open artifacts only where
 its own origin is paired. The node prints
-`<URL>/#setup=<code>`, which opens setup in the browser. The code is kept in the
+`<URL>/#setup=<code>`, which opens setup in the browser and which the app takes in place of the code. An
+app finds the computer by the code alone through the coordinators of its release, so a node whose
+workspace lists its own, or whose programs folder names none, prints the link alone. The code is kept in the
 workspace's `setup-code` (readable by its owner alone) until the node is founded or
-joined, so a restart waits under the same code. Each ask and answer there is
+joined, so a restart waits under the same code; one from a core that made it without the check is made anew
+as a node starts. Each ask and answer there is
 sealed under the code (`node_seal::channel`, ChaCha20-Poly1305) so that who
 stands between them can neither read them nor send one again. An ask is sealed
 under a key of the code and the node's run, 16 random bytes each start of the
@@ -3331,8 +3342,10 @@ until its person allows it. The node finds that out as it is asked, by a byte to
 device which is merely away doesn't refuse, since a person may change it at any time and macOS tells
 no program. `ducktape status` says it on a line of its own, `beside`.
 
-Any other halo a computer runs, a node's before its founding, a halo node's or one that joins, has
-a door for IPv6 and asks no router for a port.
+The halo a node runs before its founding has such a door, and asks the router for a port the same way
+while it waits to be set up, since an app may have to find it from a phone's network. It gives the port
+back as the founding makes the network, whose node asks for its own, or as it is stopped. Any other halo a computer runs, a
+halo node's or one that joins, has a door for IPv6 and asks no router for a port.
 
 A node offers and dials halo's QUIC under one ALPN, `ducktape-halo`, whatever its
 network, since it also links to a linked network's peers. What a link is with is the
