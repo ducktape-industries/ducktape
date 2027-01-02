@@ -916,7 +916,7 @@ checked and exchanged as `--renew` does. What other commands stand beside them i
 release's to say: whichever its signed file names under `commands` for this platform go there
 too, by the name each has there, and no code here knows one. Today that is `ducktape-sealed`,
 which reads and writes a person's encrypted conversations, folders, mail and secrets with their
-wallet key (programs `crates/sdk/ducktape-sealed`).
+wallet key (programs `crates/lib/encryption/ducktape-sealed`).
 
 `ducktape remove` takes the workspace's node, or the halo of one that runs a halo alone, off this
 computer: it stops, the service manager lets it go, and what it wrote in the workspace is deleted,
@@ -2913,11 +2913,11 @@ Those unread longest leave sooner where all that is kept would weigh more than t
 left after it. A halo empties the folder as it starts and keeps blobs from its first head on, and one
 that runs in its node's own process keeps none, as its node's store is on the same disk.
 
-Each extension is a program pair in programs
-(`crates/halo-extension-<name>/{contract,chain,halo}`): the chain side keeps its
-own queue of work and the halo side, the placed code, finds its work there.
+Each extension is a program in programs and its placed code, which stands in the
+program's folder as `halo` (`crates/app/<name>/halo`): the program keeps its
+own queue of work and the placed code finds its work there.
 
-Egress's placed code (programs `crates/halo-extension-egress`) serves the
+Egress's placed code (programs `crates/app/egress`) serves the
 services whose endpoint is its code (egress `Endpoint { service, endpoint }`
 names a service's endpoint: a blob of kind program and the capabilities it
 needs). It follows the requests elected to its node and sends each as it lands,
@@ -2938,7 +2938,7 @@ them. A proof needs that block to be final and nothing it does, so the node open
 the close as it takes the block up, before it executes it, however long that takes. The node holds its view of each close until a later height is stamped, and
 keeps the newest stamped close's view for close pins; when the node stops it
 lets these go with its other views. Carrying packets between linked networks is crosspond's placed code
-(programs `crates/halo-extension-crosspond`), on a halo lane.
+(programs `crates/system/crosspond`), on a halo lane.
 
 `/v1/catalog` takes a borsh `CatalogAsk { after, limit }` and answers a
 `CatalogPage { offered, next }` of the app catalog of the release channel the
@@ -3779,7 +3779,7 @@ ducktape run --listen 127.0.0.1:9000 --http 127.0.0.1:8844 --halo 0.0.0.0:9100  
 ## Run compute work
 
 Compute is the extension program `compute` (programs
-`crates/halo-extension-compute`). A halo node offers itself by holding a
+`crates/app/compute`). A halo node offers itself by holding a
 placement of compute's halo code with the `process` grant, and the node's owner
 sends compute `Offer` for it: the host folders a run may `read`, its
 `toolchains` (a name and a folder the host holds) and the TCP ports a run may
@@ -3797,7 +3797,7 @@ as one `process` `Steps` ask, once `process.takes` names it: the files to place
 in the run's tree, the steps to run there in turn, the cache lines each step
 sees and the folders to keep, with the offer's confinement. Compute's guest
 turns a run's inputs into those places and steps (programs
-`crates/halo-extension-compute`), so the host knows no input kind, fetches
+`crates/app/compute`), so the host knows no input kind, fetches
 nothing and builds no path of compute's, and the host evicts no run. A halo
 reads once, as it starts, whether its computer runs confined work: either
 Seatbelt on macOS or, on Linux, a kernel that confines a run with Landlock and
@@ -4340,7 +4340,7 @@ is told, the host asks its node where the put's frame landed (`/v1/tx/find`) and
 with blobs' `Release` over that bundle alone. A halo that stops before it did leaves the bundle.
 What a run keeps, and what its kept files mean, is the guest's: compute keeps
 `out`, and the packs of the commits a run made, which a step of its own writes
-(programs `crates/halo-extension-compute`).
+(programs `crates/app/compute`).
 
 A confined run, and every command a program starts in an env (`KeptIn`,
 `AskingIn`, `RunIn`, and the older `Start`, `StartWithin`,
